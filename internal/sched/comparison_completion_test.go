@@ -24,6 +24,9 @@ func TestAPI2TickResumesOnlyExactMarkedComparisonApproval(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, oid := seedRepo(t, db, repo, "true")
+			if marked {
+				git(t, repo, "config", "maintenance.auto", "false") // control idle state in this temporary fixture
+			}
 			main := rev(t, repo, "main")
 			git(t, repo, "checkout", "-b", "comparison-integration")
 			if err := os.WriteFile(filepath.Join(repo, "completion-marker"), []byte("fixture\n"), 0o600); err != nil {
@@ -154,8 +157,46 @@ func TestAPI2TickResumesOnlyExactMarkedComparisonApproval(t *testing.T) {
 				}
 				return
 			}
-			if current.Status != model.ObjectiveDone || rev(t, repo, "main") == main {
-				t.Fatal("native tick did not handle the exact marked approval")
+			if current.Status != model.ObjectiveDoneCandidate || rev(t, repo, "main") != main {
+				t.Fatal("native tick changed primary or completed without manual integration")
+			}
+			questions, err = db.ListQuestions(ctx, oid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range questions {
+				if q.Kind == model.QuestionManualIntegration {
+					t.Fatal("first tick armed before committed preparation")
+				}
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(readLog(home, err))
+			}
+			questions, err = db.ListQuestions(ctx, oid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var manual model.Question
+			for _, q := range questions {
+				if q.Kind == model.QuestionManualIntegration {
+					manual = q
+				}
+			}
+			if manual.ID == "" || manual.Answer != "" {
+				t.Fatal("did not arm a separate manual confirmation")
+			}
+			target := rev(t, repo, "comparison-integration")
+			git(t, repo, "switch", "main")
+			git(t, repo, "merge", "--ff-only", target)
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(readLog(home, err))
+			}
+			current, err = db.GetObjective(ctx, oid)
+			if err != nil || current.Status != model.ObjectiveDoneCandidate {
+				t.Fatal("matching Git tip completed with no decision")
+			}
+			if _, err := r.Questions(db).Answer(ctx, manual.ID, "confirm"); err != nil {
+				t.Fatal(err)
 			}
 			for i := 0; i < 2; i++ {
 				if err := r.Tick(ctx); err != nil {
@@ -169,11 +210,15 @@ func TestAPI2TickResumesOnlyExactMarkedComparisonApproval(t *testing.T) {
 			merged := 0
 			for _, e := range events {
 				if e.Type == "merged_local" {
+					t.Fatal("native optional lane recorded a shared mutation")
+				}
+				if e.Type == model.EventOptionalManualIntegration {
 					merged++
 				}
 			}
 			c, err := db.GetCard(ctx, comparison)
-			if err != nil || merged != 1 || c.Status != model.CardNeedsInput {
+			current, objectiveErr := db.GetObjective(ctx, oid)
+			if err != nil || objectiveErr != nil || current.Status != model.ObjectiveDone || merged != 1 || c.Status != model.CardNeedsInput {
 				t.Fatalf("repeated ticks merged again or changed the disabled comparison: %d %+v %v", merged, c, err)
 			}
 			if attempts, err := db.ListAttempts(ctx, comparison); err != nil || len(attempts) != 0 {

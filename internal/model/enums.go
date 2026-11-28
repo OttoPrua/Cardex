@@ -163,13 +163,14 @@ const (
 type QuestionKind string
 
 const (
-	QuestionFreeze  QuestionKind = "freeze"  // 冻结确认。
-	QuestionReopen  QuestionKind = "reopen"  // 重开设计节点。
-	QuestionBreaker QuestionKind = "breaker" // 节点熔断。
-	QuestionBudget  QuestionKind = "budget"  // 预算触顶。
-	QuestionRefusal QuestionKind = "refusal" // 拒答或权限拒绝。
-	QuestionDone    QuestionKind = "done"    // 目标完成确认。
-	QuestionCustom  QuestionKind = "custom"  // 其他需要拍板的问题。
+	QuestionFreeze            QuestionKind = "freeze"  // 冻结确认。
+	QuestionReopen            QuestionKind = "reopen"  // 重开设计节点。
+	QuestionBreaker           QuestionKind = "breaker" // 节点熔断。
+	QuestionBudget            QuestionKind = "budget"  // 预算触顶。
+	QuestionRefusal           QuestionKind = "refusal" // 拒答或权限拒绝。
+	QuestionManualIntegration QuestionKind = "manual_integration"
+	QuestionDone              QuestionKind = "done"   // 目标完成确认。
+	QuestionCustom            QuestionKind = "custom" // 其他需要拍板的问题。
 )
 
 // Event types written by the scheduler. Event.Type is otherwise a free string.
@@ -295,7 +296,7 @@ func AllRunners() []RunnerName {
 func AllQuestionKinds() []QuestionKind {
 	return []QuestionKind{
 		QuestionFreeze, QuestionReopen, QuestionBreaker, QuestionBudget,
-		QuestionRefusal, QuestionDone, QuestionCustom,
+		QuestionRefusal, QuestionDone, QuestionManualIntegration, QuestionCustom,
 	}
 }
 

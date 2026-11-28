@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 )
@@ -88,14 +89,34 @@ func (s *Store) UpdateObjective(ctx context.Context, o *model.Objective) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.q(ctx).ExecContext(ctx, `UPDATE objectives SET project_id=?, title=?, acceptance=?, soft_tokens=?, hard_tokens=?, priority=?, mode=?, freeze_mode=?, origin=?, status=?, integration_branch=?, channel=?, model=?, review=?, events=?, hard_rules=? WHERE id=?`,
-		o.Project, o.Title, raw, o.Budget.SoftTokens, o.Budget.HardTokens, o.Priority, string(o.Mode), string(o.FreezeMode), o.Origin, string(o.Status), o.IntegrationBranch, o.Channel, o.Model, o.Review, o.Events, rules, o.ID)
-	return rowsAffected(res, err)
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		var project, ref, rawBefore string
+		if err := s.q(tx).QueryRowContext(tx, `SELECT project_id,integration_branch,acceptance FROM objectives WHERE id=?`, o.ID).Scan(&project, &ref, &rawBefore); err != nil {
+			return err
+		}
+		var before model.Acceptance
+		changed := !unambiguousOptionalAcceptance(rawBefore) || parseJSON(rawBefore, &before) != nil || project != o.Project || model.ComparisonIntegrationRef(ref) != model.ComparisonIntegrationRef(o.IntegrationBranch) ||
+			!slices.Equal(normStrings(before.Commands), o.Acceptance.Commands) || !slices.Equal(normStrings(before.Checklist), o.Acceptance.Checklist)
+		res, err := s.q(tx).ExecContext(tx, `UPDATE objectives SET project_id=?, title=?, acceptance=?, soft_tokens=?, hard_tokens=?, priority=?, mode=?, freeze_mode=?, origin=?, status=?, integration_branch=?, channel=?, model=?, review=?, events=?, hard_rules=? WHERE id=?`,
+			o.Project, o.Title, raw, o.Budget.SoftTokens, o.Budget.HardTokens, o.Priority, string(o.Mode), string(o.FreezeMode), o.Origin, string(o.Status), o.IntegrationBranch, o.Channel, o.Model, o.Review, o.Events, rules, o.ID)
+		if err := rowsAffected(res, err); err != nil {
+			return err
+		}
+		if changed {
+			return s.recordComparisonScope(tx, "objective", o.ID)
+		}
+		return nil
+	})
 }
 
 func (s *Store) DeleteObjective(ctx context.Context, id string) error {
-	res, err := s.q(ctx).ExecContext(ctx, `DELETE FROM objectives WHERE id=?`, id)
-	return rowsAffected(res, err)
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		res, err := s.q(tx).ExecContext(tx, `DELETE FROM objectives WHERE id=?`, id)
+		if err := rowsAffected(res, err); err != nil {
+			return err
+		}
+		return s.recordComparisonScope(tx, "objective", id)
+	})
 }
 
 func (s *Store) ListObjectives(ctx context.Context, projectID string) ([]model.Objective, error) {

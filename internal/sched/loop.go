@@ -112,7 +112,7 @@ func New(home string) *Runner {
 // Questions returns the question service for db with the hook New registered.
 // An unhooked question.New only stores the answer.
 func (r *Runner) Questions(db *store.Store) question.Service {
-	svc := question.New(db, nil)
+	svc := loop.GuardOptionalCompletionAnswers(db, question.New(db, nil))
 	if r != nil && r.rankAnswer != nil {
 		question.AfterAnswer(svc, func(ctx context.Context, q model.Question) error {
 			return r.rankAnswer(ctx, db, q)

@@ -205,7 +205,7 @@ func devStep(ctx context.Context, objectiveID string) error {
 		// ordinary budget, disposition or delivery can roll back its fence.
 		return runOptionalComparisonCandidate(ctx, db, s.obj, false)
 	}
-	if marked && s.comparisonNeedsReconciliation() {
+	if marked && s.comparisonNeedsReconciliation(ctx, db) {
 		return comparisonResumeDiagnostic(s.obj)
 	}
 	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: clockFrom(ctx)}
@@ -267,7 +267,6 @@ type step struct {
 	notices              []Notice
 	now                  time.Time
 	completionReserved   bool
-	comparisonPrepared   *comparisonGitEntry
 	comparisonDiagnostic error
 }
 
@@ -280,6 +279,7 @@ type snap struct {
 	questions   []model.Question
 	channels    []model.Channel
 	events      []model.Event
+	receipts    []model.Event // optional completion history in database append order
 	positioning []model.Positioning
 }
 
@@ -326,6 +326,12 @@ func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, 
 	s.events, err = db.ListEvents(ctx, "")
 	if err != nil {
 		return nil, err
+	}
+	if s.hasEvent("objective:"+objectiveID, model.EventOptionalComparisonCompletion) {
+		s.receipts, err = db.OptionalCompletionEventSequence(ctx, objectiveID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -436,6 +442,9 @@ func (st *step) event(entity, typ string, data any) error {
 		return err
 	}
 	st.snap.events = append(st.snap.events, event)
+	if entity == "objective:"+st.snap.obj.ID && typ == model.EventOptionalComparisonCompletion {
+		st.snap.receipts = append(st.snap.receipts, event)
+	}
 	return nil
 }
 

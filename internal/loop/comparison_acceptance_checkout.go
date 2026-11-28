@@ -15,16 +15,24 @@ import (
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
+type comparisonQualification uint8
+
+const (
+	comparisonQualificationUnverified comparisonQualification = iota
+	comparisonQualificationRejected
+	comparisonQualificationPassed
+)
+
 // Only this marked lane qualifies an exact integration commit. A fresh
 // owned local clone performs normal Git materialization of the commit's own
 // attributes under sealed settings (not raw blob-byte equality). No source
 // worktree, admin attributes, hooks, local filters, or writable objects are
 // shared. User-authored acceptance commands are not sandboxed by this check.
-func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (bool, error) {
+func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (comparisonQualification, error) {
 	ctx := proc.WithExactGitObjects(st.ctx)
 	repo := st.snap.project.RepoPath
-	if !pin.valid() || !workspace.VerifyOptionalAcceptanceRepository(ctx, repo, st.comparisonWorktreeRoot()) {
-		return false, nil
+	if current, state := st.currentComparisonAcceptance(pin); !pin.Valid() || state != comparisonRefExact || current != pin {
+		return comparisonQualificationUnverified, nil
 	}
 	scratch := roots.Load(st.home).EffectiveScratch(st.snap.project.ScratchDir)
 	var parent string
@@ -34,13 +42,13 @@ func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (bool, err
 	if strings.TrimSpace(scratch) == "" {
 		parent, err = os.MkdirTemp("", "cardex-comparison-accept-")
 		if err != nil {
-			return false, err
+			return comparisonQualificationUnverified, err
 		}
 		cleanup = func() error { return os.RemoveAll(parent) }
 	} else {
 		parent, cleanup, err = roots.PrepareAttemptScratch(scratch, "comparison-accept")
 		if err != nil {
-			return false, err
+			return comparisonQualificationUnverified, err
 		}
 		env = roots.ApplyTempEnv(env, parent)
 	}
@@ -48,7 +56,7 @@ func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (bool, err
 	// Canonicalize just our new directory, never the configured repo.
 	physical, err := filepath.EvalSymlinks(parent)
 	if err != nil {
-		return false, err
+		return comparisonQualificationUnverified, err
 	}
 	dir := filepath.Join(physical, "candidate")
 	clone := exactAcceptanceGit(ctx, physical, "clone", "--no-local", "--no-checkout", "--no-tags", "--template=", "--", repo, dir)
@@ -56,20 +64,20 @@ func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (bool, err
 	// already verified literal local path; no network protocols allowed.
 	clone.Env = append(clone.Env, "GIT_ALLOW_PROTOCOL=file")
 	if err := clone.Run(); err != nil {
-		return false, err
+		return comparisonQualificationUnverified, err
 	}
 	if _, err := acceptGit(ctx, dir, "remote", "remove", "origin"); err != nil {
-		return false, err
+		return comparisonQualificationUnverified, err
 	}
 	checkout, ok := observeComparisonCheckout(dir)
 	if !ok || !checkout.same(ctx, dir) {
-		return false, nil
+		return comparisonQualificationUnverified, nil
 	}
 	if typ, err := acceptGit(ctx, dir, "cat-file", "-t", pin.OID); err != nil || strings.TrimSpace(typ) != "commit" {
-		return false, nil
+		return comparisonQualificationUnverified, nil
 	}
 	if _, err := acceptGit(ctx, dir, "checkout", "--detach", pin.OID); err != nil {
-		return false, err
+		return comparisonQualificationUnverified, err
 	}
 	atExactCommit := func() bool {
 		if !checkout.same(ctx, dir) {
@@ -84,20 +92,34 @@ func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (bool, err
 		return err == nil && strings.TrimSpace(head) == pin.OID
 	}
 	if !atExactCommit() {
-		return false, nil
+		return comparisonQualificationUnverified, nil
 	}
 	for _, item := range st.snap.obj.Acceptance.Commands {
 		cmd := proc.Shell(ctx, item)
 		cmd.Dir = dir
 		cmd.Env = exactAcceptanceGitEnv(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, env)))
-		if err := cmd.Run(); err != nil || !atExactCommit() {
-			if ctx.Err() != nil {
-				return false, ctx.Err()
+		commandErr := cmd.Run()
+		if ctx.Err() != nil {
+			return comparisonQualificationUnverified, ctx.Err()
+		}
+		if !atExactCommit() {
+			return comparisonQualificationUnverified, nil
+		}
+		if commandErr != nil {
+			var status *exec.ExitError
+			if errors.As(commandErr, &status) && status.ExitCode() > 0 {
+				// Only an actual command rejection in the proven detached
+				// checkout is durable while its source remains exact and
+				// idle. A newly busy source still permits a later retry.
+				if current, state := st.currentComparisonAcceptance(pin); state != comparisonRefExact || current != pin {
+					return comparisonQualificationUnverified, nil
+				}
+				return comparisonQualificationRejected, nil
 			}
-			return false, nil
+			return comparisonQualificationUnverified, commandErr
 		}
 	}
-	return true, nil
+	return comparisonQualificationPassed, nil
 }
 
 type comparisonCheckout struct {

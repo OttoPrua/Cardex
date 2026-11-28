@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
 )
@@ -38,17 +39,30 @@ func proveOptionalRepo(ctx context.Context, path string, approvedWorktreeRoot []
 	}
 	if len(approvedWorktreeRoot) == 1 {
 		root := approvedWorktreeRoot[0]
-		if root != "" && (!filepath.IsAbs(root) || filepath.Clean(root) != root) {
+		if root != "" && (!filepath.IsAbs(root) || !optionalLegalRootSpelling(root)) {
 			p.close()
 			return nil, errOptionalProof
 		}
-		p.worktreeRoot = root
+		if root != "" {
+			p.worktreeRoot = filepath.Clean(root)
+		}
 	}
 	if !p.safe(ctx, path) {
 		p.close()
 		return nil, errOptionalProof
 	}
 	return p, nil
+}
+
+// Git and project config may use native or slash separators and a
+// trailing separator. Reject dot/traversal components before cleaning.
+func optionalLegalRootSpelling(path string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *optionalRepoProof) close() {
@@ -189,15 +203,18 @@ func optionalFileBytes(root *os.Root, name string) ([]byte, error) {
 // main repository. Acceptance must still use an exact detached candidate,
 // sanitized no-replace/no-hook Git, and operator-configured commands only.
 func VerifyOptionalAcceptanceRepository(ctx context.Context, repo string, approvedWorktreeRoot ...string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	proof, err := proveOptionalRepo(ctx, repo, approvedWorktreeRoot)
 	if err != nil {
 		return false
 	}
 	defer proof.close()
-	if _, err := optionalAdminStates(ctx, proof.admin, repo, "", proof.worktreeRoot); err != nil {
-		return false
-	}
-	raw, err := optionalFileBytes(proof.admin, "config")
+	return proof.acceptanceConfig(ctx, repo) && optionalSourceIdle(ctx, proof, repo, "") == nil
+}
+
+func (p *optionalRepoProof) acceptanceConfig(ctx context.Context, repo string) bool {
+	raw, err := optionalFileBytes(p.admin, "config")
 	return err == nil && optionalConfigSafe(ctx, repo, raw, true)
 }
 

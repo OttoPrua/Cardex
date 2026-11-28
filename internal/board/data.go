@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/apiusage"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
@@ -590,6 +591,7 @@ func staleQuestion(ctx context.Context, db *store.Store, q model.Question) bool 
 // briefQuestion adds the plain-language reason and the titles a person needs
 // to tell what the question is about.
 func briefQuestion(ctx context.Context, db *store.Store, q model.Question, objs map[string]model.Objective) questionBrief {
+	q = loop.PresentManualQuestion(ctx, db, q)
 	b := questionBrief{ID: q.ID, Objective: q.Objective, Text: q.Text, Human: humanQuestion(q.Text),
 		Options: q.Options, Scope: q.Scope, ScopeKind: q.ScopeKind}
 	if b.Options == nil {

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ func api2CompletionFixture(t *testing.T) (*fx, string, string) {
 		t.Fatal(err)
 	}
 	repo = literal
+	gitRun(t, repo, "config", "maintenance.auto", "false") // control idle state in this temporary fixture
 	gitRun(t, repo, "checkout", "--detach", "main")
 	f := newFx(t, model.ModeAuto)
 	f.pointRepo(repo)
@@ -141,9 +143,9 @@ func TestAPI2OptionalComparisonDoesNotBlockAutomaticObjective(t *testing.T) {
 			if err := f.db.UpdateQuestion(f.ctx, &q); err != nil {
 				t.Fatal(err)
 			}
-			f.step()
-			if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != 1 {
-				t.Fatal("approved automatic objective did not merge the real local fixture")
+			api2FixtureFinishManual(t, f, repo, gitSHA(t, repo, "integration"))
+			if gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != 0 {
+				t.Fatal("approved marked objective did not verify manual integration")
 			}
 			after := f.mustCard(card.ID)
 			if after.Status != model.CardNeedsInput || after.WaitReason != before.WaitReason {
@@ -260,9 +262,9 @@ func TestAPI2NewComparisonDependencyHoldsPendingApproval(t *testing.T) {
 	if err := f.db.UpdateCard(f.ctx, &dependent); err != nil {
 		t.Fatal(err)
 	}
-	f.step()
-	if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != 1 {
-		t.Fatal("released optional comparison did not allow approved merge")
+	api2FixtureFinishManual(t, f, repo, gitSHA(t, repo, "integration"))
+	if gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != 0 {
+		t.Fatal("released graph did not allow verified manual integration")
 	}
 }
 
@@ -385,10 +387,14 @@ func TestAPI2LateOrdinaryWorkGuardsOnlyMarkedApproval(t *testing.T) {
 				if err := f.db.UpdateCard(f.ctx, &late); err != nil {
 					t.Fatal(err)
 				}
-				f.step()
+				api2FixtureFinishManual(t, f, repo, gitSHA(t, repo, "integration"))
 			}
-			if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != 1 {
-				t.Fatal("ordinary approval behavior changed or resolved marked gate did not release")
+			wantLegacy := 1
+			if marked {
+				wantLegacy = 0
+			}
+			if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != wantLegacy {
+				t.Fatal("ordinary or marked completion used the wrong integration lane")
 			}
 		})
 	}
@@ -444,6 +450,7 @@ func TestAPI2PriorExemptionCardCannotDisappearBehindApproval(t *testing.T) {
 			}
 			f.step()
 			if mode == "deleted-no-references" {
+				api2FixtureFinishManual(t, f, repo, gitSHA(t, repo, "integration"))
 				if got := f.objective().Status; got != model.ObjectiveDone || gitSHA(t, repo, "main") == main {
 					t.Fatalf("provably unreferenced deletion blocked local merge: %s", got)
 				}
@@ -506,7 +513,7 @@ func TestAPI2ReceiptKeepsExactRawComparisonIDAndBlocksAliases(t *testing.T) {
 			if err := f.db.UpdateQuestion(f.ctx, &q); err != nil {
 				t.Fatal(err)
 			}
-			f.step()
+			api2FixtureFinishManual(t, f, repo, gitSHA(t, repo, "integration"))
 			if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main {
 				t.Fatal("exact raw-ID approval could not be used")
 			}
@@ -545,12 +552,379 @@ func TestAPI2CanceledOrFailedComparisonCannotSatisfyCrossObjectiveStrictDependen
 			}
 			f.step()
 			if status == model.CardDone || status == model.CardMerged {
+				api2FixtureFinishManual(t, f, repo, gitSHA(t, repo, "integration"))
 				if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main {
 					t.Fatal("satisfied strict prerequisite blocked approval")
 				}
 			} else if f.objective().Status != model.ObjectiveDoneCandidate || gitSHA(t, repo, "main") != main {
 				t.Fatal("canceled or failed comparison silently satisfied cross-objective strict execution dependency")
 			}
+		})
+	}
+}
+
+func TestAPI2UnreceiptedTerminalComparisonBlocksActualHandoffAndFinal(t *testing.T) {
+	for _, phase := range []string{"before-handoff", "after-handoff"} {
+		for _, mode := range []string{"pending-decision", "live-execution-edge"} {
+			t.Run(phase+"/"+mode, func(t *testing.T) {
+				f, repo, base := api2CompletionFixture(t)
+				c := api2StandaloneCard(f, nil)
+				api2HoldUnlaunchedCard(f, c)
+				f.step()
+				target := gitSHA(t, repo, "integration")
+				approveComparisonFixture(t, f, pendingComparisonApproval(t, f, target, ""))
+				var handoff model.Question
+				if phase == "after-handoff" {
+					handoff = api2FixtureArm(t, f)
+					gitRun(t, repo, "switch", "main")
+					gitRun(t, repo, "merge", "--ff-only", target)
+					if _, err := api2Management(f).Answer(f.ctx, handoff.ID, "confirm"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				late := api2StandaloneCard(f, func(c *model.Card) { c.ID = "unreceipted-terminal"; c.Status = model.CardCanceled })
+				var decision model.Question
+				var dependent model.Card
+				if mode == "pending-decision" {
+					decision = model.Question{Objective: f.obj.ID, Scope: late.ID, ScopeKind: "card", Kind: model.QuestionCustom}
+					if err := f.db.CreateQuestion(f.ctx, &decision); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					dependent = api2CompletionDependency(f, late, true, false)
+					dependent.Status, dependent.StrictDeps = model.CardPaused, true
+					if err := f.db.UpdateCard(f.ctx, &dependent); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.step()
+				f.step()
+				if f.objective().Status != model.ObjectiveDoneCandidate || len(f.events(model.EventOptionalManualIntegration)) != 0 {
+					t.Fatal("terminal card with open decision/strict dependency was overlooked")
+				}
+				if phase == "before-handoff" && (len(questionsKind(f, model.QuestionManualIntegration)) != 0 || gitSHA(t, repo, "main") != base) {
+					t.Fatal("blocked graph issued action or moved primary")
+				}
+				if mode == "pending-decision" {
+					decision.Answer = "reviewed"
+					if err := f.db.UpdateQuestion(f.ctx, &decision); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					dependent.Status = model.CardCanceled
+					if err := f.db.UpdateCard(f.ctx, &dependent); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if phase == "before-handoff" {
+					api2FixtureFinishManual(t, f, repo, target)
+				} else {
+					f.step()
+				}
+				if f.objective().Status != model.ObjectiveDone || len(f.events(model.EventOptionalManualIntegration)) != 1 ||
+					len(f.events("merged_local")) != 0 {
+					t.Fatal("cleared graph did not verify exact manual history")
+				}
+			})
+		}
+	}
+}
+
+func TestAPI2TerminalComparisonOwnOpenAttemptBlocksBothPhases(t *testing.T) {
+	for _, phase := range []string{"before-handoff", "before-answer", "before-final-proof"} {
+		t.Run(phase, func(t *testing.T) {
+			f, repo, base := api2CompletionFixture(t)
+			c := api2StandaloneCard(f, nil)
+			api2HoldUnlaunchedCard(f, c)
+			f.step()
+			target := gitSHA(t, repo, "integration")
+			approveComparisonFixture(t, f, pendingComparisonApproval(t, f, target, ""))
+			var manual model.Question
+			if phase != "before-handoff" {
+				manual = api2FixtureArm(t, f)
+			}
+			if phase != "before-handoff" {
+				gitRun(t, repo, "switch", "main")
+				gitRun(t, repo, "merge", "--ff-only", target)
+			}
+			if phase == "before-final-proof" {
+				if _, err := api2Management(f).Answer(f.ctx, manual.ID, "confirm"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			late := api2StandaloneCard(f, func(c *model.Card) { c.ID = "terminal-with-open-own-attempt"; c.Status = model.CardDone })
+			// Exercise real store behavior with a synthetic durable PID field;
+			// this fixture never launches or signals a process.
+			a := model.Attempt{Card: late.ID, Route: model.Route{Channel: late.Channel, Model: late.Model}, PID: 12345, StartedAt: time.Now()}
+			if err := f.db.CreateAttempt(f.ctx, &a); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "before-answer" {
+				if _, err := api2Management(f).Answer(f.ctx, manual.ID, "confirm"); err == nil {
+					t.Fatal("native answer ignored independently open comparison attempt")
+				}
+			}
+			f.step()
+			f.step()
+			if f.objective().Status != model.ObjectiveDoneCandidate || len(f.events(model.EventOptionalManualIntegration)) != 0 {
+				t.Fatal("terminal card hid its live attempt")
+			}
+			if phase == "before-handoff" && (gitSHA(t, repo, "main") != base || len(questionsKind(f, model.QuestionManualIntegration)) != 0) {
+				t.Fatal("live attempt allowed actionable handoff")
+			}
+			exit := 0
+			a.EndedAt, a.Exit, a.Outcome = time.Now(), &exit, model.OutcomePassed
+			if err := f.db.UpdateAttempt(f.ctx, &a); err != nil {
+				t.Fatal(err)
+			}
+			switch phase {
+			case "before-final-proof":
+				f.step()
+			case "before-answer":
+				f.step() // the same existing prompt becomes answerable again
+				if _, err := api2Management(f).Answer(f.ctx, manual.ID, "confirm"); err != nil {
+					t.Fatal(err)
+				}
+				f.step()
+			default:
+				api2FixtureFinishManual(t, f, repo, target)
+			}
+			if f.objective().Status != model.ObjectiveDone || len(f.events(model.EventOptionalManualIntegration)) != 1 {
+				t.Fatal("settled historical attempt needlessly blocked verified integration")
+			}
+		})
+	}
+}
+
+func TestAPI2UnreceiptedStrictCustodyGuardsOrdinaryCompletion(t *testing.T) {
+	for _, phase := range []string{"before-first-approval", "ordinary-approval-already-issued"} {
+		for _, mode := range []string{"strict-done", "strict-merged", "strict-failed", "strict-canceled", "ordinary-terminal-control"} {
+			t.Run(phase+"/"+mode, func(t *testing.T) {
+				f, repo, base := api2CompletionFixture(t)
+				target := gitSHA(t, repo, "integration")
+				askOrdinary := func() model.Question {
+					t.Helper()
+					qs := questionsKind(f, model.QuestionDone)
+					if len(qs) != 1 || !strings.Contains(qs[0].Text, "approve to merge the integration branch locally") ||
+						len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+						t.Fatal("terminal-only work should use the existing ordinary approval")
+					}
+					return qs[0]
+				}
+				first := phase == "before-first-approval"
+				if !first {
+					f.step()
+					approveComparisonFixture(t, f, askOrdinary())
+				}
+				strict := mode != "ordinary-terminal-control"
+				status := model.CardDone
+				switch mode {
+				case "strict-merged":
+					status = model.CardMerged
+				case "strict-failed":
+					status = model.CardFailed
+				case "strict-canceled":
+					status = model.CardCanceled
+				}
+				c := api2StandaloneCard(f, func(c *model.Card) {
+					c.Status = status
+					if !strict {
+						c.Requires = nil
+					}
+				})
+				// A synthetic durable attempt row; no OS process is launched.
+				a := model.Attempt{Card: c.ID, Route: model.Route{Channel: c.Channel, Model: c.Model}, PID: 12345, StartedAt: time.Now()}
+				if err := f.db.CreateAttempt(f.ctx, &a); err != nil {
+					t.Fatal(err)
+				}
+				f.step()
+				if strict {
+					wantStatus, wantQuestions := model.ObjectiveActive, 0
+					if !first {
+						wantStatus, wantQuestions = model.ObjectiveDoneCandidate, 1
+					}
+					if f.objective().Status != wantStatus || len(questionsKind(f, model.QuestionDone)) != wantQuestions ||
+						gitSHA(t, repo, "main") != base || len(f.events("merged_local")) != 0 {
+						t.Fatal("an unreceipted strict card with an open attempt did not block ordinary completion")
+					}
+					exit := 0
+					a.EndedAt, a.Exit, a.Outcome = time.Now(), &exit, model.OutcomePassed
+					if err := f.db.UpdateAttempt(f.ctx, &a); err != nil {
+						t.Fatal(err)
+					}
+					f.step()
+				}
+				if first {
+					approveComparisonFixture(t, f, askOrdinary())
+					f.step()
+				}
+				if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") != target ||
+					len(f.events("merged_local")) != 1 || len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+					t.Fatal("settled strict or non-strict ordinary work lost its existing completion path")
+				}
+			})
+		}
+	}
+}
+
+func TestAPI2OldOrdinaryApprovalDoesNotExemptNewActiveStrictCard(t *testing.T) {
+	f, repo, base := api2CompletionFixture(t)
+	f.step()
+	qs := questionsKind(f, model.QuestionDone)
+	if len(qs) != 1 || len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+		t.Fatal("fixture lacks an ordinary approval")
+	}
+	approveComparisonFixture(t, f, qs[0])
+	c := api2StandaloneCard(f, nil)
+	api2HoldUnlaunchedCard(f, c)
+	f.step()
+	if gitSHA(t, repo, "main") != base || f.objective().Status != model.ObjectiveDoneCandidate ||
+		len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+		t.Fatal("ordinary approval silently exempted a newly active strict comparison")
+	}
+	c = f.mustCard(c.ID)
+	c.Status = model.CardCanceled
+	if err := f.db.UpdateCard(f.ctx, &c); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	if f.objective().Status != model.ObjectiveDone || len(f.events("merged_local")) != 1 ||
+		len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+		t.Fatal("settled strict comparison blocked the preexisting ordinary approval")
+	}
+}
+
+func TestAPI2LateExemptionRequiresNewApprovalAndSurvivesAbsence(t *testing.T) {
+	const observedType = "objective_optional_comparison_exemption_observed"
+	for _, phase := range []string{"before-prepare", "with-armed-prompt", "during-native-confirm", "after-native-confirm"} {
+		t.Run(phase, func(t *testing.T) {
+			f, repo, base := api2CompletionFixture(t)
+			original := api2StandaloneCard(f, nil)
+			api2HoldUnlaunchedCard(f, original)
+			f.step()
+			exact := gitSHA(t, repo, "integration")
+			old := pendingComparisonApproval(t, f, exact, "")
+			approveComparisonFixture(t, f, old)
+			var manual model.Question
+			if phase != "before-prepare" {
+				manual = api2FixtureArm(t, f)
+			}
+			alreadyLanded := phase == "during-native-confirm" || phase == "after-native-confirm"
+			if alreadyLanded {
+				gitRun(t, repo, "switch", "main")
+				gitRun(t, repo, "merge", "--ff-only", "integration")
+			}
+			if phase == "after-native-confirm" {
+				if _, err := api2Management(f).Answer(f.ctx, manual.ID, "confirm"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			makeLate := func() model.Card {
+				t.Helper()
+				c := api2StandaloneCard(f, func(c *model.Card) { c.ID = "late-exemption-fixture" })
+				api2HoldUnlaunchedCard(f, c)
+				return c
+			}
+			late := makeLate()
+			if phase == "during-native-confirm" {
+				if _, err := api2Management(f).Answer(f.ctx, manual.ID, "confirm"); err == nil {
+					t.Fatal("native confirmation used a roster not authorized by its parent")
+				}
+			} else {
+				f.step()
+			}
+			if len(f.events(observedType)) != 1 || len(f.events(comparisonApprovalInvalidated)) != 1 ||
+				len(f.events(model.EventOptionalManualIntegration)) != 0 || len(questionsKind(f, model.QuestionDone)) != 1 {
+				t.Fatal("late exemption was not durably held before further authority or completion")
+			}
+			if manual.ID != "" {
+				got, err := f.db.GetQuestion(f.ctx, manual.ID)
+				want := model.OptionalManualRetired
+				if phase == "after-native-confirm" {
+					want = "confirm" // historical answer itself is retained, but cannot be consumed
+				}
+				if err != nil || got.Answer != want {
+					t.Fatalf("old handoff was not safely retired or preserved as history: %q %v", got.Answer, err)
+				}
+			}
+			if err := f.db.DeleteCard(f.ctx, late.ID); err != nil {
+				t.Fatal(err)
+			}
+			f.step()
+			if len(questionsKind(f, model.QuestionDone)) != 1 {
+				t.Fatal("an already-observed missing subject was allowed to qualify a new approval")
+			}
+			q := model.Question{Objective: f.obj.ID, Scope: late.ID, ScopeKind: "card", Kind: model.QuestionCustom}
+			if err := f.db.CreateQuestion(f.ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			dep := api2CompletionDependency(f, late, true, false)
+			dep.Status, dep.StrictDeps = model.CardPaused, true
+			if err := f.db.UpdateCard(f.ctx, &dep); err != nil {
+				t.Fatal(err)
+			}
+			f.step()
+			if f.objective().Status != model.ObjectiveDoneCandidate || len(f.events(model.EventOptionalManualIntegration)) != 0 ||
+				len(questionsKind(f, model.QuestionDone)) != 1 || len(f.events(observedType)) != 1 {
+				t.Fatal("missing late subject's decision or cross-objective dependency escaped custody")
+			}
+			if alreadyLanded {
+				return // the earlier manual landing is not fresh post-approval evidence
+			}
+			if gitSHA(t, repo, "main") != base || len(f.events("merged_local")) != 0 {
+				t.Fatal("comparison scheduler changed the primary")
+			}
+			if err := f.db.DeleteQuestion(f.ctx, q.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.DeleteCard(f.ctx, dep.ID); err != nil {
+				t.Fatal(err)
+			}
+			makeLate()
+			f.step()
+			next := pendingComparisonApproval(t, f, exact, old.ID)
+			s, err := loadSnap(f.ctx, f.db, f.obj.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rebuilt, marked := s.comparisonCompletionReceipt()
+			if !marked || rebuilt.Question != next.ID || rebuilt.Supersedes != old.ID || len(rebuilt.Cards) != 2 ||
+				!slices.Contains(rebuilt.Cards, original.ID) || !slices.Contains(rebuilt.Cards, late.ID) {
+				t.Fatal("fresh exact approval lost an earlier exempted subject")
+			}
+			approveComparisonFixture(t, f, next)
+			current := api2FixtureArm(t, f)
+			if current.ID == manual.ID {
+				t.Fatal("fresh approval reused the old manual handoff")
+			}
+			if err := f.db.DeleteCard(f.ctx, late.ID); err != nil {
+				t.Fatal(err)
+			}
+			q.ID = ""
+			if err := f.db.CreateQuestion(f.ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			f.step()
+			held, err := f.db.GetQuestion(f.ctx, current.ID)
+			if err != nil || held.Answer != model.OptionalManualHeld {
+				t.Fatalf("new cumulative receipt did not retain the missing subject's decision gate: %q %v", held.Answer, err)
+			}
+			if err := f.db.DeleteQuestion(f.ctx, q.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.CreateCard(f.ctx, &dep); err != nil {
+				t.Fatal(err)
+			}
+			f.step()
+			held, err = f.db.GetQuestion(f.ctx, current.ID)
+			if err != nil || held.Answer != model.OptionalManualHeld {
+				t.Fatalf("new cumulative receipt did not retain missing subject's cross-objective gate: %q %v", held.Answer, err)
+			}
+			if err := f.db.DeleteCard(f.ctx, dep.ID); err != nil {
+				t.Fatal(err)
+			}
+			f.step()
+			api2FixtureFinishManual(t, f, repo, exact)
 		})
 	}
 }

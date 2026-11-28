@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
+	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -24,9 +26,10 @@ func New(st *store.Store, deliver notify.Deliverer) Service {
 }
 
 type svc struct {
-	store   *store.Store
-	deliver notify.Deliverer
-	after   func(context.Context, model.Question) error
+	store       *store.Store
+	deliver     notify.Deliverer
+	after       func(context.Context, model.Question) error
+	manualGuard func(context.Context, model.Question, string) (bool, error)
 }
 
 // AfterAnswer registers fn on s. fn runs after a non-empty answer is stored.
@@ -38,6 +41,16 @@ func AfterAnswer(s Service, fn func(context.Context, model.Question) error) {
 		return
 	}
 	impl.after = fn
+}
+
+// GuardManualAnswer installs the application-owned prerequisite check. An
+// affirmative option requires proof of exact local landing. False with no
+// error denies the answer but commits a revocation recorded by the guard.
+func GuardManualAnswer(s Service, guard func(context.Context, model.Question, string) (bool, error)) Service {
+	if impl, ok := s.(*svc); ok && impl != nil {
+		impl.manualGuard = guard
+	}
+	return s
 }
 
 func (s *svc) Create(ctx context.Context, q model.Question) (model.Question, error) {
@@ -159,6 +172,7 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 		return model.Question{}, errors.New("question: nil store")
 	}
 	var q model.Question
+	var denied bool
 	if err := s.store.WithWriteTx(ctx, func(txCtx context.Context) error {
 		var err error
 		q, err = s.store.GetQuestion(txCtx, id)
@@ -171,24 +185,84 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 		if len(q.Options) > 0 && !containsOption(q.Options, option) {
 			return fmt.Errorf("question: option %q is not one of the stored choices", option)
 		}
-		if q.Answer == option {
-			return nil
-		}
-		q.Answer = option
-		if err := s.store.UpdateQuestion(txCtx, &q); err != nil {
-			return err
-		}
-		body, err := json.Marshal(struct {
-			Question string `json:"question"`
-		}{q.ID})
+		manual := q.Kind == model.QuestionManualIntegration
+		count, owner, err := s.store.OptionalManualQuestionClaims(txCtx, q.ID)
 		if err != nil {
 			return err
 		}
-		return s.store.AppendEvent(txCtx, &model.Event{
-			Entity: "objective:" + q.Objective, Type: model.EventObjectiveDecision, Data: body,
-		})
+		if manual || count != 0 {
+			if !manual || count != 1 || owner != "objective:"+q.Objective {
+				return errors.New("manual integration decision is not uniquely attributable")
+			}
+			if os.Getenv(proc.ManagedExecutorEnv) == "1" || s.manualGuard == nil ||
+				(option != "confirm" && option != "reject") ||
+				(q.Answer != "" && q.Answer != option) {
+				return errors.New("manual integration decision is not pending or not from the management session")
+			}
+			allowed, err := s.manualGuard(txCtx, q, option)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				denied = true
+				return nil
+			}
+		}
+		decision := model.ManualIntegrationDecision{Question: q.ID, Answer: option}
+		if manual && option == "confirm" {
+			decision.LandingProof = model.ManualLandingProofV1
+		}
+		if q.Answer == option {
+			if !manual {
+				return nil
+			}
+			// Journal a validated manual answer if an older row lacks its
+			// durable decision; do not duplicate an existing decision.
+			events, err := s.store.ListEvents(txCtx, "objective:"+q.Objective)
+			if err != nil {
+				return err
+			}
+			attested := false
+			for _, e := range events {
+				if e.Type != model.EventManualIntegrationDecision {
+					continue
+				}
+				prior, valid := model.ParseHistoricalManualDecision(e.Data)
+				if !valid {
+					return errors.New("manual integration decision history is not verifiable")
+				}
+				attested = attested || prior == decision
+			}
+			if attested {
+				return nil
+			}
+		} else {
+			q.Answer = option
+			if err := s.store.UpdateQuestion(txCtx, &q); err != nil {
+				return err
+			}
+			body, err := json.Marshal(struct {
+				Question string `json:"question"`
+			}{q.ID})
+			if err != nil {
+				return err
+			}
+			if err := s.store.AppendEvent(txCtx, &model.Event{
+				Entity: "objective:" + q.Objective, Type: model.EventObjectiveDecision, Data: body,
+			}); err != nil || !manual {
+				return err
+			}
+		}
+		body, err := json.Marshal(decision)
+		if err != nil {
+			return err
+		}
+		return s.store.AppendEvent(txCtx, &model.Event{Entity: "objective:" + q.Objective, Type: model.EventManualIntegrationDecision, Data: body})
 	}); err != nil {
 		return q, err
+	}
+	if denied {
+		return q, errors.New("manual integration decision is no longer authorized by the current handoff")
 	}
 	if s.after != nil {
 		if err := s.after(ctx, q); err != nil {

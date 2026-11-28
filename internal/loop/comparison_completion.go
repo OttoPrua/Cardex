@@ -6,99 +6,106 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
-	"unicode/utf8"
+	"slices"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
-const objectiveComparisonExemptionEvent = "objective_optional_comparison_completion"
+const objectiveComparisonExemptionEvent = model.EventOptionalComparisonCompletion
+const comparisonExemptionObservedEvent = "objective_optional_comparison_exemption_observed"
 
-type comparisonExemption struct {
-	Question   string                   `json:"question_id"`
-	Cards      []string                 `json:"comparison_cards"`
-	Acceptance *comparisonAcceptancePin `json:"acceptance,omitempty"`
-	Supersedes string                   `json:"supersedes_question_id,omitempty"`
+type comparisonExemption = model.OptionalReceipt
+
+type comparisonExemptionObservation struct {
+	Parent string   `json:"parent_question_id"`
+	Cards  []string `json:"comparison_cards"`
 }
 
-// comparisonCompletionReceipt follows explicit supersession rather than
-// timestamps, whose clock may repeat or be reset. An ambiguous marked
-// history does not fall back to legacy approval behavior.
 func (s *snap) comparisonCompletionReceipt() (comparisonExemption, bool) {
-	history := map[string]comparisonExemption{}
-	for _, ev := range s.events {
-		if ev.Entity != "objective:"+s.obj.ID || ev.Type != objectiveComparisonExemptionEvent {
+	_, current, marked := model.OptionalReceiptHistory(s.obj.ID, s.receipts)
+	return current, marked
+}
+
+// Observations are denial-only custody: the original parent did not approve
+// them. Carry their IDs across requalification and later supersession so
+// late deletion cannot erase a known dependency or decision subject.
+func (s *snap) comparisonCustodyReceipt(receipt comparisonExemption) (comparisonExemption, bool) {
+	known, _, _ := model.OptionalReceiptHistory(s.obj.ID, s.receipts)
+	receipt.Cards = slices.Clone(receipt.Cards)
+	for _, e := range s.events {
+		if e.Type != comparisonExemptionObservedEvent || e.Entity != "objective:"+s.obj.ID {
 			continue
 		}
-		var r comparisonExemption
-		if json.Unmarshal(ev.Data, &r) != nil || strings.TrimSpace(r.Question) == "" ||
-			r.Question == r.Supersedes || history[r.Question].Question != "" || (r.Acceptance != nil && !r.Acceptance.valid()) {
-			return comparisonExemption{}, true
+		var observation comparisonExemptionObservation
+		if !model.UniqueHistoricalJSON(e.Data) || json.Unmarshal(e.Data, &observation) != nil || known[observation.Parent].Question == "" || len(observation.Cards) == 0 {
+			return comparisonExemption{}, false
 		}
-		seen := make(map[string]bool, len(r.Cards))
-		for _, id := range r.Cards {
-			if !comparisonReceiptCardID(id) || seen[id] {
-				return comparisonExemption{}, true
+		for _, id := range observation.Cards {
+			if !comparisonReceiptCardID(id) {
+				return comparisonExemption{}, false
 			}
-			seen[id] = true
+			if !slices.Contains(receipt.Cards, id) {
+				receipt.Cards = append(receipt.Cards, id)
+			}
 		}
-		history[r.Question] = r
 	}
-	if len(history) == 0 {
-		return comparisonExemption{}, false
+	return receipt, true
+}
+
+func (st *step) observeLateComparisonExemptions(custody comparisonExemption, excluded []string) (bool, error) {
+	var late []string
+	for _, id := range excluded {
+		if !slices.Contains(custody.Cards, id) {
+			late = append(late, id)
+		}
 	}
-	superseded := map[string]bool{}
-	for _, r := range history {
-		if r.Supersedes == "" {
+	if len(late) == 0 {
+		return false, nil
+	}
+	if err := st.event("objective:"+st.snap.obj.ID, comparisonExemptionObservedEvent,
+		comparisonExemptionObservation{Parent: custody.Question, Cards: late}); err != nil {
+		return true, err
+	}
+	return true, st.invalidateComparisonApproval(custody.Question, "comparison_exemption_roster_changed")
+}
+
+// A later parent may approve a larger roster only while newly observed
+// subjects are present in the current exact graph; old observations are
+// not themselves permission to qualify a missing card.
+func (s *snap) comparisonNewSubjectsPresent(approved, custody comparisonExemption) bool {
+	for _, id := range custody.Cards {
+		if slices.Contains(approved.Cards, id) {
 			continue
 		}
-		if superseded[r.Supersedes] || history[r.Supersedes].Question == "" {
-			return comparisonExemption{}, true
-		}
-		superseded[r.Supersedes] = true
-	}
-	var current comparisonExemption
-	for _, r := range history {
-		if !superseded[r.Question] {
-			if current.Question != "" {
-				return comparisonExemption{}, true
-			}
-			current = r
+		if !slices.ContainsFunc(s.cards, func(c model.Card) bool {
+			return c.ID == id && c.Objective == s.obj.ID && c.ValidStrictComparison()
+		}) {
+			return false
 		}
 	}
-	remaining := len(history)
-	for at := current; at.Question != ""; at = history[at.Supersedes] {
-		remaining--
-		if remaining < 0 {
-			return comparisonExemption{}, true
-		}
-	}
-	if remaining != 0 {
-		return comparisonExemption{}, true
-	}
-	return current, true
+	return true
 }
 
 // doneApproval preserves the old question selection for ordinary objectives.
 // A marked objective instead keeps its exact durable candidate question.
-func (s *snap) doneApproval() (question model.Question, gated bool) {
+func (s *snap) doneApproval() (question model.Question, gated, accepted bool) {
 	if exemption, marked := s.comparisonCompletionReceipt(); marked {
 		for _, q := range s.questions {
 			if q.ID == exemption.Question && q.Kind == model.QuestionDone && q.Objective == s.obj.ID &&
 				q.Scope == s.obj.ID && q.ScopeKind == "objective" &&
-				(exemption.Acceptance == nil || q.Text == exemption.Acceptance.question()) {
-				return q, true
+				(exemption.Acceptance == nil || exemption.Acceptance.MatchesParent(q.Text)) {
+				return q, true, model.ComparisonSelectedApproval(q)
 			}
 		}
-		return question, true
+		return question, true, false
 	}
 	for _, q := range s.questions {
 		if q.Kind == model.QuestionDone && q.Objective == s.obj.ID {
 			question = q
 		}
 	}
-	return question, false
+	return question, false, approved(question.Answer)
 }
 
 // ResumeOptionalComparisonCandidate is the scheduler-only continuation
@@ -112,20 +119,50 @@ func ResumeOptionalComparisonCandidate(ctx context.Context, db *store.Store, obj
 	return runOptionalComparisonCandidate(ctx, db, obj, true)
 }
 
-// priorComparisonCardsSafe checks receipt identities even after a card
-// leaves the objective inventory. Only proven deletion with no remaining
-// incoming graph edge or pending card decision is harmless. A moved or
-// repurposed row is not proof about the original comparison.
-func (st *step) priorComparisonCardsSafe(exemption comparisonExemption) (bool, error) {
-	for _, id := range exemption.Cards {
+func (st *step) comparisonGraphReady(receipt comparisonExemption) (bool, []string, error) {
+	if !st.allFrozen() {
+		return false, nil, nil
+	}
+	safe, err := st.comparisonCardsSafe(receipt)
+	if !safe || err != nil {
+		return false, nil, err
+	}
+	unfinished, excluded, err := st.anyUnfinished()
+	return !unfinished && err == nil, excluded, err
+}
+
+func (st *step) comparisonCardsSafe(receipt comparisonExemption) (bool, error) {
+	ids := make(map[string]bool, len(receipt.Cards))
+	for _, id := range receipt.Cards {
+		ids[id] = true
+	}
+	for _, card := range st.snap.cards {
+		if !card.StrictComparison() {
+			continue
+		}
+		ids[card.ID] = true
+		if card.Status == model.CardFailed || card.Status == model.CardCanceled {
+			linked, err := st.db.CardHasLiveStrictExecutionReference(st.ctx, card.ID)
+			if linked || err != nil {
+				return false, err
+			}
+		}
+	}
+	for id := range ids {
+		open, err := st.db.CardHasOpenCompletionAttempt(st.ctx, id)
+		if open || err != nil {
+			return false, err
+		}
+		pending, err := st.db.CardHasPendingCompletionDecision(st.ctx, id)
+		if pending || err != nil {
+			return false, err
+		}
+	}
+	for _, id := range receipt.Cards {
 		c, err := st.db.GetCard(st.ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			linked, err := st.db.CardHasDependencyReference(st.ctx, id)
-			if err != nil || linked {
-				return false, err
-			}
-			pending, err := st.db.CardHasPendingCompletionDecision(st.ctx, id)
-			if err != nil || pending {
+			if linked || err != nil {
 				return false, err
 			}
 			continue
@@ -133,9 +170,9 @@ func (st *step) priorComparisonCardsSafe(exemption comparisonExemption) (bool, e
 		if err != nil || c.Objective != st.snap.obj.ID || !c.ValidStrictComparison() {
 			return false, err
 		}
-		if c.Status != model.CardDone && c.Status != model.CardMerged {
+		if !completionTerminalCard(c.Status) {
 			linked, err := st.db.CardHasStrictExecutionReference(st.ctx, id)
-			if err != nil || linked {
+			if linked || err != nil {
 				return false, err
 			}
 		}
@@ -143,11 +180,7 @@ func (st *step) priorComparisonCardsSafe(exemption comparisonExemption) (bool, e
 	return true, nil
 }
 
-// Store accepts raw ID strings. Preserve their exact bytes in the receipt,
-// but do not offer approval for an identity JSON cannot round-trip exactly.
-func comparisonReceiptCardID(id string) bool {
-	return strings.TrimSpace(id) != "" && utf8.ValidString(id) && !strings.ContainsRune(id, '\x00')
-}
+func comparisonReceiptCardID(id string) bool { return model.ComparisonReceiptID(id) }
 
 func hardHeldComparison(c model.Card) bool {
 	return c.Status == model.CardNeedsInput && c.StrictComparison() &&

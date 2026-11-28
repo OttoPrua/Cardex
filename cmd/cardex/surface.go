@@ -17,6 +17,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/apiusage"
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/importer"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/positioning"
 	"github.com/OttoPrua/Cardex/internal/question"
@@ -394,11 +395,18 @@ func questionList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	for i := range items {
+		items[i] = loop.PresentManualQuestion(context.Background(), db, items[i])
+	}
 	if asJSON {
 		return writeJSON(stdout, items)
 	}
 	for _, q := range items {
-		fmt.Fprintf(stdout, "%s\t%s\n", q.ID, q.Text)
+		text := q.Text
+		if q.Kind == model.QuestionManualIntegration && q.Answer != "" {
+			text = q.Answer
+		}
+		fmt.Fprintf(stdout, "%s\t%s\n", q.ID, text)
 	}
 	return 0
 }
@@ -423,6 +431,7 @@ func questionShow(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	q = loop.PresentManualQuestion(context.Background(), db, q)
 	return emit(stdout, asJSON, q, q.ID+"\t"+q.Answer)
 }
 
@@ -464,7 +473,7 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 		}
 		return emit(stdout, asJSON, result, result.Question+"\t"+result.Answer+"\t"+result.Card+"\t"+string(result.Status))
 	}
-	svc := question.New(db, nil)
+	svc := loop.GuardOptionalCompletionAnswers(db, question.New(db, nil))
 	q, err := svc.Answer(ctx, fs.Arg(0), option)
 	if err != nil {
 		fmt.Fprintln(stderr, err)

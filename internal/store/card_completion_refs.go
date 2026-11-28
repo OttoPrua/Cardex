@@ -13,7 +13,7 @@ import (
 // including legacy review IDs and an active or latest attempt's pinned
 // review subject. Requirements in prose are not interpreted.
 func (s *Store) CardHasDependencyReference(ctx context.Context, cardID string) (bool, error) {
-	found, err := s.cardDefinitionReferences(ctx, cardID, false)
+	found, err := s.cardDefinitionReferences(ctx, cardID, false, false)
 	if err != nil || found {
 		return found, err
 	}
@@ -24,7 +24,23 @@ func (s *Store) CardHasDependencyReference(ctx context.Context, cardID string) (
 // strict card. The first subject of a review or repair is not relabeled as
 // an execution prerequisite. The query is deliberately cross-objective.
 func (s *Store) CardHasStrictExecutionReference(ctx context.Context, cardID string) (bool, error) {
-	return s.cardDefinitionReferences(ctx, cardID, true)
+	return s.cardDefinitionReferences(ctx, cardID, true, false)
+}
+
+// CardHasLiveStrictExecutionReference ignores terminal dependent rows,
+// but never treats a paused or blocked execution as finished.
+func (s *Store) CardHasLiveStrictExecutionReference(ctx context.Context, cardID string) (bool, error) {
+	return s.cardDefinitionReferences(ctx, cardID, true, true)
+}
+
+// CardHasOpenCompletionAttempt uses the scheduler's durable open-attempt
+// definition. A terminal card status is not a lifecycle receipt for its
+// own attempts, which are written independently.
+func (s *Store) CardHasOpenCompletionAttempt(ctx context.Context, cardID string) (bool, error) {
+	var open bool
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM attempts WHERE card_id=? AND exited=0 AND ended_at='' AND outcome='')`, cardID).Scan(&open)
+	return open, err
 }
 
 // completionReferenceMatches treats both exact stored IDs and whitespace
@@ -34,9 +50,9 @@ func completionReferenceMatches(ref, id string) bool {
 	return ref == id || (strings.TrimSpace(id) != "" && strings.TrimSpace(ref) == strings.TrimSpace(id))
 }
 
-func (s *Store) cardDefinitionReferences(ctx context.Context, cardID string, strictOnly bool) (bool, error) {
+func (s *Store) cardDefinitionReferences(ctx context.Context, cardID string, strictOnly, liveOnly bool) (bool, error) {
 	rows, err := s.q(ctx).QueryContext(ctx, `SELECT id, kind, deps, strict_deps FROM cards
-		WHERE id<>? AND (?=0 OR strict_deps=1)`, cardID, strictOnly)
+		WHERE id<>? AND (?=0 OR strict_deps=1) AND (?=0 OR status NOT IN (?,?,?,?))`, cardID, strictOnly, liveOnly, model.CardDone, model.CardMerged, model.CardFailed, model.CardCanceled)
 	if err != nil {
 		return false, err
 	}
@@ -95,7 +111,7 @@ func (s *Store) cardPinnedReviewReferences(ctx context.Context, cardID string) (
 			Subject    string `json:"subject"`
 			Standalone *bool  `json:"standalone"`
 		}
-		if json.Unmarshal(raw, &parsed) != nil || parsed.Standalone == nil || strings.TrimSpace(parsed.Subject) == "" {
+		if !model.UniqueHistoricalJSON(raw) || json.Unmarshal(raw, &parsed) != nil || parsed.Standalone == nil || strings.TrimSpace(parsed.Subject) == "" {
 			// Cannot prove independence when relevant review metadata is
 			// damaged. Do not fall back to a mutable declaration.
 			return true, nil

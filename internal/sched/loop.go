@@ -88,7 +88,8 @@ type Runner struct {
 	noCand    map[string]string
 	starterAt time.Time
 	// Live local launchers are not durable executor ownership.
-	nativeLaunchers sync.Map // attempt ID -> live launch token
+	nativeLaunchers sync.Map                                                                    // attempt ID -> live launch token
+	spawnNative     func(context.Context, string, string, string) (int, <-chan struct{}, error) // defaults to startDetached
 }
 
 // New returns the production runner for home with loop.Dispose installed.
@@ -594,7 +595,16 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 	}
 	for _, a := range attempts {
-		if strictCards[a.Card] && a.PID == 0 && attemptOpen(a) || !attemptOccupies(a) {
+		if !attemptOccupies(a) {
+			continue
+		}
+		// A local launcher occupies capacity before its durable host claim.
+		// This also precedes the ordinary and strict provisional exclusions.
+		if r.nativeLaunchPending(a.ID) {
+			inUse[a.Route.Channel]++
+			continue
+		}
+		if strictCards[a.Card] && a.PID == 0 {
 			continue
 		}
 		if c, ok := provisional[a.Card]; ok && !live[a.Card] && a.PID == 0 {
@@ -727,7 +737,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if open, err := openAttempt(ctx, db, card.ID); err != nil {
 		return "", err
 	} else if open != nil {
-		if !canDispatch(card) {
+		if !canDispatch(card) || r.nativeLaunchPending(open.ID) {
 			return "", nil
 		}
 		provisional := card.StrictDeps
@@ -753,8 +763,13 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 		}
 		ch, err := r.resumeAttempt(ctx, db, card, obj, open)
-		if provisional && err == nil && ch != "" && inUse != nil {
-			inUse[ch]++
+		if provisional && err == nil && inUse != nil {
+			if ch != "" {
+				inUse[ch]++
+			} else if open.Route.Channel != "" && r.nativeLaunchPending(open.ID) {
+				// Capacity only: PID timeout is not dispatch success.
+				inUse[open.Route.Channel]++
+			}
 		}
 		return ch, err
 	}
@@ -1156,6 +1171,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if started, err := r.startAttempt(ctx, db, &attempt, card.StrictDeps); err != nil {
 		return r.failLaunch(ctx, db, &card, &attempt, launchStepHost, err, rt, scratch)
 	} else if !started {
+		if inUse != nil && rt.Channel != "" && r.nativeLaunchPending(attempt.ID) {
+			inUse[rt.Channel]++
+		}
 		return "", nil
 	}
 	reportServeEvent(ctx, "transition state=attempt_started")
@@ -1430,6 +1448,11 @@ func stripEmptyFacts(text string) string {
 	}
 }
 
+func (r *Runner) nativeLaunchPending(attempt string) bool {
+	_, pending := r.nativeLaunchers.Load(attempt)
+	return pending
+}
+
 func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *model.Attempt, strict bool) (bool, error) {
 	var pid int
 	var exited <-chan struct{}
@@ -1443,7 +1466,11 @@ func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *mod
 			return false, nil
 		}
 		dir := roots.AttemptDir(r.Home, id, attempt.PromptPath)
-		_, exited, err = startDetached(ctx, r.Home, id, dir)
+		spawn := r.spawnNative
+		if spawn == nil {
+			spawn = startDetached
+		}
+		_, exited, err = spawn(ctx, r.Home, id, dir)
 		if err != nil {
 			r.nativeLaunchers.CompareAndDelete(id, token)
 		} else {

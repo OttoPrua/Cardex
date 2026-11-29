@@ -264,17 +264,20 @@ func TestRetainedCheckoutWaitManualRelease(t *testing.T) {
 
 func TestPreparedRetainedCheckoutWaitResumesSameAttempt(t *testing.T) {
 	t.Run("checkout restored", func(t *testing.T) {
-		assertPreparedRetainedDispatch(t, model.PreparedRetainedCheckoutWait, false)
+		assertPreparedRetainedDispatch(t, model.PreparedRetainedCheckoutWait, false, false)
 	})
 	t.Run("file claim cleared", func(t *testing.T) {
-		assertPreparedRetainedDispatch(t, "被卡 earlier 占用 f.go", false)
+		assertPreparedRetainedDispatch(t, "被卡 earlier 占用 f.go", false, false)
 	})
 	t.Run("parked checkout frees channel", func(t *testing.T) {
-		assertPreparedRetainedDispatch(t, model.PreparedRetainedCheckoutWait, true)
+		assertPreparedRetainedDispatch(t, model.PreparedRetainedCheckoutWait, true, false)
+	})
+	t.Run("file claim release still reacquires capacity", func(t *testing.T) {
+		assertPreparedRetainedDispatch(t, "", false, true)
 	})
 }
 
-func assertPreparedRetainedDispatch(t *testing.T, waitReason string, capacity bool) {
+func assertPreparedRetainedDispatch(t *testing.T, waitReason string, capacity, claimCapacity bool) {
 	t.Helper()
 	ctx := t.Context()
 	home, db, repo := newHome(t)
@@ -287,6 +290,9 @@ func assertPreparedRetainedDispatch(t *testing.T, waitReason string, capacity bo
 	}
 	card := model.Card{ID: "c", Objective: obj, Kind: model.KindDev, Title: "c",
 		Tier: model.TierT2, Status: model.CardRunning, Channel: "cha", Model: "model-a"}
+	if claimCapacity {
+		card.Claims = []model.Claim{{Path: "f.go"}}
+	}
 	if err := db.CreateCard(ctx, &card); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +314,11 @@ func assertPreparedRetainedDispatch(t *testing.T, waitReason string, capacity bo
 		if err := db.RecordAttemptPreparationWithCheckout(tx, a, &receipt); err != nil {
 			return err
 		}
-		card.Status, card.WaitReason = model.CardWaiting, waitReason
+		if waitReason == "" {
+			card.Status = model.CardReady
+		} else {
+			card.Status, card.WaitReason = model.CardWaiting, waitReason
+		}
 		return db.UpdateCard(tx, &card)
 	}); err != nil {
 		t.Fatal(err)
@@ -330,6 +340,32 @@ func assertPreparedRetainedDispatch(t *testing.T, waitReason string, capacity bo
 			t.Fatal(err)
 		}
 	}
+	var blocker, slot model.Card
+	var occupying model.Attempt
+	if claimCapacity {
+		ch, err := db.GetChannel(ctx, "cha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		blocker = model.Card{ID: "file-owner", Objective: obj, Kind: model.KindDev, Title: "file owner",
+			Tier: model.TierT2, Status: model.CardHarvesting, Claims: []model.Claim{{Path: "f.go"}}}
+		slot = model.Card{ID: "channel-owner", Objective: obj, Kind: model.KindDev, Title: "channel owner",
+			Tier: model.TierT2, Status: model.CardRunning}
+		for _, c := range []*model.Card{&blocker, &slot} {
+			if err := db.CreateCard(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		occupying = model.Attempt{ID: "occupying", Card: slot.ID, Index: 1, StartedAt: now,
+			Route: model.Route{Channel: "cha", Model: "model-a"}, PID: 638}
+		if err := db.CreateAttempt(ctx, &occupying); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r := New(home)
 	r.Now = func() time.Time { return now.Add(time.Minute) }
 	r.Prompt = func(context.Context, prompt.Input) (string, error) { return "fixture ready", nil }
@@ -338,7 +374,42 @@ func assertPreparedRetainedDispatch(t *testing.T, waitReason string, capacity bo
 		launches++
 		return 639, nil
 	}
-	if err := r.Tick(ctx); err != nil {
+	if claimCapacity {
+		dispatch := func() {
+			t.Helper()
+			if _, err := r.dispatch(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertStillWaiting := func() {
+			t.Helper()
+			c, err := db.GetCard(ctx, card.ID)
+			if err != nil || !c.GeneratedFileClaimWait() || launches != 0 {
+				t.Fatalf("expected generated claim wait without a launch: %+v launches=%d err=%v", c, launches, err)
+			}
+			rows, err := db.ListAttempts(ctx, card.ID)
+			if err != nil || len(rows) != 1 || !reflect.DeepEqual(rows[0], a) {
+				t.Fatalf("prepared attempt changed in wait: %+v %v", rows, err)
+			}
+		}
+		dispatch()
+		assertStillWaiting() // A real file owner prevents dispatch.
+		blocker.Status = model.CardDone
+		if err := db.UpdateCard(ctx, &blocker); err != nil {
+			t.Fatal(err)
+		}
+		dispatch()
+		assertStillWaiting() // File is available; pinned channel is not.
+		occupying.Outcome = model.OutcomeNoOutput
+		if err := db.UpdateAttempt(ctx, &occupying); err != nil {
+			t.Fatal(err)
+		}
+		slot.Status = model.CardDone
+		if err := db.UpdateCard(ctx, &slot); err != nil {
+			t.Fatal(err)
+		}
+		dispatch()
+	} else if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := db.ListAttempts(ctx, card.ID)

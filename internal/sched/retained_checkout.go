@@ -284,14 +284,3 @@ func releasePreparedRetainedWaits(ctx context.Context, db *store.Store, cards []
 	}
 	return nil
 }
-
-// generatedRetainedClaimWait recognizes the conflict record emitted by the
-// ordinary claims check, not arbitrary waiting text used by other workflows.
-func generatedRetainedClaimWait(c model.Card) bool {
-	if c.Status != model.CardWaiting || c.WaitQuestionID != "" {
-		return false
-	}
-	rest, ok := strings.CutPrefix(c.WaitReason, "被卡 ")
-	owner, path, split := strings.Cut(rest, " 占用 ")
-	return ok && split && strings.TrimSpace(owner) != "" && strings.TrimSpace(path) != ""
-}

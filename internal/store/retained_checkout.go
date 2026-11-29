@@ -111,7 +111,7 @@ func (s *Store) GuardPreparedRetainedRetry(ctx context.Context, observed model.A
 }
 
 // IsProvisionalRetainedPreparation identifies the exact unstarted attempt
-// awaiting checkout repair or ordinary admission after the guard releases it.
+// awaiting checkout repair, a live file owner, or ordinary admission.
 // This changes only capacity accounting; it does not authorize recovery or
 // release any file claim or execution ownership.
 func (s *Store) IsProvisionalRetainedPreparation(ctx context.Context, observedCard model.Card, observed model.Attempt) (bool, error) {
@@ -126,7 +126,7 @@ func (s *Store) IsProvisionalRetainedPreparation(ctx context.Context, observedCa
 			return err
 		}
 		if (c.Status != model.CardWaiting || c.WaitReason != model.PreparedRetainedCheckoutWait) &&
-			(c.Status != model.CardReady || c.WaitReason != "") {
+			(c.Status != model.CardReady || c.WaitReason != "") && !c.GeneratedFileClaimWait() {
 			return nil
 		}
 		other, err := s.hasOtherLocalAttemptOwner(tx, a)

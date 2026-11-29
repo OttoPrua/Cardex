@@ -589,7 +589,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	}
 	provisional := make(map[string]model.Card)
 	for _, c := range cards {
-		if c.Status == model.CardReady || (c.Status == model.CardWaiting && c.WaitReason == model.PreparedRetainedCheckoutWait) {
+		if c.Status == model.CardReady || (c.Status == model.CardWaiting && c.WaitReason == model.PreparedRetainedCheckoutWait) || c.GeneratedFileClaimWait() {
 			provisional[c.ID] = c
 		}
 	}
@@ -731,7 +731,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			return "", nil
 		}
 		provisional := card.StrictDeps
-		if !provisional && card.Status == model.CardReady && open.PID == 0 {
+		if !provisional && (card.Status == model.CardReady || card.GeneratedFileClaimWait()) && open.PID == 0 {
 			provisional, err = db.IsProvisionalRetainedPreparation(ctx, card, *open)
 			if err != nil {
 				return "", err
@@ -1222,7 +1222,7 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 	// The ordinary dispatch pass has just rechecked live file claims. A
 	// generated claim wait may be cleared in the resume writer, where the
 	// same checkout proof must run before the transition is committed.
-	clearClaimWait := !card.StrictDeps && generatedRetainedClaimWait(card)
+	clearClaimWait := !card.StrictDeps && card.GeneratedFileClaimWait()
 	if !clearClaimWait {
 		if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
 			return "", err

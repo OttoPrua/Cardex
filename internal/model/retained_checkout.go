@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // RetainedCheckoutReceipt binds an ordinary prepared workspace to its local
 // repository identity and starting ref. The repository value is a nonsecret
@@ -31,4 +34,15 @@ func DecodeAttemptPreparation(data []byte) (AttemptPreparationReceipt, error) {
 	}
 	err := json.Unmarshal(data, &receipt)
 	return receipt, err
+}
+
+// GeneratedFileClaimWait recognizes the scheduler's normal claims diagnostic.
+// It is not proof the claim is clear or that an attempt may launch.
+func (c Card) GeneratedFileClaimWait() bool {
+	if c.Status != CardWaiting || c.WaitQuestionID != "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(c.WaitReason, "被卡 ")
+	owner, path, split := strings.Cut(rest, " 占用 ")
+	return ok && split && strings.TrimSpace(owner) != "" && strings.TrimSpace(path) != ""
 }

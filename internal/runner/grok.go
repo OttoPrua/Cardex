@@ -382,7 +382,6 @@ var (
 	limitRe        = regexp.MustCompile(`(?i)usage limit|limit reached|out of extra usage|hit your (?:\w+ )?limit|limit will reset|out of usage credits|out of credits|/usage-credits|session limit`)
 	engineQuotaRe  = regexp.MustCompile(`(?i)quota (?:exceeded|exhausted)|insufficient quota|exceeded your .{0,24}quota|额度不足|额度已用完|配额不足|配额已用尽|余额不足|欠费`)
 	grokQuotaRe    = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|usage limit|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
-	cursorQuotaRe  = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|usage limit|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
 	cursorPolicyRe = regexp.MustCompile(`(?i)actionrequired(?:error)?:.*review data policy|acknowledge .*data retention policy|review data policy`)
 	kimiQuotaRe    = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|usage limit|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
 	// plainQuotaLine is v1 policyPlainQuotaDiagnosticRe: a whole-line presemantic
@@ -447,7 +446,10 @@ func userPath(name string) []string {
 }
 
 func classifyScanned(output []byte, prompt string, quota *regexp.Regexp, before func(string) model.ErrorClass) model.ErrorClass {
-	text := errorScan(output, prompt)
+	return classifyDiagnosticText(errorScan(output, prompt), quota, before)
+}
+
+func classifyDiagnosticText(text string, quota *regexp.Regexp, before func(string) model.ErrorClass) model.ErrorClass {
 	if before != nil {
 		if cls := before(text); cls != "" {
 			return cls
@@ -488,8 +490,18 @@ func errorScan(output []byte, prompt string) string {
 }
 
 func scanOutput(output []byte, prompt string) string {
+	return strings.Join(scanOutputParts(output, prompt), "\n")
+}
+
+// scanOutputParts retains trusted field boundaries. Cursor can distinguish
+// an entire assertion from one line of a multiline qualified explanation.
+func scanOutputParts(output []byte, prompt string) []string {
+	return scanOutputPartsWith(output, prompt, errorFields)
+}
+
+func scanOutputPartsWith(output []byte, prompt string, fields func(map[string]any) []string) []string {
 	if completeJSONObject(output) {
-		return strings.Join(documentErrorFields(output, prompt), "\n")
+		return documentErrorFields(output, prompt, fields)
 	}
 	var parts []string
 	walkNonEchoLines(output, prompt, func(line string) {
@@ -498,14 +510,14 @@ func scanOutput(output []byte, prompt string) string {
 		}
 		var obj map[string]any
 		if line[0] == '{' && json.Unmarshal([]byte(line), &obj) == nil && len(obj) > 0 {
-			parts = append(parts, errorFields(obj)...)
+			parts = append(parts, fields(obj)...)
 			return
 		}
 		if plainDiagnostic(line) {
 			parts = append(parts, line)
 		}
 	})
-	return strings.Join(parts, "\n")
+	return parts
 }
 
 // completeJSONObject is one JSON object, including a pretty-printed one.
@@ -522,7 +534,7 @@ func completeJSONObject(output []byte) bool {
 // documentErrorFields reads one complete multi-line JSON document. A single
 // line is already handled by the line walk. The document is not read when it
 // is the known prompt echo.
-func documentErrorFields(output []byte, prompt string) []string {
+func documentErrorFields(output []byte, prompt string, fields func(map[string]any) []string) []string {
 	trim := bytes.TrimSpace(output)
 	if len(trim) == 0 || trim[0] != '{' || !bytes.Contains(trim, []byte("\n")) || !json.Valid(trim) {
 		return nil
@@ -538,7 +550,7 @@ func documentErrorFields(output []byte, prompt string) []string {
 	if json.Unmarshal(trim, &obj) != nil || len(obj) == 0 {
 		return nil
 	}
-	return errorFields(obj)
+	return fields(obj)
 }
 
 // goalPromptEchoLines is the echo Drive writes for a known prompt:

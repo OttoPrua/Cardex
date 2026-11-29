@@ -21,6 +21,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/proxy"
 	"github.com/OttoPrua/Cardex/internal/pty"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/sandbox"
@@ -99,6 +100,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	if strict && !comparisonTargetReady(card, attempt, channel) {
 		return stopHostComparison(ctx, db, &attempt, &card, "strict comparison target is no longer available")
+	}
+	if quota.CursorReservationChanged(attempt, channel) {
+		return stopCursorStart(ctx, db, attempt, errCursorAccountChanged)
 	}
 	approvedBindingID := ""
 	if attempt.RouteReason.Dispatch != nil {
@@ -491,6 +495,18 @@ func run(ctx context.Context, home, attemptID string) error {
 			return err
 		}
 	}
+	if channel.Runner == model.RunnerCursor {
+		if err := recordCursorLaunch(ctx, db, attempt, channel, time.Now().UTC()); err != nil {
+			closePipe(logWrite, logRead)
+			if copied != nil {
+				<-copied
+			}
+			if IsCursorStartDeferred(err) {
+				return err
+			}
+			return stopCursorStart(ctx, db, attempt, err)
+		}
+	}
 	appendEvent(ctx, db, attempt.ID, "host_start", map[string]any{
 		"runner":      r.Name(),
 		"pty":         needPTY,
@@ -877,7 +893,11 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	writeCtx, writeCancel := persistContext(ctx)
 	defer writeCancel()
-	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+	if r.Name() == string(model.RunnerCursor) && attempt.ErrorClass == model.ErrorQuotaHit {
+		if err := persistCursorQuotaFinish(writeCtx, db, attempt, runner.CursorQuotaDiagnostic(output)); err != nil {
+			return err
+		}
+	} else if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
 		return err
 	}
 	finishEvent := map[string]any{

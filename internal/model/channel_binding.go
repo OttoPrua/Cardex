@@ -40,6 +40,8 @@ func HasCompatibleEngineBinding(ref string) bool {
 
 const (
 	EventAttemptPrepared         = "scheduler_attempt_prepared"
+	EventClassifierAttempt       = "classify_attempt"
+	EventCursorQuotaLaunch       = "cursor_quota_launch"
 	EventCompatibleAttemptHeld   = "compatible_runtime_attempt_held"
 	EventCompatibleRefusedNoWire = "compatible_runtime_refused_no_wire"
 )

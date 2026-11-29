@@ -56,5 +56,31 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		fmt.Fprintln(stderr, "cannot save subscription usage")
 		return 1
 	}
+	if s.Provider == "cursor" && s.Source == "web" && s.State == "known" {
+		ctx := context.Background()
+		importedAt := time.Now().UTC()
+		if err := db.WithWriteTx(ctx, func(tx context.Context) error {
+			current, err := db.GetChannel(tx, ch.ID)
+			if err != nil {
+				return err
+			}
+			if current.Runner != ch.Runner || current.SourceGroup != ch.SourceGroup {
+				return nil
+			}
+			renewals, err := quota.CursorImportedRenewals(tx, db, current, s, importedAt)
+			if err != nil {
+				return err
+			}
+			for _, event := range renewals {
+				if _, err := db.AppendEventOnce(tx, event); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			fmt.Fprintln(stderr, "cannot save quota renewal evidence")
+			return 1
+		}
+	}
 	return emit(stdout, asJSON, s, fmt.Sprintf("%s\t%s\t%s", ch.ID, s.Provider, s.State))
 }

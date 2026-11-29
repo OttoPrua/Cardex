@@ -89,6 +89,25 @@ func (s *Store) GetAttempt(ctx context.Context, id string) (model.Attempt, error
 	return scanAttempt(row)
 }
 
+// CursorAdmissionFull counts committed admission of still-open hosts. PID
+// alone is only a provisional supervisor and cannot make peers deadlock.
+// Older live hosts may predate the admission receipt; their typed start/pgid
+// events reserve capacity until ordinary completion/reconciliation.
+// The final host calls this from its immediate writer before admitting itself.
+func (s *Store) CursorAdmissionFull(ctx context.Context, channel, except string, cap int) (bool, error) {
+	if cap <= 0 {
+		return false, nil
+	}
+	var full bool
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM attempts a WHERE a.channel=? AND a.id<>? AND a.pid>0
+		AND a.ended_at='' AND a.exited=0 AND a.outcome=''
+		AND EXISTS (SELECT 1 FROM events e WHERE e.entity='attempt:' || a.id
+			AND e.event_type IN (?, 'host_start', 'executor_pgid')) LIMIT 1 OFFSET ?
+	)`, channel, except, model.EventCursorQuotaLaunch, cap-1).Scan(&full)
+	return full, err
+}
+
 func (s *Store) UpdateAttempt(ctx context.Context, a *model.Attempt) error {
 	if a == nil || a.ID == "" {
 		return fmt.Errorf("attempt id required")

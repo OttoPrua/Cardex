@@ -1514,6 +1514,10 @@ func TestRecordBoundaryDiagnostics(t *testing.T) {
 				if row.name == "rate_limited" && ad.name == "agy" {
 					want = ""
 				}
+				if row.name == "rate_limited" && ad.name == "cursor" {
+					// A short throttle is not evidence of a Cursor quota window.
+					want = model.ErrorTransport
+				}
 				if got := ad.cl.Classify(0, []byte(row.out)); got != want {
 					t.Fatalf("class %q want %q", got, want)
 				}

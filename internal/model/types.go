@@ -171,6 +171,7 @@ type RouteDispatch struct {
 	Tier                  Tier       `json:"expected_tier,omitempty"`
 	ActualTier            Tier       `json:"actual_tier,omitempty"`
 	CompatibleBindingID   string     `json:"compatible_binding_id,omitempty"` // Nonsecret staged API identity.
+	CursorQuotaAccount    string     `json:"cursor_quota_account,omitempty"`  // Expected configured quota identity, not a launch receipt.
 	StrictComparison      bool       `json:"strict_comparison,omitempty"`
 	ComparisonInputDigest string     `json:"comparison_input_digest,omitempty"`
 }

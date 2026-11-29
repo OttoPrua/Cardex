@@ -30,9 +30,31 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrCompatibleRuntimeHeld
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
-		ch, chosen, err := matchPinned(req.Channels, channelID, modelName)
+		channels := req.Channels
+		reason := emptyReason()
+		if channelID == "" {
+			// A model-only pin may use another healthy carrier of that exact model.
+			channels = make([]model.Channel, 0, len(req.Channels))
+			for _, ch := range req.Channels {
+				if offers(ch, modelName) && ModelQuotaHeld(req.Quota, ch, modelName, now) {
+					if ch.Health == model.HealthOK && !ch.CompatibleRuntimeHeld() {
+						reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: modelName, Reason: ReasonQuotaReset})
+					}
+					continue
+				}
+				channels = append(channels, ch)
+			}
+		}
+		ch, chosen, err := matchPinned(channels, channelID, modelName)
 		if err != nil {
-			return model.Route{}, emptyReason(), err
+			if len(reason.Filtered) != 0 {
+				return model.Route{}, reason, ErrQuotaResetHold
+			}
+			return model.Route{}, reason, err
+		}
+		if ModelQuotaHeld(req.Quota, ch, chosen, now) {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonQuotaReset})
+			return model.Route{}, reason, ErrQuotaResetHold
 		}
 		est, _ := fetchEst(ctx, req.Quota, ch.ID)
 		cand := model.RouteCandidate{
@@ -68,6 +90,11 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		reason.Filtered = []model.FilteredCandidate{}
 	}
 	if len(kept) == 0 {
+		for _, candidate := range filtered {
+			if candidate.Reason == ReasonQuotaReset {
+				return model.Route{}, reason, ErrQuotaResetHold
+			}
+		}
 		return model.Route{}, reason, ErrNoCandidate
 	}
 	for _, item := range kept {
@@ -439,6 +466,9 @@ func rejectReason(c cand, req Request, now time.Time) string {
 	}
 	if c.ch.Health != model.HealthOK {
 		return ReasonHealth
+	}
+	if ModelQuotaHeld(req.Quota, c.ch, c.modelName, now) {
+		return ReasonQuotaReset
 	}
 	inUse := 0
 	if req.InUse != nil {

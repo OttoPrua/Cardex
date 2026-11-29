@@ -122,7 +122,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		Channels:      withoutChannel(channels, omit),
 		Positioning:   rows,
 		InUse:         inUse,
-		Quota:         led,
+		Quota:         quota.ScopedView{RemainingView: led, Holds: quota.CursorResetHolds(events, now)},
 		Now:           now,
 		AvoidChannels: excluded,
 	}, nil

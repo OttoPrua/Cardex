@@ -53,8 +53,15 @@ func (r *Runner) classifyBeforeRoute(ctx context.Context, db *store.Store, card 
 		return card, card.Tier, db.UpdateCard(ctx, &card)
 	}
 	var call classify.Call
-	if r != nil {
-		call = r.Classify
+	var deferred error
+	if r != nil && r.Classify != nil {
+		call = func(ctx context.Context, channel, prompt string) (string, error) {
+			out, err := r.Classify(ctx, channel, prompt)
+			if isCursorRouteWait(err) {
+				deferred = err
+			}
+			return out, err
+		}
 	}
 	channelID := classifierChannel(ctx, db)
 	if r != nil && r.Classify != nil && strings.TrimSpace(channelID) == "" {
@@ -68,6 +75,11 @@ func (r *Runner) classifyBeforeRoute(ctx context.Context, db *store.Store, card 
 	})
 	if err != nil {
 		return card, "", err
+	}
+	if deferred != nil {
+		// Generic classifier failures still fall back to the kind default.
+		// A known quota wait must not persist a new tier or launch the card.
+		return card, "", deferred
 	}
 	tier := res.Tier
 	if !tier.Valid() || tier == model.TierNone {

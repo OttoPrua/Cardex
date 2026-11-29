@@ -180,14 +180,38 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		}
 	case ActionQuotaMove:
 		ch, ok := st.snap.channel(attempt.Route.Channel)
-		if !ok {
-			return fmt.Errorf("quota_hit channel %s missing", attempt.Route.Channel)
-		}
-		if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
+		account, err := quota.CursorLaunchAccount(st.ctx, st.db, attempt)
+		if err != nil {
 			return err
 		}
-		if err := st.reschedule(card, attempt, dec); err != nil {
-			return err
+		if account != "" || ch.Runner == model.RunnerCursor || quota.AttemptWasCursor(attempt) {
+			var holds []quota.ResetHold
+			if account != "" {
+				holds, err = quota.CompletedCursorQuotaScopes(st.ctx, st.db, attempt.ID)
+				if err != nil {
+					return err
+				}
+				if len(holds) == 0 {
+					holds = quota.ObserveCursorAttemptResets(attempt, account, attempt.ErrorExcerpt)
+				}
+			}
+			if len(holds) != 0 {
+				if err := st.holdKnownCursorQuota(card, attempt, dec, holds...); err != nil {
+					return err
+				}
+			} else if err := st.reschedule(card, attempt, dec); err != nil {
+				return err // no trusted launch identity, only the failed card can move
+			}
+		} else {
+			if !ok {
+				return fmt.Errorf("quota_hit channel %s missing", attempt.Route.Channel)
+			}
+			if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
+				return err
+			}
+			if err := st.reschedule(card, attempt, dec); err != nil {
+				return err
+			}
 		}
 	case ActionAuthMove:
 		ch, ok := st.snap.channel(attempt.Route.Channel)

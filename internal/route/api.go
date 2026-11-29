@@ -12,14 +12,15 @@ import (
 
 const (
 	ReasonCompatibleRuntime = "compatible_runtime_disabled"
-	ReasonHealth            = "health"        // 健康状态不是 ok。
-	ReasonConcurrency       = "concurrency"   // 已达并发上限。
-	ReasonRedline           = "redline"       // 剩余比例小于等于红线。
-	ReasonBlocked           = "blocked"       // 在观测到的重置时间之前被封锁。
-	ReasonCutoff            = "cutoff"        // 已用超过 98%。
-	ReasonUnknownQuota      = "unknown_quota" // 余量未知且配置为 exclude。
-	ReasonPriorFailure      = "prior_failure" // 此卡在本轮故障切换中已放弃该渠道。
-	ReasonFamily            = "family"        // 复核卡优先换族：本档有别族可用时，同族候选被滤掉。
+	ReasonHealth            = "health"               // 健康状态不是 ok。
+	ReasonConcurrency       = "concurrency"          // 已达并发上限。
+	ReasonRedline           = "redline"              // 剩余比例小于等于红线。
+	ReasonQuotaReset        = "observed_quota_reset" // 该账号模型或额度池已暂停。
+	ReasonBlocked           = "blocked"              // 在观测到的重置时间之前被封锁。
+	ReasonCutoff            = "cutoff"               // 已用超过 98%。
+	ReasonUnknownQuota      = "unknown_quota"        // 余量未知且配置为 exclude。
+	ReasonPriorFailure      = "prior_failure"        // 此卡在本轮故障切换中已放弃该渠道。
+	ReasonFamily            = "family"               // 复核卡优先换族：本档有别族可用时，同族候选被滤掉。
 )
 
 // ErrPinnedUnavailable means the explicit channel is missing or not healthy.
@@ -31,6 +32,23 @@ var ErrCompatibleRuntimeHeld = errors.New(model.CompatibleRuntimeHold)
 
 // ErrNoCandidate means no channel survived tier match and the automatic filters.
 var ErrNoCandidate = errors.New("no route candidate")
+
+// ErrQuotaResetHold means an observed model or account pool hold is the only
+// remaining route for now. It is not grounds to release a protected pin or ask
+// another per-card question.
+var ErrQuotaResetHold = errors.New("waiting for observed quota reset")
+
+// ModelQuotaHeld returns true only for quota sources with scoped observations.
+func ModelQuotaHeld(q Quotas, ch model.Channel, name string, now time.Time) bool {
+	holds, ok := q.(interface {
+		ModelQuotaHold(model.Channel, string, time.Time) (quota.ResetHold, bool)
+	})
+	if !ok {
+		return false
+	}
+	_, held := holds.ModelQuotaHold(ch, name, now)
+	return held
+}
 
 // Quotas is the remaining-balance view Select consults. *quota.Ledger implements it.
 type Quotas interface {

@@ -120,6 +120,9 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if modelName == "" && len(ch.Models) > 0 {
 		modelName = ch.Models[0]
 	}
+	if route.ModelQuotaHeld(quotas, ch, modelName, r.now()) {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrQuotaResetHold
+	}
 	rt := model.Route{Channel: ch.ID, Model: modelName}
 	tier := model.TierNone
 	if card.Kind == model.KindReview {
@@ -361,10 +364,14 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 		req.Channels = free
 	}
 	rt, reason, err := chooseRoute(ctx, req)
-	if errors.Is(err, route.ErrNoCandidate) && card.Tier == model.TierT3 {
-		// The ordinary selector borrows one tier. A held review can also use T1.
+	if (errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrQuotaResetHold)) && card.Tier == model.TierT3 {
+		// The ordinary selector borrows one tier. A held review can also use T1
+		// without converting an existing quota wait into a repeated question.
 		req.Card.Tier = model.TierT1
-		rt, reason, err = chooseRoute(ctx, req)
+		fallback, fallbackReason, fallbackErr := chooseRoute(ctx, req)
+		if !errors.Is(err, route.ErrQuotaResetHold) || !errors.Is(fallbackErr, route.ErrNoCandidate) {
+			rt, reason, err = fallback, fallbackReason, fallbackErr
+		}
 	}
 	if err == nil && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
 		(card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||

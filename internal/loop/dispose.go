@@ -100,7 +100,7 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 	}
 	var notices []Notice
 	write := db.WithTx
-	if designOriginal(card.Kind) || card.Kind == model.KindNormalize {
+	if designOriginal(card.Kind) || card.Kind == model.KindNormalize || res.Outcome == model.OutcomeQuotaHit {
 		write = db.WithWriteTx
 	}
 	err = write(ctx, func(ctx context.Context) error {

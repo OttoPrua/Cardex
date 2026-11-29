@@ -2,6 +2,7 @@ package sched
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +12,11 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/host"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
@@ -45,12 +49,32 @@ func (r *Runner) productionClassify(ctx context.Context, channelID, prompt strin
 	if ch.CompatibleRuntimeHeld() {
 		return "", errors.New(model.CompatibleRuntimeHold)
 	}
+	if ch.Runner == model.RunnerCursor && len(ch.Models) != 0 {
+		now := r.now()
+		holds, err := quota.CursorDispatchHolds(ctx, db, now)
+		if err != nil {
+			return "", err
+		}
+		if _, held := holds.For(ch, ch.Models[0], now); held {
+			return "", route.ErrQuotaResetHold
+		}
+		full, err := db.CursorAdmissionFull(ctx, ch.ID, "", ch.Concurrency)
+		if err != nil {
+			return "", err
+		}
+		if full {
+			return "", quota.ErrCursorCapacityDeferred
+		}
+	}
 	if _, ok := runner.Lookup(string(ch.Runner)); !ok {
 		err := fmt.Errorf("sched: classifier runner %s is not registered", ch.Runner)
 		_ = r.noteClassify(ctx, db, cardID, err.Error())
 		return "", err
 	}
 	out, callErr := r.classifyAttempt(ctx, db, cardID, ch, prompt)
+	if isCursorRouteWait(callErr) {
+		return "", callErr
+	}
 	noteCtx, noteCancel := classifyPersistContext(ctx)
 	defer noteCancel()
 	if callErr != nil {
@@ -120,6 +144,9 @@ func (r *Runner) classifyAttempt(ctx context.Context, db *store.Store, cardID st
 		Worktree:   wt,
 		PromptPath: promptPath,
 	}
+	if account := quota.CursorAccountKey(ch); account != "" {
+		attempt.RouteReason.Dispatch = &model.RouteDispatch{Runner: ch.Runner, CursorQuotaAccount: account}
+	}
 	if err := db.CreateAttempt(ctx, &attempt); err != nil {
 		return "", err
 	}
@@ -136,6 +163,12 @@ func (r *Runner) classifyAttempt(ctx context.Context, db *store.Store, cardID st
 	}
 	// The caller's context carries classify.Classify's 30s timeout.
 	runErr := host.Run(ctx, r.Home, attemptID)
+	if errors.Is(runErr, host.ErrCursorQuotaDeferred) {
+		return "", route.ErrQuotaResetHold
+	}
+	if errors.Is(runErr, quota.ErrCursorCapacityDeferred) {
+		return "", runErr
+	}
 	out, _ := os.ReadFile(filepath.Join(dir, "output.log"))
 	answer := classifyAnswer(string(ch.Runner), string(out))
 	pctx, pcancel := classifyPersistContext(ctx)
@@ -145,10 +178,47 @@ func (r *Runner) classifyAttempt(ctx context.Context, db *store.Store, cardID st
 		got.Outcome = model.OutcomeNoOutput
 		_ = db.UpdateAttempt(pctx, &got)
 	}
+	if gotErr == nil && ch.Runner == model.RunnerCursor && got.ErrorClass == model.ErrorQuotaHit {
+		held, err := r.recoverClassifierCursorHold(pctx, db, got)
+		if err != nil {
+			return "", err
+		}
+		if held {
+			return "", route.ErrQuotaResetHold
+		}
+	}
 	if reason := classifyRejected(runErr, got, gotErr); reason != "" {
 		return "", fmt.Errorf("%s", reason)
 	}
 	return answer, nil
+}
+
+func (r *Runner) recoverClassifierCursorHold(ctx context.Context, db *store.Store, a model.Attempt) (bool, error) {
+	if a.ErrorClass != model.ErrorQuotaHit || a.Exit == nil || a.EndedAt.IsZero() {
+		return false, nil
+	}
+	now := r.now()
+	recoverErr := loop.RecoverCursorQuotaCompletions(ctx, db, r.Home, now)
+	account, err := quota.CursorLaunchAccount(ctx, db, a)
+	if err != nil || account == "" {
+		return false, errors.Join(err, recoverErr)
+	}
+	ch, err := db.GetChannel(ctx, a.Route.Channel)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, recoverErr
+	}
+	if err != nil || quota.CursorAccountKey(ch) != account {
+		return false, errors.Join(err, recoverErr)
+	}
+	holds, err := quota.CursorDispatchHolds(ctx, db, now)
+	if err != nil {
+		return false, errors.Join(err, recoverErr)
+	}
+	_, held := holds.For(ch, a.Route.Model, now)
+	if held {
+		return true, nil // a durable pending claim already blocks the route if conversion must retry
+	}
+	return false, recoverErr
 }
 
 // classifyPersistContext outlives the 30s classify call context the way host
@@ -179,7 +249,7 @@ func classifyRejected(runErr error, got model.Attempt, gotErr error) string {
 // classifyAttemptEvent marks an attempt created by the classification call.
 // Harvest uses it so a user card whose id merely starts with cls- stays on
 // the ordinary path.
-const classifyAttemptEvent = "classify_attempt"
+const classifyAttemptEvent = model.EventClassifierAttempt
 
 func classificationAttempt(ctx context.Context, db *store.Store, attemptID string) (bool, error) {
 	events, err := db.ListEvents(ctx, "attempt:"+attemptID)

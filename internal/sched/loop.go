@@ -222,6 +222,12 @@ func (r *Runner) Tick(ctx context.Context) error {
 		}
 		r.noteTickError(ctx, db, "schedules", "", "", err)
 	}
+	if err := loop.FlushCursorQuotaNoticesWithClock(ctx, db, r.Home, r.now); err != nil {
+		if keep(err) {
+			return ctx.Err()
+		}
+		r.noteTickError(ctx, db, "quota_notice", "", "", err)
+	}
 	if err := r.notify(ctx, db); err != nil {
 		if keep(err) {
 			return ctx.Err()
@@ -264,6 +270,18 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			continue
 		}
 		if classifying {
+			if quota.AttemptWasCursor(attempt) {
+				deferred, err := quota.CursorQuotaDeferred(ctx, db, attempt.ID)
+				if err != nil {
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+						return err
+					}
+					continue
+				}
+				if deferred {
+					continue // no executor and no classifier outcome
+				}
+			}
 			if attempt.Outcome == "" {
 				attempt.Outcome = model.OutcomeNoOutput
 				pctx, cancel := classifyPersistContext(ctx)
@@ -448,7 +466,7 @@ func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card,
 	if res.ErrorClass != "" {
 		attempt.ErrorClass = res.ErrorClass
 	}
-	if attempt.ErrorExcerpt == "" {
+	if attempt.ErrorExcerpt == "" || (res.CursorQuotaEvidence && res.Outcome == model.OutcomeQuotaHit && res.Excerpt != "") {
 		attempt.ErrorExcerpt = res.Excerpt
 	}
 	if !receipt.IgnoredStale && !receipt.PersistedCard {
@@ -533,6 +551,9 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 }
 
 func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool, error) {
+	if err := loop.RecoverCursorQuotaCompletions(ctx, db, r.Home, r.now()); err != nil {
+		return nil, err
+	}
 	if err := releaseDueBackoff(ctx, db, r.now()); err != nil {
 		return nil, err
 	}
@@ -554,13 +575,32 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	}
 	strictPrepared := map[string]bool{}
 	inUse := map[string]int{}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pos, err := db.ListPositioning(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.ensureStarter(ctx, db, channels, pos)
+	quotas, err := r.quotaView(ctx, db, channels)
+	if err != nil {
+		return nil, err
+	}
 	for _, attempt := range attempts {
 		if host.LiveHost(attempt) {
 			live[attempt.Card] = true
 		}
 		if strictCards[attempt.Card] && attempt.PID == 0 && attemptOpen(attempt) {
 			strictPrepared[attempt.Card] = true
-		} else if attemptOccupies(attempt) {
+			continue
+		}
+		occupies, err := quotaReservationOccupies(ctx, db, attempt, channels, quotas, r.now())
+		if err != nil {
+			return nil, err
+		}
+		if occupies {
 			inUse[attempt.Route.Channel]++
 		}
 	}
@@ -594,19 +634,6 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 	}
 	sortCards(ready, objByID)
-	channels, err := db.ListChannels(ctx)
-	if err != nil {
-		return nil, err
-	}
-	pos, err := db.ListPositioning(ctx)
-	if err != nil {
-		return nil, err
-	}
-	r.ensureStarter(ctx, db, channels, pos)
-	quotas, err := r.quotaView(ctx, db, channels)
-	if err != nil {
-		return nil, err
-	}
 	for _, card := range ready {
 		if live[card.ID] {
 			continue
@@ -628,6 +655,9 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 		ch, err := r.launchCard(ctx, db, card, obj, channels, pos, inUse, quotas)
 		if err != nil {
+			if isCursorRouteWait(err) {
+				continue
+			}
 			if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) {
 				r.noteNoCandidate(ctx, db, card, obj, channels, pos, inUse, quotas)
 				continue
@@ -694,14 +724,37 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		if !canDispatch(card) {
 			return "", nil
 		}
-		if card.StrictDeps {
+		cursorResume, counted := false, false
+		if open.PID == 0 {
+			if ch, ok := channelByID(channels, open.Route.Channel); ok && ch.Runner == model.RunnerCursor && !quota.CursorReservationChanged(*open, ch) {
+				cursorResume = true
+				now := r.now()
+				if route.ModelQuotaHeld(quotas, ch, open.Route.Model, now) {
+					return "", route.ErrQuotaResetHold
+				}
+				// An unowned draft may have lent its capacity while held.
+				// Other unowned drafts are not real slots to wait on.
+				full, err := db.CursorAdmissionFull(ctx, ch.ID, open.ID, ch.Concurrency)
+				if err != nil {
+					return "", err
+				}
+				if full {
+					return "", quota.ErrCursorCapacityDeferred
+				}
+				counted, err = quotaReservationOccupies(ctx, db, *open, channels, quotas, now)
+				if err != nil {
+					return "", err
+				}
+			}
+		}
+		if card.StrictDeps && !cursorResume {
 			// A blocked provisional attempt didn't reserve this channel.
 			if ch, ok := channelByID(channels, open.Route.Channel); ok && ch.Concurrency > 0 && inUse[ch.ID] >= ch.Concurrency {
 				return "", nil
 			}
 		}
 		ch, err := r.resumeAttempt(ctx, db, card, obj, open)
-		if card.StrictDeps && err == nil && ch != "" && inUse != nil {
+		if (card.StrictDeps || (cursorResume && !counted)) && err == nil && ch != "" && inUse != nil {
 			inUse[ch]++
 		}
 		return ch, err
@@ -778,6 +831,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if ch, ok := channelByID(channels, rt.Channel); ok {
 		d.Runner = ch.Runner
 		d.CompatibleBindingID = runner.CompatibleBindingID(ch.EngineProfile)
+		d.CursorQuotaAccount = quota.CursorAccountKey(ch)
 	}
 	if d.Tier != model.TierNone {
 		selected := reason.SelectedTier(rt)
@@ -1259,6 +1313,14 @@ func stripEmptyFacts(text string) string {
 }
 
 func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *model.Attempt, strict bool) (bool, error) {
+	isCursor := quota.AttemptWasCursor(*attempt)
+	if attempt.PID <= 0 {
+		cursor, held, err := currentCursorQuotaHold(ctx, db, *attempt, r.now())
+		if err != nil || held {
+			return false, err
+		}
+		isCursor = isCursor || cursor
+	}
 	var pid int
 	var err error
 	if r.Launch != nil {
@@ -1268,19 +1330,34 @@ func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *mod
 		pid, err = launchDetached(ctx, r.Home, attempt.ID, dir)
 	}
 	if err != nil {
+		if host.IsCursorStartDeferred(err) {
+			return false, nil
+		}
 		return false, err
 	}
+	waitForCursor := isCursor && r.Launch == nil
 	waitPID(ctx, func() (int, bool) {
 		got, err := db.GetAttempt(ctx, attempt.ID)
 		if err != nil {
 			return 0, false
 		}
-		if got.PID > 0 || !got.EndedAt.IsZero() {
+		if !got.EndedAt.IsZero() {
+			return got.PID, true
+		}
+		if got.PID > 0 {
+			if waitForCursor {
+				account, err := quota.CursorLaunchAccount(ctx, db, got)
+				return got.PID, err == nil && account != ""
+			}
 			return got.PID, true
 		}
 		return 0, false
 	})
 	got, err := db.GetAttempt(ctx, attempt.ID)
+	if waitForCursor && err == nil && got.PID > 0 && got.EndedAt.IsZero() {
+		account, err := quota.CursorLaunchAccount(ctx, db, got)
+		return err == nil && account != "", err
+	}
 	if strict {
 		// Only the host can claim a strict attempt. A deferral leaves it
 		// unstarted and eligible for a later retry of the same attempt.
@@ -1299,7 +1376,7 @@ func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *mod
 		// A scheduler child PID is not executor ownership. In particular,
 		// never race a delayed pre-credential refusal of a named Claude profile.
 		ch, err := db.GetChannel(ctx, got.Route.Channel)
-		if err != nil || (ch.Runner == model.RunnerClaude && strings.TrimSpace(ch.EngineProfile) != "") {
+		if err != nil || ch.Runner == model.RunnerCursor || quota.AttemptWasCursor(got) || (ch.Runner == model.RunnerClaude && strings.TrimSpace(ch.EngineProfile) != "") {
 			return false, err
 		}
 	}
@@ -1319,6 +1396,12 @@ func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *mod
 		}
 		if !reflect.DeepEqual(fresh, got) || !attemptOpen(fresh) {
 			return nil
+		}
+		if fresh.StartedAt.IsZero() && quota.AttemptWasCursor(fresh) {
+			deferred, err := quota.CursorQuotaDeferred(tx, db, fresh.ID)
+			if err != nil || deferred {
+				return err
+			}
 		}
 		fresh.PID = pid
 		if err := db.UpdateAttempt(tx, &fresh); err != nil {
@@ -1489,6 +1572,9 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 		// One channel, not an explicit pin: Select still applies health, capability, concurrency, and redline.
 		started, err := r.launchCard(ctx, db, card, obj, []model.Channel{ch}, pos, inUse, quotas)
 		if err != nil {
+			if isCursorRouteWait(err) {
+				continue
+			}
 			if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) {
 				continue
 			}
@@ -2232,6 +2318,10 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 	if err != nil {
 		return nil, err
 	}
+	holds, err := quota.CursorDispatchHolds(ctx, db, r.now())
+	if err != nil {
+		return nil, err
+	}
 	omitted := map[string]int64{}
 	for _, ch := range channels {
 		led.Configure(ch)
@@ -2243,7 +2333,10 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 			omitted[ch.ID] = n
 		}
 	}
-	return uncertainView{Ledger: led, omitted: omitted}, nil
+	return quota.ScopedView{
+		RemainingView: uncertainView{Ledger: led, omitted: omitted},
+		Holds:         holds,
+	}, nil
 }
 
 // uncertainView is the ledger dispatch and fill read.
@@ -2289,6 +2382,11 @@ func (r *Runner) seedChannel(ctx context.Context, led *quota.Ledger, ch model.Ch
 			return 0, err
 		}
 		if a.Outcome != model.OutcomeQuotaHit && a.ErrorClass != model.ErrorQuotaHit {
+			continue
+		}
+		if ch.Runner == model.RunnerCursor || quota.AttemptWasCursor(a) {
+			// Only immutable Cursor launch attribution may create a scoped hold.
+			// Never reparse a historical timeout into the current channel.
 			continue
 		}
 		reset, ok := quotaReset(r.Home, a)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
 func TestHarvestTolerantResult(t *testing.T) {
@@ -189,6 +190,30 @@ func TestHarvestOutcomes(t *testing.T) {
 			t.Fatalf("outcome %s evidence %s", res.Outcome, res.Evidence)
 		}
 	})
+}
+
+func TestCursorQuotaHarvestPersistsOnlyTrustedTiming(t *testing.T) {
+	const assistant = `{"type":"assistant","message":"quota exhausted; reset at 2026-12-17T04:00:00Z"}`
+	const first = `{"type":"error","error":{"message":"quota exhausted; reset at 2026-12-17T12:00:00Z"}}`
+	const second = `{"type":"error","error":{"message":"quota exhausted; reset at 2026-12-17T13:00:00Z"}}`
+	ch := model.Channel{ID: "c", Runner: model.RunnerCursor}
+	for _, transcript := range []string{assistant, first + "\n" + assistant + "\n" + second} {
+		dir, head := newRepo(t)
+		input := harvestInput(dir, head, model.Card{ID: "c", Kind: model.KindDev}, 1, []byte(transcript), model.ErrorQuotaHit)
+		input.Runner = string(model.RunnerCursor)
+		res, err := Harvest(t.Context(), input)
+		if err != nil || res.Outcome != model.OutcomeQuotaHit || !res.CursorQuotaEvidence || strings.Contains(res.Excerpt, "04:00:00Z") {
+			t.Fatalf("quota harvest used the raw transcript or lost the outcome: %+v %v", res, err)
+		}
+		if h, ok := quota.ObserveCursorReset(ch, "grok-4.7-high", res.Excerpt); !ok || !h.Unresolved || !h.Reset.IsZero() {
+			t.Fatalf("harvested evidence must not promise an exact reset: %+v", h)
+		}
+		input.Runner = string(model.RunnerCodex)
+		other, err := Harvest(t.Context(), input)
+		if err != nil || other.Outcome != model.OutcomeQuotaHit || other.CursorQuotaEvidence || other.Excerpt != transcript {
+			t.Fatalf("non-Cursor harvest should keep its ordinary excerpt: %+v %v", other, err)
+		}
+	}
 }
 
 func TestHarvestModeOnlyCheckScriptPasses(t *testing.T) {

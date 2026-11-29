@@ -1480,6 +1480,10 @@ func cmdHost(home string, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if err := host.Run(host.WithWorkspace(context.Background(), workspace.Git{}), dir, fs.Arg(0)); err != nil {
+		if host.IsCursorStartDeferred(err) {
+			fmt.Fprintln(stdout, err)
+			return 0
+		}
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

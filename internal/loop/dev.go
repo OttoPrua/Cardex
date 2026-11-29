@@ -3,8 +3,11 @@ package loop
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -66,7 +69,79 @@ func (f FileNotifier) Deliver(ctx context.Context, n Notice) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(f.Dir, name+".json"), append(body, '\n'), 0o644)
+	path := filepath.Join(f.Dir, name+".json")
+	body = append(body, '\n')
+	if n.Kind == cursorQuotaNotice {
+		return publishQuotaNotice(path, n.QuestionID, body)
+	}
+	return os.WriteFile(path, body, 0o644)
+}
+
+// A quota notice has a durable ID. Publish a complete file and never rewrite
+// that ID after a crash between file delivery and the database receipt.
+func publishQuotaNotice(path, id string, body []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".quota-notice-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	err = os.Link(f.Name(), path)
+	if errors.Is(err, os.ErrExist) {
+		return verifyQuotaNotice(path, id)
+	}
+	return err
+}
+
+func verifyQuotaNotice(path, id string) error {
+	const maxNoticeBytes = 64 << 10
+	invalid := errors.New("existing quota notice is not a readable regular file for this notice ID")
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	name := filepath.Base(path)
+	before, err := root.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() || before.Size() > maxNoticeBytes {
+		return invalid
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+		return invalid
+	}
+	body, err := io.ReadAll(io.LimitReader(f, maxNoticeBytes+1))
+	if err != nil || len(body) > maxNoticeBytes {
+		return invalid
+	}
+	after, err := root.Lstat(name)
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(opened, after) ||
+		after.Size() != int64(len(body)) || !opened.ModTime().Equal(after.ModTime()) {
+		return invalid
+	}
+	var n struct {
+		Adapter    string  `json:"adapter"`
+		Kind       string  `json:"kind"`
+		QuestionID string  `json:"question_id"`
+		Text       *string `json:"text"`
+	}
+	// Matching durable ID, not today's projection of the notice text.
+	if json.Unmarshal(body, &n) != nil || id == "" || n.QuestionID != id ||
+		n.Adapter != "file" || n.Kind != cursorQuotaNotice || n.Text == nil {
+		return invalid
+	}
+	return nil
 }
 
 type notifierKey struct{}
@@ -109,6 +184,9 @@ type ackNotifier struct {
 }
 
 func (a ackNotifier) Deliver(ctx context.Context, n Notice) error {
+	if n.Kind == cursorQuotaNotice && n.QuestionID != "" && a.home != "" {
+		return a.deliverCursorQuota(ctx, n)
+	}
 	if err := a.inner.Deliver(ctx, n); err != nil {
 		return err
 	}
@@ -121,6 +199,101 @@ func (a ackNotifier) Deliver(ctx context.Context, n Notice) error {
 	}
 	defer db.Close()
 	return markNoticeDelivered(ctx, db, n)
+}
+
+const cursorQuotaReceiptPrefix = "quota-notice-receipt-"
+
+func (a ackNotifier) deliverCursorQuota(ctx context.Context, n Notice) error {
+	db, err := store.Open(filepath.Join(a.home, "cardex.db"))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.WithWriteTx(ctx, func(tx context.Context) error {
+		now := quotaNoticeNow(ctx)
+		// Reconcile committed completions inside the same writer that
+		// chooses notification text. Recovery only writes DB facts/outbox;
+		// it does not call a notifier or take an external action here.
+		if err := RecoverCursorQuotaCompletions(tx, db, a.home, now); err != nil {
+			return err
+		}
+		now = quotaNoticeNow(ctx)
+		id := cursorQuotaReceiptPrefix + n.QuestionID
+		rearmed := false
+		receipt, err := db.GetEvent(tx, id)
+		if err == nil {
+			if !expiredCursorQuotaReceipt(receipt) {
+				return nil
+			}
+			rearmID := cursorQuotaNoticeRearmPrefix + n.QuestionID
+			marker, err := db.GetEvent(tx, rearmID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if marker.Type != cursorQuotaNoticeRearmEvent || marker.Entity != "notice:"+n.QuestionID ||
+				marker.TS.Before(receipt.TS) || marker.TS.After(now) {
+				return nil
+			}
+			id = cursorQuotaReceiptPrefix + rearmID
+			if _, err := db.GetEvent(tx, id); !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			rearmed = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		// Serialize selection with writers as well as the receipt. A queued
+		// older claim cannot slip through while another observer refreshes it.
+		claims, err := currentCursorQuotaNotices(tx, db, now)
+		if err != nil {
+			return err
+		}
+		if action, retired := claims.retired[n.QuestionID]; retired {
+			if rearmed && action == quota.ResetNoticeExpired {
+				// Another clock expiry does not consume the only unsent
+				// rearm; a later active view can still deliver the same ID.
+				return nil
+			}
+			return retireCursorQuotaNotice(tx, db, id, n, action, now)
+		}
+		current, ok := claims.active[n.QuestionID]
+		if !ok {
+			return nil
+		}
+		if expires, timed := claims.expires[n.QuestionID]; timed {
+			now = quotaNoticeNow(ctx)
+			if !now.Before(expires) {
+				if rearmed {
+					return nil
+				}
+				return retireCursorQuotaNotice(tx, db, id, n, quota.ResetNoticeExpired, now)
+			}
+		}
+		n = current
+		if err := a.inner.Deliver(ctx, n); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(map[string]string{"kind": n.Kind})
+		if err != nil {
+			return err
+		}
+		return db.AppendEvent(tx, &model.Event{
+			ID: id, TS: now, Entity: "notice:" + n.QuestionID, Type: "notice_delivered", Data: raw,
+		})
+	})
+}
+
+func retireCursorQuotaNotice(ctx context.Context, db *store.Store, id string, n Notice, action quota.ResetNoticeAction, now time.Time) error {
+	raw, err := json.Marshal(map[string]string{"kind": n.Kind, "reason": string(action)})
+	if err != nil {
+		return err
+	}
+	return db.AppendEvent(ctx, &model.Event{
+		ID: id, TS: now, Entity: "notice:" + n.QuestionID, Type: cursorQuotaNoticeRetiredEvent, Data: raw,
+	})
 }
 
 func markNoticeDelivered(ctx context.Context, db *store.Store, n Notice) error {
@@ -201,7 +374,13 @@ func devStep(ctx context.Context, objectiveID string) error {
 	}
 	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: clockFrom(ctx)}
 	var notices []Notice
-	err = db.WithTx(ctx, func(ctx context.Context) error {
+	write := db.WithTx
+	if s.hasQuotaDisposition() {
+		// Reserve the writer before observing the prior notice/hold; independent
+		// objectives can harvest the same quota episode at the same time.
+		write = db.WithWriteTx
+	}
+	err = write(ctx, func(ctx context.Context) error {
 		st.ctx = ctx
 		if err := st.warn(); err != nil {
 			return err

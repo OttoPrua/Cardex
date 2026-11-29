@@ -17,6 +17,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/strongcustody"
@@ -134,6 +135,16 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		ResultText: raw,
 		Evidence: fmt.Sprintf("exit=%d events=%d truncated=%t changes=%t acceptance=%s result=%s class=%s",
 			in.Exit, events, truncated, len(changed) > 0, acceptLabel(acc), resultLabel(result), in.ErrorClass),
+	}
+	if in.Runner == string(model.RunnerCursor) && outcome == model.OutcomeQuotaHit {
+		diagnostic := runner.CursorQuotaDiagnostic(in.Output)
+		if diagnostic == "" {
+			// The executor classified a quota failure, but this capture lacks
+			// trustworthy timing. Do not parse the arbitrary transcript tail.
+			diagnostic = quota.CursorQuotaUnscopedFailureDiagnostic
+		}
+		res.Excerpt = diagnostic
+		res.CursorQuotaEvidence = true
 	}
 	if complete != nil && in.Exit == 0 && outcome == model.OutcomePassed {
 		res.StrongResult = complete

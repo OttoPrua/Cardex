@@ -31,6 +31,8 @@ type launchScratch struct {
 	repo, worktree, branch, base string
 	dropWorktree, dropBranch     bool
 	strict                       *workspace.CreateRequest
+	repository                   string
+	prepared                     *model.RetainedCheckoutReceipt
 }
 
 // tickNoted marks an error already stored as tick_error by the step that saw it.
@@ -72,6 +74,19 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 		return r.failStrictLaunch(ctx, db, card, attempt, step, cause, rt, scratch)
 	}
 	summary := clipSummary(cause.Error())
+	var checkout *model.RetainedCheckoutReceipt
+	if attempt == nil && scratch.repository != "" && scratch.branch != "" {
+		checkout = scratch.prepared
+		if checkout == nil {
+			// A partial local preparation can leave the canonical branch
+			// occupied before Create can return a Worktree. Bind it only if
+			// the exact scheduler path is verifiably registered there.
+			tip := (workspace.Git{}).RetainedCheckoutTip(ctx, scratch.repo, scratch.branch, scratch.worktree, scratch.repository)
+			if tip != "" {
+				checkout = &model.RetainedCheckoutReceipt{Repository: scratch.repository, Branch: scratch.branch, Tip: tip}
+			}
+		}
+	}
 	var fresh model.Card
 	var failure model.Attempt
 	var changed, strict bool
@@ -127,7 +142,7 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 		if err := db.UpdateCard(tx, &fresh); err != nil {
 			return err
 		}
-		if err := r.writeLaunchFailed(tx, db, card.ID, failure.ID, step, summary, rt); err != nil {
+		if err := r.writeLaunchFailed(tx, db, card.ID, failure.ID, step, summary, rt, checkout); err != nil {
 			return err
 		}
 		changed = true
@@ -142,9 +157,8 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	}
 	reportServeError(ctx, "launch", cause)
 	reportServeEvent(ctx, "transition state=launch_backoff")
-	// Never run destructive Git cleanup for a failure which lost the DB
-	// ownership check. Branch deletion is conditional on the original tip.
-	workspace.Git{}.DropLaunch(ctx, scratch.repo, scratch.worktree, scratch.branch, scratch.base, scratch.dropWorktree, scratch.dropBranch)
+	// Retain ordinary failed checkouts and reusable refs. The database
+	// writer cannot fence external Git ownership between a read and removal.
 	if attempt != nil {
 		if err := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, *card, *attempt, 1, nil)); err != nil {
 			_ = noteEvidenceWriteFailed(ctx, db, r.Home, *attempt, err)
@@ -198,14 +212,17 @@ func markLaunchDisposed(ctx context.Context, db *store.Store, now time.Time, att
 	})
 }
 
-func (r *Runner) writeLaunchFailed(ctx context.Context, db *store.Store, cardID, attemptID, step, summary string, rt model.Route) error {
-	payload := map[string]string{
+func (r *Runner) writeLaunchFailed(ctx context.Context, db *store.Store, cardID, attemptID, step, summary string, rt model.Route, checkout *model.RetainedCheckoutReceipt) error {
+	payload := map[string]any{
 		"card":  cardID,
 		"step":  step,
 		"error": summary,
 	}
 	if attemptID != "" {
 		payload["attempt"] = attemptID
+	}
+	if checkout != nil {
+		payload["retained_checkout"] = checkout
 	}
 	if rt.Channel != "" {
 		payload["channel"] = rt.Channel
@@ -428,7 +445,7 @@ func (r *Runner) failStrictLaunch(ctx context.Context, db *store.Store, card *mo
 		if err := db.UpdateCard(ctx, card); err != nil {
 			return err
 		}
-		return r.writeLaunchFailed(ctx, db, card.ID, attemptID, step, summary, rt)
+		return r.writeLaunchFailed(ctx, db, card.ID, attemptID, step, summary, rt, nil)
 	})
 	if err != nil {
 		return "", err

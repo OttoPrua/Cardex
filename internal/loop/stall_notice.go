@@ -90,7 +90,7 @@ func (st *step) openStallQuestion(node string, in BreakerInput) error {
 		}
 	}
 	if notice.Question == "" {
-		id, err := st.openFreshQuestion(model.QuestionBreaker, node, "node", stallQuestionText, true, notice.Episode, false)
+		id, err := st.openFreshQuestionWithWake(model.QuestionBreaker, node, "node", stallQuestionText, true, notice.Episode, false)
 		if err != nil {
 			return err
 		}
@@ -139,6 +139,6 @@ func (st *step) openUrgentBreaker(node, reason string) error {
 			return nil
 		}
 	}
-	_, err := st.openFreshQuestion(model.QuestionBreaker, node, "node", "breaker: "+reason, true, "", true)
+	_, err := st.openFreshQuestionWithWake(model.QuestionBreaker, node, "node", "breaker: "+reason, true, "", true)
 	return err
 }

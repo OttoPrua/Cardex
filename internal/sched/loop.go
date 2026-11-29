@@ -88,6 +88,9 @@ type Runner struct {
 	// throttles the fresh-install starter proposal. Both use tickMu.
 	noCand    map[string]string
 	starterAt time.Time
+	// Live local launchers are not durable executor ownership.
+	nativeLaunchers sync.Map                                                                    // attempt ID -> live launch token
+	spawnNative     func(context.Context, string, string, string) (int, <-chan struct{}, error) // defaults to startDetached
 }
 
 // New returns the production runner for home with loop.Dispose installed.
@@ -113,7 +116,7 @@ func New(home string) *Runner {
 // Questions returns the question service for db with the hook New registered.
 // An unhooked question.New only stores the answer.
 func (r *Runner) Questions(db *store.Store) question.Service {
-	svc := question.New(db, nil)
+	svc := loop.GuardOptionalCompletionAnswers(db, question.New(db, nil))
 	if r != nil && r.rankAnswer != nil {
 		question.AfterAnswer(svc, func(ctx context.Context, q model.Question) error {
 			return r.rankAnswer(ctx, db, q)
@@ -491,17 +494,26 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 	}
 	var first error
 	for _, obj := range objs {
-		if obj.Mode != model.ModeAuto || obj.Status != model.ObjectiveActive {
+		if obj.Mode != model.ModeAuto {
 			continue
 		}
 		var stepErr error
-		if r.Engine != nil {
-			stepErr = r.Engine(ctx, obj.ID)
-		} else {
-			stepErr = designStep(ctx, obj.ID)
-			if stepErr == nil || errors.Is(stepErr, loop.ErrNotImplemented) {
-				stepErr = devStep(ctx, obj.ID)
+		switch obj.Status {
+		case model.ObjectiveDoneCandidate:
+			// Only the exact approved optional-comparison continuation may
+			// resume here. It does not call design or a custom engine.
+			stepErr = loop.ResumeOptionalComparisonCandidate(ctx, db, obj)
+		case model.ObjectiveActive:
+			if r.Engine != nil {
+				stepErr = r.Engine(ctx, obj.ID)
+			} else {
+				stepErr = designStep(ctx, obj.ID)
+				if stepErr == nil || errors.Is(stepErr, loop.ErrNotImplemented) {
+					stepErr = devStep(ctx, obj.ID)
+				}
 			}
+		default:
+			continue
 		}
 		if stepErr == nil || errors.Is(stepErr, loop.ErrNotImplemented) {
 			continue
@@ -561,8 +573,6 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 		if strictCards[attempt.Card] && attempt.PID == 0 && attemptOpen(attempt) {
 			strictPrepared[attempt.Card] = true
-		} else if attemptOccupies(attempt) {
-			inUse[attempt.Route.Channel]++
 		}
 	}
 	objs, err := db.ListObjectives(ctx, "")
@@ -572,6 +582,42 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	objByID := map[string]model.Objective{}
 	for _, obj := range objs {
 		objByID[obj.ID] = obj
+	}
+	if err := r.releaseRetainedCheckoutWaits(ctx, db, cards, objByID); err != nil {
+		return nil, err
+	}
+	if err := releasePreparedRetainedWaits(ctx, db, cards, attempts); err != nil {
+		return nil, err
+	}
+	provisional := make(map[string]model.Card)
+	for _, c := range cards {
+		if c.Status == model.CardReady || (c.Status == model.CardWaiting && c.WaitReason == model.PreparedRetainedCheckoutWait) || c.GeneratedFileClaimWait() {
+			provisional[c.ID] = c
+		}
+	}
+	for _, a := range attempts {
+		if !attemptOccupies(a) {
+			continue
+		}
+		// A local launcher occupies capacity before its durable host claim.
+		// This also precedes the ordinary and strict provisional exclusions.
+		if r.nativeLaunchPending(a.ID) {
+			inUse[a.Route.Channel]++
+			continue
+		}
+		if strictCards[a.Card] && a.PID == 0 {
+			continue
+		}
+		if c, ok := provisional[a.Card]; ok && !live[a.Card] && a.PID == 0 {
+			unstarted, err := db.IsProvisionalRetainedPreparation(ctx, c, a)
+			if err != nil {
+				return nil, err
+			}
+			if unstarted {
+				continue
+			}
+		}
+		inUse[a.Route.Channel]++
 	}
 	var occupy []model.Card
 	var ready []model.Card
@@ -692,18 +738,39 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if open, err := openAttempt(ctx, db, card.ID); err != nil {
 		return "", err
 	} else if open != nil {
-		if !canDispatch(card) {
+		if !canDispatch(card) || r.nativeLaunchPending(open.ID) {
 			return "", nil
 		}
-		if card.StrictDeps {
-			// A blocked provisional attempt didn't reserve this channel.
-			if ch, ok := channelByID(channels, open.Route.Channel); ok && ch.Concurrency > 0 && inUse[ch.ID] >= ch.Concurrency {
+		provisional := card.StrictDeps
+		if !provisional && (card.Status == model.CardReady || card.GeneratedFileClaimWait()) && open.PID == 0 {
+			provisional, err = db.IsProvisionalRetainedPreparation(ctx, card, *open)
+			if err != nil {
+				return "", err
+			}
+		}
+		if provisional {
+			// A verified unstarted preparation did not reserve this channel.
+			// Reacquire capacity before resuming, even in a backlog fill.
+			ch, ok := channelByID(channels, open.Route.Channel)
+			if !ok && !card.StrictDeps {
+				ch, err = db.GetChannel(ctx, open.Route.Channel)
+				if err != nil {
+					return "", err
+				}
+				ok = true
+			}
+			if ok && ch.Concurrency > 0 && inUse[ch.ID] >= ch.Concurrency {
 				return "", nil
 			}
 		}
 		ch, err := r.resumeAttempt(ctx, db, card, obj, open)
-		if card.StrictDeps && err == nil && ch != "" && inUse != nil {
-			inUse[ch]++
+		if provisional && err == nil && inUse != nil {
+			if ch != "" {
+				inUse[ch]++
+			} else if open.Route.Channel != "" && r.nativeLaunchPending(open.ID) {
+				// Capacity only: PID timeout is not dispatch success.
+				inUse[open.Route.Channel]++
+			}
 		}
 		return ch, err
 	}
@@ -740,6 +807,18 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	prev, err := db.ListAttempts(ctx, card.ID)
 	if err != nil {
 		return "", err
+	}
+	retry, err := r.retainedRetryTarget(ctx, db, card, project, prev)
+	if err != nil {
+		return "", err
+	}
+	if retry.branch != "" {
+		if err := retry.check(ctx, project); err != nil {
+			if errors.Is(err, workspace.ErrRetainedCheckoutBlocked) {
+				return "", r.parkRetainedCheckout(ctx, db, card, obj, project, prev, retry)
+			}
+			return "", err
+		}
 	}
 	card, classified, err := r.classifyBeforeRoute(ctx, db, card)
 	if errors.Is(err, errStrictAdmissionChanged) {
@@ -818,12 +897,21 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	}
 	// The branch and worktree can exist before the attempt row is stored.
 	// Continue that branch instead of creating it again.
-	if !cont && gitRefExists(gitCheckCtx, project.RepoPath, "refs/heads/"+cardBranchName(wsObj, wsCard)) {
+	branch := cardBranchName(wsObj, wsCard)
+	if retry.branch != "" && retry.branch != branch {
+		return "", r.parkRetainedCheckout(ctx, db, strictView.card, obj, project, prev, retry)
+	}
+	preservePrior := retry.branch != ""
+	if retry.legacyCold && gitRefExists(gitCheckCtx, project.RepoPath, "refs/heads/"+branch) {
+		retry.branch = branch
+		return "", r.parkRetainedCheckout(ctx, db, strictView.card, obj, project, prev, retry)
+	}
+	if preservePrior || (!cont && gitRefExists(gitCheckCtx, project.RepoPath, "refs/heads/"+branch)) {
 		cont = true
 	}
 	startPoint := card.Base
 	detached := false
-	if readOnly && !gitRefExists(gitCheckCtx, project.RepoPath, "refs/heads/"+cardBranchName(wsObj, wsCard)) {
+	if readOnly && !preservePrior && !gitRefExists(gitCheckCtx, project.RepoPath, "refs/heads/"+branch) {
 		// A prefix review of a dev card waits until that card has a candidate
 		// branch. Reviewing main and still naming the dev card lets a later
 		// pass queue a commit this attempt never read.
@@ -840,7 +928,6 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		cont, detached = false, true
 		startPoint = reviewFallbackBase(ctx, db, wsCard, card.Base)
 	}
-	branch := cardBranchName(wsObj, wsCard)
 	var strictOwner *workspace.StrictPreparation
 	var closedCheckouts []string
 	gitStarted := false
@@ -873,7 +960,6 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			cont, detached, startPoint = false, true, "refs/heads/"+branch
 		}
 	}
-	existed := cont || detached
 	root := project.WorktreeRoot
 	if strings.TrimSpace(root) == "" {
 		root = filepath.Join(r.Home, "worktrees")
@@ -881,18 +967,22 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	targetWorktree := filepath.Join(root, wsCard+"-"+attemptID)
 	gitCtx := workspace.WithGitEvidence(gitCheckCtx, card.ID, attemptID, targetWorktree)
 	req := workspace.CreateRequest{
-		CardID:            wsCard,
-		AttemptID:         attemptID,
-		ObjectiveID:       wsObj,
-		RepoPath:          project.RepoPath,
-		WorktreeRoot:      root,
-		IntegrationBranch: obj.IntegrationBranch,
-		StartPoint:        startPoint,
-		Continue:          cont,
-		Detach:            detached,
-		Strict:            card.StrictDeps,
-		StrictOwner:       strictOwner,
-		ClosedCheckouts:   closedCheckouts,
+		PreservePriorCheckout: preservePrior,
+		RetainedRetryRepo:     retry.repo,
+		RetainedRetryBase:     retry.base,
+		NoUnprovedDetach:      retry.legacyCold,
+		CardID:                wsCard,
+		AttemptID:             attemptID,
+		ObjectiveID:           wsObj,
+		RepoPath:              project.RepoPath,
+		WorktreeRoot:          root,
+		IntegrationBranch:     obj.IntegrationBranch,
+		StartPoint:            startPoint,
+		Continue:              cont,
+		Detach:                detached,
+		Strict:                card.StrictDeps,
+		StrictOwner:           strictOwner,
+		ClosedCheckouts:       closedCheckouts,
 	}
 	var baseSHA string
 	if card.StrictDeps {
@@ -909,15 +999,23 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if err != nil {
 		return r.failLaunch(ctx, db, &strictView.card, nil, launchStepWorktree, err, rt, launchScratch{})
 	}
+	var retainedRepo string
+	if !card.StrictDeps && !detached {
+		retainedRepo = (workspace.Git{}).RetainedRepositoryID(gitCtx, project.RepoPath)
+	}
 	wt, err := addWorktree(gitCtx, req)
+	if (preservePrior || retry.legacyCold) && errors.Is(err, workspace.ErrRetainedCheckoutBlocked) {
+		retry.branch = branch
+		return "", r.parkRetainedCheckout(ctx, db, strictView.card, obj, project, prev, retry)
+	}
 	scratch := launchScratch{
 		repo:         project.RepoPath,
 		worktree:     targetWorktree,
 		branch:       branch,
 		base:         baseSHA,
 		dropWorktree: true,
-		dropBranch:   !existed,
 		strict:       &req,
+		repository:   retainedRepo,
 	}
 	if err != nil {
 		return r.failLaunch(ctx, db, &strictView.card, nil, launchStepWorktree, err, rt, scratch)
@@ -925,9 +1023,33 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	scratch.worktree = wt.Path
 	scratch.branch = wt.Branch
 	scratch.base = wt.BaseCommit
+	if retainedRepo != "" && wt.Branch == branch && wt.BaseCommit != "" &&
+		(workspace.Git{}).RetainedRepositoryID(gitCtx, wt.Path) == retainedRepo &&
+		(workspace.Git{}).RetainedRepositoryID(gitCtx, project.RepoPath) == retainedRepo {
+		scratch.prepared = &model.RetainedCheckoutReceipt{Repository: retainedRepo, Branch: branch, Tip: wt.BaseCommit}
+	}
+	if preservePrior {
+		if scratch.prepared == nil || scratch.prepared.Repository != retry.repo || scratch.prepared.Tip != retry.base ||
+			filepath.Clean(wt.Path) != filepath.Clean(targetWorktree) {
+			return "", r.parkRetainedCheckout(ctx, db, strictView.card, obj, project, prev, retry)
+		}
+		scratch.prepared.Retry = true
+		if readOnly && !(workspace.Git{}).VerifyPreparedRetainedRetry(gitCtx, project.RepoPath, wt.Path, *scratch.prepared) {
+			// Only the verified new checkout may be intentionally detached.
+			return "", r.parkRetainedCheckout(ctx, db, strictView.card, obj, project, prev, retry)
+		}
+	}
 	if readOnly && !card.StrictDeps {
 		if err := detachHead(workspace.WithGitEvidence(ctx, card.ID, attemptID, wt.Path), wt.Path); err != nil {
+			if preservePrior {
+				// Do not replace the original checkout proof with a failed
+				// operation whose final mode is not known.
+				return "", r.parkRetainedCheckout(ctx, db, strictView.card, obj, project, prev, retry)
+			}
 			return r.failLaunch(ctx, db, &strictView.card, nil, launchStepWorktree, err, rt, scratch)
+		}
+		if preservePrior {
+			scratch.prepared.Detached = true
 		}
 	}
 	dir := roots.AttemptDirFor(r.Home, attemptID)
@@ -973,6 +1095,30 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if !reflect.DeepEqual(current, before) {
 				return errStrictAdmissionChanged
 			}
+			if preservePrior {
+				freshObjective, err := db.GetObjective(ctx, before.Objective)
+				if err != nil || !reflect.DeepEqual(freshObjective, obj) {
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					return errStrictAdmissionChanged
+				}
+				freshProject, err := db.GetProject(ctx, freshObjective.Project)
+				if err != nil || !reflect.DeepEqual(freshProject, project) {
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					return errStrictAdmissionChanged
+				}
+				// The returned Worktree is not evidence of the actual
+				// registration, ref, HEAD or mode after preparation.
+				if !(workspace.Git{}).VerifyPreparedRetainedRetry(ctx, freshProject.RepoPath, attempt.Worktree, *scratch.prepared) {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return workspace.ErrRetainedCheckoutBlocked
+				}
+			}
 			if err := db.CreateAttempt(ctx, &attempt); err != nil {
 				return err
 			}
@@ -983,7 +1129,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if err := db.UpdateCard(ctx, &card); err != nil {
 				return err
 			}
-			if err := db.RecordAttemptPreparation(ctx, attempt); err != nil {
+			if err := db.RecordAttemptPreparationWithCheckout(ctx, attempt, scratch.prepared); err != nil {
 				return err
 			}
 			if rel.released || rel.failoverOrigin != "" {
@@ -995,6 +1141,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			// A newer operator or scheduler owns the card. Retain any shared
 			// Git state instead of guessing at checkout ownership here.
 			return "", nil
+		}
+		if preservePrior && errors.Is(err, workspace.ErrRetainedCheckoutBlocked) {
+			return "", r.parkRetainedCheckout(ctx, db, before, obj, project, prev, retry)
 		}
 		if err != nil {
 			card = before
@@ -1017,9 +1166,15 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			return "", err
 		}
 	}
+	if ok, err := db.GuardPreparedRetainedRetry(ctx, attempt, false); err != nil || !ok {
+		return "", err
+	}
 	if started, err := r.startAttempt(ctx, db, &attempt, card.StrictDeps); err != nil {
 		return r.failLaunch(ctx, db, &card, &attempt, launchStepHost, err, rt, scratch)
 	} else if !started {
+		if inUse != nil && rt.Channel != "" && r.nativeLaunchPending(attempt.ID) {
+			inUse[rt.Channel]++
+		}
 		return "", nil
 	}
 	reportServeEvent(ctx, "transition state=attempt_started")
@@ -1083,6 +1238,15 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 		branch:   attempt.Branch,
 		base:     attempt.BaseCommit,
 	}
+	// The ordinary dispatch pass has just rechecked live file claims. A
+	// generated claim wait may be cleared in the resume writer, where the
+	// same checkout proof must run before the transition is committed.
+	clearClaimWait := !card.StrictDeps && card.GeneratedFileClaimWait()
+	if !clearClaimWait {
+		if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
+			return "", err
+		}
+	}
 	prepared := *attempt
 	strictView := strictLaunchView{card: card, obj: obj, project: project}
 	if card.StrictDeps {
@@ -1093,6 +1257,7 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 			return "", err
 		}
 	} else {
+		parked := false
 		err := db.WithWriteTx(ctx, func(tx context.Context) error {
 			current, err := db.GetCard(tx, card.ID)
 			if err != nil {
@@ -1115,13 +1280,35 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 				}
 				card = current
 			}
+			if clearClaimWait {
+				ok, err := db.GuardPreparedRetainedRetry(tx, prepared, false)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					current, err := db.GetCard(tx, card.ID)
+					if err != nil {
+						return err
+					}
+					if current.Status != model.CardWaiting || current.WaitReason != model.PreparedRetainedCheckoutWait {
+						return errStrictAdmissionChanged // Roll back an unproved transition.
+					}
+					parked = true
+				}
+			}
 			return nil
 		})
 		if errors.Is(err, errStrictAdmissionChanged) {
 			return "", nil
 		}
 		if err != nil {
+			if clearClaimWait {
+				return "", err
+			}
 			return r.failLaunch(ctx, db, &card, attempt, launchStepPrompt, err, attempt.Route, scratch)
+		}
+		if parked {
+			return "", nil
 		}
 	}
 	if err := r.writePrompt(ctx, db, card, obj, project, attempt); err != nil {
@@ -1138,6 +1325,9 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 			}
 			return "", err
 		}
+	}
+	if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
+		return "", err
 	}
 	if started, err := r.startAttempt(ctx, db, attempt, card.StrictDeps); err != nil {
 		return r.failLaunch(ctx, db, &card, attempt, launchStepHost, err, attempt.Route, scratch)
@@ -1259,19 +1449,42 @@ func stripEmptyFacts(text string) string {
 	}
 }
 
+func (r *Runner) nativeLaunchPending(attempt string) bool {
+	_, pending := r.nativeLaunchers.Load(attempt)
+	return pending
+}
+
 func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *model.Attempt, strict bool) (bool, error) {
 	var pid int
+	var exited <-chan struct{}
 	var err error
 	if r.Launch != nil {
 		pid, err = r.Launch(ctx, r.Home, attempt.ID)
 	} else {
-		dir := roots.AttemptDir(r.Home, attempt.ID, attempt.PromptPath)
-		pid, err = launchDetached(ctx, r.Home, attempt.ID, dir)
+		id := attempt.ID
+		token := make(chan struct{})
+		if _, alreadyStarting := r.nativeLaunchers.LoadOrStore(id, token); alreadyStarting {
+			return false, nil
+		}
+		dir := roots.AttemptDir(r.Home, id, attempt.PromptPath)
+		spawn := r.spawnNative
+		if spawn == nil {
+			spawn = startDetached
+		}
+		_, exited, err = spawn(ctx, r.Home, id, dir)
+		if err != nil {
+			r.nativeLaunchers.CompareAndDelete(id, token)
+		} else {
+			go func() {
+				<-exited
+				r.nativeLaunchers.CompareAndDelete(id, token)
+			}()
+		}
 	}
 	if err != nil {
 		return false, err
 	}
-	waitPID(ctx, func() (int, bool) {
+	waitPID(ctx, exited, func() (int, bool) {
 		got, err := db.GetAttempt(ctx, attempt.ID)
 		if err != nil {
 			return 0, false
@@ -1297,12 +1510,9 @@ func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *mod
 		return true, nil
 	}
 	if r.Launch == nil {
-		// A scheduler child PID is not executor ownership. In particular,
-		// never race a delayed pre-credential refusal of a named Claude profile.
-		ch, err := db.GetChannel(ctx, got.Route.Channel)
-		if err != nil || (ch.Runner == model.RunnerClaude && strings.TrimSpace(ch.EngineProfile) != "") {
-			return false, err
-		}
+		// Only the native host may claim durable ownership. A live launcher
+		// is not proof of execution, even if the polling window elapsed.
+		return false, nil
 	}
 	started := false
 	err = db.WithWriteTx(ctx, func(tx context.Context) error {
@@ -1321,6 +1531,7 @@ func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *mod
 		if !reflect.DeepEqual(fresh, got) || !attemptOpen(fresh) {
 			return nil
 		}
+
 		fresh.PID = pid
 		if err := db.UpdateAttempt(tx, &fresh); err != nil {
 			return err
@@ -1820,6 +2031,10 @@ func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions
 		if q.Answer != "" || cardFinished(ctx, db, q) {
 			continue
 		}
+		q = loop.PresentManualQuestion(ctx, db, q)
+		if q.Answer != "" {
+			continue
+		}
 		msg, err := r.deliveryMessage(ctx, db, q)
 		if err != nil {
 			return err
@@ -1848,12 +2063,11 @@ func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions
 		if len(q.Deliveries) > 0 {
 			continue
 		}
-		q.Deliveries = append(q.Deliveries, model.Delivery{
+		if err := db.RecordFirstQuestionDelivery(ctx, q, model.Delivery{
 			At:          r.now().UTC(),
 			Adapter:     "sched",
 			Destination: q.ID,
-		})
-		if err := db.UpdateQuestion(ctx, &q); err != nil {
+		}); err != nil {
 			return err
 		}
 	}

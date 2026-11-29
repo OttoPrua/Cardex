@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -826,10 +827,14 @@ func (st *step) openQuestion(kind model.QuestionKind, scope, scopeKind, text str
 			return question.ID, nil
 		}
 	}
-	return st.openFreshQuestion(kind, scope, scopeKind, text, deliver, "", false)
+	return st.openFreshQuestion(kind, scope, scopeKind, text, deliver)
 }
 
-func (st *step) openFreshQuestion(kind model.QuestionKind, scope, scopeKind, text string, deliver bool, stallEpisode string, urgentBreaker bool) (string, error) {
+func (st *step) openFreshQuestion(kind model.QuestionKind, scope, scopeKind, text string, deliver bool) (string, error) {
+	return st.openFreshQuestionWithWake(kind, scope, scopeKind, text, deliver, "", false)
+}
+
+func (st *step) openFreshQuestionWithWake(kind model.QuestionKind, scope, scopeKind, text string, deliver bool, stallEpisode string, urgentBreaker bool) (string, error) {
 	question := model.Question{
 		Objective: st.snap.obj.ID,
 		Scope:     scope,
@@ -2182,8 +2187,43 @@ func (st *step) budgetLines() error {
 
 func (st *step) complete() error {
 	obj := st.snap.obj
-	if obj.Status == model.ObjectiveDone || st.snap.hasEvent("objective:"+obj.ID, "merged_local") {
+	if obj.Status == model.ObjectiveDone || st.snap.hasEvent("objective:"+obj.ID, "merged_local") ||
+		st.snap.hasEvent("objective:"+obj.ID, model.EventOptionalManualNoChange) {
 		return nil
+	}
+	if st.snap.comparisonNeedsReconciliation(st.ctx, st.db) {
+		return comparisonResumeDiagnostic(obj)
+	}
+	if !st.completionReserved {
+		// The generic step's snapshot was loaded before its transaction;
+		// even its lack of a comparison receipt may be stale. Reserve only
+		// once this step could complete, not for routine planning or budget
+		// work. The marked Git lane still requires its own two transactions.
+		if obj.Status == model.ObjectiveDoneCandidate || st.pending(model.QuestionDone, obj.ID) {
+			_, _, accepted := st.snap.doneApproval()
+			if !accepted {
+				return nil
+			}
+		} else if obj.Status != model.ObjectiveActive || !st.allFrozen() {
+			return nil
+		}
+		if err := st.db.ReserveObjectiveCompletionWriter(st.ctx, obj.ID); err != nil {
+			return err
+		}
+		fresh, err := loadSnap(st.ctx, st.db, obj.ID)
+		if err != nil {
+			return err
+		}
+		st.snap = fresh
+		obj = fresh.obj
+		if fresh.comparisonNeedsReconciliation(st.ctx, st.db) {
+			return comparisonResumeDiagnostic(obj)
+		}
+		if obj.Status == model.ObjectiveDone || fresh.hasEvent("objective:"+obj.ID, "merged_local") ||
+			fresh.hasEvent("objective:"+obj.ID, model.EventOptionalManualIntegration) ||
+			fresh.hasEvent("objective:"+obj.ID, model.EventOptionalManualNoChange) {
+			return nil
+		}
 	}
 	if obj.Status == model.ObjectiveDoneCandidate || st.pending(model.QuestionDone, obj.ID) {
 		return st.mergeIfApproved()
@@ -2191,8 +2231,50 @@ func (st *step) complete() error {
 	if obj.Status != model.ObjectiveActive {
 		return nil
 	}
-	if !st.allFrozen() || st.anyUnfinished() {
+	if !st.allFrozen() {
 		return nil
+	}
+	unfinished, excluded, err := st.anyUnfinished()
+	if err != nil || unfinished {
+		return err
+	}
+	previous, alreadyGated := st.snap.comparisonCompletionReceipt()
+	if alreadyGated && previous.Question == "" {
+		return nil
+	}
+	custody, known := st.snap.comparisonCustodyReceipt(previous)
+	if !known {
+		return nil
+	}
+	// A terminal comparison can fall outside anyUnfinished without its
+	// attempt, decision, or required execution dependency being settled.
+	// Check current strict custody before either approval lane is chosen.
+	safe, err := st.comparisonCardsSafe(custody)
+	if err != nil || !safe {
+		return err
+	}
+	if len(excluded) != 0 || alreadyGated {
+		if alreadyGated {
+			if observed, err := st.observeLateComparisonExemptions(custody, excluded); observed || err != nil {
+				return err
+			}
+			if !st.snap.comparisonNewSubjectsPresent(previous, custody) {
+				return nil
+			}
+		}
+		scope, err := st.storedComparisonScope()
+		if err != nil {
+			return err
+		}
+		pin, state := st.currentComparisonAcceptance(scope)
+		if state != comparisonRefExact {
+			return nil
+		}
+		outcome, err := st.testComparisonAcceptance(pin)
+		if err != nil || outcome != comparisonQualificationPassed {
+			return err
+		}
+		return st.openComparisonCandidate(pin, excluded, custody)
 	}
 	ok, err := acceptancePasses(st.ctx, st.snap.project.RepoPath, obj.IntegrationBranch, obj.Acceptance.Commands, roots.Load(st.home).EffectiveScratch(st.snap.project.ScratchDir))
 	if err != nil {
@@ -2221,20 +2303,24 @@ func (st *step) allFrozen() bool {
 	return true
 }
 
-func (st *step) anyUnfinished() bool {
+func (st *step) anyUnfinished() (bool, []string, error) {
+	var exempted []string
 	for _, card := range st.snap.cards {
 		// The weekly ranking card stays on the active objective until it can run.
 		// It is not that objective's unfinished work.
 		if card.Kind == model.KindRanking && strings.HasPrefix(card.ID, "sch-ranking-") {
 			continue
 		}
-		switch card.Status {
-		case model.CardMerged, model.CardDone, model.CardFailed, model.CardCanceled:
-		default:
-			return true
+		if completionTerminalCard(card.Status) {
+			continue
 		}
+		optional, err := st.optionalHeldComparison(card)
+		if err != nil || !optional {
+			return true, nil, err
+		}
+		exempted = append(exempted, card.ID)
 	}
-	return false
+	return false, exempted, nil
 }
 
 func (st *step) pending(kind model.QuestionKind, scope string) bool {
@@ -2247,16 +2333,26 @@ func (st *step) pending(kind model.QuestionKind, scope string) bool {
 }
 
 func (st *step) mergeIfApproved() error {
-	var answer string
-	found := false
-	for _, question := range st.snap.questions {
-		if question.Kind == model.QuestionDone && question.Objective == st.snap.obj.ID {
-			answer = question.Answer
-			found = true
+	approval, gated, accepted := st.snap.doneApproval()
+	if !accepted {
+		return nil
+	}
+	if gated {
+		if !st.completionReserved || st.snap.obj.Status != model.ObjectiveDoneCandidate || st.snap.comparisonMergeUnknown() {
+			return nil
+		}
+		return st.prepareAcceptedComparison(approval)
+	}
+	// An ordinary approval opened before a strict comparison was present
+	// does not exempt that comparison or waive its durable custody checks.
+	for _, card := range st.snap.cards {
+		if card.StrictComparison() && !completionTerminalCard(card.Status) {
+			return nil
 		}
 	}
-	if !found || !approved(answer) {
-		return nil
+	safe, err := st.comparisonCardsSafe(comparisonExemption{})
+	if err != nil || !safe {
+		return err
 	}
 	if st.snap.project.RepoPath == "" || st.snap.obj.IntegrationBranch == "" {
 		return fmt.Errorf("done merge requires a project repo and an integration branch")
@@ -2264,24 +2360,27 @@ func (st *step) mergeIfApproved() error {
 	if err := mergeLocal(st.ctx, st.snap.project.RepoPath, st.snap.obj.IntegrationBranch); err != nil {
 		return err
 	}
+	return st.finishObjectiveMerge()
+}
+
+func completionTerminalCard(status model.CardStatus) bool {
+	switch status {
+	case model.CardMerged, model.CardDone, model.CardFailed, model.CardCanceled:
+		return true
+	}
+	return false
+}
+
+func (st *step) finishObjectiveMerge() error {
 	st.snap.obj.Status = model.ObjectiveDone
 	if err := st.saveObjective(); err != nil {
 		return err
 	}
-	return st.event("objective:"+st.snap.obj.ID, "merged_local", map[string]string{
-		"branch": st.snap.obj.IntegrationBranch,
-		"repo":   st.snap.project.RepoPath,
-	})
+	receipt := map[string]string{"branch": st.snap.obj.IntegrationBranch, "repo": st.snap.project.RepoPath}
+	return st.event("objective:"+st.snap.obj.ID, "merged_local", receipt)
 }
 
-func approved(answer string) bool {
-	switch strings.ToLower(strings.TrimSpace(answer)) {
-	case "approve", "approved", "yes":
-		return true
-	default:
-		return false
-	}
-}
+func approved(answer string) bool { return model.ComparisonApproved(answer) }
 
 func acceptancePasses(ctx context.Context, repo, branch string, commands []string, scratchRoot string) (bool, error) {
 	if len(commands) == 0 {
@@ -2382,7 +2481,30 @@ func git(ctx context.Context, repo string, args ...string) (string, error) {
 // acceptGit runs the git commands that prepare an acceptance worktree.
 // Those must not follow serve's GIT_EXEC_PATH, template, or config.
 func acceptGit(ctx context.Context, repo string, args ...string) (string, error) {
-	return gitWith(ctx, repo, acceptGitEnv(), args...)
+	if !proc.ExactGitObjects(ctx) {
+		return gitWith(ctx, repo, acceptGitEnv(), args...)
+	}
+	out, err := exactAcceptanceGit(ctx, repo, args...).Output()
+	return string(out), err
+}
+
+func exactAcceptanceGit(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := proc.Git(ctx, acceptGitEnv(), append([]string{"-C", dir, "--no-replace-objects", "--no-optional-locks",
+		"-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+	cmd.Env = exactAcceptanceGitEnv(cmd.Env)
+	return cmd
+}
+
+func exactAcceptanceGitEnv(base []string) []string {
+	// Apply these fixed settings after both the env and credential scrubs.
+	return append(proc.GitObjectScopeEnv(base), "GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ATTR_NOSYSTEM=1",
+		"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_COUNT=5",
+		"GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0="+os.DevNull,
+		"GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false",
+		"GIT_CONFIG_KEY_2=core.attributesFile", "GIT_CONFIG_VALUE_2="+os.DevNull,
+		"GIT_CONFIG_KEY_3=core.autocrlf", "GIT_CONFIG_VALUE_3=false",
+		"GIT_CONFIG_KEY_4=core.eol", "GIT_CONFIG_VALUE_4=lf")
 }
 
 func gitWith(ctx context.Context, repo string, env []string, args ...string) (string, error) {

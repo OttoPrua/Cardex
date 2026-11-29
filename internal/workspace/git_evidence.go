@@ -124,6 +124,10 @@ func gitCause(command string, quietBase bool, err error, output string) (string,
 			strings.HasPrefix(line, "merging is not possible because you have unmerged files"):
 			return "conflict", "unmerged files or an unresolved Git conflict"
 		}
+		if command == "git worktree add" && strings.HasPrefix(line, "'") &&
+			(strings.Contains(line, "' is already checked out at ") || strings.Contains(line, "' is already used by worktree at ")) {
+			return "checkout_occupied", "the branch is checked out by another worktree"
+		}
 		switch command {
 		case "git worktree add", "git rev-parse", "git diff":
 			switch {

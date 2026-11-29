@@ -104,6 +104,8 @@ func TestLaunchFailedRouteReused(t *testing.T) {
 				restoreWorktree(t, db, "p", root)
 			} else if len(attempts) != 1 || attempts[0].Outcome != model.OutcomeLaunchFailed {
 				t.Fatalf("first attempt %+v", attempts)
+			} else {
+				operatorReleaseFailedFixture(t, attempts[0])
 			}
 			switch tc.mode {
 			case "worktree", "prompt", "host", "fill":
@@ -331,6 +333,7 @@ func TestLaunchFailedModelOnlyKeepsRoute(t *testing.T) {
 			if failed.Step != "host" || failed.Channel != savedCh || failed.Model != savedModel {
 				t.Fatalf("launch_failed %+v", failed)
 			}
+			operatorReleaseFailedFixture(t, failedAttempt(t, db, "c"))
 			switch tc.mode {
 			case "reuse", "fill-in", "full", "fill-full", "fill-other", "missing", "health":
 				addCarrier(t, db, "a", savedModel)
@@ -615,6 +618,7 @@ func TestAutoNormalizeLaunchFailureRetries(t *testing.T) {
 	if err != nil || waiting.Status != model.CardWaiting || !strings.HasPrefix(waiting.WaitReason, "backoff:") {
 		t.Fatalf("before due %+v %v", waiting, err)
 	}
+	operatorReleaseFailedFixture(t, attempt)
 	now = start.Add(3601 * time.Second)
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)

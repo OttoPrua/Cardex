@@ -33,6 +33,15 @@ func (Git) Create(ctx context.Context, req CreateRequest) (Worktree, error) {
 	}
 	path := filepath.Join(req.WorktreeRoot, req.CardID+"-"+req.AttemptID)
 	ctx = WithGitEvidence(ctx, req.CardID, req.AttemptID, path)
+	preserved := req.Continue && !req.Detach && !req.Strict && req.PreservePriorCheckout
+	if req.Continue && !req.Detach && req.NoUnprovedDetach {
+		return Worktree{}, retainedRetryBlocked(ctx)
+	}
+	if preserved {
+		if err := (Git{}).CheckBoundRetainedRetry(ctx, req.RepoPath, branch, req.RetainedRetryBase, req.RetainedRetryRepo); err != nil {
+			return Worktree{}, err
+		}
+	}
 	if err := os.MkdirAll(req.WorktreeRoot, 0o755); err != nil {
 		return Worktree{}, err
 	}
@@ -65,10 +74,17 @@ func (Git) Create(ctx context.Context, req CreateRequest) (Worktree, error) {
 					return Worktree{}, err
 				}
 			}
-		} else if err := detachCardBranch(ctx, req.RepoPath, branch); err != nil {
-			return Worktree{}, err
+		} else if !req.PreservePriorCheckout {
+			if err := detachCardBranch(ctx, req.RepoPath, branch); err != nil {
+				return Worktree{}, err
+			}
 		}
+		// A retained checkout may keep the branch checked out. Git refuses
+		// the new checkout without changing that earlier checkout.
 		if _, err := runGit(ctx, req.RepoPath, "worktree", "add", path, branch); err != nil {
+			if preserved && (worktreeAddOccupied(err) || (Git{}).CheckBoundRetainedRetry(ctx, req.RepoPath, branch, req.RetainedRetryBase, req.RetainedRetryRepo) != nil) {
+				return Worktree{}, retainedRetryBlocked(ctx)
+			}
 			return Worktree{}, err
 		}
 	} else {
@@ -91,6 +107,12 @@ func (Git) Create(ctx context.Context, req CreateRequest) (Worktree, error) {
 	base, err := runGit(ctx, path, "rev-parse", "HEAD")
 	if err != nil {
 		return Worktree{}, err
+	}
+	if preserved && (base != req.RetainedRetryBase ||
+		(Git{}).RetainedCheckoutTip(ctx, req.RepoPath, branch, path, req.RetainedRetryRepo) != base) {
+		// Leave an unverified checkout as-is. In particular, do not
+		// write result exclusions through an unrelated Git directory.
+		return Worktree{}, retainedRetryBlocked(ctx)
 	}
 	if err := excludeResultFile(ctx, path); err != nil {
 		return Worktree{}, err

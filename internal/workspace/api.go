@@ -21,6 +21,11 @@ type CreateRequest struct {
 	Continue          bool   // 为真时从卡分支 HEAD 续做，否则从集成分支 HEAD 切出。
 	Detach            bool   // 为真时不建分支，在 StartPoint（为空用集成分支）上起游离 HEAD 的只读 worktree。
 
+	PreservePriorCheckout bool   // retry may reuse a free ref, not change an existing checkout
+	NoUnprovedDetach      bool   // old pre-attempt failure may create, but never detach to take over, a ref
+	RetainedRetryRepo     string // local identity captured when the failed checkout was prepared
+	RetainedRetryBase     string // original failed-attempt tip required for that retry
+
 	Strict          bool               // Require durable ownership before mutating the repo.
 	StrictOwner     *StrictPreparation // Local reservation tied to RepoPath and AttemptID.
 	ClosedCheckouts []string           // Exact verified prior terminal paths; never foreign or active worktrees.

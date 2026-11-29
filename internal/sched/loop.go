@@ -571,8 +571,6 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 		if strictCards[attempt.Card] && attempt.PID == 0 && attemptOpen(attempt) {
 			strictPrepared[attempt.Card] = true
-		} else if attemptOccupies(attempt) {
-			inUse[attempt.Route.Channel]++
 		}
 	}
 	objs, err := db.ListObjectives(ctx, "")
@@ -588,6 +586,27 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	}
 	if err := releasePreparedRetainedWaits(ctx, db, cards, attempts); err != nil {
 		return nil, err
+	}
+	provisional := make(map[string]model.Card)
+	for _, c := range cards {
+		if c.Status == model.CardReady || (c.Status == model.CardWaiting && c.WaitReason == model.PreparedRetainedCheckoutWait) {
+			provisional[c.ID] = c
+		}
+	}
+	for _, a := range attempts {
+		if strictCards[a.Card] && a.PID == 0 && attemptOpen(a) || !attemptOccupies(a) {
+			continue
+		}
+		if c, ok := provisional[a.Card]; ok && !live[a.Card] && a.PID == 0 {
+			unstarted, err := db.IsProvisionalRetainedPreparation(ctx, c, a)
+			if err != nil {
+				return nil, err
+			}
+			if unstarted {
+				continue
+			}
+		}
+		inUse[a.Route.Channel]++
 	}
 	var occupy []model.Card
 	var ready []model.Card
@@ -711,14 +730,30 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		if !canDispatch(card) {
 			return "", nil
 		}
-		if card.StrictDeps {
-			// A blocked provisional attempt didn't reserve this channel.
-			if ch, ok := channelByID(channels, open.Route.Channel); ok && ch.Concurrency > 0 && inUse[ch.ID] >= ch.Concurrency {
+		provisional := card.StrictDeps
+		if !provisional && card.Status == model.CardReady && open.PID == 0 {
+			provisional, err = db.IsProvisionalRetainedPreparation(ctx, card, *open)
+			if err != nil {
+				return "", err
+			}
+		}
+		if provisional {
+			// A verified unstarted preparation did not reserve this channel.
+			// Reacquire capacity before resuming, even in a backlog fill.
+			ch, ok := channelByID(channels, open.Route.Channel)
+			if !ok && !card.StrictDeps {
+				ch, err = db.GetChannel(ctx, open.Route.Channel)
+				if err != nil {
+					return "", err
+				}
+				ok = true
+			}
+			if ok && ch.Concurrency > 0 && inUse[ch.ID] >= ch.Concurrency {
 				return "", nil
 			}
 		}
 		ch, err := r.resumeAttempt(ctx, db, card, obj, open)
-		if card.StrictDeps && err == nil && ch != "" && inUse != nil {
+		if provisional && err == nil && ch != "" && inUse != nil {
 			inUse[ch]++
 		}
 		return ch, err
@@ -1184,8 +1219,14 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 		branch:   attempt.Branch,
 		base:     attempt.BaseCommit,
 	}
-	if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
-		return "", err
+	// The ordinary dispatch pass has just rechecked live file claims. A
+	// generated claim wait may be cleared in the resume writer, where the
+	// same checkout proof must run before the transition is committed.
+	clearClaimWait := !card.StrictDeps && generatedRetainedClaimWait(card)
+	if !clearClaimWait {
+		if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
+			return "", err
+		}
 	}
 	prepared := *attempt
 	strictView := strictLaunchView{card: card, obj: obj, project: project}
@@ -1197,6 +1238,7 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 			return "", err
 		}
 	} else {
+		parked := false
 		err := db.WithWriteTx(ctx, func(tx context.Context) error {
 			current, err := db.GetCard(tx, card.ID)
 			if err != nil {
@@ -1219,13 +1261,35 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 				}
 				card = current
 			}
+			if clearClaimWait {
+				ok, err := db.GuardPreparedRetainedRetry(tx, prepared, false)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					current, err := db.GetCard(tx, card.ID)
+					if err != nil {
+						return err
+					}
+					if current.Status != model.CardWaiting || current.WaitReason != model.PreparedRetainedCheckoutWait {
+						return errStrictAdmissionChanged // Roll back an unproved transition.
+					}
+					parked = true
+				}
+			}
 			return nil
 		})
 		if errors.Is(err, errStrictAdmissionChanged) {
 			return "", nil
 		}
 		if err != nil {
+			if clearClaimWait {
+				return "", err
+			}
 			return r.failLaunch(ctx, db, &card, attempt, launchStepPrompt, err, attempt.Route, scratch)
+		}
+		if parked {
+			return "", nil
 		}
 	}
 	if err := r.writePrompt(ctx, db, card, obj, project, attempt); err != nil {
@@ -1930,12 +1994,11 @@ func (r *Runner) notify(ctx context.Context, db *store.Store) error {
 		if len(q.Deliveries) > 0 {
 			continue
 		}
-		q.Deliveries = append(q.Deliveries, model.Delivery{
+		if err := db.RecordFirstQuestionDelivery(ctx, q, model.Delivery{
 			At:          r.now().UTC(),
 			Adapter:     "sched",
 			Destination: q.ID,
-		})
-		if err := db.UpdateQuestion(ctx, &q); err != nil {
+		}); err != nil {
 			return err
 		}
 	}

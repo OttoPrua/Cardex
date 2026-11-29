@@ -109,3 +109,41 @@ func (s *Store) GuardPreparedRetainedRetry(ctx context.Context, observed model.A
 	}
 	return err == nil && proceed, err
 }
+
+// IsProvisionalRetainedPreparation identifies the exact unstarted attempt
+// awaiting checkout repair or ordinary admission after the guard releases it.
+// This changes only capacity accounting; it does not authorize recovery or
+// release any file claim or execution ownership.
+func (s *Store) IsProvisionalRetainedPreparation(ctx context.Context, observedCard model.Card, observed model.Attempt) (bool, error) {
+	parked := false
+	err := s.WithTx(ctx, func(tx context.Context) error {
+		a, err := s.GetAttempt(tx, observed.ID)
+		if err != nil || !reflect.DeepEqual(a, observed) || !pristineLocalPreparation(a) || a.StrictComparison() {
+			return err
+		}
+		c, err := s.GetCard(tx, a.Card)
+		if err != nil || !reflect.DeepEqual(c, observedCard) || c.WaitQuestionID != "" || c.StrictDeps || c.StrictComparison() {
+			return err
+		}
+		if (c.Status != model.CardWaiting || c.WaitReason != model.PreparedRetainedCheckoutWait) &&
+			(c.Status != model.CardReady || c.WaitReason != "") {
+			return nil
+		}
+		other, err := s.hasOtherLocalAttemptOwner(tx, a)
+		if err != nil || other {
+			return err
+		}
+		owned, err := s.compatibleTypedAttemptOwner(tx, a.ID)
+		if err != nil || owned {
+			return err
+		}
+		receipt, guarded, err := s.AttemptCheckoutReceipt(tx, a)
+		parked = err == nil && guarded && receipt != nil && receipt.Branch == a.Branch && receipt.Tip == a.BaseCommit &&
+			receipt.Detached == (c.Kind == model.KindReview)
+		return err
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return parked && err == nil, err
+}

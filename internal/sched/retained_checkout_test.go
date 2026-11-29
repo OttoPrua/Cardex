@@ -263,6 +263,19 @@ func TestRetainedCheckoutWaitManualRelease(t *testing.T) {
 }
 
 func TestPreparedRetainedCheckoutWaitResumesSameAttempt(t *testing.T) {
+	t.Run("checkout restored", func(t *testing.T) {
+		assertPreparedRetainedDispatch(t, model.PreparedRetainedCheckoutWait, false)
+	})
+	t.Run("file claim cleared", func(t *testing.T) {
+		assertPreparedRetainedDispatch(t, "被卡 earlier 占用 f.go", false)
+	})
+	t.Run("parked checkout frees channel", func(t *testing.T) {
+		assertPreparedRetainedDispatch(t, model.PreparedRetainedCheckoutWait, true)
+	})
+}
+
+func assertPreparedRetainedDispatch(t *testing.T, waitReason string, capacity bool) {
+	t.Helper()
 	ctx := t.Context()
 	home, db, repo := newHome(t)
 	writeEmptySchedules(t, home)
@@ -295,10 +308,27 @@ func TestPreparedRetainedCheckoutWaitResumesSameAttempt(t *testing.T) {
 		if err := db.RecordAttemptPreparationWithCheckout(tx, a, &receipt); err != nil {
 			return err
 		}
-		card.Status, card.WaitReason = model.CardWaiting, model.PreparedRetainedCheckoutWait
+		card.Status, card.WaitReason = model.CardWaiting, waitReason
 		return db.UpdateCard(tx, &card)
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if capacity {
+		// Leave the original checkout waiting for operator repair.
+		git(t, wt.Path, "checkout", "--detach", wt.BaseCommit)
+		ch, err := db.GetChannel(ctx, "cha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		unrelated := model.Card{ID: "other", Objective: obj, Kind: model.KindDev, Title: "other",
+			Tier: model.TierT2, Status: model.CardReady, Channel: "cha", Model: "model-a"}
+		if err := db.CreateCard(ctx, &unrelated); err != nil {
+			t.Fatal(err)
+		}
 	}
 	r := New(home)
 	r.Now = func() time.Time { return now.Add(time.Minute) }
@@ -312,6 +342,45 @@ func TestPreparedRetainedCheckoutWaitResumesSameAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := db.ListAttempts(ctx, card.ID)
+	if capacity {
+		if err != nil || len(rows) != 1 || !reflect.DeepEqual(rows[0], a) {
+			t.Fatalf("parked prepared attempt changed: %+v %v", rows, err)
+		}
+		other, err := db.ListAttempts(ctx, "other")
+		if err != nil || len(other) != 1 || other[0].PID != 639 || other[0].Route.Channel != "cha" || launches != 1 {
+			t.Fatalf("parked checkout withheld channel capacity: %+v, launches=%d, err=%v", other, launches, err)
+		}
+		if c, err := db.GetCard(ctx, card.ID); err != nil || c.Status != model.CardWaiting || c.WaitReason != waitReason {
+			t.Fatalf("parked card changed: %+v %v", c, err)
+		}
+		git(t, wt.Path, "checkout", wt.Branch)
+		if _, err := r.dispatch(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		if c, err := db.GetCard(ctx, card.ID); err != nil || c.Status != model.CardReady || launches != 1 {
+			t.Fatalf("restored checkout did not wait for an occupied channel: %+v, launches=%d, err=%v", c, launches, err)
+		}
+		other[0].Outcome = model.OutcomeNoOutput
+		if err := db.UpdateAttempt(ctx, &other[0]); err != nil {
+			t.Fatal(err)
+		}
+		finished, err := db.GetCard(ctx, "other")
+		if err != nil {
+			t.Fatal(err)
+		}
+		finished.Status = model.CardDone
+		if err := db.UpdateCard(ctx, &finished); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.dispatch(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		resumed, err := db.ListAttempts(ctx, card.ID)
+		if err != nil || len(resumed) != 1 || resumed[0].ID != a.ID || resumed[0].PID != 639 || launches != 2 {
+			t.Fatalf("restored checkout did not reacquire its channel: %+v, launches=%d, err=%v", resumed, launches, err)
+		}
+		return
+	}
 	if err != nil || len(rows) != 1 || rows[0].ID != a.ID || rows[0].PID != 639 || launches != 1 {
 		t.Fatalf("verified prepared retry was not resumed in place: %+v, launches=%d, err=%v", rows, launches, err)
 	}

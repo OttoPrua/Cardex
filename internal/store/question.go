@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 )
@@ -87,6 +88,38 @@ func (s *Store) UpdateQuestion(ctx context.Context, q *model.Question) error {
 		}
 		res, err := s.q(tx).ExecContext(tx, `UPDATE questions SET objective_id=?, scope=?, scope_kind=?, kind=?, text=?, options=?, answer=?, deliveries=? WHERE id=?`,
 			q.Objective, q.Scope, q.ScopeKind, string(q.Kind), q.Text, options, q.Answer, deliveries, q.ID)
+		return rowsAffected(res, err)
+	})
+}
+
+// RecordFirstQuestionDelivery records a successful first handoff without
+// rewriting the question or its decision. The transport runs outside the
+// writer transaction, so only a still-matching prompt receives its receipt.
+func (s *Store) RecordFirstQuestionDelivery(ctx context.Context, delivered model.Question, receipt model.Delivery) error {
+	if delivered.ID == "" {
+		return fmt.Errorf("question id required")
+	}
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		current, err := s.GetQuestion(tx, delivered.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(current.Deliveries) != 0 || current.Objective != delivered.Objective ||
+			current.Scope != delivered.Scope || current.ScopeKind != delivered.ScopeKind ||
+			current.Kind != delivered.Kind || current.Text != delivered.Text ||
+			!slices.Equal(current.Options, delivered.Options) {
+			return nil
+		}
+		data, err := mustJSON([]model.Delivery{receipt})
+		if err != nil {
+			return err
+		}
+		// No semantic fields are written, so no parent-retirement check is
+		// needed. The reserved writer serializes competing first receipts.
+		res, err := s.q(tx).ExecContext(tx, `UPDATE questions SET deliveries=? WHERE id=?`, data, delivered.ID)
 		return rowsAffected(res, err)
 	})
 }

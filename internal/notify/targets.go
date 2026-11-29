@@ -100,6 +100,7 @@ type Hop struct {
 	ID      string
 	Sub     string
 	Root    string
+	binding string // configured Hermes target associated with an origin subscription
 }
 
 // Resolve lists delivery hops and hermes skips. The events filter applies only
@@ -163,6 +164,12 @@ func originHop(key, kind, id string, msg Message) (Hop, string, error) {
 		}
 		hop.Sub = sub
 		hop.Root = root
+		for _, rec := range msg.Receivers {
+			if rec.ID == sub && rec.Enabled && rec.Adapter == "hermes" && rec.Root == root {
+				hop.binding = rec.Target
+				break
+			}
+		}
 		hop.Address = hermesAddress(root, sub)
 		return hop, "", nil
 	}

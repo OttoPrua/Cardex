@@ -31,6 +31,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/runner"
+	"github.com/OttoPrua/Cardex/internal/stallwake"
 	"github.com/OttoPrua/Cardex/internal/store"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
@@ -1773,8 +1774,49 @@ func (r *Runner) notify(ctx context.Context, db *store.Store) error {
 	if err != nil {
 		return err
 	}
-	for i := range questions {
-		q := questions[i]
+	outbox, historyErr := loadStallWakeOutbox(ctx, db)
+	return r.notifyWithStallHistory(ctx, db, questions, outbox, historyErr)
+}
+
+func (r *Runner) notifyWithStallHistory(ctx context.Context, db *store.Store, questions []model.Question, outbox stallWakeOutbox, historyErr error) error {
+	var immediate, legacy, held []model.Question
+	for _, q := range questions {
+		if q.Answer != "" {
+			continue
+		}
+		boundApproval := !outbox.Readable && independentlyBoundApproval(ctx, db, q)
+		switch outbox.Classify(q, boundApproval) {
+		case stallwake.Immediate:
+			immediate = append(immediate, q)
+		case stallwake.LegacyStall:
+			legacy = append(legacy, q)
+		case stallwake.ProtectedStall:
+			if historyErr == nil && !outbox.Coalesced(q) {
+				held = append(held, q)
+			}
+		}
+	}
+	// A history failure makes old breakers ambiguous; it does not consume
+	// the independent typed urgent or card-bound approval delivery path.
+	if err := r.notifyQuestions(ctx, db, immediate); err != nil {
+		return errors.Join(err, historyErr)
+	}
+	if err := r.notifyQuestions(ctx, db, legacy); err != nil {
+		return errors.Join(err, historyErr)
+	}
+	if historyErr != nil {
+		return historyErr
+	}
+	for _, q := range held {
+		if err := holdStallWake(ctx, db, outbox, model.StallQuestionHoldKey(q.ID), r.now().UTC()); err != nil {
+			return err
+		}
+	}
+	return r.deliverStallWakes(ctx, db, questions, outbox)
+}
+
+func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions []model.Question) error {
+	for _, q := range questions {
 		if q.Answer != "" || cardFinished(ctx, db, q) {
 			continue
 		}

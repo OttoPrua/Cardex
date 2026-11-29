@@ -40,16 +40,17 @@ type hermesHopWake struct {
 }
 
 type deliveryState struct {
-	at        time.Time
-	gap       time.Duration
-	completed map[string]bool // destination key -> that hop succeeded
-	wakeSeq   int             // Hermes wake sequence for this delivery; 0 if none
-	wakeID    string
-	digest    string
-	wakeRoot  string
-	wakeSub   string
-	wakeKey   string
-	wakes     []hermesHopWake
+	receiptDirty bool // in-process one-shot result not yet durable
+	at           time.Time
+	gap          time.Duration
+	completed    map[string]bool // destination key -> that hop succeeded
+	wakeSeq      int             // Hermes wake sequence for this delivery; 0 if none
+	wakeID       string
+	digest       string
+	wakeRoot     string
+	wakeSub      string
+	wakeKey      string
+	wakes        []hermesHopWake
 }
 
 // Service delivers one question to the origin, then the fallback, then the inbox.
@@ -94,6 +95,9 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 	// A recoverable ledger fault is a diagnostic. It does not return before the hops.
 	diag := s.hydrateLocked(home, msg.QuestionID)
 	state := s.sent[msg.QuestionID]
+	if msg.Once {
+		return errors.Join(diag, s.deliverOneShotLocked(ctx, msg, home, now, state))
+	}
 	if !s.dueLocked(msg.QuestionID, now) {
 		return errors.Join(diag, s.settleHermes(home, msg, now, state))
 	}

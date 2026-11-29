@@ -9,6 +9,13 @@ import (
 // ErrNotImplemented is returned by this package's Stub, used as a test double and fallback.
 var ErrNotImplemented = errors.New("not implemented")
 
+// ErrDeliveryPending means a one-shot delivery is waiting for its retry time.
+var ErrDeliveryPending = errors.New("notification retry pending")
+
+// ErrPinnedDestinationUnavailable leaves an unfinished destination pending
+// until its original routes can be verified again.
+var ErrPinnedDestinationUnavailable = errors.New("pinned notification destination unavailable")
+
 // Message is one question delivery.
 type Message struct {
 	QuestionID     string // 问题标识，用于去重。
@@ -22,6 +29,13 @@ type Message struct {
 	Project        string // 所属项目，供 scope.projects 匹配。
 	Dir            string // 目录，供 scope.dir_prefixes 匹配。
 	Receivers      []Receiver
+	// Once retries unfinished hops but does not send reminders after success.
+	Once bool
+	// OnceDestinations pins original destination fingerprints. OnceAllowed
+	// is the intersection of currently authorized routes for all batch items.
+	// Neither field carries destination addresses or credentials.
+	OnceDestinations []string
+	OnceAllowed      []string
 }
 
 // Deliverer sends a message once and reminds later if it is still unanswered.

@@ -2,6 +2,8 @@ package loop
 
 import (
 	"encoding/json"
+	"sort"
+	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
@@ -141,4 +143,125 @@ func (st *step) openUrgentBreaker(node, reason string) error {
 	}
 	_, err := st.openFreshQuestionWithWake(model.QuestionBreaker, node, "node", "breaker: "+reason, true, "", true)
 	return err
+}
+
+// An urgent hold is not an operator pause. Only this marked wait may be
+// released by an approval, and only while its original continuation is valid.
+const urgentNormalizationWait = "waiting for urgent breaker approval: "
+const urgentNormalizationDecisionEvent = "loop.urgent_normalization_decision"
+
+type urgentNormalizationDecision struct {
+	Evidence   string `json:"evidence"`
+	Question   string `json:"question"`
+	Normalize  string `json:"normalize"`
+	Supersedes string `json:"supersedes,omitempty"`
+}
+
+func (st *step) handleUrgentNormalization(node, reason string, urgent bool, keep map[string]bool) (bool, error) {
+	if len(keep) == 0 {
+		return false, nil
+	}
+	questions := make(map[string]model.Question)
+	for _, q := range st.snap.questions {
+		if q.Objective == st.snap.obj.ID && q.Scope == node && q.ScopeKind == "node" &&
+			q.Kind == model.QuestionBreaker && q.HasUrgentBreakerProvenance() {
+			questions[q.ID] = q
+		}
+	}
+	key := ""
+	if urgent {
+		key = st.breakerKey(node, reason)
+		if key == "" {
+			ids := breakerEvidenceIDs(st.breakerInput(node).Attempts, reason)
+			sort.Strings(ids)
+			key = reason + "\n" + strings.Join(ids, ",")
+		}
+	}
+	decisions := make(map[string]urgentNormalizationDecision)
+	superseded := make(map[string]bool)
+	seen := make(map[string]bool)
+	for _, ev := range st.snap.events {
+		if ev.Entity != "node:"+node || ev.Type != urgentNormalizationDecisionEvent {
+			continue
+		}
+		var entry urgentNormalizationDecision
+		if json.Unmarshal(ev.Data, &entry) != nil {
+			continue
+		}
+		if _, ok := questions[entry.Question]; ok {
+			decisions[entry.Question] = entry
+			superseded[entry.Supersedes] = true
+			if entry.Evidence == key {
+				seen[entry.Normalize] = true
+			}
+		}
+	}
+	// The newest decision remains the only authority even after it has
+	// released its card to Ready. Follow the explicit predecessor links,
+	// not event timestamps or question IDs, which don't encode ordering.
+	active := make(map[string]urgentNormalizationDecision)
+	for id, entry := range decisions {
+		if !superseded[id] {
+			active[entry.Normalize] = entry
+		}
+	}
+
+	bound := false
+	for _, card := range append([]model.Card(nil), st.snap.cards...) {
+		if !keep[card.ID] || card.Kind != model.KindNormalize {
+			continue
+		}
+		decision := active[card.ID]
+		heldID, marked := strings.CutPrefix(card.WaitReason, urgentNormalizationWait)
+		held := card.Status == model.CardWaiting && marked && decisions[heldID].Normalize == card.ID
+		if !held && card.Status != model.CardReady && !card.GeneratedFileClaimWait() {
+			continue
+		}
+		answer := questions[decision.Question].Answer
+		if urgent {
+			bound = true
+			// Do not churn back to old evidence while the active decision
+			// still awaits approval. An old answer can never authorize a
+			// different decision, even if its evidence is current again.
+			if decision.Question == "" || (decision.Evidence != key && (!seen[card.ID] || answer == "approve")) {
+				id, err := st.openFreshQuestionWithWake(model.QuestionBreaker, node, "node", "breaker: "+reason, true, "", true)
+				if err != nil {
+					return false, err
+				}
+				decision = urgentNormalizationDecision{Evidence: key, Question: id, Normalize: card.ID, Supersedes: decision.Question}
+				if err := st.event("node:"+node, urgentNormalizationDecisionEvent, decision); err != nil {
+					return false, err
+				}
+				answer = ""
+			}
+			if answer != "approve" {
+				if !held || heldID != decision.Question {
+					card.Status, card.WaitReason = model.CardWaiting, urgentNormalizationWait+decision.Question
+					if err := st.saveCard(card); err != nil {
+						return false, err
+					}
+				}
+				continue
+			}
+		}
+		if !held || heldID != decision.Question || answer != "approve" {
+			continue
+		}
+
+		// A former claim wait goes back through normal admission and claim checks.
+		card.Status, card.WaitReason, card.WaitQuestionID = model.CardReady, "", ""
+		if err := st.saveCard(card); err != nil {
+			return false, err
+		}
+	}
+	return bound, nil
+}
+
+func (st *step) hasPendingUrgentNormalization(node string) bool {
+	for _, c := range st.snap.cards {
+		if c.Node == node && c.Kind == model.KindNormalize && c.Status == model.CardWaiting && strings.HasPrefix(c.WaitReason, urgentNormalizationWait) {
+			return true
+		}
+	}
+	return false
 }

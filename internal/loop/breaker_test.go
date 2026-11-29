@@ -978,3 +978,165 @@ func TestConsumedStallBreakerKeepsCurrentReplanNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestUrgentBreakerHoldsCurrentReplanNormalization(t *testing.T) {
+	for _, operatorPaused := range []bool{false, true} {
+		name := "needs approval"
+		if operatorPaused {
+			name = "operator pause"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, ch := breakerWorld(t)
+			source := f.card(model.Card{ID: "replan", Kind: model.KindReplan, Status: model.CardHarvesting})
+			norm, sourceAttempt := recoverFixtureReplan(t, f, source)
+			if operatorPaused {
+				if err := setCardStatus(t, f.db, norm.ID, model.CardPaused); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dev := f.card(model.Card{ID: "failed", Channel: ch.ID})
+			for i := range 2 {
+				f.backdate(f.attempt(dev, i, model.OutcomeTestsFailed, ch.ID, "same"), replanNormalizeClock.Add(time.Duration(i+1)*time.Minute), 0)
+			}
+			tick := replanNormalizeClock.Add(3 * time.Minute)
+			for range 2 {
+				f.stepAt(tick)
+			}
+			questions := questionsKind(f, model.QuestionBreaker)
+			if len(questions) != 1 || !questions[0].HasUrgentBreakerProvenance() {
+				t.Fatalf("want one urgent decision: %+v", questions)
+			}
+			q := questions[0]
+			got := f.mustCard(norm.ID)
+			if operatorPaused {
+				if got.Status != model.CardPaused {
+					t.Fatalf("operator pause lost: %+v", got)
+				}
+			} else if got.Status != model.CardWaiting || got.WaitReason != urgentNormalizationWait+q.ID || f.mustCard(source.ID).Status != model.CardWaiting {
+				t.Fatalf("urgent breaker did not wait on its own decision: %+v", got)
+			}
+			q.Answer = "approve"
+			if err := f.db.UpdateQuestion(f.ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			f.stepAt(tick)
+			got = f.mustCard(norm.ID)
+			if operatorPaused {
+				if got.Status != model.CardPaused {
+					t.Fatalf("approval revived operator pause: %+v", got)
+				}
+				return
+			}
+			if got.Status != model.CardReady || got.WaitReason != "" {
+				t.Fatalf("approved continuation did not resume: %+v", got)
+			}
+			finishFixtureReplan(t, f, source, norm, sourceAttempt)
+			if len(cardsKind(f, model.KindReplan)) != 1 || len(normalizeCards(t, f.db, f.obj.ID, source.ID)) != 1 {
+				t.Fatal("urgent hold duplicated the recovery chain")
+			}
+		})
+	}
+}
+
+func TestUrgentBreakerHistoricalEvidenceDoesNotReleaseCurrentHold(t *testing.T) {
+	t.Run("matching active evidence", func(t *testing.T) { checkUrgentBreakerHistoricalEvidence(t, "matching") })
+	t.Run("new decision at same clock", func(t *testing.T) { checkUrgentBreakerHistoricalEvidence(t, "waiting") })
+	t.Run("old evidence returns after ready", func(t *testing.T) { checkUrgentBreakerHistoricalEvidence(t, "ready") })
+}
+
+func checkUrgentBreakerHistoricalEvidence(t *testing.T, phase string) {
+	t.Helper()
+	f, ch := breakerWorld(t)
+	source := f.card(model.Card{ID: "replan", Kind: model.KindReplan, Status: model.CardHarvesting})
+	norm, sourceAttempt := recoverFixtureReplan(t, f, source)
+	dev := f.card(model.Card{ID: "failed", Channel: ch.ID})
+	addFailure := func(i int, detail string) {
+		f.backdate(f.attempt(dev, i, model.OutcomeTestsFailed, ch.ID, detail), replanNormalizeClock.Add(time.Duration(i+1)*time.Minute), 0)
+	}
+	tick := replanNormalizeClock.Add(4 * time.Minute)
+	addFailure(0, "same")
+	addFailure(1, "same")
+	f.stepAt(tick)
+	qA := questionsKind(f, model.QuestionBreaker)[0]
+	qA.Answer = "approve"
+	if err := f.db.UpdateQuestion(f.ctx, &qA); err != nil {
+		t.Fatal(err)
+	}
+	// A third known failure changes the trigger from repeated identical
+	// failures (A) to consecutive failures (B) before a dispatch occurs.
+	addFailure(2, "different")
+	f.stepAt(tick)
+	questions := questionsKind(f, model.QuestionBreaker)
+	if len(questions) != 2 {
+		t.Fatalf("missing new scoped decision: %+v", questions)
+	}
+	var qB model.Question
+	for _, q := range questions {
+		if q.ID != qA.ID {
+			qB = q
+		}
+	}
+	// An ordinary settings change restores evidence A. Neither its earlier
+	// approval nor repeated ticks may release the still-unanswered B hold.
+	f.writeConfig(`{"loop":{"breaker_consecutive":4}}`)
+	for range 2 {
+		f.stepAt(tick)
+		c := f.mustCard(norm.ID)
+		if c.Status != model.CardWaiting || c.WaitReason != urgentNormalizationWait+qB.ID {
+			t.Fatalf("historical approval spent on another hold: %+v", c)
+		}
+	}
+	if phase != "waiting" {
+		f.writeConfig(`{"loop":{"breaker_consecutive":3}}`)
+	}
+	qB.Answer = "approve"
+	if err := f.db.UpdateQuestion(f.ctx, &qB); err != nil {
+		t.Fatal(err)
+	}
+	f.stepAt(tick)
+	if phase == "ready" {
+		for range 2 {
+			f.stepAt(tick)
+			if c := f.mustCard(norm.ID); c.Status != model.CardReady {
+				t.Fatalf("matching B approval did not keep card ready: %+v", c)
+			}
+		}
+		f.writeConfig(`{"loop":{"breaker_consecutive":4}}`)
+		f.stepAt(tick)
+	}
+	if phase != "matching" {
+		questions := questionsKind(f, model.QuestionBreaker)
+		if len(questions) != 3 {
+			t.Fatalf("historical evidence needs a new current decision: %+v", questions)
+		}
+		var qNew model.Question
+		for _, q := range questions {
+			if q.ID != qA.ID && q.ID != qB.ID {
+				qNew = q
+			}
+		}
+		for range 3 {
+			f.stepAt(tick)
+			if c := f.mustCard(norm.ID); c.Status != model.CardWaiting || c.WaitReason != urgentNormalizationWait+qNew.ID {
+				t.Fatalf("fixed-clock historical ordering replaced the active decision: %+v", c)
+			}
+		}
+		qNew.Answer = "approve"
+		if err := f.db.UpdateQuestion(f.ctx, &qNew); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			f.stepAt(tick)
+			if c := f.mustCard(norm.ID); c.Status != model.CardReady {
+				t.Fatalf("active matching decision did not release: %+v", c)
+			}
+		}
+		if got := len(questionsKind(f, model.QuestionBreaker)); got != 3 {
+			t.Fatalf("fixed-clock evidence generated %d decisions", got)
+		}
+	}
+	if c := f.mustCard(norm.ID); c.Status != model.CardReady {
+		t.Fatalf("exact approval did not release its hold: %+v", c)
+	}
+	finishFixtureReplan(t, f, source, norm, sourceAttempt)
+}

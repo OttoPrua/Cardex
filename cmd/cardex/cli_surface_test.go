@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -1848,5 +1849,48 @@ func TestNodeReopenKeepsCurrentReplanNormalization(t *testing.T) {
 			}
 		}
 		t.Fatal("missing source-attempt absorption")
+	})
+}
+
+func TestNodeReopenRollsBackIfAuditCannotBeWritten(t *testing.T) {
+	home, obj := seedNodeHome(t)
+	ctx := t.Context()
+	n := model.DesignNode{ID: "n1", Objective: obj, Layer: model.LayerModule, Status: model.NodeFrozen}
+	q := model.Question{ID: "reopen", Objective: obj, Kind: model.QuestionReopen, Scope: n.ID, ScopeKind: "node", Options: []string{"approve", "reject"}}
+	withDB(t, home, func(db *store.Store) {
+		if err := db.CreateNode(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		seedNodeCard(t, db, "ordinary", obj, n.ID, model.KindDev, model.CardReady)
+		if err := db.CreateQuestion(ctx, &q); err != nil {
+			t.Fatal(err)
+		}
+	})
+	raw, err := sql.Open("sqlite", importFixtureURI(filepath.Join(home, "cardex.db"), "mode=rw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.ExecContext(ctx, `CREATE TRIGGER fail_reopen_audit BEFORE INSERT ON events
+		WHEN NEW.event_type = 'loop.reopen_used' BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := callCLI(t, []string{"--home", home, "node", "reopen", n.ID})
+	if code == 0 || !strings.Contains(stderr, "fixture audit failure") {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
+	}
+	withDB(t, home, func(db *store.Store) {
+		node, err := db.GetNode(ctx, n.ID)
+		if err != nil || node.Status != model.NodeFrozen {
+			t.Fatalf("reopen was partially committed: node=%+v err=%v", node, err)
+		}
+		cards, err := db.ListCards(ctx, obj)
+		if err != nil || len(cards) != 1 || cards[0].Status != model.CardReady {
+			t.Fatalf("reopen was partially committed: cards=%+v err=%v", cards, err)
+		}
+		got, err := db.GetQuestion(ctx, q.ID)
+		if err != nil || got.Answer != "" {
+			t.Fatalf("reopen was partially committed: question=%+v err=%v", got, err)
+		}
 	})
 }

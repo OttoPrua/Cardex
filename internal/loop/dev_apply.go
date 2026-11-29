@@ -1728,19 +1728,35 @@ func (st *step) advance() error {
 		}
 		in := st.breakerInput(node.ID)
 		reason, ok := EvaluateBreaker(in)
+		if !ok && !st.hasPendingUrgentNormalization(node.ID) {
+			continue
+		}
+		keep, _, err := ContinuingReplanNormalization(st.ctx, st.db, node.ID, st.snap.cards)
+		if err != nil {
+			return err
+		}
+		// A stall must not strand the exact continuation that can settle
+		// its own replan. An urgent breaker instead requires an owner decision.
+		urgent := ok && reason != model.StallBreakerReason
+		boundUrgent, err := st.handleUrgentNormalization(node.ID, reason, urgent, keep)
+		if err != nil {
+			return err
+		}
 		if !ok {
 			continue
 		}
 		fired[node.ID] = reason
-		if err := st.pauseNode(node.ID); err != nil {
+		if err := st.pauseNode(node.ID, keep); err != nil {
 			return err
 		}
 		if reason == model.StallBreakerReason {
 			if err := st.openStallQuestion(node.ID, in); err != nil {
 				return err
 			}
-		} else if err := st.openUrgentBreaker(node.ID, reason); err != nil {
-			return err
+		} else if !boundUrgent {
+			if err := st.openUrgentBreaker(node.ID, reason); err != nil {
+				return err
+			}
 		}
 	}
 	for _, node := range nodes {
@@ -2094,11 +2110,7 @@ func (st *step) breakerInput(nodeID string) BreakerInput {
 	return in
 }
 
-func (st *step) pauseNode(nodeID string) error {
-	keep, _, err := ContinuingReplanNormalization(st.ctx, st.db, nodeID, st.snap.cards)
-	if err != nil {
-		return err
-	}
+func (st *step) pauseNode(nodeID string, keep map[string]bool) error {
 	for _, card := range append([]model.Card{}, st.snap.cards...) {
 		if card.Node != nodeID || keep[card.ID] || card.Kind == model.KindReplan || card.Status == model.CardRunning || TerminalCard(card.Status) {
 			continue

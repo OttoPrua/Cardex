@@ -121,19 +121,28 @@ func nodeStatus(home string, asJSON bool, status model.NodeStatus, args []string
 		return 1
 	}
 	defer db.Close()
-	n, err := db.GetNode(context.Background(), fs.Arg(0))
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+	var n model.DesignNode
+	ctx := context.Background()
+	loadNode := func(ctx context.Context) error {
+		var err error
+		n, err = db.GetNode(ctx, fs.Arg(0))
+		return err
 	}
-	switch status {
-	case model.NodeReopened:
-		err = applyNodeReopen(db, &n)
-	case model.NodeFrozen:
-		err = applyNodeFreeze(db, &n)
-	default:
-		n.Status = status
-		err = db.UpdateNode(context.Background(), &n)
+	if status == model.NodeReopened {
+		err = db.WithWriteTx(ctx, func(tx context.Context) error {
+			if err := loadNode(tx); err != nil {
+				return err
+			}
+			return applyNodeReopen(tx, db, &n)
+		})
+	} else if err = loadNode(ctx); err == nil {
+		switch status {
+		case model.NodeFrozen:
+			err = applyNodeFreeze(db, &n)
+		default:
+			n.Status = status
+			err = db.UpdateNode(ctx, &n)
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -157,8 +166,7 @@ type loopReopenNote struct {
 	Replan   string   `json:"replan"`
 }
 
-func applyNodeReopen(db *store.Store, n *model.DesignNode) error {
-	ctx := context.Background()
+func applyNodeReopen(ctx context.Context, db *store.Store, n *model.DesignNode) error {
 	cards, err := db.ListCards(ctx, n.Objective)
 	if err != nil {
 		return err

@@ -29,7 +29,7 @@ type svc struct {
 	store       *store.Store
 	deliver     notify.Deliverer
 	after       func(context.Context, model.Question) error
-	manualGuard func(context.Context, model.Question, string) (bool, error)
+	manualGuard func(context.Context, model.Question, string) (bool, string, error)
 }
 
 // AfterAnswer registers fn on s. fn runs after a non-empty answer is stored.
@@ -44,9 +44,9 @@ func AfterAnswer(s Service, fn func(context.Context, model.Question) error) {
 }
 
 // GuardManualAnswer installs the application-owned prerequisite check. An
-// affirmative option requires proof of exact local landing. False with no
+// affirmative option requires a typed proof of exact local landing or exact no-change. False with no
 // error denies the answer but commits a revocation recorded by the guard.
-func GuardManualAnswer(s Service, guard func(context.Context, model.Question, string) (bool, error)) Service {
+func GuardManualAnswer(s Service, guard func(context.Context, model.Question, string) (bool, string, error)) Service {
 	if impl, ok := s.(*svc); ok && impl != nil {
 		impl.manualGuard = guard
 	}
@@ -186,6 +186,7 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 			return fmt.Errorf("question: option %q is not one of the stored choices", option)
 		}
 		manual := q.Kind == model.QuestionManualIntegration
+		decision := model.ManualIntegrationDecision{Question: q.ID, Answer: option}
 		count, owner, err := s.store.OptionalManualQuestionClaims(txCtx, q.ID)
 		if err != nil {
 			return err
@@ -199,7 +200,7 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 				(q.Answer != "" && q.Answer != option) {
 				return errors.New("manual integration decision is not pending or not from the management session")
 			}
-			allowed, err := s.manualGuard(txCtx, q, option)
+			allowed, proof, err := s.manualGuard(txCtx, q, option)
 			if err != nil {
 				return err
 			}
@@ -207,10 +208,12 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 				denied = true
 				return nil
 			}
-		}
-		decision := model.ManualIntegrationDecision{Question: q.ID, Answer: option}
-		if manual && option == "confirm" {
-			decision.LandingProof = model.ManualLandingProofV1
+			if option == "confirm" {
+				if proof != model.ManualLandingProofV1 && proof != model.ManualNoChangeProofV1 {
+					return errors.New("manual integration confirmation lacks a recognized proof")
+				}
+				decision.LandingProof = proof
+			}
 		}
 		if q.Answer == option {
 			if !manual {

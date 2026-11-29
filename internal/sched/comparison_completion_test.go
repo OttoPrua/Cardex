@@ -185,6 +185,31 @@ func TestAPI2TickResumesOnlyExactMarkedComparisonApproval(t *testing.T) {
 			if manual.ID == "" || manual.Answer != "" {
 				t.Fatal("did not arm a separate manual confirmation")
 			}
+			current.Status = model.ObjectivePaused
+			if err := db.UpdateObjective(ctx, &current); err != nil {
+				t.Fatal(err)
+			}
+			deliveryCount := 0
+			r.Notify = func(_ context.Context, msg notify.Message) error {
+				if msg.QuestionID == manual.ID {
+					deliveryCount++
+				}
+				return nil
+			}
+			if err := r.notify(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := db.GetQuestion(ctx, manual.ID)
+			if err != nil || deliveryCount != 0 || stored.Answer != "" || stored.Text != manual.Text {
+				t.Fatalf("paused reminder leaked or changed durable question: delivered %d %+v %v", deliveryCount, stored, err)
+			}
+			current.Status = model.ObjectiveDoneCandidate
+			if err := db.UpdateObjective(ctx, &current); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.notify(ctx, db); err != nil || deliveryCount != 1 {
+				t.Fatalf("active handoff did not resume normal delivery: %d %v", deliveryCount, err)
+			}
 			target := rev(t, repo, "comparison-integration")
 			git(t, repo, "switch", "main")
 			git(t, repo, "merge", "--ff-only", target)

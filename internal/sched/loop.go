@@ -1787,6 +1787,10 @@ func (r *Runner) notify(ctx context.Context, db *store.Store) error {
 		if q.Answer != "" || cardFinished(ctx, db, q) {
 			continue
 		}
+		q = loop.PresentManualQuestion(ctx, db, q)
+		if q.Answer != "" {
+			continue
+		}
 		msg, err := r.deliveryMessage(ctx, db, q)
 		if err != nil {
 			return err

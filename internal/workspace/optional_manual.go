@@ -47,6 +47,20 @@ func (Git) CaptureOptionalManualPrimary(ctx context.Context, repo, integration, 
 // VerifyOptionalManualLandingAfter observes an exact new local ref edge, not
 // the identity of the person who executed it or cross-system atomicity.
 func (Git) VerifyOptionalManualLandingAfter(ctx context.Context, repo, primary, integration, before, exact string, checkpoint OptionalManualCheckpoint, roots ...string) error {
+	return verifyOptionalManualAdvance(ctx, repo, primary, integration, before, exact, exact, checkpoint, roots)
+}
+
+// VerifyOptionalManualPrimaryAdvanceAfter proves a new local fast-forward
+// from the old handoff's anchor to a different strict ancestor of the still
+// approved exact integration tip. It authorizes retirement, never completion.
+func (Git) VerifyOptionalManualPrimaryAdvanceAfter(ctx context.Context, repo, primary, integration, before, next, exact string, checkpoint OptionalManualCheckpoint, roots ...string) error {
+	if next == exact {
+		return optionalHold(ErrOptionalRefProofAmbiguous)
+	}
+	return verifyOptionalManualAdvance(ctx, repo, primary, integration, before, next, exact, checkpoint, roots)
+}
+
+func verifyOptionalManualAdvance(ctx context.Context, repo, primary, integration, before, next, exact string, checkpoint OptionalManualCheckpoint, roots []string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	fence, ok := checkpoint.parse()
@@ -58,7 +72,7 @@ func (Git) VerifyOptionalManualLandingAfter(ctx context.Context, repo, primary, 
 		return optionalHold(err)
 	}
 	defer p.close()
-	if !optionalOID(before, width) || before == exact {
+	if !optionalOID(before, width) || !optionalOID(next, width) || before == next {
 		return optionalHold(ErrOptionalRefProofAmbiguous)
 	}
 	matches := func() error {
@@ -66,7 +80,7 @@ func (Git) VerifyOptionalManualLandingAfter(ctx context.Context, repo, primary, 
 		if err != nil {
 			return err
 		}
-		if ref != primary || tip != exact {
+		if ref != primary || tip != next {
 			return ErrOptionalCandidateChanged
 		}
 		return nil
@@ -74,18 +88,23 @@ func (Git) VerifyOptionalManualLandingAfter(ctx context.Context, repo, primary, 
 	if err := matches(); err != nil {
 		return optionalHold(err)
 	}
-	if err := manualAncestor(ctx, repo, before, exact); err != nil {
+	if err := manualAncestor(ctx, repo, before, next); err != nil {
 		return optionalHold(err)
 	}
+	if next != exact {
+		if err := manualAncestor(ctx, repo, next, exact); err != nil {
+			return optionalHold(err)
+		}
+	}
 	first, err := manualLog(p.admin, primary)
-	if err != nil || !first.landed(fence, before, exact) {
+	if err != nil || !first.landed(fence, before, next) {
 		return optionalHold(ErrOptionalRefProofAmbiguous)
 	}
 	if err := matches(); err != nil {
 		return optionalHold(err)
 	}
 	last, err := manualLog(p.admin, primary)
-	if err != nil || !last.landed(fence, before, exact) || !sameManualLog(first, last) {
+	if err != nil || !last.landed(fence, before, next) || !sameManualLog(first, last) {
 		return optionalHold(ErrOptionalRefProofAmbiguous)
 	}
 	return nil

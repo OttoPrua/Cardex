@@ -13,7 +13,7 @@ import (
 )
 
 var errManualComparisonProof = errors.New("manual integration is not currently authorized; check the exact pending handoff")
-var errManualComparisonLanding = errors.New("exact local integration is not currently verified; confirm only after landing and try again when the repository is idle")
+var errManualComparisonLanding = errors.New("exact local integration is not currently verified; check the exact pending handoff and try again when the repository is idle")
 
 type manualComparisonRecord struct {
 	model.ManualInstruction
@@ -78,7 +78,10 @@ func (s *snap) manualComparisonState(ctx context.Context, db *store.Store, paren
 				continue
 			}
 			state.rejected = state.rejected || d.Answer == "reject"
-			if d.LandingProof == model.ManualLandingProofV1 {
+			if d.LandingProof != "" {
+				if d.LandingProof != state.arm.Proof() {
+					return state, errManualComparisonProof
+				}
 				state.checkedConfirmations++
 			}
 			continue
@@ -223,6 +226,9 @@ func (st *step) syncManualComparisonHold(parent string, ready bool) error {
 				if errors.Is(err, workspace.ErrOptionalIntegrationChanged) {
 					return st.invalidateComparisonApproval(parent, "integration_changed_before_manual_prompt")
 				}
+				if errors.Is(err, errManualComparisonPrimaryAdvanced) {
+					return st.invalidateComparisonApproval(parent, "primary_advanced_before_manual_prompt")
+				}
 				ready, positionHeld = false, true
 			}
 		}
@@ -249,6 +255,8 @@ func (st *step) syncManualComparisonHold(parent string, ready bool) error {
 	return nil
 }
 
+var errManualComparisonPrimaryAdvanced = errors.New("verified primary fast-forward superseded manual handoff")
+
 func (st *step) verifyManualComparisonPromptPosition(h manualComparisonRecord) error {
 	ref, tip, checkpoint, err := (workspace.Git{}).CaptureOptionalManualPrimary(st.ctx, st.snap.project.RepoPath,
 		h.Acceptance.Ref, h.Acceptance.OID, st.comparisonWorktreeRoot())
@@ -264,7 +272,15 @@ func (st *step) verifyManualComparisonPromptPosition(h manualComparisonRecord) e
 	if tip == h.Acceptance.OID {
 		// A genuine, already landed edge may make the existing prompt
 		// answerable; it must satisfy the same independent exact fence.
-		return st.verifyManualComparisonLanding(h)
+		if !h.NoChange {
+			return st.verifyManualComparisonLanding(h)
+		}
+		return errManualComparisonProof
+	}
+	if !h.NoChange && tip != h.Before && (workspace.Git{}).VerifyOptionalManualPrimaryAdvanceAfter(
+		st.ctx, st.snap.project.RepoPath, h.Primary, h.Acceptance.Ref, h.Before, tip,
+		h.Acceptance.OID, h.Checkpoint, st.comparisonWorktreeRoot()) == nil {
+		return errManualComparisonPrimaryAdvanced
 	}
 	return errManualComparisonProof
 }
@@ -288,7 +304,7 @@ func (st *step) continueManualComparison(parent string, pin comparisonAcceptance
 			}
 			return st.holdManualComparison(parent, err)
 		}
-		observed := manualComparisonRecord{ManualInstruction: model.ManualInstruction{Approval: parent, Acceptance: pin, Primary: ref, Before: before, PromptVersion: model.ManualInstructionPromptV1}, Checkpoint: checkpoint}
+		observed := manualComparisonRecord{ManualInstruction: model.ManualInstruction{Approval: parent, Acceptance: pin, Primary: ref, Before: before, PromptVersion: model.ManualInstructionPromptV1, NoChange: before == pin.OID}, Checkpoint: checkpoint}
 		if state.prepare.Approval == "" {
 			if !observed.ValidPosition() || !observed.Checkpoint.Valid() {
 				return st.noteComparisonGitHeld(parent, "manual_integration_preexisting_unattested", errManualComparisonProof)
@@ -298,6 +314,12 @@ func (st *step) continueManualComparison(parent string, pin comparisonAcceptance
 			return st.event(entity, model.EventOptionalManualPrepare, observed)
 		}
 		if state.prepare.position() != observed.position() {
+			prior := state.prepare
+			if !prior.NoChange && observed.Primary == prior.Primary && observed.Before != prior.Before && observed.Before != pin.OID {
+				err := g.VerifyOptionalManualPrimaryAdvanceAfter(st.ctx, repo, prior.Primary, pin.Ref,
+					prior.Before, observed.Before, pin.OID, prior.Checkpoint, root)
+				return st.reconcileManualPreparationAdvance(parent, prior, err)
+			}
 			return st.event(entity, model.EventOptionalManualArmBlocked, state.prepare)
 		}
 		// The new native question and arm become durable together after
@@ -318,14 +340,49 @@ func (st *step) continueManualComparison(parent string, pin comparisonAcceptance
 		func(q model.Question) bool { return h.Matches(q, st.snap.obj.ID) && q.Answer == "confirm" }) {
 		return nil
 	}
-	if err := st.verifyManualComparisonLanding(h); err != nil {
+	if err := st.verifyManualComparisonDecision(h); err != nil {
 		return st.holdManualComparison(parent, err)
 	}
 	st.snap.obj.Status = model.ObjectiveDone
 	if err := st.saveObjective(); err != nil {
 		return err
 	}
-	return st.event(entity, model.EventOptionalManualIntegration, h)
+	completion := model.EventOptionalManualIntegration
+	if h.NoChange {
+		completion = model.EventOptionalManualNoChange
+	}
+	return st.event(entity, completion, h)
+}
+
+// The independent advance observation can lose the same read-only fence
+// that the first capture proved. Keep that preparation pending rather than
+// writing a permanent arm block based on a transient race or unknown state.
+func (st *step) reconcileManualPreparationAdvance(parent string, prior manualComparisonRecord, err error) error {
+	switch {
+	case err == nil:
+		return st.invalidateComparisonApproval(parent, "primary_advanced_during_manual_preparation")
+	case errors.Is(err, workspace.ErrOptionalCandidateDiverged):
+		return st.event("objective:"+st.snap.obj.ID, model.EventOptionalManualArmBlocked, prior)
+	default:
+		// A verified integration change still invalidates approval. All
+		// unverifiable observations hold until a later tick can recheck.
+		return st.holdManualComparison(parent, err)
+	}
+}
+
+func (st *step) verifyManualComparisonDecision(h manualComparisonRecord) error {
+	if !h.NoChange {
+		return st.verifyManualComparisonLanding(h)
+	}
+	ref, tip, checkpoint, err := (workspace.Git{}).CaptureOptionalManualPrimary(st.ctx, st.snap.project.RepoPath,
+		h.Acceptance.Ref, h.Acceptance.OID, st.comparisonWorktreeRoot())
+	if err != nil {
+		return err
+	}
+	if ref != h.Primary || tip != h.Acceptance.OID || checkpoint != h.Checkpoint {
+		return errManualComparisonProof
+	}
+	return nil
 }
 
 func (st *step) verifyManualComparisonLanding(h manualComparisonRecord) error {
@@ -344,17 +401,17 @@ func (st *step) holdManualComparison(parent string, err error) error {
 // the same reserved writer as the answer. Bare services fail closed for
 // manual decisions; all Store writers share parent retirement.
 func GuardOptionalCompletionAnswers(db *store.Store, svc question.Service) question.Service {
-	return question.GuardManualAnswer(svc, func(ctx context.Context, q model.Question, option string) (bool, error) {
+	return question.GuardManualAnswer(svc, func(ctx context.Context, q model.Question, option string) (bool, string, error) {
 		s, err := loadSnap(ctx, db, q.Objective)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		receipt, marked := s.comparisonCompletionReceipt()
 		parent, _, accepted := s.doneApproval()
 		if !marked || receipt.Acceptance == nil || s.obj.Status != model.ObjectiveDoneCandidate ||
 			s.comparisonNeedsReconciliation(ctx, db) ||
 			s.hasEvent("question:"+receipt.Question, comparisonApprovalInvalidated) {
-			return false, errManualComparisonProof
+			return false, "", errManualComparisonProof
 		}
 		state, err := s.manualComparisonState(ctx, db, receipt.Question)
 		h := state.arm
@@ -362,56 +419,56 @@ func GuardOptionalCompletionAnswers(db *store.Store, svc question.Service) quest
 			(state.checkedConfirmations != 0 && q.Answer != "confirm") ||
 			!h.Matches(q, s.obj.ID) || h.Acceptance != *receipt.Acceptance ||
 			q.Answer == model.OptionalManualRetired || q.Answer == model.OptionalManualHeld {
-			return false, errManualComparisonProof
+			return false, "", errManualComparisonProof
 		}
 		st := step{ctx: ctx, db: db, home: db.Home(), snap: s, now: clockFrom(ctx)}
 		if parent.ID != receipt.Question {
-			return false, st.invalidateComparisonApproval(receipt.Question, "exact_parent_missing_or_unbound")
+			return false, "", st.invalidateComparisonApproval(receipt.Question, "exact_parent_missing_or_unbound")
 		}
 		if !accepted {
 			// A matching, validated arm already proved prior approval.
-			return false, st.invalidateComparisonApproval(receipt.Question, "exact_parent_no_longer_affirmative")
+			return false, "", st.invalidateComparisonApproval(receipt.Question, "exact_parent_no_longer_affirmative")
 		}
 		scope, err := st.storedComparisonScope()
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if scope.Scope != h.Acceptance.Scope || scope.Ref != h.Acceptance.Ref {
-			return false, st.invalidateComparisonApproval(receipt.Question, "acceptance_definition_changed")
+			return false, "", st.invalidateComparisonApproval(receipt.Question, "acceptance_definition_changed")
 		}
 		custody, known := s.comparisonCustodyReceipt(receipt)
 		if !known {
-			return false, errManualComparisonProof
+			return false, "", errManualComparisonProof
 		}
 		if len(receipt.Cards) != len(custody.Cards) {
-			return false, st.invalidateComparisonApproval(receipt.Question, "comparison_exemption_roster_changed")
+			return false, "", st.invalidateComparisonApproval(receipt.Question, "comparison_exemption_roster_changed")
 		}
 		ready, excluded, err := st.comparisonGraphReady(custody)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if !ready {
-			return false, errManualComparisonProof
+			return false, "", errManualComparisonProof
 		}
 		if observed, err := st.observeLateComparisonExemptions(custody, excluded); observed || err != nil {
-			return false, err // commit withdrawal but never record this answer
+			return false, "", err // commit withdrawal but never record this answer
 		}
 		if option == "confirm" {
-			if err := st.verifyManualComparisonLanding(h); err != nil {
+			if err := st.verifyManualComparisonDecision(h); err != nil {
 				if errors.Is(err, workspace.ErrOptionalIntegrationChanged) {
-					return false, st.invalidateComparisonApproval(receipt.Question, "integration_changed_during_manual_confirmation")
+					return false, "", st.invalidateComparisonApproval(receipt.Question, "integration_changed_during_manual_confirmation")
 				}
-				return false, errManualComparisonLanding
+				return false, "", errManualComparisonLanding
 			}
 			current, state := st.currentComparisonAcceptance(scope)
 			if state == comparisonRefAbsent || (state == comparisonRefExact && current != h.Acceptance) {
-				return false, st.invalidateComparisonApproval(receipt.Question, "integration_changed_during_manual_confirmation")
+				return false, "", st.invalidateComparisonApproval(receipt.Question, "integration_changed_during_manual_confirmation")
 			}
 			if state != comparisonRefExact {
-				return false, errManualComparisonLanding
+				return false, "", errManualComparisonLanding
 			}
 		}
 		// Finalization rechecks the same read-only evidence independently.
-		return true, nil
+		return true, h.Proof(), nil
 	})
 }

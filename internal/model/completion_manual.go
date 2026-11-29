@@ -18,8 +18,10 @@ const (
 	EventOptionalManualHandoff        = "objective_optional_comparison_manual_handoff"
 	EventOptionalManualArmBlocked     = "objective_optional_comparison_manual_arm_blocked"
 	EventOptionalManualIntegration    = "objective_optional_comparison_manual_verified"
+	EventOptionalManualNoChange       = "objective_optional_comparison_manual_no_change_verified"
 	EventManualIntegrationDecision    = "objective_optional_comparison_manual_decision"
 	ManualLandingProofV1              = "exact_local_landing_before_confirmation_v1"
+	ManualNoChangeProofV1             = "exact_local_no_change_before_confirmation_v1"
 	ManualInstructionPromptV1         = 1
 	OptionalManualRetired             = "superseded (approval no longer current)"
 	OptionalManualHeld                = "held (objective work is not ready for integration)"
@@ -39,7 +41,7 @@ func ParseHistoricalManualDecision(raw []byte) (ManualIntegrationDecision, bool)
 	var decision ManualIntegrationDecision
 	if !UniqueHistoricalJSON(raw) || json.Unmarshal(raw, &decision) != nil ||
 		!ComparisonReceiptID(decision.Question) || (decision.Answer != "confirm" && decision.Answer != "reject") ||
-		(decision.LandingProof != "" && (decision.Answer != "confirm" || decision.LandingProof != ManualLandingProofV1)) {
+		(decision.LandingProof != "" && (decision.Answer != "confirm" || (decision.LandingProof != ManualLandingProofV1 && decision.LandingProof != ManualNoChangeProofV1))) {
 		return ManualIntegrationDecision{}, false
 	}
 	return decision, true
@@ -218,16 +220,27 @@ type ManualInstruction struct {
 	Primary       string             `json:"primary_ref"`
 	Before        string             `json:"primary_before"`
 	PromptVersion int                `json:"prompt_version,omitempty"`
+	NoChange      bool               `json:"no_change,omitempty"`
 }
 
 func (h ManualInstruction) ValidPosition() bool {
 	return ComparisonReceiptID(h.Approval) && h.Acceptance.Valid() &&
 		(h.Primary == "refs/heads/main" || h.Primary == "refs/heads/master") &&
-		ExactComparisonOID(h.Before) && len(h.Before) == len(h.Acceptance.OID) && h.Before != h.Acceptance.OID &&
+		ExactComparisonOID(h.Before) && len(h.Before) == len(h.Acceptance.OID) && (h.Before == h.Acceptance.OID) == h.NoChange &&
 		(h.PromptVersion == 0 || h.PromptVersion == ManualInstructionPromptV1)
 }
 
+func (h ManualInstruction) Proof() string {
+	if h.NoChange {
+		return ManualNoChangeProofV1
+	}
+	return ManualLandingProofV1
+}
+
 func (h ManualInstruction) Text() string {
+	if h.NoChange {
+		return "No Git integration required: " + h.Primary + " already equals the exact approved commit " + h.Acceptance.OID + ". Do not change Git. Confirm only if this handoff is pending and you want to complete without Git changes."
+	}
 	if h.PromptVersion == ManualInstructionPromptV1 {
 		return "Manual integration required for " + h.Primary + ". Fast-forward only from expected old commit " + h.Before +
 			" to exact approved commit " + h.Acceptance.OID + ". CardeX will not change Git. Stop and recheck if the current primary differs from the expected old commit, this handoff is not pending, or the objective is blocked. Confirm only after you have integrated that exact commit yourself."

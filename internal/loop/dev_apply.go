@@ -2176,7 +2176,8 @@ func (st *step) budgetLines() error {
 
 func (st *step) complete() error {
 	obj := st.snap.obj
-	if obj.Status == model.ObjectiveDone || st.snap.hasEvent("objective:"+obj.ID, "merged_local") {
+	if obj.Status == model.ObjectiveDone || st.snap.hasEvent("objective:"+obj.ID, "merged_local") ||
+		st.snap.hasEvent("objective:"+obj.ID, model.EventOptionalManualNoChange) {
 		return nil
 	}
 	if st.snap.comparisonNeedsReconciliation(st.ctx, st.db) {
@@ -2207,7 +2208,9 @@ func (st *step) complete() error {
 		if fresh.comparisonNeedsReconciliation(st.ctx, st.db) {
 			return comparisonResumeDiagnostic(obj)
 		}
-		if obj.Status == model.ObjectiveDone || fresh.hasEvent("objective:"+obj.ID, "merged_local") || fresh.hasEvent("objective:"+obj.ID, model.EventOptionalManualIntegration) {
+		if obj.Status == model.ObjectiveDone || fresh.hasEvent("objective:"+obj.ID, "merged_local") ||
+			fresh.hasEvent("objective:"+obj.ID, model.EventOptionalManualIntegration) ||
+			fresh.hasEvent("objective:"+obj.ID, model.EventOptionalManualNoChange) {
 			return nil
 		}
 	}

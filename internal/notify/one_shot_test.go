@@ -112,3 +112,38 @@ func TestOneShotRetriesReceiptWriteWithoutResendingTransport(t *testing.T) {
 		t.Fatalf("durable repair must prevent restart replay: %v calls=%d", err, calls)
 	}
 }
+
+func TestPinnedFallbackSurvivesMatchingReceiverWithoutSendingTwice(t *testing.T) {
+	msg := Message{QuestionID: "original-pinned-thread", Home: t.TempDir(), Fallback: "codex:owner", Once: true}
+	pins := DestinationFingerprints(msg)
+	msg.Receivers = []Receiver{
+		{ID: "a-alias", Adapter: "codex", Target: "owner", Enabled: true, Scope: Scope{All: true}},
+		{ID: "b-alias", Adapter: "codex", Target: "owner", Enabled: true, Scope: Scope{All: true}},
+	}
+	hops, _, _ := Resolve(msg)
+	if len(hops) != 2 || hops[0].Key != "receiver:a-alias" || slices.Equal(pins, DestinationFingerprints(msg)) {
+		t.Fatalf("ordinary resolver precedence changed: %+v", hops)
+	}
+	matched := MatchingPinnedDestinations(msg, pins)
+	slices.Sort(matched)
+	if !slices.Equal(pins, matched) {
+		t.Fatalf("unchanged original fallback was hidden by aliases: %v != %v", pins, matched)
+	}
+	calls := 0
+	svc := New(func(_ context.Context, argv []string) error {
+		calls++
+		if !slices.Contains(argv, "owner") {
+			t.Fatalf("unexpected target: %v", argv)
+		}
+		return nil
+	}, nil)
+	msg.OnceDestinations, msg.OnceAllowed = pins, matched
+	for range 2 {
+		if err := svc.Deliver(t.Context(), msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("physical target delivered %d times", calls)
+	}
+}

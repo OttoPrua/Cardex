@@ -23,12 +23,14 @@ func (s *Service) deliverOneShotLocked(ctx context.Context, msg Message, home st
 		}
 		state.receiptDirty = false
 	}
-	hops, skips, problems := Resolve(msg)
+	pinned := len(msg.OnceDestinations) != 0
+	// For a historical pin, authorize the original route before dropping
+	// duplicate addresses. A newly configured alias must not hide that route.
+	hops, skips, problems := resolveHops(msg, !pinned)
 	errs := append([]error(nil), problems...)
 	for _, reason := range skips {
 		errs = append(errs, &SkipError{Reason: reason})
 	}
-	pinned := len(msg.OnceDestinations) != 0
 	missing := false
 	if pinned {
 		// Current resolver failures may describe unrelated new targets. No
@@ -141,6 +143,21 @@ func DestinationFingerprints(msg Message) []string {
 	return ids
 }
 
+// MatchingPinnedDestinations intersects existing pins with currently
+// authorized route identities, including an original route shadowed by an
+// address alias. Initial pins still come from the ordinary deduped resolver.
+func MatchingPinnedDestinations(msg Message, pins []string) []string {
+	msg.OnceDestinations, msg.OnceAllowed = pins, pins
+	hops, _, _ := resolveHops(msg, false)
+	home := homeOf(msg)
+	selected, _ := selectPinnedHops(home, msg, hops, nil)
+	matches := make([]string, 0, len(selected))
+	for _, hop := range selected {
+		matches = append(matches, oneShotHopKey(home, hop))
+	}
+	return matches
+}
+
 func selectPinnedHops(home string, msg Message, in []Hop, completed map[string]bool) ([]Hop, bool) {
 	allowed := map[string]bool{}
 	for _, id := range msg.OnceAllowed {
@@ -152,10 +169,20 @@ func selectPinnedHops(home string, msg Message, in []Hop, completed map[string]b
 			pending[id] = true
 		}
 	}
+	// Ordinary pins contain at most one route identity per address. Keep
+	// physical dedup here too, even if a caller supplies a noncanonical set.
+	sentAddresses := map[string]bool{}
+	for _, hop := range in {
+		id := oneShotHopKey(home, hop)
+		if completed[id] {
+			sentAddresses[hop.Address] = true
+		}
+	}
 	var selected []Hop
 	for _, hop := range in {
 		id := oneShotHopKey(home, hop)
-		if pending[id] && allowed[id] {
+		if pending[id] && allowed[id] && !sentAddresses[hop.Address] {
+			sentAddresses[hop.Address] = true
 			selected = append(selected, hop)
 			delete(pending, id)
 		}

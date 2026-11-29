@@ -671,3 +671,59 @@ func TestUnreadableStallHistoryPreservesOnlyIndependentNotifications(t *testing.
 		t.Fatalf("legacy ordinary notifications should resume after a successful history read: %v %v", sent, err)
 	}
 }
+
+func TestStallWakeRetriesOriginalFallbackDespiteSameAddressAlias(t *testing.T) {
+	ctx := t.Context()
+	db, home := stallWakeTestDB(t)
+	now := time.Date(2026, 11, 29, 7, 0, 0, 0, time.UTC)
+	const fallback = "codex:pinned-owner"
+	const originalTarget = "pinned-owner"
+	alias := notify.Receiver{ID: "same-address-alias", Adapter: "codex", Target: originalTarget, Enabled: true, Scope: notify.Scope{All: true}}
+	updateConfig := func(fallback string, recs ...notify.Receiver) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(receiverConfig(t, fallback, recs...)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls [][]string
+	tick := func() {
+		t.Helper()
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		r.mail = notify.New(func(_ context.Context, argv []string) error {
+			calls = append(calls, slices.Clone(argv))
+			if len(calls) == 2 {
+				return errors.New("synthetic first delivery failure")
+			}
+			return nil
+		}, r.Now)
+		if err := r.notify(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateConfig(fallback)
+	plantRoutedStall(t, db, home, "stall-with-fallback", now)
+	now = now.Add(stallWakeWindow)
+	tick()
+	if len(calls) != 2 || calls[0][3] != "owner-a" || calls[1][3] != originalTarget {
+		t.Fatalf("expected initial origin then fallback delivery: %v", calls)
+	}
+	updateConfig("", alias)
+	now = now.Add(2 * time.Minute)
+	tick()
+	if len(calls) != 2 {
+		t.Fatalf("a replacement receiver must not inherit a fallback pin: %v", calls)
+	}
+	updateConfig(fallback, alias)
+	now = now.Add(2 * time.Minute)
+	tick()
+	now = now.Add(time.Hour)
+	tick()
+	if len(calls) != 3 || !slices.Equal(calls[1], calls[2]) {
+		t.Fatalf("restore of the exact fallback must retry once, without origin or alias duplicate: %v", calls)
+	}
+	outbox, err := loadStallWakeOutbox(ctx, db)
+	if err != nil || len(outbox.Settled) != 1 {
+		t.Fatalf("resolved original fallback should settle the batch: %+v %v", outbox, err)
+	}
+}

@@ -178,7 +178,7 @@ func (r *Runner) deliverStallWakes(ctx context.Context, db *store.Store, questio
 			if msg.QuestionID == "" {
 				msg = resolved
 			}
-			valid := notify.DestinationFingerprints(resolved)
+			valid := notify.MatchingPinnedDestinations(resolved, allowed)
 			allowed = slices.DeleteFunc(allowed, func(id string) bool { return !slices.Contains(valid, id) })
 		}
 		// Temporary field edits do not retire a raw unanswered member,

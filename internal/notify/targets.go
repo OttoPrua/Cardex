@@ -106,9 +106,15 @@ type Hop struct {
 // Resolve lists delivery hops and hermes skips. The events filter applies only
 // to scope-matched receivers. Addresses are deduped; origin wins.
 func Resolve(msg Message) (hops []Hop, skips []string, problems []error) {
+	return resolveHops(msg, true)
+}
+
+// resolveHops preserves candidate identity until authorization when unique
+// addresses is false. It still applies all scope and adapter checks.
+func resolveHops(msg Message, uniqueAddresses bool) (hops []Hop, skips []string, problems []error) {
 	seen := map[string]bool{}
 	add := func(hop Hop) {
-		if hop.Address == "" || seen[hop.Address] {
+		if hop.Address == "" || (uniqueAddresses && seen[hop.Address]) {
 			return
 		}
 		seen[hop.Address] = true

@@ -10,7 +10,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
-func TestOrdinaryLaunchCleanupRetainsReboundCheckoutAndSharedRef(t *testing.T) {
+func TestOrdinaryLaunchCleanupRetainsCheckoutAndSharedRef(t *testing.T) {
 	for _, mode := range []string{"exact-owned", "same-tip-path-rebound", "zero-backoff-retry", "assume-unchanged", "skip-worktree"} {
 		t.Run(mode, func(t *testing.T) {
 			home, db, repo := newHome(t)
@@ -83,12 +83,8 @@ func TestOrdinaryLaunchCleanupRetainsReboundCheckoutAndSharedRef(t *testing.T) {
 			}
 			git(t, repo, "show-ref", "--verify", "refs/heads/"+before.Branch)
 			_, err = os.Stat(before.Worktree)
-			if mode == "exact-owned" {
-				if !os.IsNotExist(err) {
-					t.Fatalf("owned clean checkout not released: %v", err)
-				}
-			} else if err != nil {
-				t.Fatalf("lost/rebound checkout was removed: %v", err)
+			if err != nil {
+				t.Fatalf("failed ordinary launch checkout was not retained: %v", err)
 			}
 			if mode == "assume-unchanged" || mode == "skip-worktree" {
 				raw, err := os.ReadFile(filepath.Join(before.Worktree, "a.txt"))

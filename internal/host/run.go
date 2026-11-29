@@ -65,6 +65,11 @@ func run(ctx context.Context, home, attemptID string) error {
 		// same pristine, current strict dispatch and persist a no-wire refusal.
 		return refuseDisabledComparison(ctx, db, card, attempt)
 	}
+	if !card.StrictDeps && !strict {
+		if ok, err := db.GuardPreparedRetainedRetry(ctx, attempt, false); err != nil || !ok {
+			return err
+		}
+	}
 	if card.UsesStrictReviewObjects(attempt) {
 		ctx = proc.WithExactGitObjects(ctx)
 	}
@@ -335,6 +340,11 @@ func run(ctx context.Context, home, attemptID string) error {
 				}
 				if freshCard.WaitReason == model.CompatibleHistoricalRecoveryHold || freshChannel.CompatibleRuntimeHeld() {
 					return nil
+				}
+			}
+			if !strict {
+				if ok, err := db.GuardPreparedRetainedRetry(tx, fresh, false); err != nil || !ok {
+					return err
 				}
 			}
 			attempt.PID = os.Getpid()

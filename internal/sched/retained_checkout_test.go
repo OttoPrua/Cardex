@@ -1,0 +1,372 @@
+package sched
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/prompt"
+	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/workspace"
+)
+
+// This is the explicit operator action in fixtures whose original purpose
+// is to exercise retry policy after the branch is available.
+func operatorReleaseFailedFixture(t *testing.T, failed model.Attempt) {
+	t.Helper()
+	if failed.Outcome != model.OutcomeLaunchFailed || failed.Worktree == "" || failed.Branch == "" {
+		t.Fatalf("expected a failed fixture with a retained checkout: %+v", failed)
+	}
+	if head := gitOutput(t, failed.Worktree, "symbolic-ref", "HEAD"); head != "refs/heads/"+failed.Branch {
+		t.Fatalf("retained fixture was not bound to its original branch: %q", head)
+	}
+	git(t, failed.Worktree, "checkout", "--detach", failed.BaseCommit)
+}
+
+func assertRetainedCheckoutWait(t *testing.T, db *store.Store, failed model.Attempt) {
+	t.Helper()
+	card, err := db.GetCard(t.Context(), failed.Card)
+	if err != nil || card.Status != model.CardWaiting || !strings.HasPrefix(card.WaitReason, retainedCheckoutWaitPrefix+" [") {
+		t.Fatalf("no explicit operator wait: %+v %v", card, err)
+	}
+	attempts, err := db.ListAttempts(t.Context(), failed.Card)
+	if err != nil || len(attempts) != 1 || !reflect.DeepEqual(attempts[0], failed) || attempts[0].PID != 0 {
+		t.Fatalf("wait created or rewrote attempt evidence: %+v %v", attempts, err)
+	}
+	events, err := db.ListEvents(t.Context(), "card:"+failed.Card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, event := range events {
+		if event.Type == model.EventLaunchFailed {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("wait inflated launch failures: %d", count)
+	}
+}
+
+func TestRetainedRetryKeepsDurableScopeAcrossLaterDiagnostic(t *testing.T) {
+	for _, hasAttempt := range []bool{true, false} {
+		name := "pre-row receipt"
+		if hasAttempt {
+			name = "attempt preparation receipt"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			home, db, repo := newHome(t)
+			projectID, obj := seedRepo(t, db, repo, "true")
+			for _, id := range []string{"original", "next"} {
+				c := model.Card{ID: id, Objective: obj, Kind: model.KindDev, Title: id, Status: model.CardDone}
+				if err := db.CreateCard(ctx, &c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			card := model.Card{ID: "review", Objective: obj, Kind: model.KindReview, Title: "review",
+				Status: model.CardReady, Deps: []string{"original"}}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			project, err := db.GetProject(ctx, projectID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			r := New(home)
+			r.Now = func() time.Time { return now }
+			scope := model.RetainedCheckoutReceipt{
+				Repository: (workspace.Git{}).RetainedRepositoryID(ctx, repo),
+				Branch:     cardBranchName(obj, "original"),
+				Tip:        gitOutput(t, repo, "rev-parse", "HEAD"),
+			}
+			var rows []model.Attempt
+			if hasAttempt {
+				a := model.Attempt{ID: "recorded", Card: card.ID, StartedAt: now, EndedAt: now,
+					Branch: scope.Branch, BaseCommit: scope.Tip, Worktree: filepath.Join(repo, "fixture"),
+					Outcome: model.OutcomeLaunchFailed, ErrorClass: model.ErrorLaunchFailed}
+				if err := db.WithWriteTx(ctx, func(tx context.Context) error {
+					if err := db.CreateAttempt(tx, &a); err != nil {
+						return err
+					}
+					return db.RecordAttemptPreparationWithCheckout(tx, a, &scope)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				rows = []model.Attempt{a}
+			} else if err := r.writeLaunchFailed(ctx, db, card.ID, "", launchStepPrompt, "ordinary preparation unavailable", model.Route{}, &scope); err != nil {
+				t.Fatal(err)
+			}
+			initial, err := r.retainedRetryTarget(ctx, db, card, project, rows)
+			if err != nil || initial.repo == "" || initial.branch != scope.Branch ||
+				initial.base != scope.Tip || !initial.matchesTarget {
+				t.Fatalf("original scope not selected: %+v %v", initial, err)
+			}
+			now = now.Add(time.Minute)
+			if err := r.writeLaunchFailed(ctx, db, card.ID, "", launchStepWorktree, "ordinary preparation deferred", model.Route{}, nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := r.retainedRetryTarget(ctx, db, card, project, rows)
+			if err != nil || !reflect.DeepEqual(got, initial) {
+				t.Fatalf("unscoped diagnostic replaced durable scope: %+v %v", got, err)
+			}
+			card.Deps = []string{"next"}
+			if err := db.UpdateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			got, err = r.retainedRetryTarget(ctx, db, card, project, rows)
+			if err != nil || got.matchesTarget || got.legacyCold || got.branch != scope.Branch ||
+				got.waitReason(project) != initial.waitReason(project) {
+				t.Fatalf("changing review subject did not preserve the original scope: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+func TestRetainedCheckoutWaitOriginalRepository(t *testing.T) {
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	writeEmptySchedules(t, home)
+	projectID, obj := seedRepo(t, db, repo, "true")
+	seedRoutes(t, db)
+	card := model.Card{ID: "c", Objective: obj, Kind: model.KindDev, Title: "c", Tier: model.TierT2,
+		Status: model.CardReady, Channel: "cha", Model: "model-a"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r := New(home)
+	r.Now = func() time.Time { return now }
+	prompts, launches := 0, 0
+	r.Prompt = func(context.Context, prompt.Input) (string, error) {
+		prompts++
+		if prompts == 1 {
+			return "", errors.New("fixture prompt failure")
+		}
+		return "PROMPT-OK", nil
+	}
+	r.Launch = func(context.Context, string, string) (int, error) {
+		launches++
+		return 629, nil
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failed := failedAttempt(t, db, card.ID)
+
+	// Two independent synthetic repositories may store the same ref and
+	// object. Only the original repository can supply release evidence.
+	other := filepath.Join(t.TempDir(), "second-repo")
+	git(t, repo, "clone", "--local", "--no-hardlinks", repo, other)
+	git(t, other, "update-ref", "refs/heads/"+failed.Branch, failed.BaseCommit)
+	project, err := db.GetProject(ctx, projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project.RepoPath = other
+	if err := db.UpdateProject(ctx, &project); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertRetainedCheckoutWait(t, db, failed)
+	assertRetainedOrdinaryCheckout(t, repo, failed)
+	operatorReleaseFailedFixture(t, failed)
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertRetainedCheckoutWait(t, db, failed)
+	if prompts != 1 || launches != 0 {
+		t.Fatalf("a different repository did not preserve the wait: %d/%d", prompts, launches)
+	}
+
+	project.RepoPath = repo
+	if err := db.UpdateProject(ctx, &project); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if launches != 1 {
+		t.Fatalf("exact original repository did not permit one retry: %d", launches)
+	}
+	assertOrdinaryRetryReusesRefNotCheckout(t, repo, failed, startedAttempt(t, db, card.ID))
+}
+
+func TestRetainedCheckoutWaitManualRelease(t *testing.T) {
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	writeEmptySchedules(t, home)
+	_, obj := seedRepo(t, db, repo, "true")
+	seedRoutes(t, db)
+	card := model.Card{ID: "c", Objective: obj, Kind: model.KindDev, Title: "c", Tier: model.TierT2,
+		Status: model.CardReady, Channel: "cha", Model: "model-a"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r := New(home)
+	r.Now = func() time.Time { return now }
+	prompts, launches := 0, 0
+	r.Prompt = func(context.Context, prompt.Input) (string, error) {
+		prompts++
+		if prompts == 1 {
+			return "", errors.New("fixture prompt failure")
+		}
+		return "PROMPT-OK", nil
+	}
+	r.Launch = func(context.Context, string, string) (int, error) {
+		launches++
+		return 616, nil
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failed := failedAttempt(t, db, card.ID)
+	operatorPath := filepath.Join(failed.Worktree, "operator-note.txt")
+	if err := os.WriteFile(operatorPath, []byte("keep this file\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		now = now.Add(time.Minute)
+		if err := r.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		assertRetainedCheckoutWait(t, db, failed)
+		assertRetainedOrdinaryCheckout(t, repo, failed)
+	}
+	if prompts != 1 || launches != 0 {
+		t.Fatalf("wait reran prompt or host: %d/%d", prompts, launches)
+	}
+	operatorReleaseFailedFixture(t, failed)
+	now = now.Add(time.Second)
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetCard(ctx, card.ID)
+	if err != nil || got.Status != model.CardRunning || got.WaitReason != "" || launches != 1 {
+		t.Fatalf("did not start after manual release: %+v %v (%d host starts)", got, err, launches)
+	}
+	assertOrdinaryRetryReusesRefNotCheckout(t, repo, failed, startedAttempt(t, db, card.ID))
+	if content, err := os.ReadFile(operatorPath); err != nil || string(content) != "keep this file\n" {
+		t.Fatalf("retained operator file changed: %q %v", content, err)
+	}
+}
+
+func TestPreparedRetainedCheckoutWaitResumesSameAttempt(t *testing.T) {
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	writeEmptySchedules(t, home)
+	projectID, obj := seedRepo(t, db, repo, "true")
+	seedRoutes(t, db)
+	project, err := db.GetProject(ctx, projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c", Objective: obj, Kind: model.KindDev, Title: "c",
+		Tier: model.TierT2, Status: model.CardRunning, Channel: "cha", Model: "model-a"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	g := workspace.Git{}
+	wt, err := g.Create(ctx, workspace.CreateRequest{RepoPath: repo, WorktreeRoot: project.WorktreeRoot,
+		IntegrationBranch: "main", ObjectiveID: obj, CardID: card.ID, AttemptID: "prepared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	a := model.Attempt{ID: "prepared", Card: card.ID, Index: 1, StartedAt: now,
+		Route: model.Route{Channel: "cha", Model: "model-a"}, Worktree: wt.Path, Branch: wt.Branch, BaseCommit: wt.BaseCommit}
+	receipt := model.RetainedCheckoutReceipt{Repository: g.RetainedRepositoryID(ctx, repo), Branch: wt.Branch,
+		Tip: wt.BaseCommit, Retry: true}
+	if err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		if err := db.CreateAttempt(tx, &a); err != nil {
+			return err
+		}
+		if err := db.RecordAttemptPreparationWithCheckout(tx, a, &receipt); err != nil {
+			return err
+		}
+		card.Status, card.WaitReason = model.CardWaiting, model.PreparedRetainedCheckoutWait
+		return db.UpdateCard(tx, &card)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(home)
+	r.Now = func() time.Time { return now.Add(time.Minute) }
+	r.Prompt = func(context.Context, prompt.Input) (string, error) { return "fixture ready", nil }
+	launches := 0
+	r.Launch = func(context.Context, string, string) (int, error) {
+		launches++
+		return 639, nil
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListAttempts(ctx, card.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != a.ID || rows[0].PID != 639 || launches != 1 {
+		t.Fatalf("verified prepared retry was not resumed in place: %+v, launches=%d, err=%v", rows, launches, err)
+	}
+	if events := eventsOfType(t, db, "card:"+card.ID, model.EventLaunchFailed); len(events) != 0 {
+		t.Fatalf("preparation wait manufactured a launch failure: %v", events)
+	}
+	if got, err := db.GetCard(ctx, card.ID); err != nil || got.Status != model.CardRunning || got.WaitReason != "" {
+		t.Fatalf("verified attempt did not resume ordinary dispatch: %+v %v", got, err)
+	}
+}
+
+func TestRetainedReviewPreparationRecordsObservedDetachedCheckout(t *testing.T) {
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	writeEmptySchedules(t, home)
+	_, obj := seedRepo(t, db, repo, "true")
+	seedRoutes(t, db)
+	card := model.Card{ID: "review", Objective: obj, Kind: model.KindReview, Title: "review",
+		Tier: model.TierT2, Status: model.CardReady, Channel: "cha", Model: "model-a"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	branch(t, repo, obj, card.ID, "candidate.txt", "review candidate\n")
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r := New(home)
+	r.Now = func() time.Time { return now }
+	prompts, launches := 0, 0
+	r.Prompt = func(context.Context, prompt.Input) (string, error) {
+		prompts++
+		if prompts == 1 {
+			return "", errors.New("fixture prompt unavailable")
+		}
+		return "review fixture ready", nil
+	}
+	r.Launch = func(context.Context, string, string) (int, error) {
+		launches++
+		return 649, nil
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := failedAttempt(t, db, card.ID)
+	if first.Branch != cardBranchName(obj, card.ID) || gitOutput(t, first.Worktree, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD" {
+		t.Fatalf("ordinary read-only fixture did not prepare the intended mode: %+v", first)
+	}
+	now = now.Add(time.Minute)
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	second := startedAttempt(t, db, card.ID)
+	receipt, guarded, err := db.AttemptCheckoutReceipt(ctx, second)
+	if err != nil || !guarded || receipt == nil || !receipt.Detached || receipt.Branch != first.Branch ||
+		receipt.Tip != first.BaseCommit || second.Worktree == first.Worktree || launches != 1 ||
+		!(workspace.Git{}).VerifyPreparedRetainedRetry(ctx, repo, second.Worktree, *receipt) {
+		t.Fatalf("retry did not record its observed detached checkout: %+v receipt=%+v guarded=%t launches=%d err=%v",
+			second, receipt, guarded, launches, err)
+	}
+}

@@ -144,9 +144,11 @@ func (s *Store) localPreparationRevision(tx context.Context, a model.Attempt, ki
 			}
 			pinned = true
 		case model.EventAttemptPrepared:
-			if !wantReceipt || revision != "" || !ev.TS.Equal(a.StartedAt) || json.Unmarshal(ev.Data, &revision) != nil || revision == "" {
+			receipt, err := model.DecodeAttemptPreparation(ev.Data)
+			if !wantReceipt || revision != "" || !ev.TS.Equal(a.StartedAt) || err != nil || receipt.Revision == "" {
 				return "", false, nil
 			}
+			revision = receipt.Revision
 		default:
 			return "", false, nil
 		}

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/roots"
 )
 
 func (s *Store) CreateProject(ctx context.Context, p *model.Project) error {
@@ -79,14 +80,32 @@ func (s *Store) UpdateProject(ctx context.Context, p *model.Project) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.q(ctx).ExecContext(ctx, `UPDATE projects SET repo_path=?, worktree_root=?, test_cmd=?, design_dir=?, forbidden_paths=?, sandbox=?, review=?, scratch_dir=?, events=?, hard_rules=? WHERE id=?`,
-		p.RepoPath, p.WorktreeRoot, p.TestCmd, p.DesignDir, raw, p.Sandbox, p.Review, p.ScratchDir, p.Events, rules, p.ID)
-	return rowsAffected(res, err)
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		var repo, root string
+		if err := s.q(tx).QueryRowContext(tx, `SELECT repo_path,worktree_root FROM projects WHERE id=?`, p.ID).Scan(&repo, &root); err != nil {
+			return err
+		}
+		changed := repo != p.RepoPath || roots.ComparisonWorktreeRoot(root, s.Home()) != roots.ComparisonWorktreeRoot(p.WorktreeRoot, s.Home())
+		res, err := s.q(tx).ExecContext(tx, `UPDATE projects SET repo_path=?, worktree_root=?, test_cmd=?, design_dir=?, forbidden_paths=?, sandbox=?, review=?, scratch_dir=?, events=?, hard_rules=? WHERE id=?`,
+			p.RepoPath, p.WorktreeRoot, p.TestCmd, p.DesignDir, raw, p.Sandbox, p.Review, p.ScratchDir, p.Events, rules, p.ID)
+		if err := rowsAffected(res, err); err != nil {
+			return err
+		}
+		if changed {
+			return s.recordComparisonScope(tx, "project", p.ID)
+		}
+		return nil
+	})
 }
 
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
-	res, err := s.q(ctx).ExecContext(ctx, `DELETE FROM projects WHERE id=?`, id)
-	return rowsAffected(res, err)
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		res, err := s.q(tx).ExecContext(tx, `DELETE FROM projects WHERE id=?`, id)
+		if err := rowsAffected(res, err); err != nil {
+			return err
+		}
+		return s.recordComparisonScope(tx, "project", id)
+	})
 }
 
 func (s *Store) ListProjects(ctx context.Context) ([]model.Project, error) {

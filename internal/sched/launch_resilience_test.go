@@ -153,6 +153,15 @@ func TestLaunchResilienceQuestionOnThirdFailure(t *testing.T) {
 				t.Fatalf("card %+v %v", got, err)
 			}
 		}
+		attempts, err := db.ListAttempts(ctx, "c")
+		if err != nil || len(attempts) != i+1 {
+			t.Fatalf("actual failure %d: %+v %v", i+1, attempts, err)
+		}
+		for _, failed := range attempts {
+			if failed.Index == i {
+				operatorReleaseFailedFixture(t, failed)
+			}
+		}
 	}
 	now = now.Add(61 * time.Second)
 	if err := r.Tick(ctx); err != nil {
@@ -188,6 +197,7 @@ func TestLaunchResilienceSuccessResetsStreak(t *testing.T) {
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
+	operatorReleaseFailedFixture(t, failedAttempt(t, db, "c"))
 	fail = false
 	now = now.Add(31 * time.Second)
 	if err := r.Tick(ctx); err != nil {
@@ -209,6 +219,16 @@ func TestLaunchResilienceSuccessResetsStreak(t *testing.T) {
 		now = now.Add(wait)
 		if err := r.Tick(ctx); err != nil {
 			t.Fatal(err)
+		}
+		attempts, err := db.ListAttempts(ctx, "c")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, failed := range attempts {
+			if failed.Outcome == model.OutcomeLaunchFailed &&
+				gitOutput(t, failed.Worktree, "rev-parse", "--symbolic-full-name", "HEAD") == "refs/heads/"+failed.Branch {
+				operatorReleaseFailedFixture(t, failed)
+			}
 		}
 	}
 	qs, err := db.ListQuestions(ctx, obj)
@@ -290,8 +310,8 @@ func TestLaunchResilienceCommittedBranchKept(t *testing.T) {
 	if err != nil || len(attempts) != 1 || attempts[0].Outcome != model.OutcomeLaunchFailed {
 		t.Fatalf("attempt %+v %v", attempts, err)
 	}
-	if _, err := os.Stat(attempts[0].Worktree); !os.IsNotExist(err) {
-		t.Fatalf("failed launch left worktree %v", err)
+	if _, err := os.Stat(attempts[0].Worktree); err != nil {
+		t.Fatalf("failed launch must retain its checkout: %v", err)
 	}
 	got, err := db.GetCard(ctx, "c")
 	if err != nil || got.Status != model.CardWaiting || got.Channel != "cha" {

@@ -648,7 +648,7 @@ func TestDispatchRefusesUnfinishedDepsPausedClaims(t *testing.T) {
 	}
 }
 
-func assertFailedOrdinaryCheckoutRetainsBase(t *testing.T, repo string, failed model.Attempt) {
+func assertFailedOrdinaryRefRetainsBase(t *testing.T, repo string, failed model.Attempt) {
 	t.Helper()
 	if failed.BaseCommit == "" || failed.Branch == "" || failed.Worktree == "" {
 		t.Fatalf("missing failed checkout identity: %+v", failed)
@@ -656,8 +656,16 @@ func assertFailedOrdinaryCheckoutRetainsBase(t *testing.T, repo string, failed m
 	if tip := gitOutput(t, repo, "rev-parse", "--verify", "refs/heads/"+failed.Branch); tip != failed.BaseCommit {
 		t.Fatalf("reusable branch moved: got %q, want %q", tip, failed.BaseCommit)
 	}
-	if _, err := os.Lstat(failed.Worktree); !os.IsNotExist(err) {
-		t.Fatalf("old clean owned checkout not removed: %v", err)
+}
+
+func assertRetainedOrdinaryCheckout(t *testing.T, repo string, failed model.Attempt) {
+	t.Helper()
+	assertFailedOrdinaryRefRetainsBase(t, repo, failed)
+	if _, err := os.Lstat(failed.Worktree); err != nil {
+		t.Fatalf("failed ordinary checkout must be retained: %v", err)
+	}
+	if binding := gitOutput(t, failed.Worktree, "symbolic-ref", "HEAD"); binding != "refs/heads/"+failed.Branch {
+		t.Fatalf("retained checkout binding changed: %q", binding)
 	}
 }
 
@@ -670,7 +678,7 @@ func assertOrdinaryRetryReusesRefNotCheckout(t *testing.T, repo string, failed, 
 	if head := gitOutput(t, retry.Worktree, "rev-parse", "--verify", "HEAD"); head != failed.BaseCommit {
 		t.Fatalf("retry checked out %q, want %q", head, failed.BaseCommit)
 	}
-	assertFailedOrdinaryCheckoutRetainsBase(t, repo, failed)
+	assertFailedOrdinaryRefRetainsBase(t, repo, failed)
 }
 
 func TestPromptFailureResumesSameBranch(t *testing.T) {
@@ -701,7 +709,7 @@ func TestPromptFailureResumesSameBranch(t *testing.T) {
 	if err != nil || len(first) != 1 || first[0].Outcome != model.OutcomeLaunchFailed || first[0].EndedAt.IsZero() {
 		t.Fatalf("partial %+v %v", first, err)
 	}
-	assertFailedOrdinaryCheckoutRetainsBase(t, repo, first[0])
+	assertRetainedOrdinaryCheckout(t, repo, first[0])
 	got, err := db.GetCard(ctx, "c")
 	if err != nil || got.Status != model.CardWaiting || !strings.HasPrefix(got.WaitReason, "backoff:") {
 		t.Fatalf("card %+v %v", got, err)
@@ -713,6 +721,7 @@ func TestPromptFailureResumesSameBranch(t *testing.T) {
 	if err != nil || len(held) != 1 {
 		t.Fatalf("retried before backoff %+v %v", held, err)
 	}
+	operatorReleaseFailedFixture(t, first[0])
 	now = now.Add(31 * time.Second)
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
@@ -807,6 +816,12 @@ func TestBacklogFailureResumesSameAttempt(t *testing.T) {
 			if err := r.Tick(ctx); err != nil {
 				t.Fatal(err)
 			}
+			assertRetainedCheckoutWait(t, db, first[0])
+			operatorReleaseFailedFixture(t, first[0])
+			now = now.Add(time.Second)
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
 			again, err := db.ListAttempts(ctx, "back")
 			if err != nil || len(again) != 2 {
 				t.Fatalf("retry %+v %v", again, err)
@@ -844,7 +859,7 @@ func TestHostStartFailureResumesOnNewRunner(t *testing.T) {
 	if err != nil || len(first) != 1 || first[0].Outcome != model.OutcomeLaunchFailed || first[0].EndedAt.IsZero() {
 		t.Fatalf("partial %+v %v", first, err)
 	}
-	assertFailedOrdinaryCheckoutRetainsBase(t, repo, first[0])
+	assertRetainedOrdinaryCheckout(t, repo, first[0])
 	got, err := db.GetCard(ctx, "c")
 	if err != nil || got.Status != model.CardWaiting || !strings.HasPrefix(got.WaitReason, "backoff:") {
 		t.Fatalf("card %+v %v", got, err)
@@ -859,6 +874,7 @@ func TestHostStartFailureResumesOnNewRunner(t *testing.T) {
 	if err != nil || len(held) != 1 {
 		t.Fatalf("resumed before backoff %+v %v", held, err)
 	}
+	operatorReleaseFailedFixture(t, first[0])
 	now = now.Add(31 * time.Second)
 	next := New(home)
 	next.Now = func() time.Time { return now }
@@ -1728,7 +1744,28 @@ func TestWorkspaceExistsBeforeAttemptResumes(t *testing.T) {
 			t.Fatalf("retried before backoff %+v %v", held, err)
 		}
 		now = now.Add(31 * time.Second)
-		if err := r.Tick(ctx); err != nil {
+		for range 2 {
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if current, err := db.GetCard(ctx, "c"); err != nil || current.Status != model.CardWaiting ||
+				!strings.HasPrefix(current.WaitReason, retainedCheckoutWaitPrefix+" [") {
+				t.Fatalf("pre-row checkout did not enter operator wait: %+v %v", current, err)
+			}
+			if rows, err := db.ListAttempts(ctx, "c"); err != nil || len(rows) != 0 {
+				t.Fatalf("operator wait invented an attempt: %+v %v", rows, err)
+			}
+			if head := gitOutput(t, oldPath, "symbolic-ref", "HEAD"); head != "refs/heads/"+name {
+				t.Fatalf("retained checkout moved before manual release: %q", head)
+			}
+			if events := eventsOfType(t, db, "card:c", model.EventLaunchFailed); len(events) != 1 {
+				t.Fatalf("operator wait created another launch failure: %d", len(events))
+			}
+		}
+		git(t, oldPath, "checkout", "--detach", base) // Operator frees only the exact branch.
+		restarted := New(home)
+		restarted.Now, restarted.Launch = r.Now, r.Launch
+		if err := restarted.Tick(ctx); err != nil {
 			t.Fatal(err)
 		}
 		again, err := db.ListAttempts(ctx, "c")

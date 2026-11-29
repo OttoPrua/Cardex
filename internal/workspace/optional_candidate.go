@@ -1,0 +1,297 @@
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+var (
+	ErrOptionalCandidateHeld      = errors.New("optional completion held")
+	ErrOptionalIntegrationChanged = errors.New("approved integration ref no longer matches")
+	ErrOptionalRefProofAmbiguous  = errors.New("local Git ref proof could not be verified")
+	ErrOptionalCandidateDiverged  = errors.New("candidate cannot fast-forward the approved primary")
+	ErrOptionalCandidateChanged   = errors.New("primary branch tip changed")
+	ErrOptionalRepositoryBusy     = errors.New("project checkout has an operation in progress")
+	errOptionalProof              = ErrOptionalRefProofAmbiguous
+)
+
+func optionalHold(reason error) error {
+	return fmt.Errorf("%w: %w", ErrOptionalCandidateHeld, reason)
+}
+
+func optionalOID(s string, length int) bool {
+	return len(s) == length && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+func optionalAdminStates(ctx context.Context, root *os.Root, repo, worktreeRoot string) (map[string]bool, error) {
+	// Keep the linked-ref checks within the same bounded read-only proof
+	// even when entered independently from acceptance qualification.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	paths := map[string]bool{repo: true}
+	if err := optionalAdminIdle(root); err != nil {
+		return nil, err
+	}
+	if !optionalCheckoutUnlocked(root) {
+		return nil, ErrOptionalRepositoryBusy
+	}
+	width, err := optionalObjectWidth(ctx, repo)
+	if err != nil {
+		return nil, errOptionalProof
+	}
+	if err := optionalCheckoutState(ctx, root, root, repo, filepath.Join(repo, ".git"), repo, width); err != nil {
+		return nil, err
+	}
+	if _, err := root.Lstat("worktrees"); errors.Is(err, os.ErrNotExist) {
+		return paths, nil
+	}
+	admins, _, err := openOptionalChild(root, "worktrees")
+	if err != nil {
+		return nil, errOptionalProof
+	}
+	defer admins.Close()
+	dir, err := admins.Open(".")
+	if err != nil {
+		return nil, errOptionalProof
+	}
+	const maxWorktrees = 4096
+	entries, err := dir.ReadDir(maxWorktrees + 1)
+	_ = dir.Close()
+	if err != nil && !errors.Is(err, io.EOF) || len(entries) > maxWorktrees {
+		return nil, errOptionalProof
+	}
+	for _, entry := range entries {
+		linked, err := optionalLinkedState(ctx, root, admins, repo, entry.Name(), worktreeRoot, width)
+		if err != nil {
+			return nil, err
+		}
+		if paths[linked] {
+			return nil, errOptionalProof
+		}
+		paths[linked] = true
+	}
+	return paths, nil
+}
+
+func optionalLinkedState(ctx context.Context, shared, admins *os.Root, repo, name, worktreeRoot string, width int) (string, error) {
+	child, _, err := openOptionalChild(admins, name)
+	if err != nil {
+		return "", errOptionalProof
+	}
+	defer child.Close()
+	if err := optionalAdminIdle(child); err != nil {
+		return "", err
+	}
+	if !optionalCheckoutUnlocked(child) {
+		return "", ErrOptionalRepositoryBusy
+	}
+	pointer, e1 := optionalFileBytes(child, "gitdir")
+	common, e2 := optionalFileBytes(child, "commondir")
+	want := filepath.Join(repo, ".git", "worktrees", name)
+	if e1 != nil || e2 != nil || optionalWorktreeConfig(ctx, child, repo, want) != nil {
+		return "", errOptionalProof
+	}
+	gitdir := filepath.FromSlash(strings.TrimSuffix(string(pointer), "\n"))
+	linked := filepath.Dir(gitdir)
+	rel, relErr := filepath.Rel(repo, linked)
+	allowedRoot := relErr == nil && rel != "." && filepath.IsLocal(rel)
+	if worktreeRoot != "" {
+		allowedRoot = filepath.Dir(linked) == worktreeRoot
+	}
+	if !allowedRoot || filepath.Base(gitdir) != ".git" ||
+		!filepath.IsAbs(gitdir) || gitdir != filepath.Clean(gitdir) ||
+		filepath.FromSlash(strings.TrimSpace(string(common))) != filepath.Join("..", "..") {
+		return "", errOptionalProof
+	}
+	linkedRoot, _, err := openOptionalAbsoluteDir(linked)
+	if err != nil {
+		return "", errOptionalProof
+	}
+	defer linkedRoot.Close()
+	back, err := optionalFileBytes(linkedRoot, ".git")
+	target, hasPointer := strings.CutPrefix(strings.TrimSuffix(string(back), "\n"), "gitdir: ")
+	if err != nil || !hasPointer || filepath.FromSlash(target) != want {
+		return "", errOptionalProof
+	}
+	if err := optionalCheckoutState(ctx, shared, child, repo, want, linked, width); err != nil {
+		return "", err
+	}
+	return linked, nil
+}
+
+func optionalCheckoutState(ctx context.Context, shared, admin *os.Root, repo, gitDir, worktree string, width int) error {
+	branch, head := optionalHeadResolved(ctx, admin, repo, width)
+	if head == nil {
+		return errOptionalProof
+	}
+	if !optionalCheckedOutBranchUnlocked(shared, branch) {
+		return ErrOptionalRepositoryBusy
+	}
+	if !optionalIndexClear(ctx, admin, repo, gitDir, worktree) {
+		return errOptionalProof
+	}
+	if after, err := optionalFileBytes(admin, "HEAD"); err != nil || !bytes.Equal(head, after) {
+		return errOptionalProof
+	}
+	if !optionalCheckedOutBranchUnlocked(shared, branch) {
+		return ErrOptionalRepositoryBusy
+	}
+	return nil
+}
+
+func optionalCheckedOutBranchUnlocked(shared *os.Root, branch string) bool {
+	if branch == "" { // a verified detached checkout has no branch lock
+		return true
+	}
+	for _, path := range []string{branch + ".lock", "logs/" + branch + ".lock"} {
+		if _, err := shared.Lstat(filepath.FromSlash(path)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+// Git reads the worktree's own bounded index without optional locks, hooks,
+// filters or recursion into submodules. Missing indexes are normal before a
+// clone's first checkout; an unsupported or concurrently changing index is
+// not evidence of conflict-free checkout state.
+func optionalIndexClear(ctx context.Context, admin *os.Root, repo, gitDir, worktree string) bool {
+	observe := func() (os.FileInfo, bool) {
+		if _, err := admin.Lstat("index.lock"); !errors.Is(err, os.ErrNotExist) {
+			return nil, false
+		}
+		info, err := admin.Lstat("index")
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true
+		}
+		return info, err == nil && info.Mode().IsRegular()
+	}
+	before, ok := observe()
+	if !ok {
+		return false
+	}
+	unmerged, err := optionalGitOutput(ctx, repo, "--git-dir="+gitDir, "--work-tree="+worktree, "ls-files", "--unmerged", "-z", "--")
+	if err != nil || unmerged != "" {
+		return false
+	}
+	after, ok := observe()
+	if !ok || before == nil || after == nil {
+		return ok && before == nil && after == nil
+	}
+	return os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+}
+
+func optionalObjectWidth(ctx context.Context, repo string) (int, error) {
+	format, err := optionalGitOutput(ctx, repo, "rev-parse", "--show-object-format=storage")
+	if err == nil {
+		switch format {
+		case "sha1":
+			return 40, nil
+		case "sha256":
+			return 64, nil
+		}
+	}
+	return 0, errOptionalProof
+}
+
+// Verify a native branch or detached HEAD in each registered checkout. A
+// human may have the primary checked out: this proves readability only and
+// does not reserve or mutate a ref. Query the already qualified main repo's
+// shared refs and objects, not the linked checkout's Git/config discovery.
+func optionalHeadResolved(ctx context.Context, admin *os.Root, repo string, width int) (string, []byte) {
+	before, err := optionalFileBytes(admin, "HEAD")
+	if err != nil {
+		return "", nil
+	}
+	line, terminated := strings.CutSuffix(string(before), "\n")
+	if !terminated || strings.ContainsAny(line, "\r\n\x00") {
+		return "", nil
+	}
+	var branch string
+	if ref, symbolic := strings.CutPrefix(line, "ref: "); symbolic {
+		if !strings.HasPrefix(ref, "refs/heads/") || strings.ContainsAny(ref, " \t") {
+			return "", nil
+		}
+		if _, err := optionalGitOutput(ctx, repo, "check-ref-format", ref); err != nil {
+			return "", nil
+		}
+		if _, present, err := directManualRef(ctx, repo, ref, width); err != nil || !present {
+			return "", nil
+		}
+		branch = ref
+	} else {
+		if !optionalOID(line, width) {
+			return "", nil
+		}
+		kind, err := optionalGitOutput(ctx, repo, "cat-file", "-t", line)
+		if err != nil || kind != "commit" {
+			return "", nil
+		}
+	}
+	return branch, before
+}
+
+func optionalAdminIdle(root *os.Root) error {
+	for _, name := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "BISECT_LOG"} {
+		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return ErrOptionalRepositoryBusy
+		}
+	}
+	return nil
+}
+
+func optionalCheckoutUnlocked(root *os.Root) bool {
+	for _, name := range []string{"HEAD.lock", "index.lock", "ORIG_HEAD.lock", "config.worktree.lock", "gitdir.lock", "commondir.lock"} {
+		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+func optionalGit(ctx context.Context, repo string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo, "--no-replace-objects", "--no-optional-locks",
+		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never"}, args...)...)
+	cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C"}
+	for _, k := range []string{"PATH", "SystemRoot", "WINDIR"} {
+		if v, ok := os.LookupEnv(k); ok {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
+	return cmd
+}
+
+func optionalGitOutput(ctx context.Context, repo string, args ...string) (string, error) {
+	// Inputs are local metadata only. Bound worktree list output and kill
+	// the invocation if it exceeds the limit instead of draining forever.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := optionalGit(ctx, repo, args...)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	const limit = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(out, limit+1))
+	if err != nil || len(b) > limit {
+		cancel()
+		_ = cmd.Wait()
+		return "", errOptionalProof
+	}
+	if err := cmd.Wait(); err != nil {
+		return "", err
+	}
+	return string(bytes.TrimSpace(b)), nil
+}

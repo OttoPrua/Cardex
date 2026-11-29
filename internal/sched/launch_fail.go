@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"time"
@@ -32,7 +31,8 @@ type launchScratch struct {
 	repo, worktree, branch, base string
 	dropWorktree, dropBranch     bool
 	strict                       *workspace.CreateRequest
-	checkout                     *workspace.LaunchCheckout
+	repository                   string
+	prepared                     *model.RetainedCheckoutReceipt
 }
 
 // tickNoted marks an error already stored as tick_error by the step that saw it.
@@ -74,6 +74,19 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 		return r.failStrictLaunch(ctx, db, card, attempt, step, cause, rt, scratch)
 	}
 	summary := clipSummary(cause.Error())
+	var checkout *model.RetainedCheckoutReceipt
+	if attempt == nil && scratch.repository != "" && scratch.branch != "" {
+		checkout = scratch.prepared
+		if checkout == nil {
+			// A partial local preparation can leave the canonical branch
+			// occupied before Create can return a Worktree. Bind it only if
+			// the exact scheduler path is verifiably registered there.
+			tip := (workspace.Git{}).RetainedCheckoutTip(ctx, scratch.repo, scratch.branch, scratch.worktree, scratch.repository)
+			if tip != "" {
+				checkout = &model.RetainedCheckoutReceipt{Repository: scratch.repository, Branch: scratch.branch, Tip: tip}
+			}
+		}
+	}
 	var fresh model.Card
 	var failure model.Attempt
 	var changed, strict bool
@@ -129,7 +142,7 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 		if err := db.UpdateCard(tx, &fresh); err != nil {
 			return err
 		}
-		if err := r.writeLaunchFailed(tx, db, card.ID, failure.ID, step, summary, rt); err != nil {
+		if err := r.writeLaunchFailed(tx, db, card.ID, failure.ID, step, summary, rt, checkout); err != nil {
 			return err
 		}
 		changed = true
@@ -144,11 +157,8 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	}
 	reportServeError(ctx, "launch", cause)
 	reportServeEvent(ctx, "transition state=launch_backoff")
-	// A successful failure transition is not a lease: zero backoff immediately
-	// permits another launch. Reacquire exact failed ownership before cleanup.
-	if attempt != nil && scratch.checkout != nil {
-		r.dropFailedCheckout(ctx, db, fresh, failure, scratch)
-	}
+	// Retain ordinary failed checkouts and reusable refs. The database
+	// writer cannot fence external Git ownership between a read and removal.
 	if attempt != nil {
 		if err := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, *card, *attempt, 1, nil)); err != nil {
 			_ = noteEvidenceWriteFailed(ctx, db, r.Home, *attempt, err)
@@ -166,36 +176,6 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 		}
 	}
 	return "", nil
-}
-
-func (r *Runner) dropFailedCheckout(ctx context.Context, db *store.Store, card model.Card, failed model.Attempt, scratch launchScratch) {
-	if !scratch.dropWorktree || scratch.checkout == nil || failed.Worktree != scratch.worktree || failed.Outcome != model.OutcomeLaunchFailed {
-		return
-	}
-	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	_ = db.WithWriteTx(bounded, func(tx context.Context) error {
-		current, err := db.GetCard(tx, card.ID)
-		if err != nil || !reflect.DeepEqual(current, card) {
-			return err
-		}
-		latest, err := db.GetAttempt(tx, failed.ID)
-		if err != nil || !reflect.DeepEqual(latest, failed) {
-			return err
-		}
-		rows, err := db.ListAttempts(tx, "")
-		if err != nil {
-			return err
-		}
-		for _, row := range rows {
-			if row.ID != failed.ID && ((row.Card == failed.Card && (row.Index >= failed.Index || attemptOpen(row))) ||
-				(row.Worktree != "" && filepath.Clean(row.Worktree) == filepath.Clean(failed.Worktree))) {
-				return nil
-			}
-		}
-		(workspace.Git{}).DropOwnedLaunchCheckout(tx, scratch.repo, scratch.worktree, scratch.checkout)
-		return nil
-	})
 }
 
 func (r *Runner) applyLaunchBackoff(card *model.Card, prior int) {
@@ -232,14 +212,17 @@ func markLaunchDisposed(ctx context.Context, db *store.Store, now time.Time, att
 	})
 }
 
-func (r *Runner) writeLaunchFailed(ctx context.Context, db *store.Store, cardID, attemptID, step, summary string, rt model.Route) error {
-	payload := map[string]string{
+func (r *Runner) writeLaunchFailed(ctx context.Context, db *store.Store, cardID, attemptID, step, summary string, rt model.Route, checkout *model.RetainedCheckoutReceipt) error {
+	payload := map[string]any{
 		"card":  cardID,
 		"step":  step,
 		"error": summary,
 	}
 	if attemptID != "" {
 		payload["attempt"] = attemptID
+	}
+	if checkout != nil {
+		payload["retained_checkout"] = checkout
 	}
 	if rt.Channel != "" {
 		payload["channel"] = rt.Channel
@@ -462,7 +445,7 @@ func (r *Runner) failStrictLaunch(ctx context.Context, db *store.Store, card *mo
 		if err := db.UpdateCard(ctx, card); err != nil {
 			return err
 		}
-		return r.writeLaunchFailed(ctx, db, card.ID, attemptID, step, summary, rt)
+		return r.writeLaunchFailed(ctx, db, card.ID, attemptID, step, summary, rt, nil)
 	})
 	if err != nil {
 		return "", err

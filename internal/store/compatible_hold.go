@@ -94,7 +94,9 @@ func (s *Store) holdCompatibleAttempt(ctx context.Context, observedCard model.Ca
 				if receipts != 1 {
 					return nil
 				}
-				if err := json.Unmarshal([]byte(data), &preparedCardRevision); err != nil || preparedCardRevision == "" {
+				receipt, err := model.DecodeAttemptPreparation([]byte(data))
+				preparedCardRevision = receipt.Revision
+				if err != nil || preparedCardRevision == "" {
 					return fmt.Errorf("invalid compatible runtime preparation receipt")
 				}
 			}

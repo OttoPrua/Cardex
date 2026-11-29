@@ -29,6 +29,7 @@ func prepareQuestion(q *model.Question) error {
 }
 
 func (s *Store) CreateQuestion(ctx context.Context, q *model.Question) error {
+	explicitID := q != nil && q.ID != ""
 	if err := prepareQuestion(q); err != nil {
 		return err
 	}
@@ -40,9 +41,20 @@ func (s *Store) CreateQuestion(ctx context.Context, q *model.Question) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO questions(id, objective_id, scope, scope_kind, kind, text, options, answer, deliveries) VALUES (?,?,?,?,?,?,?,?,?)`,
-		q.ID, q.Objective, q.Scope, q.ScopeKind, string(q.Kind), q.Text, options, q.Answer, deliveries)
-	return err
+	insert := func(ctx context.Context) error {
+		_, err := s.q(ctx).ExecContext(ctx, `INSERT INTO questions(id, objective_id, scope, scope_kind, kind, text, options, answer, deliveries) VALUES (?,?,?,?,?,?,?,?,?)`,
+			q.ID, q.Objective, q.Scope, q.ScopeKind, string(q.Kind), q.Text, options, q.Answer, deliveries)
+		return err
+	}
+	if !explicitID {
+		return insert(ctx)
+	}
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		if err := s.revokeComparisonParent(tx, q.ID, q, true); err != nil {
+			return err
+		}
+		return insert(tx)
+	})
 }
 
 func (s *Store) GetQuestion(ctx context.Context, id string) (model.Question, error) {
@@ -69,14 +81,24 @@ func (s *Store) UpdateQuestion(ctx context.Context, q *model.Question) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.q(ctx).ExecContext(ctx, `UPDATE questions SET objective_id=?, scope=?, scope_kind=?, kind=?, text=?, options=?, answer=?, deliveries=? WHERE id=?`,
-		q.Objective, q.Scope, q.ScopeKind, string(q.Kind), q.Text, options, q.Answer, deliveries, q.ID)
-	return rowsAffected(res, err)
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		if err := s.revokeComparisonParent(tx, q.ID, q, false); err != nil {
+			return err
+		}
+		res, err := s.q(tx).ExecContext(tx, `UPDATE questions SET objective_id=?, scope=?, scope_kind=?, kind=?, text=?, options=?, answer=?, deliveries=? WHERE id=?`,
+			q.Objective, q.Scope, q.ScopeKind, string(q.Kind), q.Text, options, q.Answer, deliveries, q.ID)
+		return rowsAffected(res, err)
+	})
 }
 
 func (s *Store) DeleteQuestion(ctx context.Context, id string) error {
-	res, err := s.q(ctx).ExecContext(ctx, `DELETE FROM questions WHERE id=?`, id)
-	return rowsAffected(res, err)
+	return s.WithWriteTx(ctx, func(tx context.Context) error {
+		if err := s.revokeComparisonParent(tx, id, nil, false); err != nil {
+			return err
+		}
+		res, err := s.q(tx).ExecContext(tx, `DELETE FROM questions WHERE id=?`, id)
+		return rowsAffected(res, err)
+	})
 }
 
 const questionSelect = `SELECT id, objective_id, scope, scope_kind, kind, text, options, answer, deliveries FROM questions`

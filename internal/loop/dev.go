@@ -199,6 +199,15 @@ func devStep(ctx context.Context, objectiveID string) error {
 	if err != nil {
 		return err
 	}
+	_, marked := s.comparisonCompletionReceipt()
+	if marked && s.obj.Status == model.ObjectiveDoneCandidate {
+		// Marked completion exclusively owns its dedicated writer. No
+		// ordinary budget, disposition or delivery can roll back its fence.
+		return runOptionalComparisonCandidate(ctx, db, s.obj, false)
+	}
+	if marked && s.comparisonNeedsReconciliation(ctx, db) {
+		return comparisonResumeDiagnostic(s.obj)
+	}
 	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: clockFrom(ctx)}
 	var notices []Notice
 	err = db.WithTx(ctx, func(ctx context.Context) error {
@@ -242,14 +251,23 @@ func devStep(ctx context.Context, objectiveID string) error {
 	return nil
 }
 
+func comparisonResumeDiagnostic(obj model.Objective) error {
+	if obj.Status == model.ObjectiveActive && obj.Mode == model.ModeAuto {
+		return errPendingComparisonGitEntry
+	}
+	return nil
+}
+
 type step struct {
-	ctx     context.Context
-	db      *store.Store
-	home    string
-	cfg     Config
-	snap    *snap
-	notices []Notice
-	now     time.Time
+	ctx                  context.Context
+	db                   *store.Store
+	home                 string
+	cfg                  Config
+	snap                 *snap
+	notices              []Notice
+	now                  time.Time
+	completionReserved   bool
+	comparisonDiagnostic error
 }
 
 type snap struct {
@@ -261,6 +279,7 @@ type snap struct {
 	questions   []model.Question
 	channels    []model.Channel
 	events      []model.Event
+	receipts    []model.Event // optional completion history in database append order
 	positioning []model.Positioning
 }
 
@@ -307,6 +326,12 @@ func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, 
 	s.events, err = db.ListEvents(ctx, "")
 	if err != nil {
 		return nil, err
+	}
+	if s.hasEvent("objective:"+objectiveID, model.EventOptionalComparisonCompletion) {
+		s.receipts, err = db.OptionalCompletionEventSequence(ctx, objectiveID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -417,6 +442,9 @@ func (st *step) event(entity, typ string, data any) error {
 		return err
 	}
 	st.snap.events = append(st.snap.events, event)
+	if entity == "objective:"+st.snap.obj.ID && typ == model.EventOptionalComparisonCompletion {
+		st.snap.receipts = append(st.snap.receipts, event)
+	}
 	return nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/route"
 )
 
 // HostPreclaim binds the actual card and attempt the host is about to use to
@@ -104,6 +105,25 @@ func (s *Store) RecordHostPreclaimHandoff(ctx context.Context, observed HostPrec
 		}
 		if err != nil || !reflect.DeepEqual(freshChannel, channel) {
 			return err
+		}
+		var objective model.Objective
+		if current.objective != nil {
+			objective = *current.objective
+		}
+		if c.Channel != "" || c.Model != "" || objective.Channel != "" || objective.Model != "" {
+			channels, err := s.ListChannels(tx)
+			if err != nil {
+				return err
+			}
+			positioning, err := s.ListPositioning(tx)
+			if err != nil {
+				return err
+			}
+			channelID, modelName := route.EffectivePin(route.Request{Card: c, Objective: objective,
+				AuthorFamily: c.AuthorFamily, Channels: channels, Positioning: positioning})
+			if (channelID != "" && a.Route.Channel != channelID) || (modelName != "" && a.Route.Model != modelName) {
+				return nil // stable but stale routing cannot park the current card
+			}
 		}
 		other, err := s.hasOtherLocalAttemptOwner(tx, a)
 		if err != nil || other {

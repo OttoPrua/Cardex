@@ -49,6 +49,12 @@ func (s *Store) CreateAttempt(ctx context.Context, a *model.Attempt) error {
 // scheduler's pre-executor timestamp. The caller writes it inside the same
 // transaction as the attempt and the Running transition.
 func (s *Store) RecordAttemptPreparation(ctx context.Context, a model.Attempt) error {
+	return s.RecordAttemptPreparationWithCheckout(ctx, a, nil)
+}
+
+// RecordAttemptPreparationWithCheckout optionally binds a verified ordinary
+// checkout to the same preparation and card revision; no schema is changed.
+func (s *Store) RecordAttemptPreparationWithCheckout(ctx context.Context, a model.Attempt, receipt *model.RetainedCheckoutReceipt) error {
 	var revision string
 	if err := s.q(ctx).QueryRowContext(ctx, `SELECT changed_at FROM cards WHERE id=?`, a.Card).Scan(&revision); err != nil {
 		return err
@@ -56,7 +62,11 @@ func (s *Store) RecordAttemptPreparation(ctx context.Context, a model.Attempt) e
 	if revision == "" || a.StartedAt.IsZero() {
 		return fmt.Errorf("attempt preparation requires card revision and timestamp")
 	}
-	raw, err := mustJSON(revision)
+	var payload any = revision
+	if receipt != nil {
+		payload = model.AttemptPreparationReceipt{Revision: revision, Checkout: receipt}
+	}
+	raw, err := mustJSON(payload)
 	if err != nil {
 		return err
 	}

@@ -159,16 +159,20 @@ type loopReopenNote struct {
 
 func applyNodeReopen(db *store.Store, n *model.DesignNode) error {
 	ctx := context.Background()
-	n.Status = model.NodeReopened
-	if err := db.UpdateNode(ctx, n); err != nil {
-		return err
-	}
 	cards, err := db.ListCards(ctx, n.Objective)
 	if err != nil {
 		return err
 	}
+	keep, replanID, err := loop.ContinuingReplanNormalization(ctx, db, n.ID, cards)
+	if err != nil {
+		return err
+	}
+	n.Status = model.NodeReopened
+	if err := db.UpdateNode(ctx, n); err != nil {
+		return err
+	}
 	for i := range cards {
-		if cards[i].Node != n.ID || !nodeNotStarted(cards[i].Status) {
+		if cards[i].Node != n.ID || keep[cards[i].ID] || !nodeNotStarted(cards[i].Status) {
 			continue
 		}
 		cards[i].Status = model.CardPaused
@@ -176,8 +180,10 @@ func applyNodeReopen(db *store.Store, n *model.DesignNode) error {
 			return err
 		}
 	}
-	replanID, inFlight := nodeReplanInFlight(cards, n.ID)
-	if !inFlight {
+	if replanID == "" {
+		replanID, _ = nodeReplanInFlight(cards, n.ID)
+	}
+	if replanID == "" {
 		card := model.Card{
 			Objective: n.Objective,
 			Node:      n.ID,

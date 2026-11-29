@@ -15,6 +15,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/importer"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/positioning"
@@ -1756,4 +1757,96 @@ func problemLines(out string) []string {
 		}
 	}
 	return problems
+}
+
+func TestNodeReopenKeepsCurrentReplanNormalization(t *testing.T) {
+	home, obj := seedNodeHome(t)
+	ctx := t.Context()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var normID, sourceAttemptID string
+	withDB(t, home, func(db *store.Store) {
+		node := model.DesignNode{ID: "n1", Objective: obj, Layer: model.LayerModule, Status: model.NodeFrozen}
+		if err := db.CreateNode(ctx, &node); err != nil {
+			t.Fatal(err)
+		}
+		seedNodeCard(t, db, "replan", obj, "n1", model.KindReplan, model.CardHarvesting)
+		seedNodeCard(t, db, "ordinary", obj, "n1", model.KindDev, model.CardReady)
+		a := model.Attempt{Card: "replan", EndedAt: now, Outcome: model.OutcomePassed}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		sourceAttemptID = a.ID
+		if err := loop.AbsorbDisposed(ctx, loop.Deps{Store: db}, a.ID, model.OutcomePassed, "## 可冻结\n仍需讨论\n"); err != nil {
+			t.Fatal(err)
+		}
+		cards, err := db.ListCards(ctx, obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, card := range cards {
+			if card.Kind == model.KindNormalize && card.Status == model.CardReady {
+				normID = card.ID
+			}
+		}
+		if normID == "" {
+			t.Fatal("missing ready normalizer")
+		}
+	})
+	for range 2 {
+		mustHome(t, home, "node", "reopen", "n1")
+	}
+	withDB(t, home, func(db *store.Store) {
+		for id, want := range map[string]model.CardStatus{"replan": model.CardWaiting, normID: model.CardReady, "ordinary": model.CardPaused} {
+			card, err := db.GetCard(ctx, id)
+			if err != nil || card.Status != want {
+				t.Fatalf("%s status=%s want=%s err=%v", id, card.Status, want, err)
+			}
+		}
+		notes := reopenNotes(t, db, "n1")
+		if len(notes) == 0 {
+			t.Fatal("missing reopen notes")
+		}
+		for _, note := range notes {
+			if note.Replan != "replan" {
+				t.Fatalf("reopen notes=%+v", notes)
+			}
+		}
+		cards, err := db.ListCards(ctx, obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replans, normalizers := 0, 0
+		for _, card := range cards {
+			if card.Kind == model.KindReplan {
+				replans++
+			}
+			if card.Kind == model.KindNormalize {
+				normalizers++
+			}
+		}
+		if replans != 1 || normalizers != 1 {
+			t.Fatalf("replans=%d normalizers=%d", replans, normalizers)
+		}
+		a := model.Attempt{Card: normID, EndedAt: now.Add(time.Second), Outcome: model.OutcomePassed}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := loop.AbsorbDisposed(ctx, loop.Deps{Store: db}, a.ID, model.OutcomePassed, "## 可冻结\n是\n"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.GetCard(ctx, "replan")
+		if err != nil || got.Status != model.CardDone {
+			t.Fatalf("source not absorbed: %+v err=%v", got, err)
+		}
+		events, err := db.ListEvents(ctx, "attempt:"+sourceAttemptID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events {
+			if event.Type == "loop.absorbed" {
+				return
+			}
+		}
+		t.Fatal("missing source-attempt absorption")
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 const (
@@ -249,4 +250,64 @@ func (d Deps) pendingNormalization(ctx context.Context, objective, source string
 		}
 	}
 	return "", nil
+}
+
+// ContinuingReplanNormalization identifies the pending cards that must survive a
+// node-level automatic pause. The source's current, finished attempt must own
+// the normalizer; a dependency or a waiting status alone is not sufficient.
+// It does not change either card's status, including an operator's pause.
+func ContinuingReplanNormalization(ctx context.Context, db *store.Store, nodeID string, cards []model.Card) (map[string]bool, string, error) {
+	d := Deps{Store: db}
+	byID := make(map[string]model.Card, len(cards))
+	for _, card := range cards {
+		byID[card.ID] = card
+	}
+	keep := make(map[string]bool)
+	replanID := ""
+	for _, normalizer := range cards {
+		if normalizer.Node != nodeID || normalizer.Kind != model.KindNormalize ||
+			terminalCard(normalizer.Status) || len(normalizer.Deps) != 1 {
+			continue
+		}
+		source := byID[normalizer.Deps[0]]
+		if source.Node != nodeID || source.Objective != normalizer.Objective || source.Kind != model.KindReplan ||
+			source.Status != model.CardWaiting || source.WaitQuestionID != "" {
+			continue
+		}
+		attempts, err := db.ListAttempts(ctx, source.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		current := currentAttempt(attempts)
+		if current == nil || current.EndedAt.IsZero() ||
+			(current.Outcome != model.OutcomePassed && current.Outcome != model.OutcomeResultUnparsable) {
+			continue
+		}
+		bound, ok, err := d.normalizationSource(ctx, source.ID, normalizer.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		if !ok || bound != current.ID {
+			continue
+		}
+		link := normalizationLink{SourceCard: source.ID, SourceAttempt: bound, Normalize: normalizer.ID, Reason: normalizeBadControl}
+		if source.WaitReason != normalizationWaitReason(link) {
+			link.Reason = normalizeBadArtifact
+			if source.WaitReason != normalizationWaitReason(link) {
+				continue
+			}
+		}
+		eligible, err := d.normalizationMayApply(ctx, source, link)
+		if err != nil {
+			return nil, "", err
+		}
+		if !eligible {
+			continue
+		}
+		keep[source.ID], keep[normalizer.ID] = true, true
+		if replanID == "" {
+			replanID = source.ID
+		}
+	}
+	return keep, replanID, nil
 }

@@ -265,6 +265,11 @@ type Delivery struct {
 	At          time.Time `json:"at"`          // 投递时间。
 	Adapter     string    `json:"adapter"`     // 适配器：codex、hermes、lark 或 file。
 	Destination string    `json:"destination"` // 投递目的地。
+	// StallEpisode is present only on new stalled-node questions. It is a
+	// provenance marker, not an extra destination or a delivery attempt.
+	StallEpisode string `json:"stall_episode,omitempty"`
+	// UrgentBreaker is minted by DevStep for genuine non-stall breakers.
+	UrgentBreaker bool `json:"urgent_breaker,omitempty"`
 }
 
 // Question is a decision waiting on a person.
@@ -278,6 +283,69 @@ type Question struct {
 	Options    []string     `json:"options"`    // 可选答案。
 	Answer     string       `json:"answer"`     // 已选答案；空表示未回复。
 	Deliveries []Delivery   `json:"deliveries"` // 投递记录。
+}
+
+// StallBreakerReason is kept stable for old questions and the replan ledger.
+const StallBreakerReason = "no merge within stall window"
+
+// StallNoticeEntity and event types are the append-only manager wake outbox.
+const (
+	StallNoticeEntity       = "manager:stall-notices"
+	EventStallNotice        = "breaker_stall_notice"
+	EventStallWakeRouteHeld = "stall_wake_route_held"
+)
+
+// StallQuestionHoldKey binds a hold to a question, rather than a batch.
+func StallQuestionHoldKey(id string) string { return "question:" + id }
+
+// StallNotice links a stall episode to a real question. A legacy question has
+// already used the regular notification path and must not enter a new batch.
+type StallNotice struct {
+	Objective    string   `json:"objective"`
+	Node         string   `json:"node"`
+	Question     string   `json:"question"`
+	Episode      string   `json:"episode"`
+	Anchor       string   `json:"anchor"`
+	AnchorKind   string   `json:"anchor_kind"`
+	Spend        int64    `json:"spend"`
+	Legacy       bool     `json:"legacy,omitempty"`
+	Destinations []string `json:"destinations,omitempty"`
+}
+
+// StallWakeEpisode records that this question must never fall back to
+// ordinary, unpinned delivery if its manager outbox entry is lost.
+func (q Question) StallWakeEpisode() string {
+	for _, d := range q.Deliveries {
+		if d.StallEpisode != "" {
+			return d.StallEpisode
+		}
+	}
+	return ""
+}
+
+func (q Question) HasUrgentBreakerProvenance() bool {
+	for _, d := range q.Deliveries {
+		if d.UrgentBreaker {
+			return true
+		}
+	}
+	return false
+}
+
+// HasStallBreakerShape checks the original question surface. Marked rows
+// whose fields were edited still belong to stall handling, but no longer
+// match the evidence needed to batch or deduplicate the operator question.
+func (q Question) HasStallBreakerShape() bool {
+	return q.ScopeKind == "node" && q.Kind == QuestionBreaker && q.Text == "breaker: "+StallBreakerReason
+}
+
+// IsStallWake classifies before mutable routing or urgency rules.
+func (q Question) IsStallWake() bool {
+	return q.StallWakeEpisode() != "" || q.HasStallBreakerShape()
+}
+
+func (s StallNotice) HasIdentity() bool {
+	return s.Objective != "" && s.Node != "" && s.Question != "" && s.Episode != ""
 }
 
 // EventObjectiveDecision records when a stored answer last changed without copying its text.

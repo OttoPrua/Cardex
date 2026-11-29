@@ -831,6 +831,10 @@ func (st *step) openQuestion(kind model.QuestionKind, scope, scopeKind, text str
 }
 
 func (st *step) openFreshQuestion(kind model.QuestionKind, scope, scopeKind, text string, deliver bool) (string, error) {
+	return st.openFreshQuestionWithWake(kind, scope, scopeKind, text, deliver, "", false)
+}
+
+func (st *step) openFreshQuestionWithWake(kind model.QuestionKind, scope, scopeKind, text string, deliver bool, stallEpisode string, urgentBreaker bool) (string, error) {
 	question := model.Question{
 		Objective: st.snap.obj.ID,
 		Scope:     scope,
@@ -841,9 +845,11 @@ func (st *step) openFreshQuestion(kind model.QuestionKind, scope, scopeKind, tex
 	}
 	if deliver {
 		question.Deliveries = []model.Delivery{{
-			At:          st.now,
-			Adapter:     "file",
-			Destination: st.snap.obj.Origin,
+			At:            st.now,
+			Adapter:       "file",
+			Destination:   st.snap.obj.Origin,
+			StallEpisode:  stallEpisode,
+			UrgentBreaker: urgentBreaker,
 		}}
 	}
 	if err := st.db.CreateQuestion(st.ctx, &question); err != nil {
@@ -1720,7 +1726,8 @@ func (st *step) advance() error {
 		if err := st.noteReopenGap(node); err != nil {
 			return err
 		}
-		reason, ok := EvaluateBreaker(st.breakerInput(node.ID))
+		in := st.breakerInput(node.ID)
+		reason, ok := EvaluateBreaker(in)
 		if !ok {
 			continue
 		}
@@ -1728,7 +1735,11 @@ func (st *step) advance() error {
 		if err := st.pauseNode(node.ID); err != nil {
 			return err
 		}
-		if _, err := st.openQuestion(model.QuestionBreaker, node.ID, "node", "breaker: "+reason, true); err != nil {
+		if reason == model.StallBreakerReason {
+			if err := st.openStallQuestion(node.ID, in); err != nil {
+				return err
+			}
+		} else if err := st.openUrgentBreaker(node.ID, reason); err != nil {
 			return err
 		}
 	}
@@ -1832,7 +1843,7 @@ func (st *step) reopenConsumedSinceGap(nodeID string) bool {
 func (st *step) breakerKey(nodeID, reason string) string {
 	in := st.breakerInput(nodeID)
 	facts := withoutReplanFacts(in.Attempts)
-	if reason == "no merge within stall window" {
+	if reason == model.StallBreakerReason {
 		return reason + "\n" + stallAnchorKey(in, facts)
 	}
 	ids := breakerEvidenceIDs(facts, reason)

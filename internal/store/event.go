@@ -77,9 +77,12 @@ func scanEvent(sc scanner) (model.Event, error) {
 		return e, err
 	}
 	var err error
-	if e.TS, err = parseTime(ts); err != nil {
+	if e.TS, err = parseTime(ts); err != nil && e.Entity != model.StallNoticeEntity {
 		return e, err
 	}
+	// Stall history uses a separate fail-closed parser. Keep the identity
+	// and raw payload so a bad timestamp protects the affected question
+	// without aborting unrelated DevStep work or approvals.
 	if data == "" {
 		data = `{}`
 	}

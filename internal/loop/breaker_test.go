@@ -164,8 +164,8 @@ func TestBreakerReplanAbsorbed(t *testing.T) {
 		f.attempt(sib, 0, model.OutcomeTestsFailed, ch.ID, "fresh")
 		f.attempt(sib, 1, model.OutcomeTestsFailed, ch.ID, "fresh")
 		f.step()
-		if len(cardsKind(f, model.KindReplan)) != 2 || len(questionsKind(f, model.QuestionBreaker)) != 1 {
-			t.Fatalf("new breaker replans %d questions %+v", len(cardsKind(f, model.KindReplan)), f.questions())
+		if len(cardsKind(f, model.KindReplan)) != 2 || len(questionsKind(f, model.QuestionBreaker)) != 2 {
+			t.Fatalf("an open stall must not shadow a new urgent breaker: replans %d questions %+v", len(cardsKind(f, model.KindReplan)), f.questions())
 		}
 		f.step()
 		if len(cardsKind(f, model.KindReplan)) != 2 {

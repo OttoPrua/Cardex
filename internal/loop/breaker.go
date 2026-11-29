@@ -310,7 +310,7 @@ func EvaluateBreaker(in BreakerInput) (string, bool) {
 		return fmt.Sprintf("repair streak %d on %s", n, parent), true
 	}
 	if stalled(in, cfg) {
-		return "no merge within stall window", true
+		return model.StallBreakerReason, true
 	}
 	return "", false
 }

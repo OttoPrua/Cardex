@@ -1784,7 +1784,7 @@ func (r *Runner) notifyWithStallHistory(ctx context.Context, db *store.Store, qu
 		if q.Answer != "" {
 			continue
 		}
-		boundApproval := !outbox.Readable && independentlyBoundApproval(ctx, db, q)
+		boundApproval := outbox.NeedsIndependentAuthority() && independentlyBoundApproval(ctx, db, q)
 		switch outbox.Classify(q, boundApproval) {
 		case stallwake.Immediate:
 			immediate = append(immediate, q)
@@ -1796,7 +1796,7 @@ func (r *Runner) notifyWithStallHistory(ctx context.Context, db *store.Store, qu
 			}
 		}
 	}
-	// A history failure makes old breakers ambiguous; it does not consume
+	// Incomplete history makes unbound questions ambiguous; it does not consume
 	// the independent typed urgent or card-bound approval delivery path.
 	if err := r.notifyQuestions(ctx, db, immediate); err != nil {
 		return errors.Join(err, historyErr)

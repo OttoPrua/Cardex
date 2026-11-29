@@ -22,11 +22,13 @@ stall outbox failure handling. Newly created urgent breakers carry typed
 evidence. Both question creation and delivery consult one authority
 classification: protected historical IDs cannot take the ordinary path
 after field edits; uncertain unmarked breakers stay held, while typed urgent
-and unrelated approvals remain dispatchable. If the ledger itself cannot
-be read (as opposed to containing a malformed but attributable record),
-only typed urgent breakers or approvals with an exact active card wait
-link take the independent path. Other untyped questions resume after a
-successful read.
+and unrelated approvals remain dispatchable when the damage is
+attributable to specific question IDs. If the ledger cannot be read or a
+damaged record cannot be bounded to known IDs, ordinary delivery based
+only on a question's current kind is held. Typed urgent breakers and
+approvals with an exact active card wait link still take the independent
+path unless positive stall evidence protects that question. The wider
+hold lasts until the ledger can again establish question lineage.
 
 A SQLite event keeps the immutable batch before the notifier is called. The
 ID is derived from the objective, the pinned destination set, and question
@@ -43,11 +45,16 @@ Invalid or partial outbox records hold ambiguous external stalls but do not
 block creation of marked local operator questions or unrelated urgent
 delivery. Marked questions never become ordinary messages after an edit.
 Historical questions use the legacy path only when the history is clean
-and unclaimed, or their explicit legacy record matches without conflict.
-Question-level holds and attributable batch facts take precedence over
+and unclaimed, or their explicit legacy record matches without conflict
+and all damaged records are attributable. A batch with a damaged payload
+can still bound affected IDs if its member list reproduces its manifest
+ID, but cannot grant delivery. Question-level holds and attributable batch facts take precedence over
 legacy fallback; batch receipts or holds without their manifest make the
 history incomplete. The pin describes the configured adapter
-route; it does not attest external account ownership. The report lists each node, question, clock anchor, observed duration
+route; it does not attest external account ownership. Production uses the
+pin-aware notifier. The injected Runner.Notify test callback is only
+called with an exactly matching visible route; its implementation and
+delivery behavior cannot be attested by the scheduler. The report lists each node, question, clock anchor, observed duration
 and CardeX-recorded tokens (not provider billing). Successful destinations
 are tracked in the existing reminder ledger. Restart retries the same
 batch only at unfinished hops; Hermes keeps one wake ID and requires its

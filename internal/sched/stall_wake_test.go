@@ -277,7 +277,7 @@ func TestUrgentNoticeRunsBeforeBrokenStallHistory(t *testing.T) {
 	}
 	defer raw.Close()
 	if _, err := raw.ExecContext(ctx, "INSERT INTO events(id,ts,entity,event_type,data) VALUES (?,?,?,?,?)",
-		"e-bad-stall-history", "not-an-event-time", model.StallNoticeEntity, model.EventStallNotice, "{}"); err != nil {
+		"e-bad-stall-history", "not-an-event-time", model.StallNoticeEntity, model.EventStallNotice, `{"question":"unrelated-stall"}`); err != nil {
 		t.Fatal(err)
 	}
 	r := New(home)
@@ -321,22 +321,40 @@ func setStallReceiver(t *testing.T, home, target string) {
 }
 
 func TestStallWakeCorruptHistoryCannotFallBackToCurrentRoute(t *testing.T) {
-	for _, tc := range []struct{ name, typ, data string }{
-		{"bad-json", model.EventStallNotice, "{"},
-		{"null", model.EventStallNotice, "null"},
-		{"missing-id", model.EventStallNotice, `{"objective":"a","node":"node-unknown","episode":"fixture"}`},
-		{"missing-pins", model.EventStallNotice, `{"objective":"a","node":"node-unknown","question":"unknown","episode":"fixture"}`},
-		{"bad-pin", model.EventStallNotice, `{"objective":"a","node":"node-unknown","question":"unknown","episode":"fixture","destinations":["not-a-digest"]}`},
-		{"malformed-batch", stallWakeBatched, `{"objective":"a","items":[]}`},
-		{"malformed-receipt", stallWakeDelivered, `"not-a-batch-id"`},
-		{"orphaned-receipt", stallWakeDelivered, `"stall-wake-` + strings.Repeat("a", 64) + `"`},
-		{"orphaned-batch-hold", model.EventStallWakeRouteHeld, `"stall-wake-` + strings.Repeat("a", 64) + `"`},
+	for _, tc := range []struct {
+		name, typ, data string
+		attributable    bool
+	}{
+		{"bad-json", model.EventStallNotice, "{", false},
+		{"null", model.EventStallNotice, "null", false},
+		{"missing-id", model.EventStallNotice, `{"objective":"a","node":"node-unknown","episode":"fixture"}`, false},
+		{"missing-pins", model.EventStallNotice, `{"objective":"a","node":"node-unknown","question":"unknown","episode":"fixture"}`, true},
+		{"bad-pin", model.EventStallNotice, `{"objective":"a","node":"node-unknown","question":"unknown","episode":"fixture","destinations":["not-a-digest"]}`, true},
+		{"malformed-batch", stallWakeBatched, `{"objective":"a","items":[]}`, false},
+		{"malformed-receipt", stallWakeDelivered, `"not-a-batch-id"`, false},
+		{"orphaned-receipt", stallWakeDelivered, `"stall-wake-` + strings.Repeat("a", 64) + `"`, false},
+		{"orphaned-batch-hold", model.EventStallWakeRouteHeld, `"stall-wake-` + strings.Repeat("a", 64) + `"`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, home := stallWakeTestDB(t)
 			now := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
-			urgent := plantWakeQuestion(t, db, "a", "urgent", model.QuestionFreeze, "approve now?")
+			urgent := plantWakeQuestion(t, db, "a", "urgent", model.QuestionBreaker, "breaker: consecutive failures 3")
+			urgent.Deliveries = []model.Delivery{{At: now, Adapter: "file", UrgentBreaker: true}}
+			if err := db.UpdateQuestion(ctx, &urgent); err != nil {
+				t.Fatal(err)
+			}
+			bound := plantWakeQuestion(t, db, "a", "bound-approval", model.QuestionCustom, "approve the card?")
+			bound.ScopeKind, bound.Scope = "card", "active-card"
+			if err := db.UpdateQuestion(ctx, &bound); err != nil {
+				t.Fatal(err)
+			}
+			card := model.Card{ID: bound.Scope, Objective: bound.Objective, Title: "active card", Kind: model.KindDev,
+				Tier: model.TierT2, Status: model.CardNeedsInput, WaitQuestionID: bound.ID}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			ordinary := plantWakeQuestion(t, db, "a", "ordinary", model.QuestionFreeze, "node approval?")
 			unknown := plantWakeQuestion(t, db, "a", "unknown", model.QuestionBreaker, "breaker: "+model.StallBreakerReason)
 			proven := plantWakeQuestion(t, db, "a", "proven-legacy", model.QuestionBreaker, "breaker: "+model.StallBreakerReason)
 			if err := noteStallWake(ctx, db, model.EventStallNotice, model.StallNotice{
@@ -355,8 +373,15 @@ func TestStallWakeCorruptHistoryCannotFallBackToCurrentRoute(t *testing.T) {
 				sent = append(sent, msg.QuestionID)
 				return nil
 			}
-			if err := r.notify(ctx, db); err == nil || !slices.Equal(sent, []string{urgent.ID, proven.ID}) {
-				t.Fatalf("unsafe fallback or blocked urgent for %s: sent %v, err %v", unknown.ID, sent, err)
+			err := r.notify(ctx, db)
+			want := []string{urgent.ID, bound.ID}
+			if tc.attributable {
+				want = append(want, ordinary.ID, proven.ID)
+			}
+			slices.Sort(sent)
+			slices.Sort(want)
+			if err == nil || !slices.Equal(sent, want) {
+				t.Fatalf("wrong notification scope for %s: sent %v, want %v, err %v", unknown.ID, sent, want, err)
 			}
 		})
 	}
@@ -571,7 +596,7 @@ func TestStallWakeDurableAuthorityOutranksHistoricalEdits(t *testing.T) {
 			historical := plantWakeQuestion(t, db, "a", "verified-legacy-breaker", model.QuestionBreaker, "breaker: repeated error")
 			if broken {
 				if err := db.AppendEvent(ctx, &model.Event{Entity: model.StallNoticeEntity,
-					Type: model.EventStallNotice, Data: []byte("null"), TS: now}); err != nil {
+					Type: model.EventStallNotice, Data: []byte(`{"question":"unrelated-stall"}`), TS: now}); err != nil {
 					t.Fatal(err)
 				}
 			}

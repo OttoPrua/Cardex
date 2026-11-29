@@ -38,6 +38,7 @@ type Index struct {
 	Legacy         map[string]model.StallNotice
 	LegacyConflict map[string]bool
 	Corrupt        bool
+	UnknownLineage bool // some history cannot be bounded to known question IDs
 	Batches        []Batch
 	Assigned       map[string]bool
 	Settled        map[string]bool
@@ -51,6 +52,7 @@ func Parse(events []model.Event) (Index, error) {
 	}
 	out.Readable = true
 	var firstErr error
+	manifestLineage := map[string]bool{}
 	taint := func(id string) {
 		out.Corrupt = true
 		if firstErr == nil {
@@ -74,7 +76,16 @@ func Parse(events []model.Event) (Index, error) {
 		case model.EventStallNotice:
 			var item model.StallNotice
 			if json.Unmarshal(ev.Data, &item) != nil || !item.HasIdentity() || ev.TS.IsZero() {
-				rejectLegacy(item.Question)
+				// A malformed route/timestamp need not obscure the question ID.
+				// Recover only that field, not a partial delivery authority.
+				var identity struct {
+					Question string `json:"question"`
+				}
+				if json.Unmarshal(ev.Data, &identity) == nil && identity.Question != "" {
+					rejectLegacy(identity.Question)
+				} else {
+					out.UnknownLineage = true
+				}
 				taint(ev.ID)
 				continue
 			}
@@ -107,6 +118,7 @@ func Parse(events []model.Event) (Index, error) {
 		case model.EventStallWakeRouteHeld:
 			var id string
 			if json.Unmarshal(ev.Data, &id) != nil || (!validWakeID(id) && !isQuestionStallHold(id)) {
+				out.UnknownLineage = true
 				taint(ev.ID)
 				continue
 			}
@@ -116,14 +128,36 @@ func Parse(events []model.Event) (Index, error) {
 			if json.Unmarshal(ev.Data, &batch) != nil || !validStallBatch(batch) {
 				// A partial batch may still positively identify members.
 				// It proves no route, but cannot become a legacy grant.
-				for _, item := range batch.Items {
+				var lineage struct {
+					ID           string   `json:"id"`
+					Objective    string   `json:"objective"`
+					Destinations []string `json:"destinations"`
+					Items        []struct {
+						Question string `json:"question"`
+					} `json:"items"`
+				}
+				lineageErr := json.Unmarshal(ev.Data, &lineage)
+				manifest := Batch{ID: lineage.ID, Objective: lineage.Objective, Destinations: lineage.Destinations}
+				complete := lineageErr == nil && len(lineage.Items) > 0
+				for _, item := range lineage.Items {
 					if item.Question != "" {
 						out.Assigned[item.Question] = true
+					} else {
+						complete = false
 					}
+					manifest.Items = append(manifest.Items, Item{StallNotice: model.StallNotice{Question: item.Question}})
+				}
+				// An unchecked partial member list is positive evidence for
+				// its known IDs, not evidence that no other IDs were affected.
+				if !complete || !validWakeID(manifest.ID) || manifest.ID != BatchID(manifest) {
+					out.UnknownLineage = true
+				} else {
+					manifestLineage[manifest.ID] = true
 				}
 				taint(ev.ID)
 				continue
 			}
+			manifestLineage[batch.ID] = true
 			out.Batches = append(out.Batches, batch)
 			for _, item := range batch.Items {
 				if out.Assigned[item.Question] {
@@ -134,25 +168,25 @@ func Parse(events []model.Event) (Index, error) {
 		case EventDelivered, EventObsolete:
 			var id string
 			if json.Unmarshal(ev.Data, &id) != nil || !validWakeID(id) {
+				out.UnknownLineage = true
 				taint(ev.ID)
 				continue
 			}
 			out.Settled[id] = true
 		default:
+			out.UnknownLineage = true
 			taint(ev.ID)
 		}
 	}
-	manifest := map[string]bool{}
-	for _, batch := range out.Batches {
-		manifest[batch.ID] = true
-	}
 	for id := range out.Held {
-		if validWakeID(id) && !manifest[id] {
+		if validWakeID(id) && !manifestLineage[id] {
+			out.UnknownLineage = true
 			taint(id)
 		}
 	}
 	for id := range out.Settled {
-		if !manifest[id] {
+		if !manifestLineage[id] {
+			out.UnknownLineage = true
 			taint(id)
 		}
 	}
@@ -242,12 +276,18 @@ func (o Index) Protects(id string) bool {
 	return recorded || o.Held[model.StallQuestionHoldKey(id)] || o.Assigned[id] || o.LegacyConflict[id]
 }
 
+// NeedsIndependentAuthority is true when absence from the known ID sets
+// is not evidence that a question is unrelated to the stall outbox.
+func (o Index) NeedsIndependentAuthority() bool {
+	return !o.Readable || o.UnknownLineage
+}
+
 func (o Index) Classify(q model.Question, independentlyBoundApproval bool) Class {
 	if q.StallWakeEpisode() != "" || o.Protects(q.ID) {
 		return ProtectedStall
 	}
 	if prior, found := o.Legacy[q.ID]; found {
-		if o.Readable && q.HasStallBreakerShape() && q.Objective == prior.Objective && q.Scope == prior.Node &&
+		if !o.NeedsIndependentAuthority() && q.HasStallBreakerShape() && q.Objective == prior.Objective && q.Scope == prior.Node &&
 			!q.HasUrgentBreakerProvenance() {
 			return LegacyStall
 		}
@@ -259,9 +299,8 @@ func (o Index) Classify(q model.Question, independentlyBoundApproval bool) Class
 		}
 		return Hold
 	}
-	// With no trustworthy enumeration, the absence of a protected ID is
-	// unknown. Editable kind/text cannot grant a legacy or ordinary route.
-	if !o.Readable {
+	// Editable kind/text cannot grant a route with incomplete lineage.
+	if o.NeedsIndependentAuthority() {
 		if independentlyBoundApproval && q.Kind != model.QuestionBreaker {
 			return Immediate
 		}

@@ -1819,12 +1819,11 @@ func (r *Runner) notify(ctx context.Context, db *store.Store) error {
 		if len(q.Deliveries) > 0 {
 			continue
 		}
-		q.Deliveries = append(q.Deliveries, model.Delivery{
+		if err := db.RecordFirstQuestionDelivery(ctx, q, model.Delivery{
 			At:          r.now().UTC(),
 			Adapter:     "sched",
 			Destination: q.ID,
-		})
-		if err := db.UpdateQuestion(ctx, &q); err != nil {
+		}); err != nil {
 			return err
 		}
 	}

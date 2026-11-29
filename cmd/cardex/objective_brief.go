@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
@@ -79,7 +80,16 @@ func objectiveResumeBrief(home string, asJSON bool, args []string, stdout, stder
 		if err != nil {
 			return err
 		}
-		view = buildObjectiveResume(o, nodes, cards, qs, events)
+		var visible []model.Question
+		for _, q := range qs {
+			projected := loop.PresentManualQuestion(ctx, db, q)
+			if projected.Kind == model.QuestionManualIntegration &&
+				(projected.Answer == model.OptionalManualHeld || projected.Answer == model.OptionalManualRetired) {
+				continue
+			}
+			visible = append(visible, projected)
+		}
+		view = buildObjectiveResume(o, nodes, cards, visible, events)
 		return nil
 	})
 	if err != nil {

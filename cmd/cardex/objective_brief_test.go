@@ -89,3 +89,35 @@ func TestObjectiveResumeBriefCLI(t *testing.T) {
 	}
 	t.Logf("synthetic recovery: existing 3 CLI outputs %d bytes; objective brief 1 output %d bytes (text), %d bytes (JSON)", legacyBytes, len(out), len(jout))
 }
+
+func TestObjectiveResumeBriefOmitsNonactionableManualHandoff(t *testing.T) {
+	home := t.TempDir()
+	ctx := t.Context()
+	db := openBriefDB(t, home)
+	o := model.Objective{ID: "o-demo", Project: "p-demo", Mode: model.ModeAuto, FreezeMode: model.FreezeSafe, Status: model.ObjectivePaused}
+	if err := db.CreateProject(ctx, &model.Project{ID: o.Project}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &o); err != nil {
+		t.Fatal(err)
+	}
+	manual := model.Question{ID: "held-handoff", Objective: o.ID, Scope: o.ID, ScopeKind: "objective", Kind: model.QuestionManualIntegration,
+		Text: "Old manual fast-forward instructions", Options: []string{"confirm", "reject"}}
+	ordinary := model.Question{ID: "ordinary-question", Objective: o.ID, Scope: o.ID, ScopeKind: "objective", Kind: model.QuestionCustom, Text: "Other question"}
+	for _, q := range []model.Question{manual, ordinary} {
+		if err := db.CreateQuestion(ctx, &q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, extra := range [][]string{nil, {"--json"}} {
+		args := append([]string{"--home", home, "objective", "brief", o.ID}, extra...)
+		code, out, stderr := runMain(t, args...)
+		if code != 0 || stderr != "" || strings.Contains(out, manual.ID) || strings.Contains(out, manual.Text) || !strings.Contains(out, ordinary.ID) {
+			t.Fatalf("brief included nonactionable handoff or hid unrelated question: code %d, %q %q", code, out, stderr)
+		}
+	}
+	stored, err := db.GetQuestion(ctx, manual.ID)
+	if err != nil || stored.Answer != "" || stored.Text != manual.Text {
+		t.Fatalf("brief changed durable question: %+v %v", stored, err)
+	}
+}

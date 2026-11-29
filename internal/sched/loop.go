@@ -112,7 +112,7 @@ func New(home string) *Runner {
 // Questions returns the question service for db with the hook New registered.
 // An unhooked question.New only stores the answer.
 func (r *Runner) Questions(db *store.Store) question.Service {
-	svc := question.New(db, nil)
+	svc := loop.GuardOptionalCompletionAnswers(db, question.New(db, nil))
 	if r != nil && r.rankAnswer != nil {
 		question.AfterAnswer(svc, func(ctx context.Context, q model.Question) error {
 			return r.rankAnswer(ctx, db, q)
@@ -490,17 +490,26 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 	}
 	var first error
 	for _, obj := range objs {
-		if obj.Mode != model.ModeAuto || obj.Status != model.ObjectiveActive {
+		if obj.Mode != model.ModeAuto {
 			continue
 		}
 		var stepErr error
-		if r.Engine != nil {
-			stepErr = r.Engine(ctx, obj.ID)
-		} else {
-			stepErr = designStep(ctx, obj.ID)
-			if stepErr == nil || errors.Is(stepErr, loop.ErrNotImplemented) {
-				stepErr = devStep(ctx, obj.ID)
+		switch obj.Status {
+		case model.ObjectiveDoneCandidate:
+			// Only the exact approved optional-comparison continuation may
+			// resume here. It does not call design or a custom engine.
+			stepErr = loop.ResumeOptionalComparisonCandidate(ctx, db, obj)
+		case model.ObjectiveActive:
+			if r.Engine != nil {
+				stepErr = r.Engine(ctx, obj.ID)
+			} else {
+				stepErr = designStep(ctx, obj.ID)
+				if stepErr == nil || errors.Is(stepErr, loop.ErrNotImplemented) {
+					stepErr = devStep(ctx, obj.ID)
+				}
 			}
+		default:
+			continue
 		}
 		if stepErr == nil || errors.Is(stepErr, loop.ErrNotImplemented) {
 			continue
@@ -1778,6 +1787,10 @@ func (r *Runner) notify(ctx context.Context, db *store.Store) error {
 		if q.Answer != "" || cardFinished(ctx, db, q) {
 			continue
 		}
+		q = loop.PresentManualQuestion(ctx, db, q)
+		if q.Answer != "" {
+			continue
+		}
 		msg, err := r.deliveryMessage(ctx, db, q)
 		if err != nil {
 			return err
@@ -1806,12 +1819,11 @@ func (r *Runner) notify(ctx context.Context, db *store.Store) error {
 		if len(q.Deliveries) > 0 {
 			continue
 		}
-		q.Deliveries = append(q.Deliveries, model.Delivery{
+		if err := db.RecordFirstQuestionDelivery(ctx, q, model.Delivery{
 			At:          r.now().UTC(),
 			Adapter:     "sched",
 			Destination: q.ID,
-		})
-		if err := db.UpdateQuestion(ctx, &q); err != nil {
+		}); err != nil {
 			return err
 		}
 	}

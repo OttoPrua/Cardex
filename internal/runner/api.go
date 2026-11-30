@@ -29,6 +29,7 @@ type LaunchSpec struct {
 	DropEnv            []string       // Provider env reference names never passed to executor children.
 	RelayURL           string         // API 渠道每次运行绑定的本机地址。
 	RelayKey           string         // 本次运行的临时本机访问能力；不是供应商凭据。
+	GrokApproval       GrokApproval   // grok 无人值守授权模式；零值保持现状。其他执行器忽略。
 }
 
 // RunResult is what a fake attempt produced.

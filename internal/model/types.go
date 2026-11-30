@@ -190,9 +190,10 @@ func (r RouteReason) SelectedTier(selected Route) Tier {
 
 // Usage is token consumption with where the number came from.
 type Usage struct {
-	Tokens     int64   `json:"tokens"`     // 消耗的 token 数。
-	Source     string  `json:"source"`     // 用量来源，例如事件流或时长估算。
-	Confidence float64 `json:"confidence"` // 置信度，0 到 1。
+	BudgetUsage *BudgetUsage `json:"budget_usage,omitempty"`
+	Tokens      int64        `json:"tokens"`     // 消耗的 token 数。
+	Source      string       `json:"source"`     // 用量来源，例如事件流或时长估算。
+	Confidence  float64      `json:"confidence"` // 置信度，0 到 1。
 }
 
 // Attempt is one executor run of a card.

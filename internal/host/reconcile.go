@@ -97,6 +97,20 @@ func persistLostHost(ctx context.Context, db *store.Store, observed model.Attemp
 		if !sameReconcileClaim(observed, current) || processAlive(current.PID) {
 			return nil
 		}
+		claimed, budgetErr := db.StrictBudgetAttemptClaimed(ctx, current)
+		if budgetErr != nil && !errors.Is(budgetErr, store.ErrStrictBudgetBlocked) {
+			return budgetErr
+		}
+		if claimed || budgetErr != nil {
+			// The lost host cannot prove what crossed its transport. Do not
+			// parse logs for spend or reach normal commit/review/continuation.
+			reason := "strict budget host exited without a complete receipt; reservation retained"
+			if err := recordStoppedStrictBudget(ctx, db, current, nil, 0, reason, now, claimed && budgetErr == nil); err != nil {
+				return err
+			}
+			return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + current.ID, Type: "host_lost", TS: now,
+				Data: json.RawMessage(`{"strict_token_budget":true,"usage":"unknown"}`)})
+		}
 		current.EndedAt = now
 		if current.ErrorExcerpt == "" {
 			current.ErrorExcerpt = "host process exited before recording a result"

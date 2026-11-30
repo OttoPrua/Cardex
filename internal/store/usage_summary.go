@@ -5,15 +5,18 @@ import (
 	"fmt"
 	"math"
 	"sort"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
 
 // AttemptUsageSummary is numeric evidence for one persisted attempt. It does
 // not count provider turns or tool calls as additional attempts.
 type AttemptUsageSummary struct {
-	ID     string `json:"id"`
-	Index  int    `json:"index"`
-	Total  *int64 `json:"total"`
-	Source string `json:"source,omitempty"`
+	ID          string             `json:"id"`
+	Index       int                `json:"index"`
+	Total       *int64             `json:"total"`
+	Source      string             `json:"source,omitempty"`
+	BudgetUsage *model.BudgetUsage `json:"budget_usage,omitempty"`
 }
 
 // CardUsageSummary separates the sum of known values from a complete total.
@@ -50,7 +53,7 @@ func (s *Store) SummarizeCardUsage(ctx context.Context, cardID string) (CardUsag
 	var sum int64
 	var known int
 	for _, a := range attempts {
-		x := AttemptUsageSummary{ID: a.ID, Index: a.Index, Source: a.Usage.Source}
+		x := AttemptUsageSummary{ID: a.ID, Index: a.Index, Source: a.Usage.Source, BudgetUsage: a.Usage.BudgetUsage}
 		if a.Usage.Source == "" || a.Usage.Confidence <= 0 || a.Usage.Tokens < 0 {
 			report.UnknownAttempts++
 		} else {

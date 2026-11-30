@@ -284,7 +284,7 @@ func attemptDispositionHeld(ctx context.Context, db *store.Store, id string) (bo
 		return false, err
 	}
 	for _, event := range events {
-		if event.Type == model.EventCompatibleAttemptHeld || event.Type == model.EventCompatibleRefusedNoWire || event.Type == model.EventLegacyClaudeBuildHeld {
+		if event.Type == model.EventStrictBudgetStopped || event.Type == model.EventCompatibleAttemptHeld || event.Type == model.EventCompatibleRefusedNoWire || event.Type == model.EventLegacyClaudeBuildHeld {
 			return true, nil
 		}
 	}

@@ -6,10 +6,6 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
-// strongWorkflowPrototypeVersion is reserved only. The official global
-// migration must run after the actual T1 v15 migration, never skip it.
-const strongWorkflowPrototypeVersion = 16
-
 var strongWorkflowPrototypeDDL = []string{
 	`CREATE TABLE IF NOT EXISTS strong_run_plans (
 		run_id TEXT NOT NULL, revision INTEGER NOT NULL, plan_sha TEXT NOT NULL, plan_json BLOB NOT NULL,
@@ -66,9 +62,9 @@ var strongWorkflowPrototypeDDL = []string{
 func (s *Store) InstallStrongWorkflowPrototype(ctx context.Context) error {
 	return s.WithWriteTx(ctx, func(ctx context.Context) error {
 		// Installing the isolated prototype is never a shortcut for T1.
-		// It deliberately leaves the global database version at typed v15.
+		// It deliberately leaves the current global schema unchanged.
 		var version int
-		if err := s.q(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&version); err != nil || version != strongWorkflowPrototypeVersion-1 {
+		if err := s.q(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&version); err != nil || version != latestSchema {
 			return model.ErrStrongPlan
 		}
 		active, err := s.TierConventionActive(ctx)

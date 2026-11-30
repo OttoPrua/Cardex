@@ -101,10 +101,11 @@ const objectiveGroupUsage = `objective — read and update objective records
 purpose: add, list, show, brief, set, pause, resume, or cancel an objective
 
 parameters:
-  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
+  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
   list    --project --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> --json
+  budget  <id> --json   strict non-cache budget, reservations and known spend
   set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit
   pause   <id>
   resume  <id>
@@ -254,6 +255,7 @@ parameters:
   import  --objective <id> --file <manifest.json> [--apply] [--origin <kind:id>] --json
   list    --objective --changed-since <RFC3339> --fields <name> [--origin <kind:id>] --json
   show    <id> --brief --claims --attempts all [--origin <kind:id>] --json --summary
+  usage   <id> --json   legacy and versioned per-attempt usage
   cancel  <id>
   retry   <id>
   pause   <id>

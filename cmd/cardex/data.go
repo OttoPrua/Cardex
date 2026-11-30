@@ -166,6 +166,8 @@ func cmdObjective(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		return objectiveList(home, asJSON, args[1:], stdout, stderr)
 	case "show":
 		return objectiveShow(home, asJSON, args[1:], stdout, stderr)
+	case "budget":
+		return budgetReport(home, args[1:], true, stdout, stderr)
 	case "brief":
 		return objectiveResumeBrief(home, asJSON, args[1:], stdout, stderr)
 	case "set":
@@ -193,6 +195,9 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	fs.Var(soft, "soft-tokens", "soft token budget")
 	fs.Var(hard, "hard-tokens", "hard token budget")
 	fs.Var(priority, "priority", "priority")
+	attemptBudget := fs.Int64("strict-attempt-tokens", 0, "hard non-cache tokens per attempt (requires --strict-objective-tokens)")
+	objectiveBudget := fs.Int64("strict-objective-tokens", 0, "total non-cache budget (requires --strict-attempt-tokens)")
+
 	mode := fs.String("mode", string(model.ModeAuto), "auto or manual")
 	freeze := fs.String("freeze-mode", string(model.FreezeSafe), "safe or fast")
 	originFlag := fs.String("origin", "", "origin session kind:id; a present flag wins over CARDEX_ORIGIN")
@@ -205,6 +210,12 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
+	strictBudget := flagSeen(fs, "strict-attempt-tokens") || flagSeen(fs, "strict-objective-tokens")
+	if strictBudget && (*attemptBudget <= 0 || *objectiveBudget <= 0) {
+		fmt.Fprintln(stderr, "both strict budgets must be explicitly set to positive token counts")
+		return 2
+	}
+
 	_ = originFlag
 	origin := resolvedOrigin(args)
 	if *project == "" {
@@ -276,9 +287,14 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		return 1
 	}
 	defer db.Close()
-	err = db.WithTx(context.Background(), func(ctx context.Context) error {
+	err = db.WithWriteTx(context.Background(), func(ctx context.Context) error {
 		if err := db.CreateObjective(ctx, &o); err != nil {
 			return err
+		}
+		if strictBudget {
+			if err := db.ConfigureStrictAttemptBudget(ctx, o.ID, model.StrictAttemptBudget{AttemptTokens: *attemptBudget, ObjectiveTokens: *objectiveBudget}); err != nil {
+				return err
+			}
 		}
 		if len(reasons) == 0 {
 			return nil
@@ -413,6 +429,9 @@ func cmdCard(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		return cardList(home, asJSON, args[1:], stdout, stderr)
 	case "show":
 		return cardShow(home, asJSON, args[1:], stdout, stderr)
+
+	case "usage":
+		return budgetReport(home, args[1:], false, stdout, stderr)
 	case "cancel", "retry", "pause", "resume", "revive":
 		return cardTransition(home, asJSON, args[0], args[1:], stdout, stderr)
 	case "absorb":

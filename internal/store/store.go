@@ -19,7 +19,7 @@ import (
 )
 
 // latestSchema is the migration applied by Open.
-const latestSchema = TierConventionSchema
+const latestSchema = 16
 
 // ErrAppendOnly is returned by event update and delete.
 var ErrAppendOnly = errors.New("event is append-only")
@@ -720,6 +720,17 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 			return err
 		}
 	}
+	if current < 16 {
+		for _, stmt := range migration16 {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration 16 (attempt budgets): %w", err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (16, ?)`, formatTime(time.Now())); err != nil {
+			return err
+		}
+	}
+
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}

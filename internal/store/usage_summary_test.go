@@ -79,6 +79,9 @@ func TestBudgetUsageRoundTripLeavesLegacyAccountingUnchanged(t *testing.T) {
 	if err != nil || summary.Total == nil || *summary.Total != 440 || summary.UnknownAttempts != 0 || len(summary.Attempts) != 2 {
 		t.Fatalf("legacy aggregate changed: %+v (%v)", summary, err)
 	}
+	if summary.BudgetUnknown != 2 || summary.BudgetTotal != nil || summary.BudgetKnownTotal != nil {
+		t.Fatalf("unknown strict usage reported as a total: %+v", summary)
+	}
 	if summary.Attempts[0].BudgetUsage != nil {
 		t.Fatal("legacy attempt was populated with invented budget evidence")
 	}

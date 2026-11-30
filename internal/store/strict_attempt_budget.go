@@ -76,6 +76,16 @@ type StrictBudgetReport struct {
 	BlockReason       string                     `json:"block_reason,omitempty"`
 }
 
+// MarshalJSON does not report zero strict spend for an objective that has
+// never opted in. The original token total is available through card usage.
+func (r StrictBudgetReport) MarshalJSON() ([]byte, error) {
+	if r.Policy == nil {
+		return []byte(`{"policy":null,"status":"disabled"}`), nil
+	}
+	type report StrictBudgetReport
+	return json.Marshal(report(r))
+}
+
 func (s *Store) StrictBudgetStatus(ctx context.Context, objective string) (StrictBudgetReport, error) {
 	var report StrictBudgetReport
 	err := s.WithTx(ctx, func(tx context.Context) error {
@@ -83,7 +93,18 @@ func (s *Store) StrictBudgetStatus(ctx context.Context, objective string) (Stric
 		if err != nil || b == nil {
 			return err
 		}
-		report = StrictBudgetReport{Policy: b, AccountingVersion: 1, Remaining: b.ObjectiveTokens}
+		report = StrictBudgetReport{Policy: b, AccountingVersion: model.BudgetUsageVersion, Remaining: b.ObjectiveTokens}
+		var missing int
+		if err := s.q(tx).QueryRowContext(tx, `SELECT COUNT(*) FROM attempts a JOIN cards c ON c.id=a.card_id
+			LEFT JOIN strict_attempt_reservations r ON r.attempt_id=a.id AND r.card_id=c.id
+			AND r.objective_id=c.objective_id AND r.channel=a.channel AND r.model=a.model
+			WHERE c.objective_id=? AND r.attempt_id IS NULL`, objective).Scan(&missing); err != nil {
+			return err
+		}
+		if missing != 0 {
+			report.UnknownAttempts = missing
+			report.BlockReason = "an attempt is missing a matching reservation; remaining budget is unavailable"
+		}
 		rows, err := s.q(tx).QueryContext(tx, `SELECT r.state,r.ceiling,r.used,a.id,a.ended_at,a.outcome,a.exited
 			FROM strict_attempt_reservations r LEFT JOIN attempts a ON a.id=r.attempt_id WHERE r.objective_id=?`, objective)
 		if err != nil {
@@ -117,7 +138,7 @@ func (s *Store) StrictBudgetStatus(ctx context.Context, objective string) (Stric
 			case "unknown", "invalid":
 				report.UnknownAttempts++
 				dst = &report.Unknown
-				if state == "invalid" {
+				if state == "invalid" && report.BlockReason == "" {
 					report.BlockReason = "a receipt exceeded its reserved maximum or was invalid"
 				}
 			default:
@@ -362,6 +383,17 @@ func (s *Store) HoldStrictBudgetPreparation(ctx context.Context, a model.Attempt
 func (s *Store) StrictBudgetAttemptClaimed(ctx context.Context, a model.Attempt) (bool, error) {
 	r, err := s.budgetReservation(ctx, a.ID)
 	if errors.Is(err, sql.ErrNoRows) {
+		c, err := s.GetCard(ctx, a.Card)
+		if err != nil {
+			return false, err
+		}
+		policy, err := s.StrictAttemptPolicy(ctx, c.Objective)
+		if err != nil {
+			return false, err
+		}
+		if policy != nil {
+			return false, budgetBlock("strict attempt is missing its reservation")
+		}
 		return false, nil
 	}
 	if err != nil {

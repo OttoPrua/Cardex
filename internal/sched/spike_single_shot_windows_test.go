@@ -203,13 +203,6 @@ func (f *spikeTrial) runner(now time.Time) *Runner {
 // a private supervisor with os.Executable, which must resolve to cardex,
 // not this Go test binary. Keep dispatch itself and its admission real.
 func (f *spikeTrial) startBuiltHost(home, id, dir string) (int, <-chan struct{}, windows.Handle, error) {
-	cmd := exec.Command(f.binary, "host", id)
-	cmd.Env = append(os.Environ(),
-		"CARDEX_HOME="+home,
-		"CARDEX_SCHED_HOST=1",
-		"CARDEX_SCHED_ATTEMPT="+id,
-	)
-	proc.Detach(cmd)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return 0, nil, 0, err
 	}
@@ -217,20 +210,29 @@ func (f *spikeTrial) startBuiltHost(home, id, dir string) (int, <-chan struct{},
 	if err != nil {
 		return 0, nil, 0, err
 	}
+	ctx, cancel := context.WithCancel(f.ctx)
+	cmd := exec.CommandContext(ctx, f.binary, "host", id)
+	cmd.Env = append(os.Environ(),
+		"CARDEX_HOME="+home,
+		"CARDEX_SCHED_HOST=1",
+		"CARDEX_SCHED_ATTEMPT="+id,
+	)
+	proc.Detach(cmd)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
+		cancel()
 		log.Close()
 		return 0, nil, 0, err
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
 	if err != nil {
-		_ = cmd.Process.Kill()
+		cancel()
 		_ = cmd.Wait()
 		_ = log.Close()
 		return 0, nil, 0, err
 	}
 	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); _ = log.Close(); close(done) }()
+	go func() { defer cancel(); _ = cmd.Wait(); _ = log.Close(); close(done) }()
 	return cmd.Process.Pid, done, h, nil
 }
 

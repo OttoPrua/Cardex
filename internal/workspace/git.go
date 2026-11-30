@@ -560,11 +560,15 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	if branch == "" && !review {
 		return "", fmt.Errorf("workspace: missing author branch")
 	}
-	path, pathInfo, ok := retainedCheckoutPath(worktree)
-	if !ok || repo == "" {
+	requested, err := filepath.Abs(worktree)
+	if err != nil || worktree == "" || repo == "" {
 		return "", fmt.Errorf("workspace: missing managed checkout")
 	}
-	admin, adminInfo := retainedLinkedAdmin(ctx, repo, path, pathInfo)
+	path, pathInfo, ok := retainedCheckoutPath(requested)
+	if !ok {
+		return "", fmt.Errorf("workspace: missing managed checkout")
+	}
+	admin, adminInfo := linkedAdmin(ctx, repo, path, pathInfo, true)
 	if adminInfo == nil {
 		return "", fmt.Errorf("workspace: checkout does not belong to the project")
 	}
@@ -592,11 +596,11 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		}
 	}
 	check := func(head string) error {
-		current, currentInfo, ok := retainedCheckoutPath(worktree)
+		current, currentInfo, ok := retainedCheckoutPath(requested)
 		if !ok || current != path || !os.SameFile(pathInfo, currentInfo) {
 			return fmt.Errorf("workspace: candidate checkout changed")
 		}
-		dir, info := retainedLinkedAdmin(ctx, repo, path, pathInfo)
+		dir, info := linkedAdmin(ctx, repo, path, pathInfo, true)
 		if info == nil || dir != admin || !os.SameFile(adminInfo, info) {
 			return fmt.Errorf("workspace: candidate Git directory changed")
 		}
@@ -714,15 +718,35 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		// own clean, exact checkout evidence before and after acceptance.
 		return "", nil
 	}
+	// Only product enumeration and staging use the operator's normal
+	// Git config (e.g. global ignore patterns and a Git LFS clean filter).
+	// Drop ambient Git overrides, bind the proven checkout and index, and
+	// retain credential stripping at this child boundary.
+	stageEnv := proc.GitObjectScopeEnv(os.Environ())
+	for _, key := range []string{"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"} {
+		if value, ok := os.LookupEnv(key); ok {
+			stageEnv = append(stageEnv, key+"="+value)
+		}
+	}
+	stageCommand := func(args ...string) *exec.Cmd {
+		fixed := []string{"--no-replace-objects", "--no-optional-locks", "--git-dir=" + admin, "--work-tree=" + path,
+			"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never"}
+		cmd := proc.Git(ctx, stageEnv, append(fixed, args...)...)
+		cmd.Dir = path
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+filepath.Join(admin, "index"), "GIT_TERMINAL_PROMPT=0",
+			"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=")
+		return cmd
+	}
 	// Enumerate changed tracked paths (including deletions) and nonignored
 	// untracked paths. Pass names literally, NUL-delimited, in a single add.
-	paths, err := git("ls-files", "--modified", "--deleted", "--others", "--exclude-standard", "-z")
+	args := []string{"ls-files", "--modified", "--deleted", "--others", "--exclude-standard", "-z"}
+	paths, err := stageCommand(args...).Output()
 	if err != nil {
-		return "", err
+		return "", GitFailure(ctx, path, args, err, nil)
 	}
 	var stage strings.Builder
 	seen := make(map[string]bool)
-	for name := range strings.SplitSeq(paths, "\x00") {
+	for name := range strings.SplitSeq(string(paths), "\x00") {
 		root, _, _ := strings.Cut(name, "/")
 		if name == "" || receipt(root) || seen[name] {
 			continue
@@ -733,7 +757,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	}
 	if stage.Len() > 0 {
 		args := []string{"--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"}
-		cmd := command(args...)
+		cmd := stageCommand(args...)
 		cmd.Stdin = strings.NewReader(stage.String())
 		if err := cmd.Run(); err != nil {
 			return "", GitFailure(ctx, path, args, err, nil)

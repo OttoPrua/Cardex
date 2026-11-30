@@ -165,10 +165,14 @@ func retainedCheckoutPath(path string) (string, os.FileInfo, bool) {
 	return normalized, current, true
 }
 
-// The active admin directory selected by Git must be a real child of this
-// repository's worktrees directory, with two regular, absolute link files
-// naming this exact checkout and admin. Unverifiable layouts stay held.
 func retainedLinkedAdmin(ctx context.Context, repo, path string, pathInfo os.FileInfo) (string, os.FileInfo) {
+	return linkedAdmin(ctx, repo, path, pathInfo, false)
+}
+
+// The admin dir must be a real child of this repository's worktrees
+// directory, with regular reciprocal links to this exact checkout. Only
+// candidate capture allows Git's relative link format.
+func linkedAdmin(ctx context.Context, repo, path string, pathInfo os.FileInfo, relativeLinks bool) (string, os.FileInfo) {
 	topRaw, err := optionalGitOutput(ctx, path, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	topRaw = filepath.FromSlash(topRaw)
 	if err != nil || !filepath.IsAbs(topRaw) {
@@ -229,7 +233,11 @@ func retainedLinkedAdmin(ctx context.Context, repo, path string, pathInfo os.Fil
 	if err != nil {
 		return "", nil
 	}
-	dotGit := retainedGitPointer(back, "")
+	var forwardBase, backBase string
+	if relativeLinks {
+		forwardBase, backBase = path, adminPath
+	}
+	dotGit := retainedGitPointer(back, "", backBase)
 	if filepath.Base(dotGit) != ".git" {
 		return "", nil
 	}
@@ -241,20 +249,29 @@ func retainedLinkedAdmin(ctx context.Context, repo, path string, pathInfo os.Fil
 	if err != nil {
 		return "", nil
 	}
-	target, targetInfo, ok := retainedCheckoutPath(retainedGitPointer(forward, "gitdir: "))
+	target, targetInfo, ok := retainedCheckoutPath(retainedGitPointer(forward, "gitdir: ", forwardBase))
 	if !ok || target != adminPath || !os.SameFile(adminInfo, targetInfo) {
 		return "", nil
 	}
 	return adminPath, adminInfo
 }
 
-func retainedGitPointer(raw []byte, prefix string) string {
+func retainedGitPointer(raw []byte, prefix, relativeTo string) string {
 	value, ok := strings.CutPrefix(strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r"), prefix)
-	path := filepath.FromSlash(value)
-	if !ok || strings.ContainsAny(value, "\x00\n\r") || !filepath.IsAbs(path) || !optionalLegalRootSpelling(path) {
+	if !ok || value == "" || strings.ContainsAny(value, "\x00\n\r") {
 		return ""
 	}
-	return path
+	path := filepath.FromSlash(value)
+	if filepath.IsAbs(path) {
+		if !optionalLegalRootSpelling(path) {
+			return ""
+		}
+		return path
+	}
+	if relativeTo == "" || filepath.VolumeName(path) != "" || strings.HasPrefix(path, string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.Join(relativeTo, path)
 }
 
 func retainedWorktrees(ctx context.Context, repo string) (string, error) {

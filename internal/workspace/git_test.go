@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/OttoPrua/Cardex/internal/proc"
 )
 
 func TestCreateNamesBaseAndExclude(t *testing.T) {
@@ -1197,6 +1199,95 @@ func TestCommitCandidateOnlyProduct(t *testing.T) {
 				if mode == "author receipt" && gitOut(t, wt.Path, "show", "HEAD:"+result) != "runtime result" {
 					t.Fatal("receipt removed from author tree")
 				}
+			}
+		})
+	}
+}
+
+func TestCommitCandidateNormalGitCompatibility(t *testing.T) {
+	for _, mode := range []string{"global clean and ignore", "Git relative links", "relative configured worktree root"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			repo, root := initRepo(t), t.TempDir()
+			write := func(file, text string) {
+				t.Helper()
+				if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "Git relative links" {
+				help, _ := gitOptional(repo, "worktree", "add", "-h")
+				if !strings.Contains(help, "relative-paths") {
+					t.Skip("installed Git does not support relative worktree links")
+				}
+				gitOut(t, repo, "config", "worktree.useRelativePaths", "true")
+			}
+			if mode == "relative configured worktree root" {
+				t.Chdir(repo)
+				root = filepath.Join("..", "worktrees")
+			}
+			m := Git{}
+			wt, err := m.Create(ctx, CreateRequest{CardID: "card", AttemptID: "a", ObjectiveID: "obj",
+				RepoPath: repo, WorktreeRoot: root, IntegrationBranch: "main"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "Git relative links" {
+				dotGit, err := os.ReadFile(filepath.Join(wt.Path, ".git"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				pointer, ok := strings.CutPrefix(strings.TrimSpace(string(dotGit)), "gitdir: ")
+				if !ok || filepath.IsAbs(filepath.FromSlash(pointer)) {
+					t.Fatalf("fixture did not use a Git-generated relative link: %q", dotGit)
+				}
+				admin := gitOut(t, wt.Path, "rev-parse", "--absolute-git-dir")
+				back, err := os.ReadFile(filepath.Join(admin, "gitdir"))
+				if err != nil || filepath.IsAbs(filepath.FromSlash(strings.TrimSpace(string(back)))) {
+					t.Fatalf("fixture did not use a Git-generated relative back link: %q, %v", back, err)
+				}
+			}
+			if mode == "relative configured worktree root" && filepath.IsAbs(wt.Path) {
+				t.Fatalf("fixture lost configured relative spelling: %s", wt.Path)
+			}
+			const product = "normal product payload"
+			write(filepath.Join(wt.Path, "product.lfs"), product)
+			write(filepath.Join(wt.Path, ".cardex-result.md"), "ignored runtime output")
+			write(filepath.Join(wt.Path, ".cardex-strong-references.json"), "untracked runtime metadata")
+			want := product
+			if mode == "global clean and ignore" {
+				// Model the clean subprocess without git-lfs or any network:
+				// Git hashes the input and stages the resulting text.
+				global := filepath.Join(t.TempDir(), "gitconfig")
+				excludes := filepath.Join(t.TempDir(), "ignores")
+				t.Setenv("GIT_CONFIG_GLOBAL", global)
+				t.Setenv("CARDEX_API_CAPTURE_FIXTURE", "synthetic")
+				t.Setenv("CAPTURE_FIXTURE_PROVIDER", "synthetic")
+				ctx = proc.WithCompatibleCredentialNames(ctx, []string{"CAPTURE_FIXTURE_PROVIDER"})
+				write(excludes, "*.local-fixture\n")
+				gitOut(t, repo, "config", "--global", "core.excludesFile", excludes)
+				// Model an existing worktree that inherits the global ignore file.
+				gitOut(t, wt.Path, "config", "--worktree", "--unset", "core.excludesFile")
+				gitOut(t, repo, "config", "--global", "filter.fixture.clean",
+					`sh -c 'test -z "$CARDEX_API_CAPTURE_FIXTURE" && test -z "$CAPTURE_FIXTURE_PROVIDER" && git hash-object --stdin'`)
+				gitOut(t, repo, "config", "--global", "filter.fixture.required", "true")
+				write(filepath.Join(wt.Path, ".gitattributes"), "*.lfs filter=fixture\n")
+				write(filepath.Join(wt.Path, "ignored.local-fixture"), "must not be staged")
+				want = gitOut(t, wt.Path, "hash-object", "--no-filters", "product.lfs")
+			}
+			head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture product", false)
+			if err != nil || head == "" {
+				t.Fatalf("candidate = %q, %v", head, err)
+			}
+			if got := gitOut(t, wt.Path, "show", head+":product.lfs"); got != want {
+				t.Fatalf("captured product = %q, want %q", got, want)
+			}
+			wantNames := "product.lfs"
+			if mode == "global clean and ignore" {
+				wantNames = ".gitattributes\nproduct.lfs"
+			}
+			if got := gitOut(t, wt.Path, "diff", "--name-only", wt.BaseCommit, head); got != wantNames {
+				t.Fatalf("captured paths = %q, want %q", got, wantNames)
 			}
 		})
 	}

@@ -560,8 +560,13 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	if branch == "" && !review {
 		return "", fmt.Errorf("workspace: missing author branch")
 	}
+	spelling := strings.TrimRight(filepath.ToSlash(worktree), "/")
+	if spelling == "" || !candidatePathIsCanonical(spelling) ||
+		(!filepath.IsAbs(worktree) && filepath.VolumeName(worktree) != "") {
+		return "", fmt.Errorf("workspace: invalid managed checkout path")
+	}
 	requested, err := filepath.Abs(worktree)
-	if err != nil || worktree == "" || repo == "" {
+	if err != nil || repo == "" {
 		return "", fmt.Errorf("workspace: missing managed checkout")
 	}
 	path, pathInfo, ok := retainedCheckoutPath(requested)

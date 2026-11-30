@@ -268,10 +268,18 @@ func retainedGitPointer(raw []byte, prefix, relativeTo string) string {
 		}
 		return path
 	}
-	if relativeTo == "" || filepath.VolumeName(path) != "" || strings.HasPrefix(path, string(filepath.Separator)) {
+	if relativeTo == "" || filepath.VolumeName(path) != "" || strings.HasPrefix(path, string(filepath.Separator)) ||
+		!candidatePathIsCanonical(path) {
 		return ""
 	}
 	return filepath.Join(relativeTo, path)
+}
+
+// Git's canonical relative link may start with parent steps, but it does
+// not cancel a named component. Prove the written path before resolving it:
+// a nonexistent component followed by ".." is not a path to the target.
+func candidatePathIsCanonical(path string) bool {
+	return filepath.ToSlash(path) == filepath.ToSlash(filepath.Clean(path))
 }
 
 func retainedWorktrees(ctx context.Context, repo string) (string, error) {

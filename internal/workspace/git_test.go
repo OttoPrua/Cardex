@@ -1063,7 +1063,7 @@ func TestRemoveStaleGitdirIsReportedNotDeleted(t *testing.T) {
 }
 
 func TestCommitCandidateOnlyProduct(t *testing.T) {
-	for _, mode := range []string{"products", "staged receipt", "author receipt", "historic receipt", "alternate index", "alternate directory", "missing branch", "detached review", "named detached review", "attached review", "unresolved merge", "uncommitted merge", "foreign checkout", "wrong base"} {
+	for _, mode := range []string{"products", "staged receipt", "author receipt", "historic receipt", "alternate index", "alternate directory", "missing branch", "detached review", "named detached review", "attached review", "unresolved merge", "uncommitted merge", "foreign checkout", "wrong base", "noncanonical recorded checkout"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			repo := initRepo(t)
@@ -1146,8 +1146,11 @@ func TestCommitCandidateOnlyProduct(t *testing.T) {
 			case "missing branch":
 				wt.Branch = ""
 			}
-			candidateRepo, candidateBase := repo, wt.BaseCommit
+			candidateRepo, candidatePath, candidateBase := repo, wt.Path, wt.BaseCommit
 			switch mode {
+			case "noncanonical recorded checkout":
+				candidatePath = filepath.Dir(wt.Path) + string(filepath.Separator) +
+					filepath.FromSlash("not-present/../") + filepath.Base(wt.Path)
 			case "foreign checkout":
 				candidateRepo = initRepo(t)
 			case "wrong base":
@@ -1157,7 +1160,7 @@ func TestCommitCandidateOnlyProduct(t *testing.T) {
 				candidateBase = gitOut(t, repo, "rev-parse", "HEAD")
 			}
 			before := wt.BaseCommit
-			head, err := m.CommitCandidate(ctx, candidateRepo, wt.Path, wt.Branch, candidateBase, "capture product", review)
+			head, err := m.CommitCandidate(ctx, candidateRepo, candidatePath, wt.Branch, candidateBase, "capture product", review)
 			if mode == "products" {
 				if err != nil || head == "" || head == before {
 					t.Fatalf("candidate = %q, %v", head, err)
@@ -1290,5 +1293,26 @@ func TestCommitCandidateNormalGitCompatibility(t *testing.T) {
 				t.Fatalf("captured paths = %q, want %q", got, wantNames)
 			}
 		})
+	}
+}
+
+// A stale link with a missing intermediate directory is not a valid
+// reciprocal link, even if a lexical clean would erase that component.
+func TestCommitCandidateRejectsNoncanonicalRelativeLink(t *testing.T) {
+	parent := t.TempDir()
+	checkout := filepath.Join(parent, "checkout")
+	admin := filepath.Join(parent, "admin")
+	for _, path := range []string{checkout, admin} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const link = "../checkout/.git\n"
+	if got := retainedGitPointer([]byte(link), "", admin); got != filepath.Join(checkout, ".git") {
+		t.Fatalf("canonical relative link = %q", got)
+	}
+	const stale = "../not-present/../checkout/.git\n"
+	if got := retainedGitPointer([]byte(stale), "", admin); got != "" {
+		t.Fatalf("accepted stale relative metadata: %q", got)
 	}
 }

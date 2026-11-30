@@ -1,8 +1,18 @@
 # Cardex 派发指引（给管理 Agent）
 
-这份说明写给替 使用者（owner） 操作 Cardex 的管理 Agent，例如 Codex、Hermes 或者其他 BOT。它讲两件事：一是有哪些功能、具体怎么用；二是每个功能为什么这样设计。遇到这里没写到的情况，就按第二部分的初衷去推断该怎么派。
+这是管理 Agent 的按需参考，不必通读。日常派发和巡检从 [派发 Skill](../../skills/cardex-dispatch/SKILL.md) 进入。
 
-命令细节以 `cardex <命令> --help` 为准。每条命令都要带上 `--home <数据目录>`，需要机读结果时加 `--json`。
+用 `--home <数据目录>` 或 `CARDEX_HOME` 指定数据目录。命令细节见 `cardex <命令> --help`。
+
+## 会话轮换
+
+一线程一目标。上下文约 8 万 token 或阶段结束时，用 `cardex objective brief <id>` 和待办交接，新线程从 brief 恢复，不重读整份文档。先用 `cardex --json notify list` 核对旧订阅的范围和事件。用新线程的 origin 执行 `cardex notify add --id <新订阅> --from-origin --objective <目标>`；如需沿用事件过滤或 Hermes 收件根目录，保留相应的 `--events` 和 `--root`。重复 id 不覆盖。
+
+用 `cardex notify test <新订阅>` 确认收得到。只有旧订阅的全部范围和事件都已有接收者接替时，才执行 `cardex notify remove <旧订阅>`；单目标订阅不能替代项目级或多目标订阅，其他目标尚未迁移时保留旧订阅。
+
+迁移只替换注册接收者；不会改已存的 origin 或配置里的 fallback，旧 Codex 线程仍可能收到这些路由的消息。新派发使用新 origin，并在新线程用 `question list` 和 `blockers` 对账未结事项。
+
+可建议 Otto 将管理用 Codex profile 的 `model_auto_compact_token_limit` 设为约 `80000`；由他本人确认并配置。
 
 ## 一、为什么有 Cardex
 
@@ -69,7 +79,7 @@ cardex --home ~/.cardex card add --objective <目标> --kind dev --tier T2 \
 写卡的原则：
 
 - 一张卡做一件能独立验收的事。可以并行的部分拆成多张卡，并分别声明写域。
-- 同一批里互不依赖的卡一次全部建出来，不要为了“稳妥”用 `--dep` 把它们串起来。需要先读回再开跑时，先建 `--status paused` 的目标，全部卡读回后只 `objective resume` 一次。收到某张卡的通知时只处理那张卡，其他卡照常推进。
+- [批量派发](guide.md#批量导入卡)时只声明真实依赖。需要先读回再开跑时，先暂停目标，全部读回后再恢复。
 - 正文要写清楚“不要动什么”。这比写清楚“要做什么”更能防止改动越界。
 - 卡建好以后，可以 `cancel`、`retry`、`pause`、`resume`、`revive`，但卡本身的字段不能改。想换个做法，就取消旧卡再建一张新卡。
 
@@ -142,10 +152,7 @@ Chrome 的位置按顺序找：环境变量 `CARDEX_CHROME`、`config.json` 里�
 
 ## 八、排查
 
-- `cardex blockers` 列出各未结束目标中卡住的卡与原因；可用 `--objective <id>` 缩小范围，或用 `--json` 读取结构化结果。它也显示被暂停目标或未完成依赖挡住的就绪卡，但不预测下一轮的渠道选择。
-- 卡停在 `needs_input`：看 `question list` 和 `card show <id>` 的 wait_reason。
-- 卡停在 `waiting`：wait_reason 会写明被哪张卡占了哪个符号。
-- 没派到期望的渠道：用 `route explain <card>` 看红线、定位表和模型族过滤。
-- 渠道异常：`channel check`、`doctor`、`proxy check`。
+- 卡住时先看 `cardex blockers --objective <id>`；`needs_input` 再看 `question list`。
+- 只在有具体路由或渠道问题时用 `route explain <card>`、`channel check`、`doctor` 或 `proxy check`。
 
 更完整的说明见 [使用指南](guide.md)、[设计说明](design.md)、[本轮目标](goals.md)，以及 [派发 Skill](../../skills/cardex-dispatch/SKILL.md)。

@@ -17,7 +17,7 @@ func must(err error) {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--fixture-descendant" {
-		time.Sleep(15 * time.Second)
+		time.Sleep(28 * time.Second)
 		return
 	}
 	exe, err := os.Executable()
@@ -48,14 +48,14 @@ func main() {
 	_, err = fmt.Fprintf(log, "%d %d %s\n", os.Getpid(), time.Now().UnixNano(), model)
 	must(err)
 	must(log.Close())
-	if scenario == "deadline" || scenario == "canceled" || scenario == "lost-host" {
+	if scenario == "deadline" || scenario == "canceled" || scenario == "lost-host" || scenario == "lost-supervisor" {
 		child := exec.Command(exe, "--fixture-descendant")
 		must(child.Start())
 		// Rename only after the child handle exists and the receipt is complete.
 		must(os.WriteFile(receipt+".child.tmp", []byte(fmt.Sprint(child.Process.Pid)), 0600))
 		must(os.Rename(receipt+".child.tmp", receipt+".child"))
 		// Bounded even if the candidate accidentally launches outside containment.
-		time.Sleep(15 * time.Second)
+		time.Sleep(28 * time.Second)
 		must(child.Wait())
 	}
 	if strings.HasPrefix(scenario, "post-") || scenario == "acceptance-fails" || scenario == "positive" || scenario == "legacy-post" || scenario == "invalid-result" {

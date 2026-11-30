@@ -76,14 +76,11 @@ func superviseSingleShot(ctx context.Context, db *store.Store, home string, a mo
 	worker.Env = []string{} // never re-enter detached scheduler/host bootstrap
 	worker.Stdin, worker.Stdout, worker.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
 	proc.NewGroup(worker)
-	group, closeGroup, err := prepareSingleShotWorker(worker, controlR, reportW)
+	group, closeGroup, err := startSingleShotWorker(worker, controlR, reportW)
 	if err != nil {
 		return report, err
 	}
 	defer closeGroup()
-	if err := worker.Start(); err != nil {
-		return report, err
-	}
 	_ = controlR.Close()
 	_ = reportW.Close()
 	// Loss of the host closes this unshared write descriptor. Explicit
@@ -115,9 +112,8 @@ func superviseSingleShot(ctx context.Context, db *store.Store, home string, a mo
 	finishWorker := func(kill bool) error {
 		_ = controlW.Close()
 		if kill {
-			// We have not reaped the worker. Its PID is still reserved
-			// even if it died already, so its original group cannot
-			// have been recycled. Never use a saved numeric PGID.
+			// Keep the unreaped Unix worker PID or the Windows Job handle.
+			// Never signal a saved group ID.
 			killSingleShotOwnedGroup(group)
 		}
 		// It may already have joined the host group after observing exit.
@@ -315,8 +311,7 @@ func workerSingleShot(req singleShotCommand, parentGroup, group int, controlClos
 		Env:   append(proc.ExecutorEnv(req.Env), proc.ManagedExecutorEnv+"=1"),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 	}
-	// The executor inherits the fresh worker-led process group. The
-	// worker's still-reserved PID pins that group identity.
+	// Unix inherits the worker-led group; Windows binds a dedicated Job at creation.
 	if group == 0 {
 		group = os.Getpid()
 	}
@@ -447,7 +442,7 @@ func workerSingleShot(req singleShotCommand, parentGroup, group int, controlClos
 	if !leave() {
 		return r
 	}
-	// The original worker PID still pins this group even after we leave.
+	// The Unix worker PID or Windows Job handle still pins the group.
 	killSingleShotOwnedGroup(group)
 	// Keep report bounded even if a platform fails to reap; lack of proof
 	// must not permit acceptance.

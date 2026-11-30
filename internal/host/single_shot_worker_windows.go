@@ -32,34 +32,39 @@ func duplicateSpikeHandle(src windows.Handle) (windows.Handle, error) {
 	return out, err
 }
 
-func prepareSingleShotWorker(cmd *exec.Cmd, control, report *os.File) (int, func(), error) {
+func startSingleShotWorker(cmd *exec.Cmd, control, report *os.File) (int, func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return 0, nil, err
 	}
-	all := []windows.Handle{job}
-	cleanup := func() {
-		for _, h := range all {
-			_ = windows.CloseHandle(h)
+	closeJob := func() { _ = windows.CloseHandle(job) }
+	started := false
+	defer func() {
+		if !started {
+			closeJob()
 		}
-	}
+	}()
 	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
-		cleanup()
 		return 0, nil, err
 	}
 	for _, h := range []windows.Handle{windows.Handle(control.Fd()), windows.Handle(report.Fd()), job} {
 		dup, err := duplicateSpikeHandle(h)
 		if err != nil {
-			cleanup()
 			return 0, nil, err
 		}
-		all = append(all, dup)
+		defer windows.CloseHandle(dup)
 		cmd.SysProcAttr.AdditionalInheritedHandles = append(cmd.SysProcAttr.AdditionalInheritedHandles, syscall.Handle(dup))
 		cmd.Args = append(cmd.Args, strconv.FormatUint(uint64(dup), 10))
 	}
-	return int(job), cleanup, nil
+	// Drop these parent copies immediately. In particular, an extra report
+	// writer would hide the death of the only valid supervisor until cutoff.
+	if err := cmd.Start(); err != nil {
+		return 0, nil, err
+	}
+	started = true
+	return int(job), closeJob, nil
 }
 
 func singleShotWorkerHandles(args []string) (*os.File, *os.File, int, func(), bool) {

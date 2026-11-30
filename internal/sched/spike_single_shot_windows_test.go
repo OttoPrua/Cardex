@@ -123,7 +123,7 @@ func newSpikeTrial(t *testing.T, scenario string, health model.Health) *spikeTri
 			default:
 			}
 			// Use only the host started by this fixture. The fake has its
-			// own 15s upper bound if a broken candidate leaks it.
+			// own bounded lifetime if a broken candidate leaks it.
 			if l.handle != 0 {
 				_ = windows.TerminateProcess(l.handle, 199)
 			}
@@ -661,6 +661,70 @@ func TestSingleShotSpikeWindowsFixtureRealDeadlineAndCancellation(t *testing.T) 
 			}
 		})
 	}
+}
+
+// Kill just the durable worker. The surviving outer host must observe report
+// EOF and stop the original job promptly, rather than wait for the deadline.
+func TestSingleShotSpikeWindowsFixtureLostSupervisor(t *testing.T) {
+	f := newSpikeTrial(t, "lost-supervisor", model.HealthOK)
+	const limit = 25 * time.Second
+	f.add(limit.String(), true)
+	now := time.Now().UTC()
+	f.tick(f.runner(now))
+	owner := f.doneHost()
+	executor, child := waitSpikeChild(f)
+	executorHandle := openLiveWindowsSpikeProcess(t, executor)
+	childHandle := openLiveWindowsSpikeProcess(t, child)
+	events, err := f.db.ListEvents(f.ctx, "attempt:"+owner.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var worker struct {
+		PID int `json:"supervisor_pid"`
+	}
+	admitted := 0
+	for _, e := range events {
+		if e.Type == "single_shot_supervisor_admitted" {
+			admitted++
+			if err := json.Unmarshal(e.Data, &worker); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if admitted != 1 || worker.PID <= 1 || worker.PID == owner.pid || worker.PID == executor || worker.PID == child {
+		t.Fatalf("expected one distinct durable worker identity: events=%d worker=%d host=%d executor=%d child=%d", admitted, worker.PID, owner.pid, executor, child)
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(worker.PID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	image := make([]uint16, 32768)
+	size := uint32(len(image))
+	if err = windows.QueryFullProcessImageName(h, 0, &image[0], &size); err != nil || !strings.EqualFold(windows.UTF16ToString(image[:size]), f.binary) {
+		t.Fatalf("refusing to terminate anything except the exact fixture worker image: query=%v", err)
+	}
+	if !liveWindowsSpikeProcess(t, owner.handle) || !liveWindowsSpikeProcess(t, h) || !liveWindowsSpikeProcess(t, executorHandle) || !liveWindowsSpikeProcess(t, childHandle) {
+		t.Fatal("fault injection requires the host, worker, executor, and child to be live")
+	}
+	stoppedFrom := time.Now()
+	if err := windows.TerminateProcess(h, 199); err != nil {
+		t.Fatal(err)
+	}
+	f.waitUntil("worker death stops original executor and child", func() bool {
+		return !liveWindowsSpikeProcess(t, h) && !liveWindowsSpikeProcess(t, executorHandle) && !liveWindowsSpikeProcess(t, childHandle)
+	})
+	elapsed := time.Since(stoppedFrom)
+	if elapsed > 4*time.Second {
+		t.Fatalf("outer host waited for cutoff rather than worker EOF: elapsed=%s limit=%s", elapsed, limit)
+	}
+	f.awaitHostExit(owner)
+	f.restartTicks(now)
+	a := f.audit(1, 1, 1, false)
+	if a.Exit != nil || a.ErrorClass == model.ErrorTimeout || !attemptHasHostStop(f, a, "host_failure") || f.duration(a) != limit {
+		t.Fatalf("worker death did not durably settle as missing-receipt host failure: attempt=%+v diagnostic=%s", a, f.diagnostic())
+	}
+	t.Logf("durable-worker=%d stop-original-executor+child=%s limit=%s host-failure-receipt=true", worker.PID, elapsed, limit)
 }
 
 func TestSingleShotSpikeWindowsFixtureRouteAndStartupFailure(t *testing.T) {

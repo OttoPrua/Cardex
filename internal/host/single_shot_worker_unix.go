@@ -12,9 +12,9 @@ import (
 
 func markSingleShotCloseOnExec(f *os.File) error { syscall.CloseOnExec(int(f.Fd())); return nil }
 
-func prepareSingleShotWorker(cmd *exec.Cmd, control, report *os.File) (int, func(), error) {
+func startSingleShotWorker(cmd *exec.Cmd, control, report *os.File) (int, func(), error) {
 	cmd.ExtraFiles = []*os.File{control, report}
-	return 0, func() {}, nil
+	return 0, func() {}, cmd.Start()
 }
 
 func singleShotWorkerHandles(args []string) (control, report *os.File, group int, closeGroup func(), ok bool) {

@@ -483,12 +483,18 @@ func TestScheduleRunEnqueuesOnce(t *testing.T) {
 }
 
 func TestHostSubcommandUsesGit(t *testing.T) {
+	t.Run("clean candidate", func(t *testing.T) { testHostSubcommandUsesGit(t, false, false) })
+	t.Run("staged receipt held", func(t *testing.T) { testHostSubcommandUsesGit(t, true, false) })
+	t.Run("clean detached reviewer", func(t *testing.T) { testHostSubcommandUsesGit(t, false, true) })
+}
+
+func testHostSubcommandUsesGit(t *testing.T, blocked, review bool) {
 	home := t.TempDir()
 	repo := filepath.Join(home, "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gitCmd := func(args ...string) {
+	gitCmd := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repo
@@ -496,6 +502,7 @@ func TestHostSubcommandUsesGit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
+		return strings.TrimSpace(string(out))
 	}
 	gitCmd("init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("base\n"), 0o644); err != nil {
@@ -509,6 +516,21 @@ func TestHostSubcommandUsesGit(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("worktree: %v\n%s", err, out)
 	}
+	if review {
+		cmd = exec.Command("git", "-C", wt, "checkout", "--detach")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("detach review: %v\n%s", err, out)
+		}
+	}
+	if blocked {
+		if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("fixture receipt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd = exec.Command("git", "-C", wt, "add", "--", ".cardex-result.md")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("stage fixture: %v\n%s", err, out)
+		}
+	}
 	db, err := store.Open(filepath.Join(home, "cardex.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -518,6 +540,9 @@ func TestHostSubcommandUsesGit(t *testing.T) {
 	obj := model.Objective{ID: "o", Project: "p", Title: "o", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
 	ch := model.Channel{ID: "ch", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"fake"}}
 	card := model.Card{ID: "c", Objective: "o", Kind: model.KindDev, Title: "c", Tier: model.TierT2, Status: model.CardRunning}
+	if review {
+		card.Kind = model.KindReview
+	}
 	if err := db.CreateProject(ctx, &proj); err != nil || db.CreateObjective(ctx, &obj) != nil || db.CreateChannel(ctx, &ch) != nil || db.CreateCard(ctx, &card) != nil {
 		t.Fatal("seed")
 	}
@@ -527,6 +552,9 @@ func TestHostSubcommandUsesGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := []byte(`{"attempts":{"0":{"write_files":[{"path":"from-host.txt","content":"ok\n"}],"exit_code":0}}}`)
+	if review {
+		script = []byte(`{"attempts":{"0":{"write_files":[{"path":".cardex-result.md","content":"## 复核结论\npass\n"}],"exit_code":0}}}`)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "script.json"), script, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +567,8 @@ func TestHostSubcommandUsesGit(t *testing.T) {
 	}
 	attempt := model.Attempt{
 		ID: id, Card: "c", Index: 0, Route: model.Route{Channel: "ch", Model: "fake"},
-		Worktree: wt, PromptPath: prompt, StartedAt: time.Now().UTC(),
+		Worktree: wt, Branch: "cardex/o/c/c", BaseCommit: gitCmd("rev-parse", "main"),
+		PromptPath: prompt, StartedAt: time.Now().UTC(),
 	}
 	if err := db.CreateAttempt(ctx, &attempt); err != nil {
 		t.Fatal(err)
@@ -564,6 +593,30 @@ func TestHostSubcommandUsesGit(t *testing.T) {
 	for _, event := range events {
 		if event.Type == "workspace_commit" {
 			data = string(event.Data)
+		}
+	}
+	if blocked {
+		saved, err := db.GetAttempt(ctx, id)
+		if err != nil || saved.Outcome != model.OutcomeViolation || saved.HeadCommit != "" {
+			t.Fatalf("attempt not held: %#v, %v", saved, err)
+		}
+		fresh, err := db.GetCard(ctx, card.ID)
+		if err != nil || fresh.Status != model.CardNeedsInput || !strings.Contains(data, "receipt already tracked or staged") {
+			t.Fatalf("candidate not held: status=%s event=%s error=%v", fresh.Status, data, err)
+		}
+		out, err := exec.Command("git", "-C", wt, "diff", "--cached", "--name-only").CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != ".cardex-result.md" {
+			t.Fatalf("staged evidence changed: %q, %v", out, err)
+		}
+		return
+	}
+	if review {
+		saved, err := db.GetAttempt(ctx, id)
+		if err != nil || saved.EndedAt.IsZero() || saved.Outcome != "" || saved.HeadCommit != "" || data != `{"head":""}` {
+			t.Fatalf("read-only receipt did not retain clean-review semantics: %#v, %s, %v", saved, data, err)
+		}
+		if gitCmd("rev-parse", attempt.Branch) != attempt.BaseCommit {
+			t.Fatal("review changed the author branch")
 		}
 	}
 	if !strings.Contains(data, "head") || strings.Contains(data, "not implemented") {

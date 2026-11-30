@@ -921,14 +921,53 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	// Commit keeps this bound. Write-back below opens another one: a child of
 	// an expired commit context is already expired, so the result would be lost.
-	head, commitErr := workspaceFrom(commitCtx).Commit(commitCtx, attempt.Worktree, "cardex "+card.ID+" "+attempt.ID)
+	mgr := workspaceFrom(commitCtx)
+	native, managed := mgr.(interface {
+		CommitCandidate(context.Context, string, string, string, string, string, bool) (string, error)
+	})
+	var head string
+	var commitErr error
+	msg := "cardex " + card.ID + " " + attempt.ID
+	if managed {
+		var obj model.Objective
+		var project model.Project
+		obj, commitErr = db.GetObjective(commitCtx, card.Objective)
+		if commitErr == nil {
+			project, commitErr = db.GetProject(commitCtx, obj.Project)
+		}
+		if commitErr == nil {
+			head, commitErr = native.CommitCandidate(commitCtx, project.RepoPath, attempt.Worktree, attempt.Branch, attempt.BaseCommit, msg, card.Kind == model.KindReview)
+		}
+	} else {
+		head, commitErr = mgr.Commit(commitCtx, attempt.Worktree, msg)
+	}
 	commitCancel()
 	if commitErr == nil && head != "" {
 		attempt.HeadCommit = head
 	}
 	writeCtx, writeCancel := persistContext(ctx)
 	defer writeCancel()
-	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+	if managed && commitErr != nil {
+		attempt.HeadCommit = ""
+		attempt.Outcome = model.OutcomeViolation
+		const reason = "Candidate capture blocked; inspect the preserved checkout, Git index and author commits"
+		if err := db.WithWriteTx(writeCtx, func(tx context.Context) error {
+			fresh, err := db.GetCard(tx, card.ID)
+			if err != nil {
+				return err
+			}
+			if fresh.Status == model.CardRunning || fresh.Status == model.CardHarvesting {
+				fresh.Status = model.CardNeedsInput
+				fresh.WaitReason = reason
+				if err := db.UpdateCard(tx, &fresh); err != nil {
+					return err
+				}
+			}
+			return db.UpdateAttempt(tx, attempt)
+		}); err != nil {
+			return err
+		}
+	} else if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
 		return err
 	}
 	finishEvent := map[string]any{

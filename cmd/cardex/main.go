@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/proxy"
 	"github.com/OttoPrua/Cardex/internal/sched"
@@ -52,6 +53,9 @@ commands:
 `
 
 func main() {
+	if code, ok := host.RunSingleShotWorker(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	if code, ok := runLiveSnapshotWorker(os.Args[1:]); ok {
 		os.Exit(code)
 	}

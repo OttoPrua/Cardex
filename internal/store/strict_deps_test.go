@@ -145,6 +145,10 @@ func TestStrictDepsV13MigratesBothV12ShapesAndFresh(t *testing.T) {
 
 func dropStrictRuntimeFixture(t *testing.T, db *Store) {
 	t.Helper()
+	if _, err := db.db.ExecContext(t.Context(), `DROP TRIGGER IF EXISTS single_shot_card_definition`); err != nil {
+		t.Fatal(err)
+	}
+	t.Helper()
 	for _, stmt := range []string{
 		`DROP TRIGGER strict_card_insert`, `DROP TRIGGER strict_card_update`,
 		`DROP TRIGGER strict_attempt_insert`, `DROP TRIGGER strict_attempt_update`,
@@ -372,8 +376,8 @@ func TestStrictDepsV13TierUpgradePreservesStrictGuardAndRouteWire(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(ctx); err != nil || v != TierConventionSchema {
-		t.Fatalf("expected upgraded schema %d, got %d: %v", TierConventionSchema, v, err)
+	if v, err := db.SchemaVersion(ctx); err != nil || v != latestSchema {
+		t.Fatalf("expected upgraded schema %d, got %d: %v", latestSchema, v, err)
 	}
 	if versionRows(t, db, 13) != 1 || versionRows(t, db, TierConventionSchema) != 1 {
 		t.Fatal("D1 and T1 activation markers do not coexist")

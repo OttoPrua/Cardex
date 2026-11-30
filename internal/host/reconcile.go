@@ -58,20 +58,29 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 		// hard duration stays recorded as running. Once that duration has
 		// passed, reap the group and store the attempt only after it is gone.
 		dir := roots.AttemptDir(home, a.ID, a.PromptPath)
-		if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); processGroupAlive(pgid) {
-			if !deadlineReached(dir, a.StartedAt, now) {
-				continue
+		single, err := db.SingleShot(ctx, a.Card)
+		if err != nil {
+			return err
+		}
+		if !single.Enabled() {
+			if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); processGroupAlive(pgid) {
+				if !deadlineReached(dir, a.StartedAt, now) {
+					continue
+				}
+				killGroup(pgid)
+				if !waitGroupGone(pgid, 3*time.Second) {
+					continue
+				}
 			}
-			killGroup(pgid)
-			if !waitGroupGone(pgid, 3*time.Second) {
-				continue
+			reapLostBrowser(dir)
+			if err := reapRunScratch(dir, a.ID); err != nil {
+				appendEvent(ctx, db, a.ID, "scratch_cleanup_failed", map[string]string{"error": err.Error()})
 			}
 		}
-		// The executor group is gone, so its browser is an orphan.
-		reapLostBrowser(dir)
-		if err := reapRunScratch(dir, a.ID); err != nil {
-			appendEvent(ctx, db, a.ID, "scratch_cleanup_failed", map[string]string{"error": err.Error()})
-		}
+		// For a protected attempt, control EOF tells the still-live
+		// supervisor to stop its own process group. An ordinal in a file
+		// cannot prove identity after a crash. Don't touch this worktree's
+		// runtime files while cleanup is unproved.
 		if err := persistLostHost(ctx, db, a, now); err != nil {
 			return err
 		}

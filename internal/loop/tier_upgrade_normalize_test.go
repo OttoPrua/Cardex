@@ -51,7 +51,7 @@ func TestTierUpgradeRejectsOutstandingNormalizationAfterDispose(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer raw.Close()
-			if _, err := raw.Exec("DELETE FROM schema_migrations WHERE version=?", store.TierConventionSchema); err != nil {
+			if _, err := raw.Exec("DELETE FROM schema_migrations WHERE version>=?", store.TierConventionSchema); err != nil {
 				t.Fatal(err)
 			}
 			if upgraded, err := store.OpenTierUpgrade(path); err == nil || !strings.Contains(err.Error(), "pending legacy normalization") {

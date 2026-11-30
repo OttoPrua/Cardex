@@ -5,7 +5,7 @@ description: Operate Cardex v2 from a Hermes or Codex management session. Use wh
 
 # Cardex dispatch
 
-This skill covers `--origin`, answering a question, approving a positioning proposal, and handing a decision to 使用者（owner）. Use it from a Hermes or Codex management session. Point every command at the data directory with `--home` or `CARDEX_HOME`.
+This skill covers `--origin`, dispatching a batch of parallel cards, answering a question, approving a positioning proposal, and handing a decision to 使用者（owner）. Use it from a Hermes or Codex management session. Point every command at the data directory with `--home` or `CARDEX_HOME`.
 
 Read [docs/v2/agent-guide.md](../../docs/v2/agent-guide.md) first: it lists every card field and Cardex feature, why each exists, and when to run a card with `--sandbox off`.
 
@@ -29,6 +29,17 @@ cardex card add --objective o --title 实现 --kind dev --origin hermes:<profile
 ```
 
 The objective stores origin on the objective, and `objective show` prints it. The card stores origin as an `origin` event, and `card show` prints it back.
+
+## Dispatching parallel work
+
+Cardex starts every ready card whose `--dep` cards are done, as long as its channel has free concurrency and its `--claim` does not overlap a running card in the same repository. It does not wait for you to release cards one at a time, so dispatch a whole batch at once.
+
+1. Before adding cards, split the work into a dependency graph: which cards need another card's merged result, and which do not.
+2. Add every card of the batch in one go. Independent cards get no `--dep`; a dependent card gets `--dep` on exactly the cards it needs. Never chain unrelated cards with `--dep` just to keep an order, and never hold a card back because another card is still running.
+3. Give each dev card a precise `--claim` (`file` or `file=symbol`). Overlapping claims make the later card wait; disjoint claims run together. The merge queue already merges one card at a time, so parallel cards need no extra ordering for integration.
+4. When cards must be read back before anything runs, add the objective with `--status paused`, add all cards, read them back, then run `objective resume` once for the whole batch.
+5. After resuming, `card list` should show the independent cards running together. A ready card that is not running is held by a `--dep`, a claim (`waiting`, the reason names the holder), a paused objective, or a channel at its concurrency limit; `cardex blockers` lists which. An objective pinned with `--channel`/`--model` runs at most that channel's concurrency.
+6. A notification is about one card. Handle that card (accept, answer, rework) and leave the others running; checks and approval gates apply to the cards that depend on it, not to the whole batch.
 
 ## View status
 

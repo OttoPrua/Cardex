@@ -16,8 +16,8 @@ its reservation. A stopped attempt keeps its worktree and numeric diagnostic
 receipts but cannot become a candidate or continue automatically.
 
 `cardex card usage <id> --json` shows the old recorded total and separately
-versioned numeric evidence per attempt. Null means unmeasured or unverified,
-not zero. Cache reads do not count towards the new metric. Inclusion for cache
+versioned numeric evidence per attempt, including a separate unknown count.
+Null means unmeasured or unverified, not zero. Cache reads do not count towards the new metric. Inclusion for cache
 writes and reasoning depends on the verified schema; arithmetic consistency
 alone cannot prove what a provider field includes.
 
@@ -27,7 +27,10 @@ No paid route is certified for strict budgets in this build. Cursor print's
 streamed text and terminal usage do not guarantee a token limit or allow
 CardeX to reserve capacity before the next request. It is held before sending
 any model request. Its budget amount remains unknown even when its raw counts
-are available. Do not substitute a paid API or a different subscription route.
+are available. The former total is still computed with the old parser. An
+unambiguous terminal stdout result can recover that total if mixed diagnostics
+make the historical log unreadable; it does not replace a readable legacy
+total. Do not substitute a paid API or a different subscription route.
 
 The only executable strict route is the built-in offline Fake fixture. For a
 prepared Fake attempt, its synthetic script accepts a JSON array named

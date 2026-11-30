@@ -818,19 +818,15 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		return nil
 	}
-	var budgetUsage *model.BudgetUsage
-	if budgetStdout != nil {
-		var raw []byte
-		if budgetStdout.cleanEOF && !budgetStdout.overflow && !timedOut && execCtx.Err() == nil {
-			raw = budgetStdout.buf.Bytes()
-		}
-		budgetUsage = runner.DescribeBudgetUsage(r, raw)
+	var cursorStdout []byte
+	if budgetStdout != nil && budgetStdout.cleanEOF && !budgetStdout.overflow && !timedOut && execCtx.Err() == nil {
+		cursorStdout = budgetStdout.buf.Bytes()
 	}
 	if err := capture.Close(); err != nil {
-		_ = finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, budgetUsage, nil)
+		_ = finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, cursorStdout, nil)
 		return err
 	}
-	return finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, budgetUsage, nil)
+	return finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, cursorStdout, nil)
 }
 
 func projectScratch(ctx context.Context, db *store.Store, card model.Card) string {
@@ -1001,13 +997,22 @@ func handoffReview(ctx context.Context, db *store.Store, attempt *model.Attempt,
 	return nil
 }
 
-func finishWithStrictBudget(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, budgetUsage *model.BudgetUsage, strictCharge *int64) error {
+func finishWithStrictBudget(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, cursorStdout []byte, strictCharge *int64) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
 	attempt.EndedAt = time.Now().UTC()
 	attempt.Usage = r.ParseUsage(output)
-	attempt.Usage.BudgetUsage = budgetUsage
+	if cursorPrintBudgetEvidence(r) {
+		evidence := runner.DescribeBudgetUsage(r, cursorStdout)
+		// Preserve a readable legacy total. If the merged log split a
+		// valid stdout result across a diagnostic, recover it using the
+		// same legacy parser and formula, not the non-cache evidence.
+		if attempt.Usage.Source == "" && evidence.Terminal && evidence.Status == model.BudgetUsageUnknown {
+			attempt.Usage = r.ParseUsage(cursorStdout)
+		}
+		attempt.Usage.BudgetUsage = evidence
+	}
 	if strictCharge != nil {
 		attempt.Usage.BudgetUsage = &model.BudgetUsage{Version: model.BudgetUsageVersion, Source: runner.StrictBudgetFake, Status: model.BudgetUsageKnown, Terminal: true, NonCache: strictCharge}
 	}

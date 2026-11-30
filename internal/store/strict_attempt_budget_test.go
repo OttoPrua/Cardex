@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -118,5 +119,58 @@ func TestStrictBudgetContendingWritersAndRestart(t *testing.T) {
 	}
 	if err := restarted.ConfigureStrictAttemptBudget(ctx, objective.ID, model.StrictAttemptBudget{AttemptTokens: 7, ObjectiveTokens: 7}); err == nil {
 		t.Fatal("strict cap changed")
+	}
+}
+
+func TestStrictBudgetDamagedReservationFailsClosed(t *testing.T) {
+	ctx, s := t.Context(), openDB(t)
+	o := model.Objective{ID: "strict-damage", Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+	if err := s.CreateObjective(ctx, &o); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := s.StrictBudgetStatus(ctx, o.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(ok)
+	if err != nil || string(data) != `{"policy":null,"status":"disabled"}` {
+		t.Fatalf("legacy strict report: %s %v", data, err)
+	}
+	if err := s.ConfigureStrictAttemptBudget(ctx, o.ID, model.StrictAttemptBudget{AttemptTokens: 6, ObjectiveTokens: 20}); err != nil {
+		t.Fatal(err)
+	}
+	ch := model.Channel{ID: "fixture-fake", Runner: model.RunnerFake, Health: model.HealthOK}
+	if err := s.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	c := model.Card{ID: "fixture-card", Objective: o.ID, Kind: model.KindDev, Status: model.CardReady}
+	if err := s.CreateCard(ctx, &c); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: "fixture-attempt", Card: c.ID, Route: model.Route{Channel: ch.ID, Model: "fake"}}
+	if err := s.WithWriteTx(ctx, func(tx context.Context) error {
+		if err := s.ReserveStrictBudget(tx, c, a); err != nil {
+			return err
+		}
+		if err := s.CreateAttempt(tx, &a); err != nil {
+			return err
+		}
+		return s.ClaimStrictBudgetPreparation(tx, a)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an incomplete recovery snapshot, not a normal code path.
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM strict_attempt_reservations WHERE attempt_id=?", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := s.StrictBudgetAttemptClaimed(ctx, a); claimed || !errors.Is(err, ErrStrictBudgetBlocked) {
+		t.Fatalf("lost-host fence: %t %v", claimed, err)
+	}
+	got, err := s.StrictBudgetStatus(ctx, o.ID)
+	if err != nil || got.UnknownAttempts != 1 || got.BlockReason == "" || got.Remaining != 0 {
+		t.Fatalf("budget %+v %v", got, err)
+	}
+	if _, err := s.StrictBudgetAdmission(ctx, c, a.Route); !errors.Is(err, ErrStrictBudgetBlocked) {
+		t.Fatalf("admits despite inconsistent ledger: %v", err)
 	}
 }

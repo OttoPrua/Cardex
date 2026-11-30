@@ -60,3 +60,33 @@ func TestCursorPrintBudgetEvidenceOnlyReadsStdout(t *testing.T) {
 		})
 	}
 }
+
+func TestCursorPrintBudgetEvidencePreservesLegacyTotalAcrossChunks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("offline fixture is a Unix shell script")
+	}
+	bin := t.TempDir()
+	// One stdout JSON frame surrounds an unrelated stderr diagnostic.
+	// Neither structured accounting projection should lose the receipt.
+	body := "#!/bin/sh\nprintf '%s' '{\"type\":\"result\",\"result\":\"part one '" +
+		"\n/bin/sleep 0.05\nprintf '%s\\n' 'local diagnostic' >&2\n/bin/sleep 0.05" +
+		"\nprintf '%s\\n' 'part two\",\"usage\":{\"inputTokens\":10,\"outputTokens\":2,\"cacheReadTokens\":5}}'\n"
+	if err := os.WriteFile(filepath.Join(bin, "cursor-agent"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("CURSOR_DATA_DIR", t.TempDir())
+	home, id, _ := seedPreparedCard(t, t.TempDir(), model.RunnerCursor, "", 1, func(c *model.Card) {
+		c.Requires = []string{"sandbox=off"}
+	}, nil)
+	if err := host.Run(context.Background(), home, id); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := loadAttempt(t, home, id)
+	if got.Usage.Tokens != 17 || got.Usage.Source == "" {
+		t.Fatalf("legacy terminal receipt lost: %+v", got.Usage)
+	}
+	if b := got.Usage.BudgetUsage; b == nil || b.NonCache != nil || b.CacheRead == nil || *b.CacheRead != 5 {
+		t.Fatalf("unexpected Cursor budget evidence: %+v", b)
+	}
+}

@@ -70,13 +70,13 @@ stops before ST3. It does not implement automatic cross-run evidence reuse.
 
 ## Migration status
 
-Schema v16 is a **prototype reservation** only. Test fixtures explicitly install
+The prototype holds no global schema version. Test fixtures explicitly install
 these internal tables in temporary SQLite databases after verifying the exact
-typed T1 v15 activation. Ordinary `Open` and the scheduler do not install or
-use them; protocol installation deliberately leaves the global v15 stamp and
-legacy on-disk tier values intact. Before release, the actual public T1 v15
-migration must be present, followed by a tested additive v16 migration. The
-prototype must not mark a real database v16 or skip v15.
+typed T1 v15 activation and the current latest schema (v16 single-shot spikes,
+then v17 attempt budgets). Ordinary `Open` and the scheduler do not install or
+use them; protocol installation leaves the global schema stamp and legacy
+on-disk tier values intact. A real release of these tables needs its own tested
+additive migration after the latest schema.
 
 ## Reproduction
 

@@ -45,7 +45,7 @@ configured request. To run the offline host and receipt tests:
 go test -count=1 -run 'TestStrictAttempt|TestBudgetFake' ./internal/host ./internal/runner
 ```
 
-The schema upgrade prevents old binaries from opening a newly upgraded store.
+Budget storage is schema v17, applied after the v16 single-shot spike migration. The schema upgrade prevents old binaries from opening a newly upgraded store.
 Stop and upgrade existing schedulers and hosts together before configuring a
 strict objective; do not run a mixed-version fleet. The normal pre-migration
 backup is used when configured.

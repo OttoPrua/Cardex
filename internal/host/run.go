@@ -57,6 +57,14 @@ func run(ctx context.Context, home, attemptID string) error {
 		return err
 	}
 	attempt, card := preclaim.Attempt, preclaim.Card
+	reservation, err := db.CheckStrictBudgetPreparation(ctx, attempt)
+	if reservation != nil || errors.Is(err, store.ErrStrictBudgetBlocked) {
+		return runStrictBudget(ctx, db, home, attempt, card)
+	}
+	if err != nil {
+		return err
+	}
+
 	promptPath := roots.ResolveStored(home, attempt.PromptPath)
 	attemptDir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	strict := card.StrictComparison() || attempt.StrictComparison()
@@ -401,6 +409,13 @@ func run(ctx context.Context, home, attemptID string) error {
 			if !reflect.DeepEqual(fresh, attempt) || fresh.Outcome != "" || fresh.Exit != nil || !fresh.EndedAt.IsZero() || (fresh.PID != 0 && fresh.PID != os.Getpid()) {
 				return nil
 			}
+			reservation, err := db.CheckStrictBudgetPreparation(tx, fresh)
+			if err != nil {
+				return err
+			}
+			if reservation != nil {
+				return store.ErrStrictBudgetBlocked
+			}
 			if !strict && syntheticCompatibleRelay == nil {
 				// A host built before the historical park must not claim just
 				// because that park deliberately preserved the old attempt row.
@@ -431,6 +446,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			claimed = true
 			return nil
 		}); err != nil || !claimed {
+			if errors.Is(err, store.ErrStrictBudgetBlocked) {
+				return runStrictBudget(ctx, db, home, attempt, card)
+			}
 			return err
 		}
 	}
@@ -510,8 +528,13 @@ func run(ctx context.Context, home, attemptID string) error {
 		return startFailure(err)
 	}
 	defer capture.Close()
-	var logRead, logWrite *os.File
+	var logRead, logWrite, budgetRead, budgetWrite *os.File
+	var budgetStdout *budgetStdoutCapture
 	var copied chan struct{}
+	closeOutputs := func() {
+		closePipe(logWrite, logRead)
+		closePipe(budgetWrite, budgetRead)
+	}
 	if !needPTY {
 		if strict {
 			prompt, _ := card.ComparisonInput()
@@ -530,9 +553,28 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		cmd.Stdout = logWrite
 		cmd.Stderr = logWrite
+		var budgetCopied chan struct{}
+		if !strict && relay == nil && cursorPrintBudgetEvidence(r) {
+			budgetRead, budgetWrite, err = os.Pipe()
+			if err != nil {
+				closeOutputs()
+				return failStart(ctx, db, &attempt, err)
+			}
+			cmd.Stdout = budgetWrite
+			budgetCopied = make(chan struct{})
+			budgetStdout = &budgetStdoutCapture{}
+			go func() {
+				defer close(budgetCopied)
+				_, err := io.Copy(io.MultiWriter(capture, budgetStdout), budgetRead)
+				budgetStdout.cleanEOF = err == nil
+			}()
+		}
 		copied = make(chan struct{})
 		go func() {
 			defer close(copied)
+			if budgetCopied != nil {
+				defer func() { <-budgetCopied }()
+			}
 			if strict {
 				// Strict results come only from the authenticated relay.
 				// Do not retain arbitrary executor stdout/stderr as answers.
@@ -560,7 +602,7 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	wrapped, err := wrap(cmd, writable)
 	if err != nil {
-		closePipe(logWrite, logRead)
+		closeOutputs()
 		if copied != nil {
 			<-copied
 		}
@@ -581,7 +623,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		fresh, channelErr := db.GetChannel(ctx, attempt.Route.Channel)
 		freshCard, cardErr := db.GetCard(ctx, attempt.Card)
 		if channelErr != nil || cardErr != nil || !comparisonTargetReady(freshCard, attempt, fresh) {
-			closePipe(logWrite, logRead)
+			closeOutputs()
 			if copied != nil {
 				<-copied
 			}
@@ -605,7 +647,7 @@ func run(ctx context.Context, home, attemptID string) error {
 			allowed, err = strictLaunchGateWithReviewScope(ctx, db, &attempt, strictExec, reviewScope)
 		}
 		if err != nil || !allowed {
-			closePipe(logWrite, logRead)
+			closeOutputs()
 			if copied != nil {
 				<-copied
 			}
@@ -704,7 +746,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		_ = session.Master.Close()
 	} else {
 		if err := wrapped.Start(); err != nil {
-			closePipe(logWrite, logRead)
+			closeOutputs()
 			// Cmd.Start failed without handing us a process. The subsequent
 			// process-group persistence failures are NOT no-spawn paths.
 			// Exclude preparatory browser/relay children from this proof.
@@ -720,7 +762,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		if err := persistExecutorGroup(attemptDir, pid); err != nil {
 			killGroup(pid)
 			_ = wrapped.Wait()
-			closePipe(logWrite, logRead)
+			closeOutputs()
 			return startFailure(err)
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
@@ -728,7 +770,14 @@ func run(ctx context.Context, home, attemptID string) error {
 			_ = logWrite.Close()
 			logWrite = nil
 		}
+		if budgetWrite != nil {
+			_ = budgetWrite.Close()
+			budgetWrite = nil
+		}
 		release := func() {
+			if budgetRead != nil {
+				_ = budgetRead.Close()
+			}
 			if logRead != nil {
 				_ = logRead.Close()
 			}
@@ -738,9 +787,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		stop, killed, fired = armGroup(execCtx, pid, limit, release)
 		waitErr = wrapped.Wait()
 		waitCopy(copied, stop, killed, pid)
-		if logRead != nil {
-			_ = logRead.Close()
-		}
+		release()
 	}
 	if goalMode {
 		driveErr = noteGoalExit(ctx, db, attempt.ID, goalRunner, waitErr, driveErr, goalStatus != "")
@@ -771,11 +818,19 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		return nil
 	}
+	var budgetUsage *model.BudgetUsage
+	if budgetStdout != nil {
+		var raw []byte
+		if budgetStdout.cleanEOF && !budgetStdout.overflow && !timedOut && execCtx.Err() == nil {
+			raw = budgetStdout.buf.Bytes()
+		}
+		budgetUsage = runner.DescribeBudgetUsage(r, raw)
+	}
 	if err := capture.Close(); err != nil {
-		_ = finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus)
+		_ = finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, budgetUsage, nil)
 		return err
 	}
-	return finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus)
+	return finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, budgetUsage, nil)
 }
 
 func projectScratch(ctx context.Context, db *store.Store, card model.Card) string {
@@ -946,12 +1001,17 @@ func handoffReview(ctx context.Context, db *store.Store, attempt *model.Attempt,
 	return nil
 }
 
-func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string) error {
+func finishWithStrictBudget(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, budgetUsage *model.BudgetUsage, strictCharge *int64) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
 	attempt.EndedAt = time.Now().UTC()
 	attempt.Usage = r.ParseUsage(output)
+	attempt.Usage.BudgetUsage = budgetUsage
+	if strictCharge != nil {
+		attempt.Usage.BudgetUsage = &model.BudgetUsage{Version: model.BudgetUsageVersion, Source: runner.StrictBudgetFake, Status: model.BudgetUsageKnown, Terminal: true, NonCache: strictCharge}
+	}
+
 	attempt.ErrorClass = r.Classify(code, output)
 	attempt.ErrorExcerpt = excerpt(output, attempt.ErrorClass)
 	// A goal terminal already observed is host cleanup when the reaper follows
@@ -1005,7 +1065,16 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	writeCtx, writeCancel := persistContext(ctx)
 	defer writeCancel()
-	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+	if strictCharge == nil {
+		if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+			return err
+		}
+	} else if err := db.WithWriteTx(writeCtx, func(tx context.Context) error {
+		if err := db.SettleStrictBudget(tx, *attempt, strictCharge); err != nil {
+			return err
+		}
+		return db.UpdateAttempt(tx, attempt)
+	}); err != nil {
 		return err
 	}
 	finishEvent := map[string]any{
@@ -1014,6 +1083,9 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 		"source":        attempt.Usage.Source,
 		"usage_receipt": runner.DescribeUsage(r, output, attempt.Usage),
 		"error_class":   attempt.ErrorClass,
+	}
+	if attempt.Usage.BudgetUsage != nil {
+		finishEvent["budget_usage"] = attempt.Usage.BudgetUsage
 	}
 	if timedOut {
 		finishEvent["stop"] = "hard_limit_timeout"

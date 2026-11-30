@@ -17,6 +17,9 @@ import (
 
 func init() {
 	if os.Getenv("CARDEX_FAKE_CHILD") == "1" {
+		if len(os.Args) == 2 && os.Args[1] == StrictBudgetFake {
+			os.Exit(strictBudgetFakeChild())
+		}
 		os.Exit(fakeChildMain())
 	}
 }

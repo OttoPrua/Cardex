@@ -299,10 +299,12 @@ func TestTierActivationFromST1V14PreservesD1AndLineage(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
 	path := db.path
-	// The v14 schema is installed by actual migration14; removing only T1's
-	// table and receipt reproduces a physically complete D1+ST1 home.
+	// Remove later schema objects and receipts to reproduce an ST1 home.
 	for _, stmt := range []string{
 		"DROP TABLE tier_semantics_activation",
+		"DROP TRIGGER require_strict_attempt_reservation",
+		"DROP TABLE strict_attempt_policies",
+		"DROP TABLE strict_attempt_reservations",
 		"DELETE FROM schema_migrations WHERE version>=15",
 		"INSERT INTO strong_tasks(run_id,sha,size,body) VALUES ('fixture','fixture-hash',2,X'7B7D')",
 		"INSERT INTO strong_input_bindings(run_id,target_stage,role,target_seat,allowlist_json,allowlist_sha) VALUES ('fixture','stage','review','seat','[]','fixture-allowlist')",

@@ -53,3 +53,38 @@ func TestSummarizeCardUsageCountsPersistedAttemptsOnly(t *testing.T) {
 		t.Fatal("missing card reported zero actual usage")
 	}
 }
+
+func TestBudgetUsageRoundTripLeavesLegacyAccountingUnchanged(t *testing.T) {
+	ctx, db := t.Context(), openDB(t)
+	card := model.Card{ID: "c-usage-budget", Kind: model.KindDev, Tier: model.TierT1, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	zero, input := int64(0), int64(162)
+	old := model.Attempt{ID: "a-legacy", Card: card.ID, Index: 0,
+		Usage: model.Usage{Source: "old_receipt", Tokens: 40, Confidence: 1}}
+	new := model.Attempt{ID: "a-new", Card: card.ID, Index: 1}
+	for _, a := range []*model.Attempt{&old, &new} {
+		if err := db.CreateAttempt(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	new.Usage = model.Usage{Source: "cursor_result", Tokens: 400, Confidence: 1,
+		BudgetUsage: &model.BudgetUsage{Version: 1, Source: "cursor_print_stream_json_result",
+			Status: model.BudgetUsageUnknown, Terminal: true, Input: &input, Output: &zero}}
+	if err := db.UpdateAttempt(ctx, &new); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := db.SummarizeCardUsage(ctx, card.ID)
+	if err != nil || summary.Total == nil || *summary.Total != 440 || summary.UnknownAttempts != 0 || len(summary.Attempts) != 2 {
+		t.Fatalf("legacy aggregate changed: %+v (%v)", summary, err)
+	}
+	if summary.Attempts[0].BudgetUsage != nil {
+		t.Fatal("legacy attempt was populated with invented budget evidence")
+	}
+	u := summary.Attempts[1].BudgetUsage
+	if u == nil || u.Version != 1 || u.Status != model.BudgetUsageUnknown || u.NonCache != nil ||
+		u.Input == nil || *u.Input != input || u.Output == nil || *u.Output != zero {
+		t.Fatalf("lost exact/unknown field distinction in persisted evidence: %+v", u)
+	}
+}

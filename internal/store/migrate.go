@@ -227,3 +227,25 @@ var migrationSingleShot = []string{
 	WHEN EXISTS (SELECT 1 FROM single_shot_spikes WHERE card_id=OLD.id)
 	BEGIN SELECT RAISE(ABORT, 'single-shot spike authorization is retained for audit'); END`,
 }
+
+var migrationAttemptBudget = []string{
+	`CREATE TABLE IF NOT EXISTS strict_attempt_policies (
+		objective_id TEXT PRIMARY KEY, attempt_tokens INTEGER NOT NULL CHECK(attempt_tokens>0),
+		objective_tokens INTEGER NOT NULL CHECK(objective_tokens>0)
+	)`,
+	`CREATE TABLE IF NOT EXISTS strict_attempt_reservations (
+		attempt_id TEXT PRIMARY KEY, card_id TEXT NOT NULL, objective_id TEXT NOT NULL,
+		channel TEXT NOT NULL, model TEXT NOT NULL, ceiling INTEGER NOT NULL CHECK(ceiling>0),
+		state TEXT NOT NULL CHECK(state IN ('reserved','claimed','settled','unknown','invalid')),
+		used INTEGER,
+		CHECK ((state='settled' AND used IS NOT NULL AND used>=0 AND used<=ceiling)
+		    OR (state<>'settled' AND used IS NULL))
+	)`,
+	`CREATE INDEX IF NOT EXISTS strict_attempt_reservations_objective ON strict_attempt_reservations(objective_id)`,
+	`CREATE TRIGGER IF NOT EXISTS require_strict_attempt_reservation BEFORE INSERT ON attempts
+	WHEN EXISTS (SELECT 1 FROM strict_attempt_policies p JOIN cards c ON c.objective_id=p.objective_id WHERE c.id=NEW.card_id)
+	AND NOT EXISTS (SELECT 1 FROM strict_attempt_reservations r JOIN cards c ON c.objective_id=r.objective_id
+	  WHERE r.attempt_id=NEW.id AND r.card_id=NEW.card_id AND c.id=NEW.card_id AND r.channel=NEW.channel
+	    AND r.model=NEW.model AND r.state='reserved')
+	BEGIN SELECT RAISE(ABORT,'strict attempt requires a reserved budget'); END`,
+}

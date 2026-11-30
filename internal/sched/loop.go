@@ -803,6 +803,12 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		}
 		return ch, err
 	}
+	if rt, blocked, err := earlyStrictBudgetRoute(ctx, db, card, obj); err != nil || blocked {
+		if err != nil {
+			return "", err
+		}
+		return "", holdStrictBudgetCard(ctx, db, card, rt)
+	}
 	// Real comparison approval is unavailable in this build. Do not make
 	// even a project checkout or classifier call for a pinned comparison,
 	// regardless of the channel's historical stored health.
@@ -895,6 +901,12 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 			return "", nil
 		}
+	}
+	if _, err := db.StrictBudgetAdmission(ctx, card, rt); err != nil {
+		if errors.Is(err, store.ErrStrictBudgetBlocked) {
+			return "", holdStrictBudgetCard(ctx, db, card, rt)
+		}
+		return "", err
 	}
 	d := dispatchExpectation(card, obj, classified, channels, pos)
 	if ch, ok := channelByID(channels, rt.Channel); ok {
@@ -1167,6 +1179,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 					return workspace.ErrRetainedCheckoutBlocked
 				}
 			}
+			if err := db.ReserveStrictBudget(ctx, current, attempt); err != nil {
+				return err
+			}
 			if err := db.CreateAttempt(ctx, &attempt); err != nil {
 				return err
 			}
@@ -1189,6 +1204,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			// A newer operator or scheduler owns the card. Retain any shared
 			// Git state instead of guessing at checkout ownership here.
 			return "", nil
+		}
+		if errors.Is(err, store.ErrStrictBudgetBlocked) {
+			return "", holdStrictBudgetCard(ctx, db, before, rt)
 		}
 		if preservePrior && errors.Is(err, workspace.ErrRetainedCheckoutBlocked) {
 			return "", r.parkRetainedCheckout(ctx, db, before, obj, project, prev, retry)
@@ -1278,6 +1296,12 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 	}
 	if !canDispatch(card) {
 		return "", nil
+	}
+	if _, err := db.CheckStrictBudgetPreparation(ctx, *attempt); err != nil {
+		if errors.Is(err, store.ErrStrictBudgetBlocked) {
+			return "", db.HoldStrictBudgetPreparation(ctx, *attempt, err.Error())
+		}
+		return "", err
 	}
 	if card.StrictComparison() || attempt.StrictComparison() {
 		return "", db.RefuseDisabledComparison(ctx, card, *attempt, obj, r.now())

@@ -20,7 +20,8 @@ import (
 
 // latestSchema is the migration applied by Open.
 const singleShotSchema = 16
-const latestSchema = singleShotSchema
+const attemptBudgetSchema = 17
+const latestSchema = attemptBudgetSchema
 
 // ErrAppendOnly is returned by event update and delete.
 var ErrAppendOnly = errors.New("event is append-only")
@@ -750,6 +751,17 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 	if singleShotObjects != 10 {
 		return errors.New("database has no valid single-shot spike storage fence")
 	}
+	if current < attemptBudgetSchema {
+		for _, stmt := range migrationAttemptBudget {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration %d (attempt budgets): %w", attemptBudgetSchema, err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, attemptBudgetSchema, formatTime(time.Now())); err != nil {
+			return err
+		}
+	}
+
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}

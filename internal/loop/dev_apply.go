@@ -2181,6 +2181,11 @@ func (st *step) splitReplanned(planID string) bool {
 func (st *step) budgetLines() error {
 	spend := st.snap.spend()
 	obj := st.snap.obj
+	policy, err := st.db.StrictAttemptPolicy(st.ctx, obj.ID)
+	if err != nil || policy != nil {
+		// Strict attempts use the reservation ledger, never the legacy total.
+		return err
+	}
 	if SoftHit(spend, obj.Budget.SoftTokens) && !HardHit(spend, obj.Budget.HardTokens) {
 		if !st.snap.hasEvent("objective:"+obj.ID, "budget_reminder") {
 			if err := st.notice("budget-reminder-"+obj.ID, "budget_reminder", "objective spend reached 80% of soft_tokens"); err != nil {
@@ -2200,7 +2205,7 @@ func (st *step) budgetLines() error {
 			return err
 		}
 	}
-	_, err := st.openQuestion(model.QuestionBudget, obj.ID, "objective", "objective spend reached hard_tokens", true)
+	_, err = st.openQuestion(model.QuestionBudget, obj.ID, "objective", "objective spend reached hard_tokens", true)
 	return err
 }
 

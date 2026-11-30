@@ -101,10 +101,11 @@ const objectiveGroupUsage = `objective — read and update objective records
 purpose: add, list, show, brief, set, pause, resume, or cancel an objective
 
 parameters:
-  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
+  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
   list    --project --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> --json
+  budget  <id> --json   strict non-cache budget, reservations and known spend
   set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit
   pause   <id>
   resume  <id>
@@ -250,10 +251,11 @@ const cardGroupUsage = `card — read and update card records
 purpose: add, import, list, show, cancel, retry, pause, resume, revive, absorb, recover, or mark merged a card
 
 parameters:
-  add     --id --objective --node --kind --title --body --tier --require --dep [--strict-deps] --acceptance --claim --base --status --origin
+  add     --id --objective --node --kind --title --body --tier --require --dep [--strict-deps] [--single-shot-duration DURATION --channel ID --model ID] --acceptance --claim --base --status --origin
   import  --objective <id> --file <manifest.json> [--apply] [--origin <kind:id>] --json
   list    --objective --changed-since <RFC3339> --fields <name> [--origin <kind:id>] --json
   show    <id> --brief --claims --attempts all [--origin <kind:id>] --json --summary
+  usage   <id> --json   legacy and versioned per-attempt usage
   cancel  <id>
   retry   <id>
   pause   <id>
@@ -293,6 +295,15 @@ func cardTransition(home string, asJSON bool, verb string, args []string, stdout
 			return err
 		}
 		target := cardVerbStatus(verb)
+		if target == model.CardReady {
+			shot, err := db.SingleShot(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if shot.Enabled() && (shot.AttemptID != "" || shot.Stopped || c.Status == model.CardCanceled) {
+				return fmt.Errorf("single-shot spike cannot be retried or revived; create a new explicit authorization")
+			}
+		}
 		leavingBlocked := c.Status == model.CardNeedsInput && (target == model.CardPaused || target == model.CardCanceled)
 		if target == model.CardReady || leavingBlocked {
 			events, err := db.ListEvents(ctx, "card:"+c.ID)

@@ -3,6 +3,7 @@ package question
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -45,6 +46,11 @@ func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard s
 			if err != nil {
 				return err
 			}
+			if shot, err := db.SingleShot(ctx, c.ID); err != nil {
+				return err
+			} else if shot.Enabled() {
+				return retryError("a protected single-shot card never authorizes retry")
+			}
 			if c.WaitQuestionID == "" {
 				return retryError("there is no current retry decision to recover")
 			}
@@ -69,6 +75,13 @@ func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard s
 		c, err := db.GetCard(ctx, q.Scope)
 		if err != nil {
 			return err
+		}
+		if approvedCard == "" {
+			if shot, err := db.SingleShot(ctx, c.ID); err != nil {
+				return err
+			} else if shot.Enabled() {
+				return retryError("a protected single-shot card never authorizes retry")
+			}
 		}
 		if c.Objective != q.Objective || c.Status != model.CardNeedsInput || c.WaitQuestionID != q.ID || c.WaitReason != "" ||
 			!c.Kind.CanRetryTransient() || readOnlyHistory(c.Legacy.Status) {
@@ -118,12 +131,29 @@ func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard s
 				return retryError("the objective has a pending budget decision")
 			}
 		}
-		atLimit, err := db.ObjectiveTokenLimitReached(ctx, obj.ID, obj.Budget.HardTokens)
+		policy, err := db.StrictAttemptPolicy(ctx, obj.ID)
 		if err != nil {
 			return err
 		}
-		if atLimit {
-			return retryError("the objective has reached its hard token budget")
+		if policy != nil {
+			target := latest.Route
+			if pin.Route.Channel != "" {
+				target = pin.Route
+			}
+			if _, err := db.StrictBudgetAdmission(ctx, c, target); err != nil {
+				if errors.Is(err, store.ErrStrictBudgetBlocked) {
+					return retryError(err.Error())
+				}
+				return err
+			}
+		} else {
+			atLimit, err := db.ObjectiveTokenLimitReached(ctx, obj.ID, obj.Budget.HardTokens)
+			if err != nil {
+				return err
+			}
+			if atLimit {
+				return retryError("the objective has reached its hard token budget")
+			}
 		}
 
 		if approvedCard == "" {

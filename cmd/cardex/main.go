@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/proxy"
 	"github.com/OttoPrua/Cardex/internal/sched"
@@ -28,9 +29,9 @@ commands:
   setup [--yes]          first run: find CLIs, check sign-in, add channels
   serve
   project add|list|show|set
-  objective add|list|show|brief|set|pause|resume|cancel
+  objective add|list|show|brief|budget|set|pause|resume|cancel
   node list|show|freeze|reopen
-  card add|import|list|show|cancel|retry|pause|resume|revive|absorb|recover|merged
+  card add|import|list|show|usage|cancel|retry|pause|resume|revive|absorb|recover|merged
   wait <card-id|objective-id> --until <statuses> --timeout <duration>
   reads
   blockers [--objective <id>]
@@ -52,6 +53,9 @@ commands:
 `
 
 func main() {
+	if code, ok := host.RunSingleShotWorker(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	if code, ok := runLiveSnapshotWorker(os.Args[1:]); ok {
 		os.Exit(code)
 	}

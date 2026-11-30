@@ -58,20 +58,29 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 		// hard duration stays recorded as running. Once that duration has
 		// passed, reap the group and store the attempt only after it is gone.
 		dir := roots.AttemptDir(home, a.ID, a.PromptPath)
-		if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); processGroupAlive(pgid) {
-			if !deadlineReached(dir, a.StartedAt, now) {
-				continue
+		single, err := db.SingleShot(ctx, a.Card)
+		if err != nil {
+			return err
+		}
+		if !single.Enabled() {
+			if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); processGroupAlive(pgid) {
+				if !deadlineReached(dir, a.StartedAt, now) {
+					continue
+				}
+				killGroup(pgid)
+				if !waitGroupGone(pgid, 3*time.Second) {
+					continue
+				}
 			}
-			killGroup(pgid)
-			if !waitGroupGone(pgid, 3*time.Second) {
-				continue
+			reapLostBrowser(dir)
+			if err := reapRunScratch(dir, a.ID); err != nil {
+				appendEvent(ctx, db, a.ID, "scratch_cleanup_failed", map[string]string{"error": err.Error()})
 			}
 		}
-		// The executor group is gone, so its browser is an orphan.
-		reapLostBrowser(dir)
-		if err := reapRunScratch(dir, a.ID); err != nil {
-			appendEvent(ctx, db, a.ID, "scratch_cleanup_failed", map[string]string{"error": err.Error()})
-		}
+		// For a protected attempt, control EOF tells the still-live
+		// supervisor to stop its own process group. An ordinal in a file
+		// cannot prove identity after a crash. Don't touch this worktree's
+		// runtime files while cleanup is unproved.
 		if err := persistLostHost(ctx, db, a, now); err != nil {
 			return err
 		}
@@ -96,6 +105,20 @@ func persistLostHost(ctx context.Context, db *store.Store, observed model.Attemp
 		}
 		if !sameReconcileClaim(observed, current) || processAlive(current.PID) {
 			return nil
+		}
+		claimed, budgetErr := db.StrictBudgetAttemptClaimed(ctx, current)
+		if budgetErr != nil && !errors.Is(budgetErr, store.ErrStrictBudgetBlocked) {
+			return budgetErr
+		}
+		if claimed || budgetErr != nil {
+			// The lost host cannot prove what crossed its transport. Do not
+			// parse logs for spend or reach normal commit/review/continuation.
+			reason := "strict budget host exited without a complete receipt; reservation retained"
+			if err := recordStoppedStrictBudget(ctx, db, current, nil, 0, reason, now, claimed && budgetErr == nil); err != nil {
+				return err
+			}
+			return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + current.ID, Type: "host_lost", TS: now,
+				Data: json.RawMessage(`{"strict_token_budget":true,"usage":"unknown"}`)})
 		}
 		current.EndedAt = now
 		if current.ErrorExcerpt == "" {

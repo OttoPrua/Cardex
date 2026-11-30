@@ -332,7 +332,29 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		if attempt.Exit != nil {
 			exitCode = *attempt.Exit
 		}
-		res, err := harvest.Harvest(ctx, r.harvestInput(ctx, db, card, attempt, exitCode, output))
+		input := r.harvestInput(ctx, db, card, attempt, exitCode, output)
+		shot, shotErr := db.SingleShot(ctx, card.ID)
+		if shotErr == nil && shot.Enabled() {
+			input.SingleShot = true
+			input.SingleShotDuration = shot.Duration
+			input.SingleShotExit, shotErr = db.SingleShotExit(ctx, attempt.ID)
+			if shotErr == nil {
+				obj, err := db.GetObjective(ctx, card.Objective)
+				shotErr = err
+				if err == nil {
+					proj, err := db.GetProject(ctx, obj.Project)
+					shotErr = err
+					input.SingleShotVerifierRepo = proj.RepoPath
+				}
+			}
+		}
+		if shotErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", card.ID, shotErr, &first); err != nil {
+				return err
+			}
+			continue
+		}
+		res, err := harvest.Harvest(ctx, input)
 		if err != nil {
 			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 				return err
@@ -575,6 +597,9 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 			strictPrepared[attempt.Card] = true
 		}
 	}
+	if err := r.stopAbandonedSingleShots(ctx, db, cards); err != nil {
+		return nil, err
+	}
 	objs, err := db.ListObjectives(ctx, "")
 	if err != nil {
 		return nil, err
@@ -735,6 +760,10 @@ func lessCard(a, b model.Card, objs map[string]model.Objective) bool {
 }
 
 func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas) (string, error) {
+	shot, err := db.SingleShot(ctx, card.ID)
+	if err != nil || shot.Stopped || shot.AttemptID != "" {
+		return "", err
+	}
 	if open, err := openAttempt(ctx, db, card.ID); err != nil {
 		return "", err
 	} else if open != nil {
@@ -773,6 +802,12 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 		}
 		return ch, err
+	}
+	if rt, blocked, err := earlyStrictBudgetRoute(ctx, db, card, obj); err != nil || blocked {
+		if err != nil {
+			return "", err
+		}
+		return "", holdStrictBudgetCard(ctx, db, card, rt)
 	}
 	// Real comparison approval is unavailable in this build. Do not make
 	// even a project checkout or classifier call for a pinned comparison,
@@ -820,39 +855,58 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			return "", err
 		}
 	}
-	card, classified, err := r.classifyBeforeRoute(ctx, db, card)
-	if errors.Is(err, errStrictAdmissionChanged) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	// Keep an approved recovery pinned to its exact target. The approval
-	// transaction already changed the card; scheduler history cannot do so.
-	var recovery model.Route
-	if !card.StrictComparison() {
-		var locked bool
-		recovery, locked, err = r.recoveryTarget(ctx, db, card, obj, prev, channels, quotas)
-		if err != nil || locked {
+	var rt model.Route
+	var reason model.RouteReason
+	var rel pinRelease
+	var settled bool
+	var classified model.Tier
+	if shot.Enabled() {
+		rt, reason, settled, err = r.singleShotRoute(ctx, db, shot, card, obj, channels, pos, inUse, quotas)
+		if err != nil || settled {
 			return "", err
 		}
-	}
-	// dispatch and fill ignore ErrNoCandidate and ErrPinnedUnavailable.
-	// A stored channel that is missing, not ok, or blocked until a future reset
-	// is released on this request only. The objective row is not written.
-	// A route saved on launch_failed is reused here for both callers.
-	rt, reason, rel, settled, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
-	if err != nil {
-		return "", err
-	}
-	if settled {
-		return "", nil
-	}
-	if recovery.Channel != "" && (rt.Channel != recovery.Channel || (recovery.Model != "" && rt.Model != recovery.Model)) {
-		if err := r.lockAutoRouteRestart(ctx, db, &card); err != nil {
+		classified = reason.SelectedTier(rt)
+	} else {
+		card, classified, err = r.classifyBeforeRoute(ctx, db, card)
+		if errors.Is(err, errStrictAdmissionChanged) {
+			return "", nil
+		}
+		if err != nil {
 			return "", err
 		}
-		return "", nil
+		// Keep an approved recovery pinned to its exact target. The approval
+		// transaction already changed the card; scheduler history cannot do so.
+		var recovery model.Route
+		if !card.StrictComparison() {
+			var locked bool
+			recovery, locked, err = r.recoveryTarget(ctx, db, card, obj, prev, channels, quotas)
+			if err != nil || locked {
+				return "", err
+			}
+		}
+		// dispatch and fill ignore ErrNoCandidate and ErrPinnedUnavailable.
+		// A stored channel that is missing, not ok, or blocked until a future reset
+		// is released on this request only. The objective row is not written.
+		// A route saved on launch_failed is reused here for both callers.
+		rt, reason, rel, settled, err = r.resolveLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+		if err != nil {
+			return "", err
+		}
+		if settled {
+			return "", nil
+		}
+		if recovery.Channel != "" && (rt.Channel != recovery.Channel || (recovery.Model != "" && rt.Model != recovery.Model)) {
+			if err := r.lockAutoRouteRestart(ctx, db, &card); err != nil {
+				return "", err
+			}
+			return "", nil
+		}
+	}
+	if _, err := db.StrictBudgetAdmission(ctx, card, rt); err != nil {
+		if errors.Is(err, store.ErrStrictBudgetBlocked) {
+			return "", holdStrictBudgetCard(ctx, db, card, rt)
+		}
+		return "", err
 	}
 	d := dispatchExpectation(card, obj, classified, channels, pos)
 	if ch, ok := channelByID(channels, rt.Channel); ok {
@@ -882,6 +936,12 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	attemptID, err := newID("a")
 	if err != nil {
 		return "", err
+	}
+	if shot.Enabled() {
+		ok, err := db.ReserveSingleShot(ctx, card, attemptID, r.now())
+		if err != nil || !ok {
+			return "", err
+		}
 	}
 	wsCard, wsObj, cont, readOnly, pin, err := r.workspaceTarget(ctx, db, card, obj.ID)
 	if err != nil {
@@ -1119,6 +1179,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 					return workspace.ErrRetainedCheckoutBlocked
 				}
 			}
+			if err := db.ReserveStrictBudget(ctx, current, attempt); err != nil {
+				return err
+			}
 			if err := db.CreateAttempt(ctx, &attempt); err != nil {
 				return err
 			}
@@ -1142,6 +1205,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			// Git state instead of guessing at checkout ownership here.
 			return "", nil
 		}
+		if errors.Is(err, store.ErrStrictBudgetBlocked) {
+			return "", holdStrictBudgetCard(ctx, db, before, rt)
+		}
 		if preservePrior && errors.Is(err, workspace.ErrRetainedCheckoutBlocked) {
 			return "", r.parkRetainedCheckout(ctx, db, before, obj, project, prev, retry)
 		}
@@ -1157,6 +1223,15 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		}
 		return r.failLaunch(ctx, db, &card, &attempt, launchStepPrompt, err, rt, scratch)
 	}
+	if shot.Enabled() {
+		ok, err := db.IssueSingleShotLaunch(ctx, attempt, r.now())
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", db.StopSingleShot(ctx, card.ID, attempt.ID, "single-shot launch no longer matches authorization", r.now())
+		}
+	}
 	if card.StrictDeps {
 		strictView.card = card
 		if err := confirmStrictHostStart(ctx, db, strictView, prepared, attempt); err != nil {
@@ -1169,7 +1244,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if ok, err := db.GuardPreparedRetainedRetry(ctx, attempt, false); err != nil || !ok {
 		return "", err
 	}
-	if started, err := r.startAttempt(ctx, db, &attempt, card.StrictDeps); err != nil {
+	if started, err := r.startAttempt(ctx, db, &attempt, card.StrictDeps || shot.Enabled()); err != nil {
 		return r.failLaunch(ctx, db, &card, &attempt, launchStepHost, err, rt, scratch)
 	} else if !started {
 		if inUse != nil && rt.Channel != "" && r.nativeLaunchPending(attempt.ID) {
@@ -1215,8 +1290,18 @@ func dispatchExpectation(card model.Card, obj model.Objective, classified model.
 }
 
 func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, attempt *model.Attempt) (string, error) {
+	shot, err := db.SingleShot(ctx, card.ID)
+	if err != nil || shot.Enabled() {
+		return "", err
+	}
 	if !canDispatch(card) {
 		return "", nil
+	}
+	if _, err := db.CheckStrictBudgetPreparation(ctx, *attempt); err != nil {
+		if errors.Is(err, store.ErrStrictBudgetBlocked) {
+			return "", db.HoldStrictBudgetPreparation(ctx, *attempt, err.Error())
+		}
+		return "", err
 	}
 	if card.StrictComparison() || attempt.StrictComparison() {
 		return "", db.RefuseDisabledComparison(ctx, card, *attempt, obj, r.now())
@@ -1393,7 +1478,22 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 	if err := os.WriteFile(promptPath, []byte(text), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "hard-duration"), []byte(hardDur), 0o644); err != nil {
+	duration := hardDur
+	shot, err := db.SingleShot(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	if shot.Enabled() {
+		if shot.Stopped || shot.AttemptID != attempt.ID || shot.Route != attempt.Route || shot.LaunchIssued {
+			return errors.New("single-shot duration cannot be confirmed for this attempt")
+		}
+		duration = shot.Duration.String()
+		// Keep the operator-facing receipt in minutes for a whole-minute grant.
+		if shot.Duration%time.Minute == 0 {
+			duration = fmt.Sprintf("%dm", shot.Duration/time.Minute)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hard-duration"), []byte(duration), 0o644); err != nil {
 		return err
 	}
 	if script := r.scriptFor(card); len(script) > 0 {

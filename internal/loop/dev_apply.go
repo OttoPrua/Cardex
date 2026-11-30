@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -81,6 +82,17 @@ func (st *step) attempt(cardID, attemptID string) model.Attempt {
 func (st *step) decideHarvest(card model.Card, attempt model.Attempt) error {
 	if card.StrictComparison() || attempt.StrictComparison() {
 		return nil
+	}
+	if shot, err := st.db.SingleShot(st.ctx, card.ID); err != nil {
+		return err
+	} else if shot.Enabled() {
+		fresh, err := disposeSingleShot(st.ctx, st.db, card, attempt.ID, harvest.Result{
+			Outcome: attempt.Outcome, ErrorClass: attempt.ErrorClass, Excerpt: attempt.ErrorExcerpt,
+		})
+		if err == nil {
+			st.snap.putCard(fresh)
+		}
+		return err
 	}
 	if designOriginal(card.Kind) || card.Kind == model.KindNormalize {
 		d := Deps{Store: st.db}
@@ -600,6 +612,13 @@ func (st *step) releaseBackoff() error {
 	for _, card := range append([]model.Card{}, st.snap.cards...) {
 		until, ok := backoffDeadline(card.WaitReason)
 		if !ok || card.Status != model.CardWaiting || until.After(st.now) {
+			continue
+		}
+		shot, err := st.db.SingleShot(st.ctx, card.ID)
+		if err != nil {
+			return err
+		}
+		if shot.Enabled() {
 			continue
 		}
 		card.Status = model.CardReady
@@ -2162,6 +2181,11 @@ func (st *step) splitReplanned(planID string) bool {
 func (st *step) budgetLines() error {
 	spend := st.snap.spend()
 	obj := st.snap.obj
+	policy, err := st.db.StrictAttemptPolicy(st.ctx, obj.ID)
+	if err != nil || policy != nil {
+		// Strict attempts use the reservation ledger, never the legacy total.
+		return err
+	}
 	if SoftHit(spend, obj.Budget.SoftTokens) && !HardHit(spend, obj.Budget.HardTokens) {
 		if !st.snap.hasEvent("objective:"+obj.ID, "budget_reminder") {
 			if err := st.notice("budget-reminder-"+obj.ID, "budget_reminder", "objective spend reached 80% of soft_tokens"); err != nil {
@@ -2181,7 +2205,7 @@ func (st *step) budgetLines() error {
 			return err
 		}
 	}
-	_, err := st.openQuestion(model.QuestionBudget, obj.ID, "objective", "objective spend reached hard_tokens", true)
+	_, err = st.openQuestion(model.QuestionBudget, obj.ID, "objective", "objective spend reached hard_tokens", true)
 	return err
 }
 

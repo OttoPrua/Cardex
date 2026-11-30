@@ -57,15 +57,42 @@ func run(ctx context.Context, home, attemptID string) error {
 		return err
 	}
 	attempt, card := preclaim.Attempt, preclaim.Card
+	reservation, err := db.CheckStrictBudgetPreparation(ctx, attempt)
+	if reservation != nil || errors.Is(err, store.ErrStrictBudgetBlocked) {
+		return runStrictBudget(ctx, db, home, attempt, card)
+	}
+	if err != nil {
+		return err
+	}
+
 	promptPath := roots.ResolveStored(home, attempt.PromptPath)
+	attemptDir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	strict := card.StrictComparison() || attempt.StrictComparison()
+	single, err := db.SingleShot(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	startFailure := func(cause error) error { return failStart(ctx, db, &attempt, cause) }
+	if single.Enabled() {
+		// A competing or stale host has no authority to write this attempt's
+		// files or settle its receipt.
+		if single.AttemptID != attempt.ID || !single.LaunchIssued || single.HostClaimed {
+			return nil
+		}
+		if strict || card.StrictDeps || requiresBrowser(card) || requiresGoal(card) {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "unsupported protected spike execution mode")
+		}
+		if reason := mismatchedSingleShotDuration(attemptDir, single.Duration); reason != "" {
+			return stopUnclaimedSingleShot(ctx, db, attempt, reason)
+		}
+	}
 	if strict && syntheticStrictComparisonRelay == nil {
 		// Never take an execution claim or touch the generic D1 admission for
 		// a disabled provider. Only the writer can prove this is still the
 		// same pristine, current strict dispatch and persist a no-wire refusal.
 		return refuseDisabledComparison(ctx, db, card, attempt)
 	}
-	if !card.StrictDeps && !strict {
+	if !single.Enabled() && !card.StrictDeps && !strict {
 		if ok, err := db.GuardPreparedRetainedRetry(ctx, attempt, false); err != nil || !ok {
 			return err
 		}
@@ -94,6 +121,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	channel, err := db.GetChannel(ctx, attempt.Route.Channel)
 	if err != nil {
+		if single.Enabled() {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
+		}
 		if strict {
 			return stopHostComparison(ctx, db, &attempt, &card, "strict comparison channel is unavailable")
 		}
@@ -102,7 +132,23 @@ func run(ctx context.Context, home, attemptID string) error {
 	if strict && !comparisonTargetReady(card, attempt, channel) {
 		return stopHostComparison(ctx, db, &attempt, &card, "strict comparison target is no longer available")
 	}
+	if single.Enabled() {
+		if channel.Runner != model.RunnerCursor || channel.CompatibleRuntimeHeld() || channel.Health != model.HealthOK || attempt.Route != single.Route {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
+		}
+		claimed, claimErr := db.ClaimSingleShotHost(ctx, &attempt, os.Getpid(), time.Now())
+		if claimErr != nil {
+			return claimErr
+		}
+		if !claimed {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike launch could not claim authorization")
+		}
+		startFailure = func(cause error) error { return failSingleShotStart(ctx, db, &attempt, cause) }
+	}
 	handoff := func(reason string) error {
+		if single.Enabled() {
+			return startFailure(errors.New(reason))
+		}
 		if strict {
 			return handoffReview(ctx, db, &attempt, &card, reason)
 		}
@@ -112,6 +158,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	if attempt.RouteReason.Dispatch != nil {
 		approvedBindingID = attempt.RouteReason.Dispatch.CompatibleBindingID
 	}
+	if single.Enabled() && approvedBindingID != "" {
+		return handoff("protected spike does not support API routing")
+	}
 	if !strict && syntheticCompatibleRelay == nil && (approvedBindingID != "" || channel.CompatibleRuntimeHeld()) {
 		return db.HoldPreparedCompatibleAttempt(ctx, card, attempt, observeCompatibleObjective(ctx, db, card), time.Now())
 	}
@@ -120,9 +169,15 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	r, ok := runner.Lookup(string(channel.Runner))
 	if !ok {
+		if single.Enabled() {
+			return startFailure(fmt.Errorf("host: runner %q is not registered", channel.Runner))
+		}
 		return fmt.Errorf("host: runner %q is not registered", channel.Runner)
 	}
 	if attempt.Worktree == "" {
+		if single.Enabled() {
+			return startFailure(errors.New("host: attempt has no worktree"))
+		}
 		return errors.New("host: attempt has no worktree")
 	}
 	var goalMode bool
@@ -162,7 +217,6 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		spec.GrokApproval = approval
 	}
-	attemptDir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	scriptPath := filepath.Join(attemptDir, "script.json")
 	if st, err := os.Stat(scriptPath); err == nil && !st.IsDir() {
 		spec.ScriptPath = scriptPath
@@ -280,6 +334,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	argv, env, err := r.Build(spec)
 	if err != nil {
+		if single.Enabled() {
+			return startFailure(err)
+		}
 		if apiIsolated {
 			return handoff(err.Error())
 		}
@@ -299,17 +356,30 @@ func run(ctx context.Context, home, attemptID string) error {
 		return err
 	}
 	if len(argv) == 0 {
-		return errors.New("host: runner returned an empty command")
+		err := errors.New("host: runner returned an empty command")
+		if single.Enabled() {
+			return startFailure(err)
+		}
+		return err
 	}
 	needPTY := r.NeedsPTY()
 	if chooser, ok := r.(ptyChooser); ok {
 		needPTY = chooser.NeedsPTYFor(spec)
 	}
 
+	if single.Enabled() && needPTY {
+		return startFailure(errors.New("protected spike requires non-interactive execution"))
+	}
 	if err := os.MkdirAll(attempt.Worktree, 0o755); err != nil {
+		if single.Enabled() {
+			return startFailure(err)
+		}
 		return err
 	}
 	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+		if single.Enabled() {
+			return startFailure(err)
+		}
 		return err
 	}
 	logPath := filepath.Join(attemptDir, "output.log")
@@ -319,7 +389,12 @@ func run(ctx context.Context, home, attemptID string) error {
 		return handoff(durationReason)
 	}
 
-	if card.StrictDeps {
+	if single.Enabled() {
+		if limit != single.Duration {
+			return handoff("protected spike hard duration differs from its authorization")
+		}
+		// Startup ownership was consumed before preparing mutable files.
+	} else if card.StrictDeps {
 		allowed, err := strictLaunchGate(ctx, db, &attempt, strictClaim)
 		if err != nil || !allowed {
 			return err
@@ -333,6 +408,13 @@ func run(ctx context.Context, home, attemptID string) error {
 			}
 			if !reflect.DeepEqual(fresh, attempt) || fresh.Outcome != "" || fresh.Exit != nil || !fresh.EndedAt.IsZero() || (fresh.PID != 0 && fresh.PID != os.Getpid()) {
 				return nil
+			}
+			reservation, err := db.CheckStrictBudgetPreparation(tx, fresh)
+			if err != nil {
+				return err
+			}
+			if reservation != nil {
+				return store.ErrStrictBudgetBlocked
 			}
 			if !strict && syntheticCompatibleRelay == nil {
 				// A host built before the historical park must not claim just
@@ -364,6 +446,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			claimed = true
 			return nil
 		}); err != nil || !claimed {
+			if errors.Is(err, store.ErrStrictBudgetBlocked) {
+				return runStrictBudget(ctx, db, home, attempt, card)
+			}
 			return err
 		}
 	}
@@ -396,7 +481,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		b, err := launchBrowser(ctx, cfg, attemptDir)
 		if err != nil {
 			appendEvent(ctx, db, attempt.ID, "browser_start", map[string]any{"error": err.Error()})
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		defer func() {
 			b.Stop()
@@ -407,7 +492,7 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	scratchDir, cleanupScratch, serr := prepareRunScratch(ctx, db, home, card, attempt.ID, attemptDir)
 	if serr != nil {
-		return failStart(ctx, db, &attempt, serr)
+		return startFailure(serr)
 	}
 	defer cleanupScratch()
 	if apiIsolated {
@@ -420,7 +505,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		cmd.Env = proc.CompatibleChildEnv(ctx, cmd.Env)
 	}
 	if err != nil {
-		return failStart(ctx, db, &attempt, err)
+		return startFailure(err)
 	}
 	cmd.Env = roots.ApplyTempEnv(cmd.Env, scratchDir)
 	// The shim is first on PATH. The executor keeps tool homes and GIT_*;
@@ -432,7 +517,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		cmd.Env, err = wrapGo(cmd.Env, filepath.Join(attemptDir, "go-wrap"))
 		if err != nil {
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 	}
 	cmd.Dir = attempt.Worktree
@@ -440,11 +525,16 @@ func run(ctx context.Context, home, attemptID string) error {
 	// outside the sandbox write list, and bytes already seen survive a crash.
 	capture, err := openAttemptLog(logPath)
 	if err != nil {
-		return failStart(ctx, db, &attempt, err)
+		return startFailure(err)
 	}
 	defer capture.Close()
-	var logRead, logWrite *os.File
+	var logRead, logWrite, budgetRead, budgetWrite *os.File
+	var budgetStdout *budgetStdoutCapture
 	var copied chan struct{}
+	closeOutputs := func() {
+		closePipe(logWrite, logRead)
+		closePipe(budgetWrite, budgetRead)
+	}
 	if !needPTY {
 		if strict {
 			prompt, _ := card.ComparisonInput()
@@ -452,20 +542,41 @@ func run(ctx context.Context, home, attemptID string) error {
 		} else if promptPath != "" {
 			prompt, err := openPrompt(ctx, promptPath)
 			if err != nil {
-				return failStart(ctx, db, &attempt, err)
+				return startFailure(err)
 			}
 			defer prompt.Close()
 			cmd.Stdin = prompt
 		}
 		logRead, logWrite, err = os.Pipe()
 		if err != nil {
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		cmd.Stdout = logWrite
 		cmd.Stderr = logWrite
+		var budgetCopied chan struct{}
+		// Single-shot spikes own their output pipe and never use budgets
+		// (strict budget objectives refuse them), so they keep one pipe.
+		if !strict && relay == nil && !single.Enabled() && cursorPrintBudgetEvidence(r) {
+			budgetRead, budgetWrite, err = os.Pipe()
+			if err != nil {
+				closeOutputs()
+				return failStart(ctx, db, &attempt, err)
+			}
+			cmd.Stdout = budgetWrite
+			budgetCopied = make(chan struct{})
+			budgetStdout = &budgetStdoutCapture{}
+			go func() {
+				defer close(budgetCopied)
+				_, err := io.Copy(io.MultiWriter(capture, budgetStdout), budgetRead)
+				budgetStdout.cleanEOF = err == nil
+			}()
+		}
 		copied = make(chan struct{})
 		go func() {
 			defer close(copied)
+			if budgetCopied != nil {
+				defer func() { <-budgetCopied }()
+			}
 			if strict {
 				// Strict results come only from the authenticated relay.
 				// Do not retain arbitrary executor stdout/stderr as answers.
@@ -493,11 +604,11 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	wrapped, err := wrap(cmd, writable)
 	if err != nil {
-		closePipe(logWrite, logRead)
+		closeOutputs()
 		if copied != nil {
 			<-copied
 		}
-		return failStart(ctx, db, &attempt, err)
+		return startFailure(err)
 	}
 	for _, ev := range sandbox.Consume(wrapped) {
 		var payload any = map[string]string{"message": ev.Data}
@@ -514,7 +625,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		fresh, channelErr := db.GetChannel(ctx, attempt.Route.Channel)
 		freshCard, cardErr := db.GetCard(ctx, attempt.Card)
 		if channelErr != nil || cardErr != nil || !comparisonTargetReady(freshCard, attempt, fresh) {
-			closePipe(logWrite, logRead)
+			closeOutputs()
 			if copied != nil {
 				<-copied
 			}
@@ -538,12 +649,15 @@ func run(ctx context.Context, home, attemptID string) error {
 			allowed, err = strictLaunchGateWithReviewScope(ctx, db, &attempt, strictExec, reviewScope)
 		}
 		if err != nil || !allowed {
-			closePipe(logWrite, logRead)
+			closeOutputs()
 			if copied != nil {
 				<-copied
 			}
 			return err
 		}
+	}
+	if single.Enabled() {
+		return runSingleShot(ctx, db, home, single, card, attempt, attemptDir, wrapped, r, capture, logRead, logWrite, copied)
 	}
 	appendEvent(ctx, db, attempt.ID, "host_start", map[string]any{
 		"runner":      r.Name(),
@@ -568,14 +682,14 @@ func run(ctx context.Context, home, attemptID string) error {
 	if needPTY {
 		session, err := pty.Start(wrapped)
 		if err != nil {
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		pid = session.Cmd.Process.Pid
 		if err := persistExecutorGroup(attemptDir, pid); err != nil {
 			killGroup(pid)
 			_ = session.Wait()
 			_ = session.Master.Close()
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		pr, pw := io.Pipe()
@@ -634,7 +748,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		_ = session.Master.Close()
 	} else {
 		if err := wrapped.Start(); err != nil {
-			closePipe(logWrite, logRead)
+			closeOutputs()
 			// Cmd.Start failed without handing us a process. The subsequent
 			// process-group persistence failures are NOT no-spawn paths.
 			// Exclude preparatory browser/relay children from this proof.
@@ -644,21 +758,28 @@ func run(ctx context.Context, home, attemptID string) error {
 				}
 				return failStrictNoExecutor(ctx, db, &attempt, err)
 			}
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		pid = wrapped.Process.Pid
 		if err := persistExecutorGroup(attemptDir, pid); err != nil {
 			killGroup(pid)
 			_ = wrapped.Wait()
-			closePipe(logWrite, logRead)
-			return failStart(ctx, db, &attempt, err)
+			closeOutputs()
+			return startFailure(err)
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		if logWrite != nil {
 			_ = logWrite.Close()
 			logWrite = nil
 		}
+		if budgetWrite != nil {
+			_ = budgetWrite.Close()
+			budgetWrite = nil
+		}
 		release := func() {
+			if budgetRead != nil {
+				_ = budgetRead.Close()
+			}
 			if logRead != nil {
 				_ = logRead.Close()
 			}
@@ -668,9 +789,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		stop, killed, fired = armGroup(execCtx, pid, limit, release)
 		waitErr = wrapped.Wait()
 		waitCopy(copied, stop, killed, pid)
-		if logRead != nil {
-			_ = logRead.Close()
-		}
+		release()
 	}
 	if goalMode {
 		driveErr = noteGoalExit(ctx, db, attempt.ID, goalRunner, waitErr, driveErr, goalStatus != "")
@@ -701,11 +820,15 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		return nil
 	}
+	var cursorStdout []byte
+	if budgetStdout != nil && budgetStdout.cleanEOF && !budgetStdout.overflow && !timedOut && execCtx.Err() == nil {
+		cursorStdout = budgetStdout.buf.Bytes()
+	}
 	if err := capture.Close(); err != nil {
-		_ = finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus)
+		_ = finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, cursorStdout, nil)
 		return err
 	}
-	return finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus)
+	return finishWithStrictBudget(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, cursorStdout, nil)
 }
 
 func projectScratch(ctx context.Context, db *store.Store, card model.Card) string {
@@ -876,12 +999,26 @@ func handoffReview(ctx context.Context, db *store.Store, attempt *model.Attempt,
 	return nil
 }
 
-func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string) error {
+func finishWithStrictBudget(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, cursorStdout []byte, strictCharge *int64) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
 	attempt.EndedAt = time.Now().UTC()
 	attempt.Usage = r.ParseUsage(output)
+	if cursorPrintBudgetEvidence(r) {
+		evidence := runner.DescribeBudgetUsage(r, cursorStdout)
+		// Preserve a readable legacy total. If the merged log split a
+		// valid stdout result across a diagnostic, recover it using the
+		// same legacy parser and formula, not the non-cache evidence.
+		if attempt.Usage.Source == "" && evidence.Terminal && evidence.Status == model.BudgetUsageUnknown {
+			attempt.Usage = r.ParseUsage(cursorStdout)
+		}
+		attempt.Usage.BudgetUsage = evidence
+	}
+	if strictCharge != nil {
+		attempt.Usage.BudgetUsage = &model.BudgetUsage{Version: model.BudgetUsageVersion, Source: runner.StrictBudgetFake, Status: model.BudgetUsageKnown, Terminal: true, NonCache: strictCharge}
+	}
+
 	attempt.ErrorClass = r.Classify(code, output)
 	attempt.ErrorExcerpt = excerpt(output, attempt.ErrorClass)
 	// A goal terminal already observed is host cleanup when the reaper follows
@@ -935,7 +1072,16 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	writeCtx, writeCancel := persistContext(ctx)
 	defer writeCancel()
-	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+	if strictCharge == nil {
+		if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+			return err
+		}
+	} else if err := db.WithWriteTx(writeCtx, func(tx context.Context) error {
+		if err := db.SettleStrictBudget(tx, *attempt, strictCharge); err != nil {
+			return err
+		}
+		return db.UpdateAttempt(tx, attempt)
+	}); err != nil {
 		return err
 	}
 	finishEvent := map[string]any{
@@ -944,6 +1090,9 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 		"source":        attempt.Usage.Source,
 		"usage_receipt": runner.DescribeUsage(r, output, attempt.Usage),
 		"error_class":   attempt.ErrorClass,
+	}
+	if attempt.Usage.BudgetUsage != nil {
+		finishEvent["budget_usage"] = attempt.Usage.BudgetUsage
 	}
 	if timedOut {
 		finishEvent["stop"] = "hard_limit_timeout"

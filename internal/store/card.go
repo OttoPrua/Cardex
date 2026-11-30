@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -110,7 +111,7 @@ func (s *Store) insertCard(ctx context.Context, c *model.Card) error {
 }
 
 func (s *Store) GetCard(ctx context.Context, id string) (model.Card, error) {
-	row := s.q(ctx).QueryRowContext(ctx, cardSelect+` WHERE id=?`, id)
+	row := s.q(ctx).QueryRowContext(ctx, s.cardSelect()+` WHERE id=?`, id)
 	c, err := scanCard(row)
 	if err != nil {
 		return c, err
@@ -163,11 +164,20 @@ func (s *Store) UpdateCard(ctx context.Context, c *model.Card) error {
 		if err != nil {
 			return err
 		}
+		if !slices.Equal(previous.Acceptance, c.Acceptance) {
+			shot, err := s.SingleShot(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if shot.Enabled() {
+				return fmt.Errorf("single-shot spike verifier is immutable")
+			}
+		}
 		legacy, err := mustJSON(c.Legacy)
 		if err != nil {
 			return err
 		}
-		q := `UPDATE cards SET objective_id=?, node_id=?, kind=?, title=?, body=?, tier=?, requires=?, deps=?, acceptance=?, base=?, status=?, wait_reason=?, rework_count=?, legacy=?, channel=?, model=?, rework_note=?, author_family=?, soft_tokens=?, hard_tokens=?, review=?, wait_question_id=?, strict_deps=?,
+		q := `UPDATE cards SET objective_id=?, node_id=?, kind=?, title=?, body=?, tier=?, requires=?, deps=?, acceptance=CASE WHEN EXISTS(SELECT 1 FROM single_shot_spikes WHERE card_id=cards.id) THEN '[]' ELSE ? END, base=?, status=?, wait_reason=?, rework_count=?, legacy=?, channel=?, model=?, rework_note=?, author_family=?, soft_tokens=?, hard_tokens=?, review=?, wait_question_id=?, strict_deps=?,
 			changed_at=CASE WHEN ? THEN ? ELSE changed_at END WHERE id=?`
 		args := []any{c.Objective, c.Node, string(c.Kind), c.Title, c.Body, wireTier(c.Tier), requires, deps, acceptance, c.Base, string(c.Status), c.WaitReason, c.ReworkCount, legacy, c.Channel, c.Model, c.ReworkNote, c.AuthorFamily, c.Budget.SoftTokens, c.Budget.HardTokens, c.Review, c.WaitQuestionID, c.StrictDeps, definitionChanged, formatTime(time.Now()), c.ID}
 		var transitioned bool
@@ -214,6 +224,16 @@ func (s *Store) DeleteCard(ctx context.Context, id string) error {
 
 const cardSelect = `SELECT id, objective_id, node_id, kind, title, body, tier, requires, deps, acceptance, base, status, wait_reason, rework_count, legacy, channel, model, rework_note, author_family, soft_tokens, hard_tokens, sandbox, review, wait_question_id, strict_deps FROM cards`
 
+// A process already connected before migration still sees an empty
+// acceptance in the legacy cards column. Only the protected-aware reader
+// resolves the frozen verifier, so the legacy harvester cannot execute it.
+func (s *Store) cardSelect() string {
+	if !s.singleShotProjection {
+		return cardSelect
+	}
+	return strings.Replace(cardSelect, ", acceptance,", ", COALESCE((SELECT ss.acceptance FROM single_shot_spikes ss WHERE ss.card_id=cards.id),cards.acceptance),", 1)
+}
+
 func (s *Store) ListCards(ctx context.Context, objectiveID string) ([]model.Card, error) {
 	return s.listCards(ctx, objectiveID, nil)
 }
@@ -242,7 +262,7 @@ func (s *Store) listCards(ctx context.Context, objectiveID string, since *time.T
 				AND e.event_type IN ('origin', 'card_created', 'card_status', 'card_marked_merged', 'merge_success') AND rtrim(e.ts, 'Z') > ?))`)
 		args = append(args, cutoff, cutoff, cutoff, cutoff, cutoff)
 	}
-	q := cardSelect
+	q := s.cardSelect()
 	if len(conditions) > 0 {
 		q += ` WHERE ` + strings.Join(conditions, ` AND `)
 	}

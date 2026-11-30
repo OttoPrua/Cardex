@@ -36,7 +36,7 @@ func TestCardImportRejectsUnactivatedStateBeforeBackup(t *testing.T) {
 	for _, fixture := range []struct{ name, statement, reason string }{
 		{"bare v15", "DROP TABLE tier_semantics_activation", "valid tier activation"},
 		{"wrong v15", "UPDATE tier_semantics_activation SET convention='wrong'", "valid tier activation"},
-		{"legacy v14", "DELETE FROM schema_migrations WHERE version=15", "requires schema"},
+		{"legacy v14", "DELETE FROM schema_migrations WHERE version>=15", "requires schema"},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			ctx := t.Context()

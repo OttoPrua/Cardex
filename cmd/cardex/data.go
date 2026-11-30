@@ -446,6 +446,7 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 	sandboxMode := fs.String("sandbox", "", "on or off; empty inherits the project default (on unless the project says off); fixed once the card exists")
 	cardReview := fs.String("review", "", "review mode after a passed dev card: auto, off, check, review; empty inherits objective then project")
 	strict := fs.Bool("strict-comparison", false, "run a standalone research comparison with no channel/model fallback")
+	singleShotDuration := fs.Duration("single-shot-duration", 0, "wall-clock limit for one standalone manual spike with no retry or fallback")
 	compareChannel := fs.String("channel", "", "explicit compatible channel for a strict comparison")
 	compareModel := fs.String("model", "", "exact model for a strict comparison")
 	status := fs.String("status", string(model.CardReady), "status")
@@ -462,8 +463,13 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, "--objective is required")
 		return 2
 	}
-	if slices.Contains(requires, model.RequireStrictComparison) || (!*strict && (flagSeen(fs, "channel") || flagSeen(fs, "model"))) {
-		fmt.Fprintln(stderr, "use --strict-comparison --channel ID --model ID together for strict comparisons")
+	singleShot := flagSeen(fs, "single-shot-duration")
+	if singleShot && (*strict || *singleShotDuration <= 0 || !flagSeen(fs, "kind") || *kind != string(model.KindSpike)) {
+		fmt.Fprintln(stderr, "--single-shot-duration requires a positive duration and --kind spike; it cannot be combined with --strict-comparison")
+		return 2
+	}
+	if slices.Contains(requires, model.RequireStrictComparison) || (!*strict && !singleShot && (flagSeen(fs, "channel") || flagSeen(fs, "model"))) {
+		fmt.Fprintln(stderr, "--channel and --model require --strict-comparison or --single-shot-duration")
 		return 2
 	}
 	if *strict {
@@ -533,8 +539,14 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	if err := db.WithTx(ctx, func(ctx context.Context) error {
-		if err := db.CreateCard(ctx, &c); err != nil {
+	if err := db.WithWriteTx(ctx, func(ctx context.Context) error {
+		var err error
+		if singleShot {
+			err = db.CreateSingleShotCard(ctx, &c, *singleShotDuration)
+		} else {
+			err = db.CreateCard(ctx, &c)
+		}
+		if err != nil {
 			return err
 		}
 		return saveCardOrigin(ctx, db, c.ID, origin)

@@ -23,7 +23,7 @@ func TestStrongWorkflowPrototypeDoesNotActivateOrRewriteV15(t *testing.T) {
 	check := func(db *Store, wantTables int) {
 		t.Helper()
 		v, err := db.SchemaVersion(ctx)
-		if err != nil || v != TierConventionSchema {
+		if err != nil || v != latestSchema {
 			t.Fatalf("global schema=%d %v", v, err)
 		}
 		active, err := db.TierConventionActive(ctx)

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -75,9 +74,13 @@ func superviseSingleShot(ctx context.Context, db *store.Store, home string, a mo
 
 	worker := exec.Command(exe, singleShotWorkerArg)
 	worker.Env = []string{} // never re-enter detached scheduler/host bootstrap
-	worker.ExtraFiles = []*os.File{controlR, reportW}
 	worker.Stdin, worker.Stdout, worker.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
 	proc.NewGroup(worker)
+	group, closeGroup, err := prepareSingleShotWorker(worker, controlR, reportW)
+	if err != nil {
+		return report, err
+	}
+	defer closeGroup()
 	if err := worker.Start(); err != nil {
 		return report, err
 	}
@@ -106,13 +109,16 @@ func superviseSingleShot(ctx context.Context, db *store.Store, home string, a mo
 		}
 	}()
 	pid := worker.Process.Pid
+	if group == 0 {
+		group = pid
+	}
 	finishWorker := func(kill bool) error {
 		_ = controlW.Close()
 		if kill {
 			// We have not reaped the worker. Its PID is still reserved
 			// even if it died already, so its original group cannot
 			// have been recycled. Never use a saved numeric PGID.
-			killSingleShotOwnedGroup(pid)
+			killSingleShotOwnedGroup(group)
 		}
 		// It may already have joined the host group after observing exit.
 		// The direct process handle still names only this unreaped worker.
@@ -246,11 +252,14 @@ func RunSingleShotWorker(args []string) (code int, handled bool) {
 	if len(args) == 0 || args[0] != singleShotWorkerArg {
 		return 0, false
 	}
-	if len(args) != 1 || runtime.GOOS == "windows" || os.Getenv(proc.ManagedExecutorEnv) != "" {
+	if os.Getenv(proc.ManagedExecutorEnv) != "" {
 		return 2, true
 	}
-	control := os.NewFile(3, "protected-spike-control")
-	report := os.NewFile(4, "protected-spike-report")
+	control, report, group, closeGroup, ok := singleShotWorkerHandles(args[1:])
+	if !ok {
+		return 2, true
+	}
+	defer closeGroup()
 	defer control.Close()
 	defer report.Close()
 	for _, f := range []*os.File{control, report} {
@@ -258,7 +267,9 @@ func RunSingleShotWorker(args []string) (code int, handled bool) {
 		if err != nil || st.Mode()&os.ModeNamedPipe == 0 {
 			return 2, true
 		}
-		markSingleShotCloseOnExec(f)
+		if err := markSingleShotCloseOnExec(f); err != nil {
+			return 2, true
+		}
 	}
 	dec := json.NewDecoder(io.LimitReader(control, 64<<20))
 	var req singleShotCommand
@@ -291,14 +302,14 @@ func RunSingleShotWorker(args []string) (code int, handled bool) {
 	if err != nil || closeErr != nil || !allowed || os.Getppid() != req.OwnerPID {
 		return 2, true
 	}
-	r := workerSingleShot(req, parentGroup, controlClosed)
+	r := workerSingleShot(req, parentGroup, group, controlClosed)
 	if err := json.NewEncoder(report).Encode(r); err != nil {
 		return 2, true
 	}
 	return 0, true
 }
 
-func workerSingleShot(req singleShotCommand, parentGroup int, controlClosed <-chan struct{}) singleShotReport {
+func workerSingleShot(req singleShotCommand, parentGroup, group int, controlClosed <-chan struct{}) singleShotReport {
 	cmd := &exec.Cmd{
 		Path: req.Path, Args: req.Args, Dir: req.Worktree,
 		Env:   append(proc.ExecutorEnv(req.Env), proc.ManagedExecutorEnv+"=1"),
@@ -306,7 +317,9 @@ func workerSingleShot(req singleShotCommand, parentGroup int, controlClosed <-ch
 	}
 	// The executor inherits the fresh worker-led process group. The
 	// worker's still-reserved PID pins that group identity.
-	pgid := os.Getpid()
+	if group == 0 {
+		group = os.Getpid()
+	}
 	r := singleShotReport{}
 	markStop := func(cause string) {
 		if r.Stop == "" {
@@ -333,39 +346,39 @@ func workerSingleShot(req singleShotCommand, parentGroup int, controlClosed <-ch
 		return r
 	}
 	cutoff := start.Add(remaining)
-	if err := cmd.Start(); err != nil {
-		markStop(singleShotStartFailed)
-		r.Diagnostic = err.Error()
-		r.GroupGone = true
+	canStart := func() string {
+		select {
+		case <-controlClosed:
+			if time.Now().Before(cutoff) {
+				return singleShotCanceled
+			}
+		default:
+		}
+		if !time.Now().Before(cutoff) {
+			return singleShotDeadline
+		}
+		return ""
+	}
+	waitForExit, stop, err := startSingleShotExecutor(cmd, group, canStart)
+	if waitForExit == nil {
+		if stop == "" {
+			stop = singleShotStartFailed
+		}
+		markStop(stop)
+		if err != nil {
+			r.Diagnostic = err.Error()
+		}
+		r.GroupGone = singleShotNoStartClean(group)
 		return r
 	}
 	r.Started = true
 	timer := time.NewTimer(time.Until(cutoff))
 	defer timer.Stop()
-
-	type exitResult struct {
-		exit *int
-		err  error
-	}
-	wait := make(chan exitResult, 1)
-	go func() {
-		err := cmd.Wait()
-		o := exitResult{}
-		if cmd.ProcessState != nil {
-			v := exitCode(err)
-			o.exit = &v
-			var ee *exec.ExitError
-			if err != nil && !errors.As(err, &ee) {
-				o.err = err
-			}
-		} else {
-			o.err = errors.Join(err, errors.New("no executor process state"))
-		}
-		wait <- o
-	}()
+	wait := make(chan singleShotExitResult, 1)
+	go func() { wait <- waitForExit() }()
 
 	var exitDone bool
-	record := func(v exitResult) {
+	record := func(v singleShotExitResult) {
 		exitDone = true
 		wait = nil
 		r.Exit = v.exit
@@ -406,7 +419,7 @@ func workerSingleShot(req singleShotCommand, parentGroup int, controlClosed <-ch
 		if exitDone && !leave() {
 			return r
 		}
-		if exitDone && !singleShotOwnedGroupAlive(pgid) {
+		if exitDone && !singleShotOwnedGroupAlive(group) {
 			r.GroupGone, r.Elapsed = true, now.Sub(start)
 			if r.Stop == "" && r.Diagnostic != "" {
 				markStop(singleShotHostFailure)
@@ -435,13 +448,13 @@ func workerSingleShot(req singleShotCommand, parentGroup int, controlClosed <-ch
 		return r
 	}
 	// The original worker PID still pins this group even after we leave.
-	killSingleShotOwnedGroup(pgid)
+	killSingleShotOwnedGroup(group)
 	// Keep report bounded even if a platform fails to reap; lack of proof
 	// must not permit acceptance.
 	settle := time.NewTimer(3 * time.Second)
 	defer settle.Stop()
 	for {
-		if exitDone && !singleShotOwnedGroupAlive(pgid) {
+		if exitDone && !singleShotOwnedGroupAlive(group) {
 			r.GroupGone = true
 			break
 		}
@@ -457,4 +470,9 @@ func workerSingleShot(req singleShotCommand, parentGroup int, controlClosed <-ch
 	}
 	r.Elapsed = time.Since(start)
 	return r
+}
+
+type singleShotExitResult struct {
+	exit *int
+	err  error
 }

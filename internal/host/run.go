@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -71,11 +70,6 @@ func run(ctx context.Context, home, attemptID string) error {
 		// files or settle its receipt.
 		if single.AttemptID != attempt.ID || !single.LaunchIssued || single.HostClaimed {
 			return nil
-		}
-		// Windows attaches a job after Start; it cannot prove protected
-		// whole-group ownership at the moment the executor begins.
-		if runtime.GOOS == "windows" {
-			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike process-group enforcement is not supported on Windows")
 		}
 		if strict || card.StrictDeps || requiresBrowser(card) || requiresGoal(card) {
 			return stopUnclaimedSingleShot(ctx, db, attempt, "unsupported protected spike execution mode")

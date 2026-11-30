@@ -41,7 +41,7 @@ func (r *Runner) singleShotRoute(ctx context.Context, db *store.Store, ss model.
 	stop := func() (model.Route, model.RouteReason, bool, error) {
 		return model.Route{}, model.RouteReason{}, true, db.StopSingleShot(ctx, card.ID, "", "single-shot approved route or policy is unavailable; create a new explicit authorization after investigating", r.now())
 	}
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		return model.Route{}, model.RouteReason{}, true, db.StopSingleShot(ctx, card.ID, "", "protected spike process groups are not supported on this platform", r.now())
 	}
 	ch, found := channelByID(channels, ss.Route.Channel)

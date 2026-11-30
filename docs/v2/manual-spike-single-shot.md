@@ -2,7 +2,8 @@
 
 默认不开启。仅为一张新建、独立的 manual spike 卡批准一次 CardeX
 执行器启动；已有卡、目标和默认时限不变。首版只接受已登记的明确 Cursor 渠道及模型，
-首版支持 Linux/macOS 进程组路径，其他平台拒绝启动。请求路线并不证明实际模型身份。
+Linux/macOS 使用专用进程组；Windows 10 及以上使用创建进程时绑定的专用 Job Object。
+Windows 无法在启动前建立 Job 约束时拒发，不回退到普通进程启动。请求路线并不证明实际模型身份。
 本保护不改变 token 上限、订阅额度或供应商计费。Cursor 内部的模型
 请求可能超过一次，不在这层控制范围内。
 
@@ -24,5 +25,5 @@ cardex --home "$ISOLATED_CARDEX_HOME" card add --objective spike-lab --kind spik
 不会晋级复核或合入。验收时长单独计算，不是模型执行时限的一部分。
 
 存储从 schema 15 加法迁移到 16。旧程序无法新开 schema 16 数据库；不得混用新旧运行组件。
-不要把实验候选载入现有 home。隔离验证时检查下发的 `hard-duration`、`host_finish`（真实退出码、耗时、停止原因）、
+升级前按运行手册检查在途卡，隔离验证后才替换现有服务。隔离验证时检查下发的 `hard-duration`、`host_finish`（真实退出码、耗时、停止原因）、
 `single_shot_disposed` 和 `acceptance.log`。被外部杀死的宿主若没留下真实退出回执，不算成功。

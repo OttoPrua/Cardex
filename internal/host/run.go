@@ -155,6 +155,13 @@ func run(ctx context.Context, home, attemptID string) error {
 	if goalMode {
 		spec.SessionID = attempt.ID
 	}
+	if channel.Runner == model.RunnerGrok {
+		approval, reason := resolveGrokApproval(cfg, channel.ID, card.Objective)
+		if reason != "" {
+			return handoff(reason)
+		}
+		spec.GrokApproval = approval
+	}
 	attemptDir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	scriptPath := filepath.Join(attemptDir, "script.json")
 	if st, err := os.Stat(scriptPath); err == nil && !st.IsDir() {

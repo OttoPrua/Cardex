@@ -179,7 +179,21 @@ func (g Grok) Build(spec LaunchSpec) ([]string, []string, error) {
 	if grokPrivilegeWidening(args) {
 		return nil, nil, fmt.Errorf("grok: privilege-widening flags")
 	}
+	args, err := withGrokApproval(args, spec.GrokApproval)
+	if err != nil {
+		return nil, nil, err
+	}
 	return args, nil, nil
+}
+
+// withGrokApproval appends the operator-chosen approval flags after the
+// built-in argv passed the privilege check. --always-approve is added only
+// here, only for mode always; nothing else may widen privileges.
+func withGrokApproval(args []string, a GrokApproval) ([]string, error) {
+	if err := a.Validate(); err != nil {
+		return nil, err
+	}
+	return append(args, a.args()...), nil
 }
 
 func (g Grok) buildGoal(spec LaunchSpec) ([]string, []string, error) {
@@ -200,6 +214,10 @@ func (g Grok) buildGoal(spec LaunchSpec) ([]string, []string, error) {
 	}
 	if grokPrivilegeWidening(args) {
 		return nil, nil, fmt.Errorf("grok: privilege-widening flags")
+	}
+	args, err := withGrokApproval(args, spec.GrokApproval)
+	if err != nil {
+		return nil, nil, err
 	}
 	env := []string{"GROK_WORKFLOWS=1", "GROK_DISABLE_AUTOUPDATER=1"}
 	if paths := g.WritablePaths(); len(paths) > 0 {

@@ -14,6 +14,12 @@ type fileConfig struct {
 	Browser struct {
 		Chrome string `json:"chrome"`
 	} `json:"browser"`
+	// GrokApproval opts grok launches into an unattended approval mode.
+	// Absent means the built-in behavior. See docs/grok-approval.md.
+	GrokApproval struct {
+		Channels   map[string]runner.GrokApproval `json:"channels"`
+		Objectives map[string]runner.GrokApproval `json:"objectives"`
+	} `json:"grok_approval"`
 	invalid bool
 	loaded  bool
 }
@@ -37,4 +43,28 @@ func loadConfig(home string) fileConfig {
 // produce different reasons. A preset still resolves when the file has no entry.
 func resolveEngineProfile(cfg fileConfig, name string) ([]byte, string) {
 	return runner.ResolveEngineJSON(cfg.invalid, cfg.loaded, cfg.Engines, name)
+}
+
+// resolveGrokApproval picks the approval policy for one grok launch. An
+// objective entry wins over a channel entry; neither keeps the default. An
+// unreadable config.json keeps the default too, because widening must be an
+// explicit, parsed choice. A configured but invalid entry returns a reason so
+// the card is handed back instead of launching with a policy nobody chose.
+func resolveGrokApproval(cfg fileConfig, channelID, objectiveID string) (runner.GrokApproval, string) {
+	if !cfg.loaded || cfg.invalid {
+		return runner.GrokApproval{}, ""
+	}
+	a, ok := cfg.GrokApproval.Objectives[objectiveID]
+	where := "objective " + objectiveID
+	if objectiveID == "" || !ok {
+		a, ok = cfg.GrokApproval.Channels[channelID]
+		where = "channel " + channelID
+	}
+	if !ok {
+		return runner.GrokApproval{}, ""
+	}
+	if err := a.Validate(); err != nil {
+		return runner.GrokApproval{}, "config.json grok_approval for " + where + ": " + err.Error()
+	}
+	return a, ""
 }

@@ -159,6 +159,19 @@ func TestStrictBudgetDamagedReservationFailsClosed(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	other := model.Card{ID: "second-fixture", Objective: o.ID, Kind: model.KindDev, Status: model.CardReady}
+	if err := s.CreateCard(ctx, &other); err != nil {
+		t.Fatal(err)
+	}
+	waiting := model.Attempt{ID: "second-attempt", Card: other.ID, Route: a.Route}
+	if err := s.WithWriteTx(ctx, func(tx context.Context) error {
+		if err := s.ReserveStrictBudget(tx, other, waiting); err != nil {
+			return err
+		}
+		return s.CreateAttempt(tx, &waiting)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// Simulate an incomplete recovery snapshot, not a normal code path.
 	if _, err := s.db.ExecContext(ctx, "DELETE FROM strict_attempt_reservations WHERE attempt_id=?", a.ID); err != nil {
 		t.Fatal(err)
@@ -169,6 +182,17 @@ func TestStrictBudgetDamagedReservationFailsClosed(t *testing.T) {
 	got, err := s.StrictBudgetStatus(ctx, o.ID)
 	if err != nil || got.UnknownAttempts != 1 || got.BlockReason == "" || got.Remaining != 0 {
 		t.Fatalf("budget %+v %v", got, err)
+	}
+	if _, err := s.CheckStrictBudgetPreparation(ctx, waiting); !errors.Is(err, ErrStrictBudgetBlocked) {
+		t.Fatalf("already prepared launch missed objective-wide hold: %v", err)
+	}
+	if err := s.HoldStrictBudgetPreparation(ctx, waiting, got.BlockReason); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.GetAttempt(ctx, waiting.ID)
+	if err != nil || saved.Usage.BudgetUsage == nil || saved.Usage.BudgetUsage.NonCache == nil ||
+		*saved.Usage.BudgetUsage.NonCache != 0 || saved.Usage.Source != "" {
+		t.Fatalf("proved no-send must show versioned zero only: %+v %v", saved.Usage, err)
 	}
 	if _, err := s.StrictBudgetAdmission(ctx, c, a.Route); !errors.Is(err, ErrStrictBudgetBlocked) {
 		t.Fatalf("admits despite inconsistent ledger: %v", err)

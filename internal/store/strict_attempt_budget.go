@@ -275,6 +275,13 @@ func (s *Store) CheckStrictBudgetPreparation(ctx context.Context, a model.Attemp
 		if obj.Status != model.ObjectiveActive || (c.Status != model.CardRunning && c.Status != model.CardReady) {
 			return budgetBlock("objective or card is not dispatchable")
 		}
+		report, err := s.StrictBudgetStatus(tx, c.Objective)
+		if err != nil {
+			return err
+		}
+		if report.BlockReason != "" {
+			return budgetBlock(report.BlockReason)
+		}
 		result = &model.StrictBudgetReservation{Limit: res.limit}
 		return nil
 	})
@@ -354,7 +361,8 @@ func (s *Store) HoldStrictBudgetPreparation(ctx context.Context, a model.Attempt
 		if b == nil && errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
-		if err == nil {
+		noSendProven := err == nil
+		if noSendProven {
 			if r.card != c.ID || r.state != "reserved" {
 				return nil
 			}
@@ -365,6 +373,11 @@ func (s *Store) HoldStrictBudgetPreparation(ctx context.Context, a model.Attempt
 		}
 		f.EndedAt = time.Now().UTC()
 		f.Outcome, f.ErrorClass, f.ErrorExcerpt = model.OutcomeBudgetLimited, model.ErrorBudgetLimited, reason
+		if noSendProven {
+			zero := int64(0)
+			f.Usage.BudgetUsage = &model.BudgetUsage{Version: model.BudgetUsageVersion, Source: "strict_budget_no_send",
+				Status: model.BudgetUsageKnown, Terminal: true, NonCache: &zero}
+		}
 		c.Status, c.WaitReason = model.CardNeedsInput, reason
 		if err := s.UpdateAttempt(tx, &f); err != nil {
 			return err
@@ -384,6 +397,11 @@ func (s *Store) StrictBudgetAttemptClaimed(ctx context.Context, a model.Attempt)
 	r, err := s.budgetReservation(ctx, a.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c, err := s.GetCard(ctx, a.Card)
+		// Legacy recovery supports orphan attempts, e.g. reaping a
+		// browser group after its card was removed.
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
 		if err != nil {
 			return false, err
 		}

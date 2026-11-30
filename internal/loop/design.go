@@ -85,6 +85,11 @@ func (d Deps) absorbTerminal(ctx context.Context, obj model.Objective) (map[stri
 		if cards[i].Status != model.CardMergeQueued && cards[i].Status != model.CardMerged {
 			continue
 		}
+		if shot, err := d.Store.SingleShot(ctx, cards[i].ID); err != nil {
+			return nil, err
+		} else if shot.Enabled() {
+			continue
+		}
 		cards[i].Status = model.CardDone
 		if err := d.Store.UpdateCard(ctx, &cards[i]); err != nil {
 			return nil, err
@@ -1884,6 +1889,10 @@ func (d Deps) absorbAttempt(ctx context.Context, obj model.Objective, card model
 }
 
 func (d Deps) absorbAttemptTx(ctx context.Context, obj model.Objective, card model.Card, attemptID, base, text string, outcome model.Outcome) error {
+	if shot, err := d.Store.SingleShot(ctx, card.ID); err != nil || shot.Enabled() {
+		// Protected spikes do not write back design or mint replacement work.
+		return err
+	}
 	if designOriginal(card.Kind) || card.Kind == model.KindNormalize {
 		current, err := d.currentAttemptID(ctx, card.ID)
 		if err != nil {

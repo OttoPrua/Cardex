@@ -29,7 +29,7 @@ func ReadCardImportState(ctx context.Context, path string, read func(context.Con
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, path: path}
+	s := &Store{db: db, path: path, singleShotProjection: true}
 	err = s.WithTx(ctx, func(ctx context.Context) error {
 		if err := s.checkImportSchema(ctx); err != nil {
 			return err
@@ -65,7 +65,7 @@ func WriteCardImport(ctx context.Context, path string, write func(context.Contex
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, path: path}
+	s := &Store{db: db, path: path, singleShotProjection: true}
 	if backupDir := roots.Load(filepath.Dir(path)).BackupsDir; backupDir != "" {
 		if err := s.checkImportSchema(ctx); err != nil {
 			return err

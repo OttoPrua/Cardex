@@ -19,7 +19,8 @@ import (
 )
 
 // latestSchema is the migration applied by Open.
-const latestSchema = TierConventionSchema
+const singleShotSchema = 16
+const latestSchema = singleShotSchema
 
 // ErrAppendOnly is returned by event update and delete.
 var ErrAppendOnly = errors.New("event is append-only")
@@ -34,8 +35,9 @@ type execer interface {
 
 // Store is a SQLite database opened with WAL and a busy timeout.
 type Store struct {
-	db   *sql.DB
-	path string
+	db                   *sql.DB
+	path                 string
+	singleShotProjection bool
 }
 
 // Open opens or creates the database at path and applies migrations.
@@ -134,6 +136,7 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 		_ = db.Close()
 		return nil, err
 	}
+	s.singleShotProjection = true
 	if backupBeforeWrite && backupDir != "" && !backedUp {
 		// A normal online backup does not need the exclusive setup lock
 		// or a SQLite write lock during copy, verification, or file sync.
@@ -249,7 +252,11 @@ func inspect(path string, cleanOnly bool, read func(*Store)) error {
 	if err := db.Ping(); err != nil {
 		return err
 	}
-	read(&Store{db: db, path: abs})
+	var singleShot bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='single_shot_spikes')`).Scan(&singleShot); err != nil {
+		return err
+	}
+	read(&Store{db: db, path: abs, singleShotProjection: singleShot})
 	if clean {
 		after, err := stat(abs)
 		if cleanOnly {
@@ -719,6 +726,29 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 		if err := recordTierActivation(ctx, conn); err != nil {
 			return err
 		}
+	}
+	if current < singleShotSchema {
+		for _, stmt := range migrationSingleShot {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration %d (single-shot spike): %w", singleShotSchema, err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, singleShotSchema, formatTime(time.Now())); err != nil {
+			return err
+		}
+	}
+	// A version number alone cannot activate an installation that lost the
+	// authorization table or its cross-version fences.
+	var singleShotObjects int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE
+		(type='table' AND name='single_shot_spikes') OR (type='trigger' AND name IN
+		('single_shot_attempt_fence','single_shot_host_fence','single_shot_attempt_identity',
+		 'single_shot_attempt_keep','single_shot_card_definition','single_shot_card_keep','single_shot_card_status',
+		 'single_shot_pass_fence','single_shot_terminal_fence'))`).Scan(&singleShotObjects); err != nil {
+		return err
+	}
+	if singleShotObjects != 10 {
+		return errors.New("database has no valid single-shot spike storage fence")
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err

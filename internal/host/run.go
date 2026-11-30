@@ -58,14 +58,33 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	attempt, card := preclaim.Attempt, preclaim.Card
 	promptPath := roots.ResolveStored(home, attempt.PromptPath)
+	attemptDir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	strict := card.StrictComparison() || attempt.StrictComparison()
+	single, err := db.SingleShot(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	startFailure := func(cause error) error { return failStart(ctx, db, &attempt, cause) }
+	if single.Enabled() {
+		// A competing or stale host has no authority to write this attempt's
+		// files or settle its receipt.
+		if single.AttemptID != attempt.ID || !single.LaunchIssued || single.HostClaimed {
+			return nil
+		}
+		if strict || card.StrictDeps || requiresBrowser(card) || requiresGoal(card) {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "unsupported protected spike execution mode")
+		}
+		if reason := mismatchedSingleShotDuration(attemptDir, single.Duration); reason != "" {
+			return stopUnclaimedSingleShot(ctx, db, attempt, reason)
+		}
+	}
 	if strict && syntheticStrictComparisonRelay == nil {
 		// Never take an execution claim or touch the generic D1 admission for
 		// a disabled provider. Only the writer can prove this is still the
 		// same pristine, current strict dispatch and persist a no-wire refusal.
 		return refuseDisabledComparison(ctx, db, card, attempt)
 	}
-	if !card.StrictDeps && !strict {
+	if !single.Enabled() && !card.StrictDeps && !strict {
 		if ok, err := db.GuardPreparedRetainedRetry(ctx, attempt, false); err != nil || !ok {
 			return err
 		}
@@ -94,6 +113,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	channel, err := db.GetChannel(ctx, attempt.Route.Channel)
 	if err != nil {
+		if single.Enabled() {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
+		}
 		if strict {
 			return stopHostComparison(ctx, db, &attempt, &card, "strict comparison channel is unavailable")
 		}
@@ -102,7 +124,23 @@ func run(ctx context.Context, home, attemptID string) error {
 	if strict && !comparisonTargetReady(card, attempt, channel) {
 		return stopHostComparison(ctx, db, &attempt, &card, "strict comparison target is no longer available")
 	}
+	if single.Enabled() {
+		if channel.Runner != model.RunnerCursor || channel.CompatibleRuntimeHeld() || channel.Health != model.HealthOK || attempt.Route != single.Route {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
+		}
+		claimed, claimErr := db.ClaimSingleShotHost(ctx, &attempt, os.Getpid(), time.Now())
+		if claimErr != nil {
+			return claimErr
+		}
+		if !claimed {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike launch could not claim authorization")
+		}
+		startFailure = func(cause error) error { return failSingleShotStart(ctx, db, &attempt, cause) }
+	}
 	handoff := func(reason string) error {
+		if single.Enabled() {
+			return startFailure(errors.New(reason))
+		}
 		if strict {
 			return handoffReview(ctx, db, &attempt, &card, reason)
 		}
@@ -112,6 +150,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	if attempt.RouteReason.Dispatch != nil {
 		approvedBindingID = attempt.RouteReason.Dispatch.CompatibleBindingID
 	}
+	if single.Enabled() && approvedBindingID != "" {
+		return handoff("protected spike does not support API routing")
+	}
 	if !strict && syntheticCompatibleRelay == nil && (approvedBindingID != "" || channel.CompatibleRuntimeHeld()) {
 		return db.HoldPreparedCompatibleAttempt(ctx, card, attempt, observeCompatibleObjective(ctx, db, card), time.Now())
 	}
@@ -120,9 +161,15 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	r, ok := runner.Lookup(string(channel.Runner))
 	if !ok {
+		if single.Enabled() {
+			return startFailure(fmt.Errorf("host: runner %q is not registered", channel.Runner))
+		}
 		return fmt.Errorf("host: runner %q is not registered", channel.Runner)
 	}
 	if attempt.Worktree == "" {
+		if single.Enabled() {
+			return startFailure(errors.New("host: attempt has no worktree"))
+		}
 		return errors.New("host: attempt has no worktree")
 	}
 	var goalMode bool
@@ -162,7 +209,6 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		spec.GrokApproval = approval
 	}
-	attemptDir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	scriptPath := filepath.Join(attemptDir, "script.json")
 	if st, err := os.Stat(scriptPath); err == nil && !st.IsDir() {
 		spec.ScriptPath = scriptPath
@@ -280,6 +326,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	argv, env, err := r.Build(spec)
 	if err != nil {
+		if single.Enabled() {
+			return startFailure(err)
+		}
 		if apiIsolated {
 			return handoff(err.Error())
 		}
@@ -299,17 +348,30 @@ func run(ctx context.Context, home, attemptID string) error {
 		return err
 	}
 	if len(argv) == 0 {
-		return errors.New("host: runner returned an empty command")
+		err := errors.New("host: runner returned an empty command")
+		if single.Enabled() {
+			return startFailure(err)
+		}
+		return err
 	}
 	needPTY := r.NeedsPTY()
 	if chooser, ok := r.(ptyChooser); ok {
 		needPTY = chooser.NeedsPTYFor(spec)
 	}
 
+	if single.Enabled() && needPTY {
+		return startFailure(errors.New("protected spike requires non-interactive execution"))
+	}
 	if err := os.MkdirAll(attempt.Worktree, 0o755); err != nil {
+		if single.Enabled() {
+			return startFailure(err)
+		}
 		return err
 	}
 	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+		if single.Enabled() {
+			return startFailure(err)
+		}
 		return err
 	}
 	logPath := filepath.Join(attemptDir, "output.log")
@@ -319,7 +381,12 @@ func run(ctx context.Context, home, attemptID string) error {
 		return handoff(durationReason)
 	}
 
-	if card.StrictDeps {
+	if single.Enabled() {
+		if limit != single.Duration {
+			return handoff("protected spike hard duration differs from its authorization")
+		}
+		// Startup ownership was consumed before preparing mutable files.
+	} else if card.StrictDeps {
 		allowed, err := strictLaunchGate(ctx, db, &attempt, strictClaim)
 		if err != nil || !allowed {
 			return err
@@ -396,7 +463,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		b, err := launchBrowser(ctx, cfg, attemptDir)
 		if err != nil {
 			appendEvent(ctx, db, attempt.ID, "browser_start", map[string]any{"error": err.Error()})
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		defer func() {
 			b.Stop()
@@ -407,7 +474,7 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	scratchDir, cleanupScratch, serr := prepareRunScratch(ctx, db, home, card, attempt.ID, attemptDir)
 	if serr != nil {
-		return failStart(ctx, db, &attempt, serr)
+		return startFailure(serr)
 	}
 	defer cleanupScratch()
 	if apiIsolated {
@@ -420,7 +487,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		cmd.Env = proc.CompatibleChildEnv(ctx, cmd.Env)
 	}
 	if err != nil {
-		return failStart(ctx, db, &attempt, err)
+		return startFailure(err)
 	}
 	cmd.Env = roots.ApplyTempEnv(cmd.Env, scratchDir)
 	// The shim is first on PATH. The executor keeps tool homes and GIT_*;
@@ -432,7 +499,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		cmd.Env, err = wrapGo(cmd.Env, filepath.Join(attemptDir, "go-wrap"))
 		if err != nil {
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 	}
 	cmd.Dir = attempt.Worktree
@@ -440,7 +507,7 @@ func run(ctx context.Context, home, attemptID string) error {
 	// outside the sandbox write list, and bytes already seen survive a crash.
 	capture, err := openAttemptLog(logPath)
 	if err != nil {
-		return failStart(ctx, db, &attempt, err)
+		return startFailure(err)
 	}
 	defer capture.Close()
 	var logRead, logWrite *os.File
@@ -452,14 +519,14 @@ func run(ctx context.Context, home, attemptID string) error {
 		} else if promptPath != "" {
 			prompt, err := openPrompt(ctx, promptPath)
 			if err != nil {
-				return failStart(ctx, db, &attempt, err)
+				return startFailure(err)
 			}
 			defer prompt.Close()
 			cmd.Stdin = prompt
 		}
 		logRead, logWrite, err = os.Pipe()
 		if err != nil {
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		cmd.Stdout = logWrite
 		cmd.Stderr = logWrite
@@ -497,7 +564,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		if copied != nil {
 			<-copied
 		}
-		return failStart(ctx, db, &attempt, err)
+		return startFailure(err)
 	}
 	for _, ev := range sandbox.Consume(wrapped) {
 		var payload any = map[string]string{"message": ev.Data}
@@ -545,6 +612,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			return err
 		}
 	}
+	if single.Enabled() {
+		return runSingleShot(ctx, db, home, single, card, attempt, attemptDir, wrapped, r, capture, logRead, logWrite, copied)
+	}
 	appendEvent(ctx, db, attempt.ID, "host_start", map[string]any{
 		"runner":      r.Name(),
 		"pty":         needPTY,
@@ -568,14 +638,14 @@ func run(ctx context.Context, home, attemptID string) error {
 	if needPTY {
 		session, err := pty.Start(wrapped)
 		if err != nil {
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		pid = session.Cmd.Process.Pid
 		if err := persistExecutorGroup(attemptDir, pid); err != nil {
 			killGroup(pid)
 			_ = session.Wait()
 			_ = session.Master.Close()
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		pr, pw := io.Pipe()
@@ -644,14 +714,14 @@ func run(ctx context.Context, home, attemptID string) error {
 				}
 				return failStrictNoExecutor(ctx, db, &attempt, err)
 			}
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		pid = wrapped.Process.Pid
 		if err := persistExecutorGroup(attemptDir, pid); err != nil {
 			killGroup(pid)
 			_ = wrapped.Wait()
 			closePipe(logWrite, logRead)
-			return failStart(ctx, db, &attempt, err)
+			return startFailure(err)
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		if logWrite != nil {

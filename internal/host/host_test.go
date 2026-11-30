@@ -24,6 +24,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if code, ok := host.RunSingleShotWorker(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	if os.Getenv("CARDEX_HOST_REEXEC") == "1" {
 		home := os.Getenv("CARDEX_REEXEC_HOME")
 		id := os.Getenv("CARDEX_REEXEC_ATTEMPT")

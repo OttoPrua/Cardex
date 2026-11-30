@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory=$true)][string] $FakeCursor,
     [Parameter(Mandatory=$true)][string] $GitExe,
     [Parameter(Mandatory=$true)][string] $GitSh,
-    [string] $Cases = '^TestSingleShotSpikeWindowsFixture'
+    [ValidateSet('All', 'CLIAndFailedRunnerCannotPromote', 'RealDeadlineAndCancellation', 'LostSupervisor', 'RouteAndStartupFailure', 'LegacyControl', 'ConcurrentScheduler', 'DirectDuplicateHostIsDenied')]
+    [string] $Case = 'All'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -22,9 +23,12 @@ $GitSh = Resolve-Exe $GitSh
 if ([IO.Path]::GetFileName($GitExe) -ine 'git.exe' -or [IO.Path]::GetFileName($GitSh) -ine 'sh.exe') {
     throw 'Supply explicit Git for Windows git.exe and sh.exe paths.'
 }
-if ($Cases -notmatch '^\^?TestSingleShotSpikeWindowsFixture[A-Za-z0-9_()/|$.\-]*$') {
-    throw 'Only the Windows spike fixture test family may be selected.'
-}
+$family = 'TestSingleShotSpikeWindowsFixture'
+$selected = @('CLIAndFailedRunnerCannotPromote', 'RealDeadlineAndCancellation', 'LostSupervisor',
+    'RouteAndStartupFailure', 'LegacyControl', 'ConcurrentScheduler', 'DirectDuplicateHostIsDenied')
+if ($Case -ne 'All') { $selected = @($Case) }
+$expected = @($selected | ForEach-Object { $family + $_ })
+$testRun = '^(' + (($expected | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
 $system32 = Join-Path $env:SystemRoot 'System32'
 $run = Join-Path ([IO.Path]::GetTempPath()) ('cardex-spike-fixture-' + [Guid]::NewGuid().ToString('n'))
 [void] (New-Item -ItemType Directory -Path $run)
@@ -34,6 +38,7 @@ foreach ($dir in @('home','config','local','temp','data')) {
 function Invoke-Scrubbed([string] $Exe, [string] $CmdLine) {
     $p = New-Object System.Diagnostics.ProcessStartInfo
     $p.UseShellExecute = $false
+    $p.RedirectStandardOutput = $true
     $p.FileName = $Exe
     $p.Arguments = $CmdLine
     $p.WorkingDirectory = $run
@@ -54,8 +59,11 @@ function Invoke-Scrubbed([string] $Exe, [string] $CmdLine) {
     foreach ($kv in $envVars.GetEnumerator()) { $p.EnvironmentVariables[$kv.Key] = [string]$kv.Value }
     $child = [Diagnostics.Process]::Start($p)
     try {
+        $captured = $child.StandardOutput.ReadToEnd()
         $child.WaitForExit()
+        [Console]::Write($captured)
         if ($child.ExitCode -ne 0) { throw "Fixture command exited $($child.ExitCode): $Exe" }
+        return $captured
     } finally {
         $child.Dispose()
     }
@@ -66,8 +74,11 @@ try {
     foreach ($exe in @($CardeX,$TestBinary,$FakeCursor)) {
         Write-Output ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($exe))
     }
-    Invoke-Scrubbed $CardeX 'version'
-    Invoke-Scrubbed $TestBinary ('-test.v -test.count=1 -test.timeout=180s -test.run "' + $Cases + '"')
+    $null = Invoke-Scrubbed $CardeX 'version'
+    $verdict = Invoke-Scrubbed $TestBinary ('-test.v -test.count=1 -test.timeout=180s -test.run "' + $testRun + '"')
+    foreach ($name in $expected) {
+        if ($verdict -notmatch ('(?m)^--- PASS: ' + [regex]::Escape($name) + ' \(')) { throw "Missing PASS from the named fixture: $name" }
+    }
 } finally {
     Remove-Item -LiteralPath $run -Recurse -Force
 }

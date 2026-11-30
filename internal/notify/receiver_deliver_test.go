@@ -3,12 +3,185 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestHermesRewriteFailureBackoffSurvivesRestart(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "receiver")
+	msg := rootMessage(t.TempDir(), root)
+	start := time.Unix(100, 0)
+	now := start
+	clock := func() time.Time { return now }
+	svc := New(nil, clock)
+	ctx := context.Background()
+	if err := svc.Deliver(ctx, msg); err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
+		t.Fatalf("initial unacked write: %v", err)
+	}
+	wake := svc.sent[msg.QuestionID].wakes[0]
+	saved := root + "-saved"
+	if err := os.Rename(root, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now = start.Add(time.Second)
+	var pathErr *os.PathError
+	if err := svc.Deliver(ctx, msg); !errors.As(err, &pathErr) {
+		t.Fatalf("expected first rewrite filesystem failure; got %v", err)
+	}
+	svc = New(nil, clock)
+	now = start.Add(2 * time.Second)
+	if err := svc.Deliver(ctx, msg); err != nil {
+		t.Fatalf("retried inside backoff after restart: %v", err)
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, root); err != nil {
+		t.Fatal(err)
+	}
+	// A due new round respects the same destination timer as a rewrite.
+	now = start.Add(time.Minute + time.Nanosecond)
+	if err := svc.Deliver(ctx, msg); err != nil {
+		t.Fatalf("opened a round while the destination was still backing off: %v", err)
+	}
+	now = start.Add(time.Minute + 2*time.Second)
+	if err := svc.Deliver(ctx, msg); err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
+		t.Fatalf("expected a new wake after recovery and the round deadline: %v", err)
+	}
+	got := svc.sent[msg.QuestionID].wakes[0]
+	if got.Seq != wake.Seq+1 || got.WakeID == wake.WakeID {
+		t.Fatalf("next due round did not create a distinct wake: old=%+v new=%+v", wake, got)
+	}
+}
+
+func TestLegacyHermesWakeDoesNotHideFailedCodexFirstDelivery(t *testing.T) {
+	home := t.TempDir()
+	msg := rootMessage(home, filepath.Join(home, "hermes-root"))
+	msg.Fallback = "codex:lagging"
+	start := time.Unix(100, 0)
+	now := start
+	hops, _, _ := Resolve(msg)
+	hop := hops[0]
+	wakeMsg := msg
+	wakeMsg.SubscriptionID = hop.Sub
+	id, digest, err := writeHermesInbound(hop.Root, hop.ID, wakeMsg, start, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := reminderRecord{
+		AtUnixNano: start.UnixNano(), GapNS: firstReminderGap.Nanoseconds(),
+		WakeSeq: 1, WakeID: id, Digest: digest,
+		Hops: []hermesHopRecord{{Key: hop.Key, Root: hop.Root, Sub: hop.Sub,
+			WakeID: id, Digest: digest, Seq: 1, OriginID: hop.ID}},
+		Completed: map[string]bool{"inbox": true},
+	}
+	if err := writeReminders(home, reminderFile{Questions: map[string]reminderRecord{msg.QuestionID: rec}}); err != nil {
+		t.Fatal(err)
+	}
+	recovered := 0
+	exec := func(context.Context, []string) error {
+		if now.Sub(start) < 17*time.Minute {
+			return errors.New("queue offline")
+		}
+		recovered++
+		return nil
+	}
+	clock := func() time.Time { return now }
+	svc := New(exec, clock)
+	for minute := 1; minute < 24*60; minute++ {
+		now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+		if minute == 17 {
+			svc = New(exec, clock)
+		}
+		_ = svc.Deliver(context.Background(), msg)
+	}
+	wakes := len(hermesInboundFiles(t, hop.Root, hop.Sub))
+	t.Logf("Hermes wakes=%d, recovered first deliveries=%d", wakes, recovered)
+	if wakes != 5 || recovered != 1 {
+		t.Fatalf("Hermes wakes=%d, recovered first deliveries=%d; want 5 and 1", wakes, recovered)
+	}
+}
+
+func TestHermesFirstDeliveryDebtIsBoundToSession(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		session       string
+		resolveOrigin bool
+	}{
+		{"original", "original", false},
+		{"replacement", "replacement", false},
+		{"same receiver after ambiguous origin", "original", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "receiver")
+			if err := os.WriteFile(root, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			const sub = "manager"
+			start := time.Unix(100, 0)
+			now := start
+			msg := Message{Home: t.TempDir(), QuestionID: "q-hermes-debt", Origin: "codex:healthy",
+				Receivers: []Receiver{{ID: sub, Adapter: "hermes", Target: "profile/original", Root: root,
+					Enabled: true, Scope: Scope{All: true}}}}
+			if tc.resolveOrigin {
+				msg.Origin, msg.Fallback = "hermes:profile/original", msg.Origin
+				msg.Objective = "current"
+				msg.Receivers[0].Scope = Scope{Objectives: []string{msg.Objective}}
+				if hops, _, _ := Resolve(msg); hops[0].Key != "origin" {
+					t.Fatalf("expected origin before adding subscription: %v", hops)
+				}
+			}
+			healthy := 0
+			exec := func(context.Context, []string) error { healthy++; return nil }
+			clock := func() time.Time { return now }
+			svc := New(exec, clock)
+			for minute := 0; minute < 60; minute++ {
+				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+				if minute == 17 {
+					msg.Receivers[0].Target = "profile/" + tc.session
+					if tc.resolveOrigin {
+						other := msg.Receivers[0]
+						other.ID = "other"
+						other.Scope = Scope{Objectives: []string{"different"}}
+						msg.Receivers = append(msg.Receivers, other)
+						if hops, _, _ := Resolve(msg); hops[0].Key != "receiver:"+sub {
+							t.Fatalf("expected same receiver after adding subscription: %v", hops)
+						}
+					}
+					if err := os.Remove(root); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(hermesInboxDir(root, sub), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					svc = New(exec, clock)
+				}
+				_ = svc.Deliver(context.Background(), msg)
+			}
+			want := 0
+			if tc.session == "original" {
+				want = 1
+			}
+			files := hermesInboundFiles(t, root, sub)
+			t.Logf("healthy rounds=%d, Hermes wakes after cap=%d", healthy, len(files))
+			if healthy != 5 || len(files) != want {
+				t.Fatalf("healthy rounds=%d, Hermes wakes=%d; want 5 and %d", healthy, len(files), want)
+			}
+			for _, wake := range files {
+				if wake.SessionID != "original" {
+					t.Fatalf("debt delivered to session %q", wake.SessionID)
+				}
+			}
+		})
+	}
+}
 
 func TestReceiverRootAckMarksDeliveredWithoutNewGap(t *testing.T) {
 	home := t.TempDir()
@@ -85,6 +258,36 @@ func TestReceiverRootNoAckKeepsReminder(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("wake files %d", n)
 	}
+}
+
+func TestRemovedHermesSubscriptionDoesNotRewriteLastReminder(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	msg := rootMessage(home, root)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := start
+	clock := func() time.Time { return now }
+	svc := New(nil, clock)
+	for i, minutes := range []int{0, 1, 3, 7, 15} {
+		now = start.Add(time.Duration(minutes) * (time.Minute + time.Nanosecond))
+		if err := svc.Deliver(context.Background(), msg); err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
+			t.Fatalf("delivery %d did not write an unacked wake: %v", i, err)
+		}
+	}
+	state, found, err := loadReminder(home, msg.QuestionID)
+	if err != nil || !found || state.wakeSeq != 5 {
+		t.Fatalf("last unacked wake: seq=%d found=%v err=%v", state.wakeSeq, found, err)
+	}
+	path := hermesInboundPath(root, "example-manager", state.wakeID)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	msg.Receivers = nil
+	now = now.Add(24 * time.Hour)
+	_ = New(nil, clock).Deliver(context.Background(), msg)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("removed subscription's wake recreated: stat error = %v", err)
+	}
+	t.Log("removed subscription's wake was not recreated")
 }
 
 func TestAmbiguousHermesSkipsWithoutInboxDir(t *testing.T) {

@@ -25,16 +25,29 @@ type reminderFile struct {
 }
 
 type reminderRecord struct {
-	AtUnixNano int64             `json:"at_unix_nano"`
-	GapNS      int64             `json:"gap_ns"`
-	WakeSeq    int               `json:"wake_seq"`
-	WakeID     string            `json:"wake_id"`
-	Digest     string            `json:"digest"`
-	WakeRoot   string            `json:"wake_root,omitempty"`
-	WakeSub    string            `json:"wake_sub,omitempty"`
-	WakeKey    string            `json:"wake_key,omitempty"`
-	Hops       []hermesHopRecord `json:"hermes_hops,omitempty"`
-	Completed  map[string]bool   `json:"completed,omitempty"`
+	AtUnixNano  int64                          `json:"at_unix_nano"`
+	GapNS       int64                          `json:"gap_ns"`
+	WakeSeq     int                            `json:"wake_seq"`
+	WakeID      string                         `json:"wake_id"`
+	Digest      string                         `json:"digest"`
+	WakeRoot    string                         `json:"wake_root,omitempty"`
+	WakeSub     string                         `json:"wake_sub,omitempty"`
+	WakeKey     string                         `json:"wake_key,omitempty"`
+	Hops        []hermesHopRecord              `json:"hermes_hops,omitempty"`
+	Completed   map[string]bool                `json:"completed,omitempty"`
+	Retries     map[string]transportRetry      `json:"retries,omitempty"`
+	Delivered   map[string]bool                `json:"delivered,omitempty"`
+	Legacy      bool                           `json:"legacy_history,omitempty"`
+	Codex       map[string]legacyCodexProgress `json:"codex,omitempty"`
+	CodexBudget *legacyCodexProgress           `json:"codex_budget,omitempty"`
+}
+
+type legacyCodexProgress struct {
+	At          time.Time     `json:"at,omitzero"`
+	AttemptedAt time.Time     `json:"attempted_at,omitzero"`
+	Gap         time.Duration `json:"gap_ns,omitempty"`
+	RetryGap    time.Duration `json:"retry_gap_ns,omitempty"`
+	Delivered   bool          `json:"delivered,omitempty"`
 }
 
 type hermesHopRecord struct {
@@ -184,6 +197,9 @@ func recordFromState(st deliveryState) reminderRecord {
 		WakeSub:    st.wakeSub,
 		WakeKey:    st.wakeKey,
 		Completed:  st.completed,
+		Retries:    st.retries,
+		Delivered:  st.delivered,
+		Legacy:     st.legacy,
 	}
 	for _, hop := range st.wakes {
 		rec.Hops = append(rec.Hops, hermesHopRecord{
@@ -205,7 +221,48 @@ func stateFromRecord(rec reminderRecord) deliveryState {
 		wakeSub:   rec.WakeSub,
 		wakeKey:   rec.WakeKey,
 		completed: rec.Completed,
+		retries:   rec.Retries,
+		delivered: rec.Delivered,
+		legacy:    rec.Legacy,
 	}
+	// Earlier counters could cover different rounds. Without route history,
+	// count them conservatively rather than assuming they all overlapped.
+	inherit := func(gap time.Duration, at time.Time) {
+		if gap > 0 {
+			const exhausted = firstReminderGap << maxQuestionReminders
+			for spent := firstReminderGap; spent <= gap && st.gap < exhausted; spent <<= 1 {
+				st.gap = ReminderGap(st.gap)
+			}
+			if at.After(st.at) {
+				st.at = at
+			}
+		}
+	}
+	if rec.CodexBudget != nil {
+		inherit(rec.CodexBudget.Gap, rec.CodexBudget.At)
+	}
+	for key, receipt := range rec.Codex {
+		inherit(receipt.Gap, receipt.AttemptedAt)
+		delivered := receipt.Delivered || receipt.Gap > 0 || st.delivered[key]
+		if delivered {
+			if st.delivered == nil {
+				st.delivered = map[string]bool{}
+			}
+			st.delivered[key] = true
+		}
+		if retry := receipt.RetryGap; retry != 0 || (receipt.Gap == 0 && !receipt.AttemptedAt.IsZero()) {
+			if st.retries == nil {
+				st.retries = map[string]transportRetry{}
+			}
+			st.retries[key] = transportRetry{
+				At: receipt.AttemptedAt, Gap: max(retry, firstReminderGap),
+				First: !delivered,
+			}
+		}
+	}
+	st.legacy = st.legacy || (st.gap != 0 && rec.Delivered == nil)
+	st.legacyFirst = st.legacy && !rec.Legacy &&
+		rec.GapNS == firstReminderGap.Nanoseconds() && st.gap == firstReminderGap
 	for _, hop := range rec.Hops {
 		st.wakes = append(st.wakes, hermesHopWake{
 			Key: hop.Key, Root: hop.Root, Sub: hop.Sub,
@@ -213,4 +270,71 @@ func stateFromRecord(rec reminderRecord) deliveryState {
 		})
 	}
 	return st
+}
+
+func (st *deliveryState) inheritFirstRoundDestinations(msg Message, hops []Hop) {
+	if !st.legacyFirst {
+		return
+	}
+	st.legacyFirst = false
+	wakes := st.hermesWakes()
+	hermesKeys := map[string]bool{}
+	for _, wake := range wakes {
+		hermesKeys[wake.Key] = true
+	}
+	unboundSuccess := false
+	for key, completed := range st.completed {
+		if completed && key != "inbox" && !hermesKeys[key] {
+			unboundSuccess = true
+			break
+		}
+	}
+	incompleteWakes := len(wakes) == 0 && (st.wakeSeq != 0 || st.wakeID != "")
+	if st.completed["inbox"] {
+		if st.delivered == nil {
+			st.delivered = map[string]bool{}
+		}
+		st.delivered[transportKey(Hop{Address: inboxAddress})] = true
+	}
+	if !unboundSuccess && !incompleteWakes && len(wakes) == 0 {
+		st.legacy = false
+		return
+	}
+	for _, hop := range hops {
+		key := transportKey(hop)
+		if _, known := st.delivered[key]; known {
+			continue
+		}
+		// Non-Hermes completion keys don't contain addresses. Hermes writes
+		// leave wakes even without an ack, so those can be ruled out by landing.
+		maybeDelivered := unboundSuccess
+		if hop.Kind == "hermes" {
+			maybeDelivered = incompleteWakes || legacyWakeCouldMatch(msg, hop, wakes)
+		}
+		if !maybeDelivered {
+			if st.delivered == nil {
+				st.delivered = map[string]bool{}
+			}
+			st.delivered[key] = false
+		}
+	}
+}
+
+func legacyWakeCouldMatch(msg Message, hop Hop, wakes []hermesHopWake) bool {
+	root := hop.Root
+	if strings.TrimSpace(root) == "" {
+		root = homeOf(msg)
+	}
+	profile, session := splitHermesID(hop.ID)
+	for _, wake := range wakes {
+		if strings.TrimSpace(wake.Root) != "" && wake.Root != root ||
+			strings.TrimSpace(wake.Sub) != "" && wake.Sub != hop.Sub {
+			continue
+		}
+		oldProfile, oldSession := splitHermesID(wake.OriginID)
+		if wake.OriginID == "" || (oldProfile == profile && oldSession == session) {
+			return true
+		}
+	}
+	return false
 }

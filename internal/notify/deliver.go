@@ -2,6 +2,8 @@ package notify
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,12 +18,23 @@ import (
 // Exec runs one external command. Tests pass a stub; production is not wired here.
 type Exec func(ctx context.Context, argv []string) error
 
-// ReminderGap is the wait before the next reminder. A non-positive previous
-// gap returns the first reminder gap. Each later gap is strictly longer.
+const (
+	firstReminderGap     = time.Minute
+	maxReminderGap       = 6 * time.Hour
+	maxQuestionReminders = 4
+)
+
+// ReminderGap doubles the wait for the next reminder, up to six hours.
 func ReminderGap(previous time.Duration) time.Duration {
-	const first = time.Minute
+	if previous >= maxReminderGap/2 {
+		return maxReminderGap
+	}
+	return nextBackoff(previous)
+}
+
+func nextBackoff(previous time.Duration) time.Duration {
 	if previous <= 0 {
-		return first
+		return firstReminderGap
 	}
 	return previous * 2
 }
@@ -43,6 +56,10 @@ type deliveryState struct {
 	receiptDirty bool // in-process one-shot result not yet durable
 	at           time.Time
 	gap          time.Duration
+	retries      map[string]transportRetry
+	delivered    map[string]bool
+	legacy       bool            // absent destination receipts may hide legacy successes
+	legacyFirst  bool            // loaded a first-round legacy snapshot
 	completed    map[string]bool // destination key -> that hop succeeded
 	wakeSeq      int             // Hermes wake sequence for this delivery; 0 if none
 	wakeID       string
@@ -51,6 +68,24 @@ type deliveryState struct {
 	wakeSub      string
 	wakeKey      string
 	wakes        []hermesHopWake
+}
+
+type transportRetry struct {
+	At    time.Time     `json:"at"`
+	Gap   time.Duration `json:"gap_ns"`
+	First bool          `json:"first,omitempty"`
+}
+
+func transportKey(hop Hop) string {
+	if hop.Kind == "hermes" {
+		binding := hop.binding
+		if strings.HasPrefix(hop.Key, "receiver:") {
+			binding = hop.ID
+		}
+		identity, _ := json.Marshal([]string{hop.Address, hop.ID, binding})
+		return fmt.Sprintf("%x", sha256.Sum256(identity))
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(hop.Address)))
 }
 
 // Service delivers one question to the origin, then the fallback, then the inbox.
@@ -79,11 +114,9 @@ func New(exec Exec, now func() time.Time) *Service {
 
 var _ Deliverer = (*Service)(nil)
 
-// Deliver sends one question. The same question is not sent again until the
-// clock moves past a reminder gap longer than the previous one. A partial
-// failure still records completed hops and arms that gap, so an early call
-// does not resend them. An unacked Hermes delivery is the exception: that
-// call rewrites the same wake id and does not open a new reminder.
+// Deliver opens at most five delivery rounds per question, regardless of route.
+// A failed round backs off without spending a reminder. An authorized unacked
+// Hermes wake can be rewritten without opening a new round.
 func (s *Service) Deliver(ctx context.Context, msg Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -98,32 +131,38 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 	if msg.Once {
 		return errors.Join(diag, s.deliverOneShotLocked(ctx, msg, home, now, state))
 	}
-	if !s.dueLocked(msg.QuestionID, now) {
-		return errors.Join(diag, s.settleHermes(home, msg, now, state))
-	}
-	seq := state.wakeSeq + 1
-	if seq < 1 {
-		seq = 1
-	}
 	s.hops = nil
-	completed, err := s.deliverOnce(ctx, msg, now, seq)
-	next := deliveryState{
-		at:        now,
-		gap:       ReminderGap(state.gap),
-		completed: completed,
-		wakeSeq:   state.wakeSeq,
-		wakeID:    state.wakeID,
-		digest:    state.digest,
+	roundDue := state.gap < firstReminderGap<<maxQuestionReminders &&
+		(state.gap == 0 || s.dueLocked(msg.QuestionID, now))
+	next := state
+	completed, opened, attempted, err := s.deliverRound(ctx, msg, now, max(1, state.wakeSeq+1), roundDue, &next)
+	freshWakes := s.hops
+	if opened {
+		next.at = now
+		next.gap = ReminderGap(state.gap)
+		next.completed = completed
+		next.wakes, next.wakeRoot, next.wakeSub, next.wakeKey = nil, "", "", ""
+		next.wakeID, next.digest = "", ""
+	} else {
+		settled, settleErr := s.settleHermes(ctx, home, msg, now, &next)
+		attempted = attempted || settled
+		diag = errors.Join(diag, settleErr)
+		for key := range completed {
+			next.complete(key)
+		}
 	}
-	if len(s.hops) > 0 {
-		next.wakes = append([]hermesHopWake(nil), s.hops...)
-		last := s.hops[len(s.hops)-1]
-		next.wakeSeq = last.Seq
-		next.wakeID = last.WakeID
-		next.digest = last.Digest
-		next.wakeSub = last.Sub
-		next.wakeKey = last.Key
-		if last.Root != "" && last.Root != home {
+	if !attempted {
+		return errors.Join(diag, err)
+	}
+	if len(freshWakes) > 0 {
+		if len(next.wakes) == 0 && next.wakeID != "" {
+			next.wakes = next.hermesWakes()
+		}
+		next.wakes = append(next.wakes, freshWakes...)
+		last := freshWakes[len(freshWakes)-1]
+		next.wakeSeq, next.wakeID, next.digest = last.Seq, last.WakeID, last.Digest
+		next.wakeSub, next.wakeKey, next.wakeRoot = last.Sub, last.Key, ""
+		if last.Root != home {
 			next.wakeRoot = last.Root
 		}
 	}
@@ -148,107 +187,85 @@ func (s *Service) hydrateLocked(home, id string) error {
 	return err
 }
 
-// settleHermes applies each stored Hermes wake on its own.
-// An ack marks that hop delivered. A missing ack rewrites that same wake.
-// The reminder gap and sequence stay where the last due attempt left them.
-func (s *Service) settleHermes(home string, msg Message, now time.Time, state deliveryState) error {
-	wakes := state.wakes
-	if len(wakes) == 0 && state.wakeSeq > 0 && state.wakeID != "" {
-		wakes = []hermesHopWake{{
-			Key:      state.wakeKey,
-			Root:     state.wakeRoot,
-			Sub:      state.wakeSub,
-			WakeID:   state.wakeID,
-			Digest:   state.digest,
-			Seq:      state.wakeSeq,
-			OriginID: hopOriginID(msg, state.wakeKey),
+func (state deliveryState) hermesWakes() []hermesHopWake {
+	if len(state.wakes) == 0 && state.wakeSeq > 0 && state.wakeID != "" {
+		return []hermesHopWake{{
+			Key:    state.wakeKey,
+			Root:   state.wakeRoot,
+			Sub:    state.wakeSub,
+			WakeID: state.wakeID,
+			Digest: state.digest,
+			Seq:    state.wakeSeq,
 		}}
 	}
+	return state.wakes
+}
+
+func (state *deliveryState) complete(key string) {
+	if state.completed == nil {
+		state.completed = map[string]bool{}
+	}
+	state.completed[key] = true
+}
+
+// A missing ack rewrites the stored wake without opening a reminder round.
+func (s *Service) settleHermes(ctx context.Context, home string, msg Message, now time.Time, state *deliveryState) (bool, error) {
+	wakes := state.hermesWakes()
 	if len(wakes) == 0 {
-		return nil
+		return false, nil
 	}
 	var errs []error
 	changed := false
+	authorized, _, _ := resolveHops(msg, false)
 	for _, wake := range wakes {
 		if wake.WakeID == "" {
 			continue
 		}
 		root, sub := wake.Root, wake.Sub
 		if strings.TrimSpace(root) == "" {
-			root = homeOf(msg)
+			root = home
 		}
 		if strings.TrimSpace(sub) == "" {
 			sub = msg.SubscriptionID
 		}
+		hop, ok := matchingHermesWake(authorized, wake, home, root, sub)
+		if !ok {
+			continue
+		}
 		if hermesAckCovers(root, sub, wake.WakeID, wake.Digest) {
 			if wake.Key != "" && !state.completed[wake.Key] {
-				if state.completed == nil {
-					state.completed = map[string]bool{}
-				}
-				state.completed[wake.Key] = true
+				state.complete(wake.Key)
 				changed = true
 			}
 			continue
 		}
-		if err := s.rewriteOne(msg, now, wake); err != nil {
+		key := transportKey(hop)
+		_, retrying := state.retries[key]
+		attempted, written, err := s.tryHop(ctx, msg, hop, now, max(1, wake.Seq), key, state)
+		if attempted && (!written || retrying) {
+			changed = true
+		}
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if !changed {
-		return errors.Join(errs...)
-	}
-	s.sent[msg.QuestionID] = state
-	if err := saveReminder(home, msg.QuestionID, state); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return changed, errors.Join(errs...)
 }
 
-// rewriteOne writes one hop again. It does not touch any other hop's inbox.
-func (s *Service) rewriteOne(msg Message, now time.Time, wake hermesHopWake) error {
-	originID := wake.OriginID
-	if originID == "" {
-		originID = hopOriginID(msg, wake.Key)
-	}
-	if originID == "" {
-		return nil
-	}
-	sub := wake.Sub
-	if strings.TrimSpace(sub) == "" {
-		sub = msg.SubscriptionID
-	}
-	root := wake.Root
-	if strings.TrimSpace(root) == "" {
-		root = homeOf(msg)
-	}
-	hopMsg := msg
-	hopMsg.SubscriptionID = sub
-	seq := wake.Seq
-	if seq < 1 {
-		seq = 1
-	}
-	return s.deliverHermes(root, originID, hopMsg, now, seq, wake.Key)
-}
-
-func hopOriginID(msg Message, key string) string {
-	switch {
-	case key == "origin":
-		if kind, id, ok := ParseOrigin(msg.Origin); ok && kind == "hermes" {
-			return id
+func matchingHermesWake(hops []Hop, wake hermesHopWake, home, root, sub string) (Hop, bool) {
+	for _, hop := range hops {
+		if hop.Kind != "hermes" || hop.Key != wake.Key || hop.Sub != sub {
+			continue
 		}
-	case key == "fallback":
-		if kind, id, ok := ParseOrigin(msg.Fallback); ok && kind == "hermes" {
-			return id
+		hopRoot := hop.Root
+		if strings.TrimSpace(hopRoot) == "" {
+			hopRoot = home
 		}
-	case strings.HasPrefix(key, "receiver:"):
-		id := strings.TrimPrefix(key, "receiver:")
-		for _, rec := range msg.Receivers {
-			if rec.ID == id && rec.Adapter == "hermes" {
-				return rec.Target
-			}
+		if hopRoot == root && (wake.OriginID == "" || hop.ID == wake.OriginID) {
+			return hop, true
 		}
 	}
-	return ""
+	return Hop{}, false
 }
 
 func homeOf(msg Message) string {
@@ -266,22 +283,84 @@ func (s *Service) dueLocked(id string, now time.Time) bool {
 	return now.Sub(state.at) > state.gap
 }
 
-func (s *Service) deliverOnce(ctx context.Context, msg Message, now time.Time, seq int) (map[string]bool, error) {
-	completed := map[string]bool{}
+func (s *Service) deliverRound(ctx context.Context, msg Message, now time.Time, seq int, roundDue bool, state *deliveryState) (map[string]bool, bool, bool, error) {
 	var errs []error
+	completed := map[string]bool{}
 	hops, skips, problems := Resolve(msg)
-	for _, reason := range skips {
-		errs = append(errs, &SkipError{Reason: reason})
+	state.inheritFirstRoundDestinations(msg, hops)
+	if roundDue {
+		for _, reason := range skips {
+			errs = append(errs, &SkipError{Reason: reason})
+		}
+		errs = append(errs, problems...)
 	}
-	errs = append(errs, problems...)
+	var external, sent, inboxSent, attempted bool
+	var firstFailures []string
 	for _, hop := range hops {
-		if err := s.deliverHop(ctx, msg, hop, now, seq); err != nil {
+		key := transportKey(hop)
+		debt := state.gap != 0 && state.retries[key].First && !state.delivered[key]
+		if !roundDue && !debt {
+			continue
+		}
+		local := hop.Address == inboxAddress
+		if !debt && local && state.completed["inbox"] && external && !sent {
+			continue
+		}
+		external = external || !local
+		tried, written, err := s.tryHop(ctx, msg, hop, now, seq, key, state)
+		delivered, known := state.delivered[key]
+		if !debt && !written && !delivered && (known || !state.legacy) && state.retries[key].Gap != 0 {
+			firstFailures = append(firstFailures, key)
+		}
+		if !tried {
+			continue
+		}
+		attempted = true
+		if err != nil {
 			errs = append(errs, err)
 		} else {
 			completed[hop.Key] = true
 		}
+		if !debt && written {
+			sent = sent || !local
+			inboxSent = inboxSent || hop.Key == "inbox"
+		}
 	}
-	return completed, errors.Join(errs...)
+	opened := roundDue && (sent || (!external && inboxSent))
+	if opened {
+		for _, key := range firstFailures {
+			if retry, ok := state.retries[key]; ok {
+				retry.First = true
+				state.retries[key] = retry
+			}
+		}
+	}
+	return completed, opened, attempted, errors.Join(errs...)
+}
+
+func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Time, seq int, key string, state *deliveryState) (bool, bool, error) {
+	retry := state.retries[key]
+	if retry.Gap != 0 && now.Sub(retry.At) <= retry.Gap {
+		return false, false, nil
+	}
+	before := len(s.hops)
+	err := s.deliverHop(ctx, msg, hop, now, seq)
+	// A written Hermes wake counts even if its ack is pending.
+	written := err == nil || len(s.hops) > before
+	if written {
+		delete(state.retries, key)
+		if state.delivered == nil {
+			state.delivered = map[string]bool{}
+		}
+		state.delivered[key] = true
+	} else {
+		if state.retries == nil {
+			state.retries = map[string]transportRetry{}
+		}
+		retry.At, retry.Gap = now, ReminderGap(retry.Gap)
+		state.retries[key] = retry
+	}
+	return true, written, err
 }
 
 func (s *Service) deliverHop(ctx context.Context, msg Message, hop Hop, now time.Time, seq int) error {

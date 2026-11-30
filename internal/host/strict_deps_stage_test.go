@@ -1,12 +1,15 @@
 package host
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -158,4 +161,154 @@ func TestStrictHostDefersObjectivePausedAfterClaim(t *testing.T) {
 	if ok, err := strictLaunchGate(ctx, db, &saved, strictClaim); err != nil || !ok {
 		t.Fatalf("resume after objective reopened: %t %v", ok, err)
 	}
+}
+
+func TestPreparedNativeBillingHoldBeforeExec(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run(map[bool]string{true: "strict-dependency", false: "ordinary"}[strict], func(t *testing.T) {
+			ctx := t.Context()
+			db, err := store.Open(filepath.Join(t.TempDir(), "cardex.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			seedStrictHostObjective(t, db)
+			card := model.Card{ID: "billing-card", Objective: "strict-objective", Status: model.CardRunning, Kind: model.KindDev, StrictDeps: strict}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			ch := model.Channel{ID: "billing-route", Runner: model.RunnerGrok, Health: model.HealthOK}
+			if err := db.CreateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			a := model.Attempt{ID: "billing-prepared", Card: card.ID, Route: model.Route{Channel: ch.ID}}
+			if !strict {
+				a.PID = os.Getpid()
+			}
+			if err := db.CreateAttempt(ctx, &a); err != nil {
+				t.Fatal(err)
+			}
+			if strict {
+				if ok, err := strictLaunchGate(ctx, db, &a, strictClaim); !ok || err != nil {
+					t.Fatalf("claim %t %v", ok, err)
+				}
+			}
+			ch.Health, ch.LastError = model.HealthDegraded, model.HardBillingHoldPrefix+"HTTP 402 Payment Required"
+			if err := db.UpdateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			var ok bool
+			if strict {
+				ok, err = strictLaunchGate(ctx, db, &a, strictExec)
+			} else {
+				ok, err = admitOrdinaryBilling(ctx, db, &a)
+			}
+			if ok || err != nil {
+				t.Fatalf("billing hold allowed admission %t %v", ok, err)
+			}
+			got, err := db.GetAttempt(ctx, a.ID)
+			if err != nil || got.EndedAt.IsZero() || got.Exit != nil || !strings.Contains(got.ErrorExcerpt, "HTTP 402") {
+				t.Fatalf("attempt %+v %v", got, err)
+			}
+			held, err := db.GetCard(ctx, card.ID)
+			if err != nil || held.Status != model.CardNeedsInput {
+				t.Fatalf("card %+v %v", held, err)
+			}
+		})
+	}
+}
+
+func TestHostFinishRetainsHardBillingDiagnosticAndStatus(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := model.Card{ID: "billing", Kind: model.KindDev, Status: model.CardRunning}
+	if err := db.CreateCard(ctx, &c); err != nil {
+		t.Fatal(err)
+	}
+	ch := model.Channel{ID: "grok-billing", Runner: model.RunnerGrok, Health: model.HealthOK, SourceGroup: "fixture-account"}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: "billing-attempt", Card: c.ID, Route: model.Route{Channel: ch.ID}}
+	late := model.Attempt{ID: "billing-late", Card: c.ID, Index: 1, Route: a.Route}
+	if err := db.CreateAttempt(ctx, &late); err != nil {
+		t.Fatal(err)
+	}
+	c.Status = model.CardCanceled
+	if err := db.UpdateCard(ctx, &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	output := []byte("startup banner\n" + `{"type":"error","error":{"status":402,"message":"original account diagnostic"}}`)
+	if err := finish(ctx, db, &a, c, ch, output, 1, runner.Grok{HeadlessInputKnown: true}, nil, nil, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetAttempt(ctx, a.ID)
+	if err != nil || got.ErrorClass != model.ErrorHardBilling || got.ErrorExcerpt != "HTTP 402 Payment Required: original account diagnostic" {
+		t.Fatalf("lost original diagnostic: %+v %v", got, err)
+	}
+	held, err := db.GetChannel(ctx, ch.ID)
+	if err != nil || !held.HardBillingHeld() || !strings.Contains(held.LastError, "original account diagnostic") {
+		t.Fatalf("host did not persist hold independently of canceled card: %+v %v", held, err)
+	}
+	held.Health = model.HealthOK // explicit operator recovery keeps the diagnosis
+	if err := db.UpdateChannel(ctx, &held); err != nil {
+		t.Fatal(err)
+	}
+	// A distinct later authentication diagnostic must survive an old
+	// in-flight billing terminal, even when no marker remains.
+	held.Health, held.LastError = model.HealthAuthFailed, "new unrelated auth diagnostic"
+	if err := db.UpdateChannel(ctx, &held); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(ctx, db, &late, c, ch, []byte(`{"type":"error","error":{"status":402,"message":"late diagnostic"}}`), 1, runner.Grok{HeadlessInputKnown: true}, nil, nil, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := db.GetChannel(ctx, ch.ID)
+	if err != nil || recovered.Health != held.Health || recovered.LastError != held.LastError {
+		t.Fatalf("older host undid recovery: %+v %v", recovered, err)
+	}
+
+	// A truly later admission can establish a new episode after the old
+	// ones are resolved. A later non-billing health transition cannot
+	// permanently disable trustworthy billing classification.
+	recovered.Health = model.HealthOK
+	if err := db.UpdateChannel(ctx, &recovered); err != nil {
+		t.Fatal(err)
+	}
+	fresh := model.Attempt{ID: "fresh-billing", Card: c.ID, Index: 2, Route: a.Route, StartedAt: time.Now().Add(time.Second).UTC()}
+	if err := db.CreateAttempt(ctx, &fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(ctx, db, &fresh, c, recovered, output, 1, runner.Grok{HeadlessInputKnown: true}, nil, nil, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	again, err := db.GetChannel(ctx, ch.ID)
+	if err != nil || !again.HardBillingHeld() {
+		t.Fatalf("new admission could not hold a genuinely failing channel: %+v %v", again, err)
+	}
+
+	events, err := db.ListEvents(ctx, "attempt:"+a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Type != "host_finish" {
+			continue
+		}
+		var terminal struct {
+			Status int `json:"http_status"`
+		}
+		if err := json.Unmarshal(e.Data, &terminal); err != nil || terminal.Status != 402 {
+			t.Fatalf("lost numeric billing status: %s %v", e.Data, err)
+		}
+		return
+	}
+	t.Fatal("host_finish missing")
 }

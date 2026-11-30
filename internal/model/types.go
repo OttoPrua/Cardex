@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -243,6 +244,13 @@ type Channel struct {
 	Redline       float64       `json:"redline"`        // 保留比例，剩余比例小于等于它则不参与自动选择。
 	Health        Health        `json:"health"`         // ok、auth_failed 或 degraded。
 	LastError     string        `json:"last_error"`     // 最近一次错误。
+}
+
+// HardBillingHoldPrefix distinguishes a persistent billing hold from model/region degradation.
+const HardBillingHoldPrefix = "hard billing: "
+
+func (ch Channel) HardBillingHeld() bool {
+	return ch.Runner == RunnerGrok && ch.Health != HealthOK && strings.HasPrefix(ch.LastError, HardBillingHoldPrefix)
 }
 
 // Positioning is one approved row of the model-positioning table.

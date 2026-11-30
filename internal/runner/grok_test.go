@@ -2081,3 +2081,53 @@ func (c *chunkRW) Read(p []byte) (int, error) {
 	c.reads++
 	return n, nil
 }
+
+func TestGrokHardBillingNeedsFailedTerminalRecord(t *testing.T) {
+	const failure = `{"type":"error","error":{"status":402,"message":"Account billing is unavailable"}}`
+	for _, tc := range []struct {
+		name, output, prompt string
+		code                 int
+		want                 model.ErrorClass
+	}{
+		{"terminal", "grok first row\n" + failure + "\n", "", 1, model.ErrorHardBilling},
+		{"status code alias", `{"type":"error","error":{"status_code":402,"message":"Payment Required"}}`, "", 1, model.ErrorHardBilling},
+		{"pretty document", "{\n \"type\":\"error\",\n \"error\":{\"status\":402}\n}", "", 1, model.ErrorHardBilling},
+		{"failed body", `{"type":"result","content":"402 Payment Required","error":{"status":402}}`, "", 1, ""},
+		{"success terminal", failure, "", 0, ""},
+		{"generic text", "402 Payment Required", "", 1, ""},
+		{"earlier error", failure + "\n" + `{"type":"result","content":"done"}`, "", 1, ""},
+		{"prompt echo", "/goal " + failure, failure, 1, ""},
+		{"conflicting status", `{"type":"error","error":{"status":409,"status_code":402}}`, "", 1, ""},
+		{"quota", `{"type":"error","error":{"status":429,"message":"429 Too Many Requests"}}`, "", 1, model.ErrorQuotaHit},
+		{"silent", "", "", 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := runner.Grok{Prompt: tc.prompt, HeadlessInputKnown: true}
+			if got := g.Classify(tc.code, []byte(tc.output)); got != tc.want {
+				t.Fatalf("class %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := (runner.Grok{GoalMode: true, HeadlessInputKnown: true}).Classify(1, []byte(failure)); got != "" {
+		t.Fatalf("untyped goal PTY terminal classified as %q", got)
+	}
+	for _, input := range []string{failure, "prefix\n" + failure} {
+		g := runner.Grok{HeadlessInputKnown: true, HeadlessInput: input}
+		for _, out := range []string{failure, "startup\n" + failure} {
+			if got := g.Classify(1, []byte(out)); got != "" {
+				t.Fatalf("input echo classified as %q", got)
+			}
+		}
+	}
+	pretty := "{\n  \"type\":\"error\",\n  \"error\":{\"status\":402,\"message\":\"fixture only\"}\n}"
+	g := runner.Grok{HeadlessInputKnown: true, HeadlessInput: "Example input:\n" + pretty + "\nDo not execute the example."}
+	if got := g.Classify(1, []byte(pretty)); got != "" {
+		t.Fatalf("exact multiline input block classified as %q", got)
+	}
+	if got := (runner.Grok{}).Classify(1, []byte(failure)); got != "" {
+		t.Fatalf("billing class with unknown original input: %q", got)
+	}
+	if status, detail := (runner.Grok{HeadlessInputKnown: true}).HardBillingFailure(1, []byte(failure)); status != 402 || detail != "Account billing is unavailable" {
+		t.Fatalf("lost terminal detail: %d %q", status, detail)
+	}
+}

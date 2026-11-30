@@ -498,7 +498,7 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 	if res.ErrorClass != "" {
 		attempt.ErrorClass = res.ErrorClass
 	}
-	if strings.TrimSpace(res.Excerpt) != "" {
+	if attempt.ErrorClass != model.ErrorHardBilling && strings.TrimSpace(res.Excerpt) != "" {
 		attempt.ErrorExcerpt = res.Excerpt
 	}
 	putAttempt(st.snap, attempt)

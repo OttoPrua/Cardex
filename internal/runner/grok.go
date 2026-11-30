@@ -37,6 +37,9 @@ type Grok struct {
 	GoalMode   bool
 	Prompt     string
 	SessionDir string
+	// Set only when the host could snapshot precisely what the headless CLI receives.
+	HeadlessInput      string
+	HeadlessInputKnown bool
 }
 
 var _ Runner = Grok{}
@@ -352,7 +355,52 @@ func readGoalChunk(ctx context.Context, r io.Reader, buf []byte, sessionDir stri
 	}
 }
 
-func (g Grok) Classify(_ int, output []byte) model.ErrorClass {
+// HardBillingFailure accepts only the final top-level streaming-JSON failure
+// record on an unsuccessful headless process. Goal mode uses a TUI and has
+// no corresponding trusted billing terminal.
+func (g Grok) HardBillingFailure(code int, output []byte) (int, string) {
+	if g.GoalMode || code <= 0 || !g.HeadlessInputKnown {
+		return 0, ""
+	}
+	var terminal string
+	if completeJSONObject(output) {
+		terminal = strings.TrimSpace(string(output))
+	} else {
+		walkNonEchoLines(output, g.Prompt, func(line string) {
+			if line != "" {
+				terminal = line
+			}
+		})
+	}
+	// A failing CLI can print an error-shaped input verbatim. Reject any
+	// contiguous exact excerpt, including a whole pretty-printed JSON block
+	// that appeared amid unrelated original input.
+	if terminal == "" || strings.Contains(g.HeadlessInput, terminal) {
+		return 0, ""
+	}
+	var record struct {
+		Type  string `json:"type"`
+		Error struct {
+			Status     int    `json:"status"`
+			StatusCode int    `json:"status_code"`
+			Message    string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(terminal), &record) != nil || record.Type != "error" {
+		return 0, ""
+	}
+	if (record.Error.Status != 402 && record.Error.StatusCode != 402) ||
+		(record.Error.Status != 0 && record.Error.Status != 402) ||
+		(record.Error.StatusCode != 0 && record.Error.StatusCode != 402) {
+		return 0, ""
+	}
+	return 402, strings.TrimSpace(record.Error.Message)
+}
+
+func (g Grok) Classify(code int, output []byte) model.ErrorClass {
+	if status, _ := g.HardBillingFailure(code, output); status != 0 {
+		return model.ErrorHardBilling
+	}
 	if grokBudgetLimited(output, g.Prompt) {
 		return model.ErrorBudgetLimited
 	}

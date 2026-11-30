@@ -50,3 +50,19 @@ func TestDecideReadOnlyCodeCardPassesOnAcceptance(t *testing.T) {
 		t.Fatalf("quota hit: %s", got)
 	}
 }
+
+func TestDecideHardBillingCannotBecomeNoOutputOrPassingResult(t *testing.T) {
+	for _, f := range []facts{
+		{Class: model.ErrorHardBilling, Exit: 1},
+		{Class: model.ErrorHardBilling, Exit: 1, ProducesCode: true, HasChanges: true, Acceptance: acceptOK},
+		{Class: model.ErrorHardBilling, Exit: 1, Result: resultValid},
+		{Class: model.ErrorHardBilling, Exit: 1, Acceptance: acceptTimeout},
+	} {
+		if got := decide(f); got != model.OutcomeUnavailable {
+			t.Fatalf("facts %+v got %v", f, got)
+		}
+	}
+	if got := decide(facts{Exit: 1}); got != model.OutcomeNoOutput {
+		t.Fatalf("silence changed to %v", got)
+	}
+}

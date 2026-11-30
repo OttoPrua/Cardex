@@ -114,6 +114,15 @@ func strictLaunchGateWithReviewScope(ctx context.Context, db *store.Store, attem
 		if reason == "" && card.Status != model.CardReady && card.Status != model.CardRunning {
 			reason = fmt.Sprintf("card %s is %s", card.ID, card.Status)
 		}
+		if reason == "" && a.Route.Channel != "" {
+			channel, err := db.GetChannel(ctx, a.Route.Channel)
+			if err != nil {
+				return err
+			}
+			if channel.HardBillingHeld() {
+				return stopHostForBilling(ctx, db, a, card, channel)
+			}
+		}
 		if reason == "" && reviewScope != nil && !card.UsesStrictReviewObjects(a) {
 			reason = "strict review Git object scope is unverified"
 		}

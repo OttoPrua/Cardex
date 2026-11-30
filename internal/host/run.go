@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,6 +109,9 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		return handoffBeforeClaim(ctx, db, preclaim, channel, reason)
 	}
+	if !strict && channel.HardBillingHeld() {
+		return handoff(hardBillingAdmissionReason(channel))
+	}
 	approvedBindingID := ""
 	if attempt.RouteReason.Dispatch != nil {
 		approvedBindingID = attempt.RouteReason.Dispatch.CompatibleBindingID
@@ -139,6 +143,14 @@ func run(ctx context.Context, home, attemptID string) error {
 		r = gr.ForGoal(launch)
 		goalMode = true
 		goalRunner = r
+	} else if grok, ok := r.(runner.Grok); ok {
+		// Headless Grok reads this exact input file. If it cannot be
+		// observed, do not promote any record to hard billing; preserve
+		// the executor's existing start/error path.
+		if input, err := os.ReadFile(promptPath); err == nil {
+			grok.HeadlessInput, grok.HeadlessInputKnown = string(input), true
+		}
+		r = grok
 	}
 
 	cfg := loadConfig(home)
@@ -538,6 +550,16 @@ func run(ctx context.Context, home, attemptID string) error {
 			return err
 		}
 	}
+	if !strict && !card.StrictDeps && channel.Runner == model.RunnerGrok {
+		allowed, err := admitOrdinaryBilling(ctx, db, &attempt)
+		if err != nil || !allowed {
+			closePipe(logWrite, logRead)
+			if copied != nil {
+				<-copied
+			}
+			return err
+		}
+	}
 	appendEvent(ctx, db, attempt.ID, "host_start", map[string]any{
 		"runner":      r.Name(),
 		"pty":         needPTY,
@@ -695,10 +717,10 @@ func run(ctx context.Context, home, attemptID string) error {
 		return nil
 	}
 	if err := capture.Close(); err != nil {
-		_ = finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus)
+		_ = finish(ctx, db, &attempt, card, channel, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus)
 		return err
 	}
-	return finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus)
+	return finish(ctx, db, &attempt, card, channel, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus)
 }
 
 func projectScratch(ctx context.Context, db *store.Store, card model.Card) string {
@@ -847,6 +869,66 @@ func cleanupClaudeConfig(db *store.Store, attemptID, dir string) {
 	})
 }
 
+func hardBillingAdmissionReason(channel model.Channel) string {
+	return fmt.Sprintf("channel %s: %s; confirm billing recovery before re-enabling the channel", channel.ID, channel.LastError)
+}
+
+func stopHostForBilling(ctx context.Context, db *store.Store, a model.Attempt, card model.Card, channel model.Channel) error {
+	reason := hardBillingAdmissionReason(channel)
+	if card.Status != model.CardReady && card.Status != model.CardRunning {
+		return nil
+	}
+	card.Status, card.WaitReason = model.CardNeedsInput, reason
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		return err
+	}
+	a.EndedAt, a.ErrorExcerpt = time.Now().UTC(), trimExcerpt(reason)
+	if err := db.UpdateAttempt(ctx, &a); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]string{"reason": reason})
+	if err != nil {
+		return err
+	}
+	return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + a.ID, Type: "needs_review", Data: raw})
+}
+
+func admitOrdinaryBilling(ctx context.Context, db *store.Store, attempt *model.Attempt) (bool, error) {
+	allowed := false
+	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		a, err := db.GetAttempt(tx, attempt.ID)
+		if err != nil {
+			return err
+		}
+		if a.Outcome != "" || a.Exit != nil || !a.EndedAt.IsZero() || a.PID != os.Getpid() {
+			return nil
+		}
+		channel, err := db.GetChannel(tx, a.Route.Channel)
+		if err != nil {
+			return err
+		}
+		if channel.HardBillingHeld() {
+			attempts, err := db.ListAttempts(tx, a.Card)
+			if err != nil {
+				return err
+			}
+			for _, other := range attempts {
+				if other.ID != a.ID && (other.Index >= a.Index || other.PID != 0 && other.Outcome == "" && other.Exit == nil && other.EndedAt.IsZero()) {
+					return nil // stale host may not hold the current card
+				}
+			}
+			card, err := db.GetCard(tx, a.Card)
+			if err != nil {
+				return err
+			}
+			return stopHostForBilling(tx, db, a, card, channel)
+		}
+		allowed = true
+		return nil
+	})
+	return allowed, err
+}
+
 func handoffBeforeClaim(ctx context.Context, db *store.Store, observed store.HostPreclaim, channel model.Channel, reason string) error {
 	return db.RecordHostPreclaimHandoff(ctx, observed, channel, reason, trimExcerpt(reason), time.Now())
 }
@@ -869,7 +951,7 @@ func handoffReview(ctx context.Context, db *store.Store, attempt *model.Attempt,
 	return nil
 }
 
-func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string) error {
+func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, observedChannel model.Channel, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
@@ -877,9 +959,17 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	attempt.Usage = r.ParseUsage(output)
 	attempt.ErrorClass = r.Classify(code, output)
 	attempt.ErrorExcerpt = excerpt(output, attempt.ErrorClass)
+	billingStatus := 0
+	if source, ok := r.(runner.Grok); ok {
+		status, diagnostic := source.HardBillingFailure(code, output)
+		if status != 0 {
+			billingStatus = status
+			attempt.ErrorExcerpt = trimExcerpt(fmt.Sprintf("HTTP %d Payment Required: %s", status, diagnostic))
+		}
+	}
 	// A goal terminal already observed is host cleanup when the reaper follows
 	// up. That signal must not be stored as the hard-limit timeout.
-	if timedOut && goalStatus == "" {
+	if timedOut && goalStatus == "" && billingStatus == 0 {
 		attempt.ErrorClass = model.ErrorTimeout
 		if attempt.ErrorExcerpt == "" {
 			attempt.ErrorExcerpt = "hard-limit timeout"
@@ -928,9 +1018,6 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	writeCtx, writeCancel := persistContext(ctx)
 	defer writeCancel()
-	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
-		return err
-	}
 	finishEvent := map[string]any{
 		"exit":          code,
 		"tokens":        attempt.Usage.Tokens,
@@ -938,7 +1025,10 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 		"usage_receipt": runner.DescribeUsage(r, output, attempt.Usage),
 		"error_class":   attempt.ErrorClass,
 	}
-	if timedOut {
+	if billingStatus != 0 {
+		finishEvent["http_status"] = billingStatus
+	}
+	if timedOut && billingStatus == 0 {
 		finishEvent["stop"] = "hard_limit_timeout"
 	}
 	if goalStatus != "" {
@@ -947,13 +1037,80 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	if driveErr != nil && !errors.Is(driveErr, context.Canceled) {
 		finishEvent["drive_error"] = driveErr.Error()
 	}
-	appendEvent(writeCtx, db, attempt.ID, "host_finish", finishEvent)
+	if billingStatus != 0 {
+		if err := persistHardBillingFinish(writeCtx, db, *attempt, observedChannel, finishEvent); err != nil {
+			return err
+		}
+	} else {
+		if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+			return err
+		}
+		appendEvent(writeCtx, db, attempt.ID, "host_finish", finishEvent)
+	}
 	if commitErr != nil {
 		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"error": commitErr.Error()})
 	} else {
 		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"head": head})
 	}
 	return nil
+}
+
+// Persist the first hard-billing diagnosis with the terminal attempt, before
+// harvest can ignore a stale card or launch another attempt on this channel.
+func persistHardBillingFinish(ctx context.Context, db *store.Store, attempt model.Attempt, observed model.Channel, finish map[string]any) error {
+	return db.WithWriteTx(ctx, func(tx context.Context) error {
+		a, err := db.GetAttempt(tx, attempt.ID)
+		if err != nil {
+			return err
+		}
+		if a.Exit != nil || !a.EndedAt.IsZero() || a.Outcome != "" || a.PID != attempt.PID || !reflect.DeepEqual(a.Route, attempt.Route) {
+			return nil
+		}
+		ch, err := db.GetChannel(tx, a.Route.Channel)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		sameAccount := err == nil && ch.ID == observed.ID && ch.Runner == model.RunnerGrok &&
+			ch.SourceGroup == observed.SourceGroup && ch.EngineProfile == observed.EngineProfile
+		// A later durable hold episode subsumes older in-flight failures.
+		// This remains true after explicit recovery or a different
+		// diagnostic overwrites mutable channel health/LastError.
+		newerEpisode := false
+		if sameAccount && !ch.HardBillingHeld() {
+			events, err := db.ListEvents(tx, "channel:"+ch.ID)
+			if err != nil {
+				return err
+			}
+			for _, event := range events {
+				if event.Type == "hard_billing_hold" && !event.TS.Before(a.StartedAt) {
+					newerEpisode = true
+					break
+				}
+			}
+		}
+		if sameAccount && !ch.HardBillingHeld() && !newerEpisode {
+			ch.Health = model.HealthDegraded
+			ch.LastError = model.HardBillingHoldPrefix + attempt.ErrorExcerpt
+			if err := db.UpdateChannel(tx, &ch); err != nil {
+				return err
+			}
+			raw, err := json.Marshal(map[string]string{"attempt": attempt.ID, "error": ch.LastError})
+			if err != nil {
+				return err
+			}
+			if err := db.AppendEvent(tx, &model.Event{Entity: "channel:" + ch.ID, Type: "hard_billing_hold", Data: raw}); err != nil {
+				return err
+			}
+		}
+		if err := db.UpdateAttempt(tx, &attempt); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(finish)
+		if err != nil {
+			return err
+		}
+		return db.AppendEvent(tx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "host_finish", Data: raw})
+	})
 }
 
 func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cause error) error {

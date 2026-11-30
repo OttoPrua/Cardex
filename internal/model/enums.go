@@ -69,7 +69,8 @@ const (
 	ErrorBudgetLimited    ErrorClass = "budget_limited"    // 预算用尽。
 	ErrorViolation        ErrorClass = "violation"         // 触碰硬底线。
 	ErrorLaunchFailed     ErrorClass = "launch_failed"     // 启动失败，与 OutcomeLaunchFailed 同一取值。
-	ErrorUnavailable      ErrorClass = "unavailable"       // 型号不被识别或地区不被支持；重试无用，需要改配置。
+	ErrorHardBilling      ErrorClass = "hard_billing"
+	ErrorUnavailable      ErrorClass = "unavailable" // 型号不被识别或地区不被支持；重试无用，需要改配置。
 )
 
 // FreezeMode decides who confirms a freeze. Design §6.2.
@@ -251,7 +252,7 @@ func AllErrorClasses() []ErrorClass {
 		ErrorPassed, ErrorTestsFailed, ErrorNoOutput, ErrorResultUnparsable,
 		ErrorQuotaHit, ErrorAuthFailed, ErrorTransport, ErrorTimeout,
 		ErrorPermissionDenied, ErrorRefusal, ErrorBudgetLimited, ErrorViolation,
-		ErrorLaunchFailed, ErrorUnavailable,
+		ErrorLaunchFailed, ErrorUnavailable, ErrorHardBilling,
 	}
 }
 

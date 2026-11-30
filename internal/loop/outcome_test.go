@@ -1028,3 +1028,71 @@ func openText(node model.DesignNode, text string) bool {
 	}
 	return false
 }
+
+func TestHardBillingDisposition(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		fallback, pin bool
+	}{
+		{"healthy-allowed-fallback", true, false},
+		{"no-alternative", false, false},
+		{"model-only-pin", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFx(t, model.ModeManual)
+			a := f.channel("billing", "one")
+			a.Runner = model.RunnerGrok
+			// The native host publishes hard billing health before harvest.
+			a.Health = model.HealthDegraded
+			a.LastError = model.HardBillingHoldPrefix + "HTTP 402 Payment Required: account needs payment"
+			if err := f.db.UpdateChannel(f.ctx, &a); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fallback {
+				f.channel("alternative", "two")
+			}
+			f.position("fake", "one", model.TierT2)
+			card := model.Card{ID: "billing-dev"}
+			if tc.pin {
+				card.Model = "fake"
+			}
+			card = f.card(card)
+			attempt := f.attempt(card, 0, model.OutcomeUnavailable, a.ID, "HTTP 402 Payment Required: account needs payment")
+			attempt.ErrorClass = model.ErrorHardBilling
+			if err := f.db.UpdateAttempt(f.ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+			f.step()
+			got, err := f.db.GetChannel(f.ctx, a.ID)
+			if err != nil || !got.HardBillingHeld() || !strings.Contains(got.LastError, attempt.ErrorExcerpt) || len(got.QuotaWindows) != 1 || got.QuotaWindows[0] != a.QuotaWindows[0] {
+				t.Fatalf("hold uses persistent health, not a quota window: %+v %v", got, err)
+			}
+			c := f.mustCard(card.ID)
+			if c.ReworkCount != 0 {
+				t.Fatalf("spent rework: %+v", c)
+			}
+			if tc.fallback && !tc.pin {
+				if c.Status != model.CardReady || c.Channel != "alternative" {
+					t.Fatalf("approved alternate not selected: %+v", c)
+				}
+			} else {
+				if c.Status != model.CardNeedsInput || c.Model != card.Model || !strings.Contains(c.WaitReason, "confirm billing recovery") {
+					t.Fatalf("missing hold or discarded pin: %+v", c)
+				}
+			}
+			f.step()
+			if len(f.events("hard_billing_hold")) != 0 || len(f.questions()) != 0 || len(f.events(model.EventCardRetryOffered)) != 0 {
+				t.Fatalf("offered a retry or duplicated billing hold: %+v", f.questions())
+			}
+			// A later in-flight 429 must not turn the already-held channel back
+			// into an ordinary rolling-quota failure.
+			other := f.card(model.Card{ID: "quota-in-flight"})
+			f.attempt(other, 0, model.OutcomeQuotaHit, a.ID, "429 Too Many Requests")
+			f.step()
+			still, err := f.db.GetChannel(f.ctx, a.ID)
+			if err != nil || !still.HardBillingHeld() || still.LastError != got.LastError || still.QuotaWindows[0] != a.QuotaWindows[0] {
+				t.Fatalf("later 429 overwrote billing hold: %+v %v", still, err)
+			}
+		})
+	}
+}

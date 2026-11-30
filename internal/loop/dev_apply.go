@@ -202,6 +202,14 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 			return err
 		}
 	case ActionUnavailableMove:
+		if attempt.ErrorClass == model.ErrorHardBilling {
+			// Already persisted atomically by the native host. Do not
+			// reapply a hold a person resolved while harvest was queued.
+			if err := st.reschedule(card, attempt, dec); err != nil {
+				return err
+			}
+			break
+		}
 		ch, ok := st.snap.channel(attempt.Route.Channel)
 		if !ok {
 			return fmt.Errorf("unavailable channel %s missing", attempt.Route.Channel)
@@ -533,11 +541,21 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		return nil
 	}
 	if dec.OtherChannel {
+		billing := attempt.ErrorClass == model.ErrorHardBilling
+		// Retained model-only pins cannot be carried authoritatively across an
+		// auto-route event by the existing scheduler. Do not release them.
+		if billing && (card.Model != "" && card.Channel == "" ||
+			st.snap.obj.Model != "" && st.snap.obj.Channel == "") {
+			return st.holdHardBilling(card, attempt)
+		}
 		channelID, modelName, ok, err := st.nextRoute(card, attempt.Route.Channel)
 		if err != nil {
 			return err
 		}
 		if !ok {
+			if billing {
+				return st.holdHardBilling(card, attempt)
+			}
 			_, err := st.blockOnRetryQuestion(&card, model.QuestionCustom, noOtherChannelText(attempt, st.snap.channels),
 				attempt, model.CardRetryChannelsExhausted)
 			return err
@@ -566,6 +584,13 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		})
 	}
 	card.Status = model.CardReady
+	return st.saveCard(card)
+}
+
+func (st *step) holdHardBilling(card model.Card, attempt model.Attempt) error {
+	card.Status = model.CardNeedsInput
+	card.WaitQuestionID = ""
+	card.WaitReason = fmt.Sprintf("channel %s: %s; confirm billing recovery before re-enabling the channel, or manually select an approved route", attempt.Route.Channel, attempt.ErrorExcerpt)
 	return st.saveCard(card)
 }
 
@@ -662,6 +687,9 @@ func rowsWithModel(rows []model.Positioning) []model.Positioning {
 }
 
 func (st *step) blockQuota(ch model.Channel, excerpt string) error {
+	if ch.HardBillingHeld() {
+		return nil
+	}
 	reset := resetTime(excerpt, ch, st.now)
 	led := quota.New()
 	led.SetClock(func() time.Time { return st.now })
@@ -711,6 +739,9 @@ func resetTime(excerpt string, ch model.Channel, now time.Time) time.Time {
 }
 
 func (st *step) markAuth(ch model.Channel, excerpt, attemptID string) error {
+	if ch.HardBillingHeld() {
+		return nil
+	}
 	ch.Health = model.HealthAuthFailed
 	if excerpt != "" {
 		ch.LastError = excerpt
@@ -741,6 +772,9 @@ func (st *step) markAuth(ch model.Channel, excerpt, attemptID string) error {
 // failure is recorded as a strike and only the card moves on; a second
 // strike on the same channel and model within unavailableWindow degrades.
 func (st *step) markUnavailable(ch model.Channel, attempt model.Attempt) error {
+	if ch.HardBillingHeld() {
+		return nil
+	}
 	excerpt := strings.TrimSpace(attempt.ErrorExcerpt)
 	lastError := "unavailable: model " + attempt.Route.Model
 	if excerpt != "" {

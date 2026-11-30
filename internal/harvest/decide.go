@@ -39,6 +39,9 @@ func decide(f facts) model.Outcome {
 	if f.Class == model.ErrorViolation {
 		return model.OutcomeViolation
 	}
+	if f.Class == model.ErrorHardBilling {
+		return model.OutcomeUnavailable
+	}
 	if f.Acceptance == acceptTimeout {
 		return model.OutcomeTimeout
 	}
@@ -94,7 +97,7 @@ func runnerOutcome(class model.ErrorClass) (model.Outcome, bool) {
 		return model.OutcomeQuotaHit, true
 	case model.ErrorAuthFailed:
 		return model.OutcomeAuthFailed, true
-	case model.ErrorUnavailable:
+	case model.ErrorUnavailable, model.ErrorHardBilling:
 		return model.OutcomeUnavailable, true
 	case model.ErrorTransport:
 		return model.OutcomeTransport, true

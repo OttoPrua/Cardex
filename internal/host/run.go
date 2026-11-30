@@ -554,7 +554,9 @@ func run(ctx context.Context, home, attemptID string) error {
 		cmd.Stdout = logWrite
 		cmd.Stderr = logWrite
 		var budgetCopied chan struct{}
-		if !strict && relay == nil && cursorPrintBudgetEvidence(r) {
+		// Single-shot spikes own their output pipe and never use budgets
+		// (strict budget objectives refuse them), so they keep one pipe.
+		if !strict && relay == nil && !single.Enabled() && cursorPrintBudgetEvidence(r) {
 			budgetRead, budgetWrite, err = os.Pipe()
 			if err != nil {
 				closeOutputs()

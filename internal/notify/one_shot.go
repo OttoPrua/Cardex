@@ -76,7 +76,7 @@ func (s *Service) deliverOneShotLocked(ctx context.Context, msg Message, home st
 	}
 	s.hops = nil
 	state.at = now
-	state.gap = ReminderGap(state.gap)
+	state.gap = nextBackoff(state.gap)
 	state.receiptDirty = true
 	s.sent[msg.QuestionID] = state
 	if missing {

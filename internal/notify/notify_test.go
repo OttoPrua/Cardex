@@ -90,6 +90,474 @@ func TestDeliverOrderInboxWhenOriginFails(t *testing.T) {
 	}
 }
 
+func TestQuestionReminderBudget24Hours(t *testing.T) {
+	const sub = "manager"
+	home := t.TempDir()
+	start := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+	cur := start
+	var delivered []time.Duration
+	var visibleBytes int
+	exec := func(_ context.Context, argv []string) error {
+		if len(argv) != 6 || argv[0] != "codex" || argv[1] != "queue" || argv[4] != "--message" {
+			t.Fatalf("unexpected delivery: %v", argv)
+		}
+		delivered = append(delivered, cur.Sub(start))
+		visibleBytes += len(argv[5])
+		return nil
+	}
+	recv := &consumingReceiver{
+		profile: "profile", session: "session", consumed: map[string]bool{}, ackNew: true,
+	}
+	newService := func() *Service {
+		svc := New(exec, func() time.Time { return cur })
+		svc.receiveHermes = recv.receive
+		return svc
+	}
+	svc := newService()
+	msg := Message{
+		QuestionID: "q-remind-budget", Objective: "obj", Text: "still open", Home: home,
+		Origin: "codex:thread-a", Fallback: "hermes:profile/session", SubscriptionID: sub,
+	}
+	ctx := context.Background()
+	const tick = time.Minute + time.Nanosecond
+	for i := 0; i < 24*60; i++ {
+		cur = start.Add(time.Duration(i) * tick)
+		if i == 15 {
+			recv.ackNew = false
+		}
+		if i == 16 {
+			// Reload the last unacked wake and its exhausted budget from disk.
+			svc = newService()
+		}
+		if err := svc.Deliver(ctx, msg); i == 15 || i == 16 {
+			if err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
+				t.Fatalf("tick %d: expected pending ack, got %v", i, err)
+			}
+			if i == 16 {
+				recv.ackNew = true
+			}
+		} else if err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+	}
+	t.Logf("24h replay: Codex queue calls=%d visible message bytes=%d Hermes distinct wakes=%d", len(delivered), visibleBytes, len(recv.consumed))
+	want := []time.Duration{0, tick, 3 * tick, 7 * tick, 15 * tick}
+	if !reflect.DeepEqual(delivered, want) {
+		t.Errorf("Codex deliveries at %v, want %v", delivered, want)
+	}
+	if len(recv.consumed) != len(want) {
+		t.Errorf("Hermes woke %d times, want %d", len(recv.consumed), len(want))
+	}
+}
+
+func TestCodexQueueOutageDoesNotExhaustReminders(t *testing.T) {
+	home := t.TempDir()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := start
+	failures, successes := 0, 0
+	exec := func(context.Context, []string) error {
+		if now.Sub(start) < 17*time.Minute {
+			failures++
+			return errors.New("queue unavailable")
+		}
+		successes++
+		return nil
+	}
+	clock := func() time.Time { return now }
+	svc := New(exec, clock)
+	msg := Message{Home: home, QuestionID: "q-outage", Origin: "codex:thread", Text: "still open"}
+	for i := 0; i <= 17+24*60; i++ {
+		now = start.Add(time.Duration(i) * (time.Minute + time.Nanosecond))
+		if i == 17 || i == 50 {
+			svc = New(exec, clock)
+		}
+		if err := svc.Deliver(context.Background(), msg); i >= 17 && err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("Codex queue outage: failures=%d successful deliveries=%d", failures, successes)
+	if successes != 5 {
+		t.Fatalf("successful deliveries after recovery = %d, want initial + four reminders", successes)
+	}
+}
+
+func TestLegacyReminderBudgetFollowsQuestion(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		gap       time.Duration
+		codexGap  time.Duration
+		completed string
+		origin    string
+		want      int
+	}{
+		{name: "confirmed and unconfirmed destinations", gap: 16 * time.Minute, completed: "origin", origin: "codex:old"},
+		{name: "last attempt failed", gap: 16 * time.Minute, origin: "codex:old"},
+		{name: "receiver replaced", gap: 16 * time.Minute, completed: "receiver:old", origin: "codex:new"},
+		{name: "one remaining round", gap: 8 * time.Minute, origin: "codex:new", want: 1},
+		{name: "previously split budgets", gap: 4 * time.Minute, codexGap: 2 * time.Minute, origin: "codex:new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			rec := reminderRecord{
+				AtUnixNano: start.UnixNano(), GapNS: tc.gap.Nanoseconds(),
+				Completed: map[string]bool{"inbox": true},
+			}
+			if tc.completed != "" {
+				rec.Completed[tc.completed] = true
+			}
+			if tc.codexGap != 0 {
+				rec.CodexBudget = &legacyCodexProgress{At: start, Gap: tc.codexGap}
+			}
+			msg := Message{Home: home, QuestionID: "q-upgrade", Origin: tc.origin}
+			if tc.name == "confirmed and unconfirmed destinations" {
+				msg.Fallback = "codex:unconfirmed"
+			}
+			if err := writeReminders(home, reminderFile{Questions: map[string]reminderRecord{msg.QuestionID: rec}}); err != nil {
+				t.Fatal(err)
+			}
+			now := start
+			calls := 0
+			svc := New(func(context.Context, []string) error { calls++; return nil }, func() time.Time { return now })
+			for minute := 1; minute < 24*60; minute++ {
+				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+				if err := svc.Deliver(context.Background(), msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Logf("post-upgrade outbound deliveries: %d", calls)
+			if calls != tc.want {
+				t.Fatalf("post-upgrade outbound deliveries = %d, want %d", calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirstDeliveryDebtSurvivesReminderCapAndRestart(t *testing.T) {
+	for _, previouslyDelivered := range []bool{false, true} {
+		t.Run("previously delivered="+strconv.FormatBool(previouslyDelivered), func(t *testing.T) {
+			start := time.Unix(100, 0)
+			now := start
+			msg := Message{Home: t.TempDir(), QuestionID: "q-debt", Origin: "codex:lagging", Fallback: "lark:healthy"}
+			healthy, recovered := 0, 0
+			clock := func() time.Time { return now }
+			exec := func(_ context.Context, argv []string) error {
+				if argv[0] == "lark-cli" {
+					healthy++
+					return nil
+				}
+				if previouslyDelivered && now.Equal(start) {
+					return nil
+				}
+				if now.Sub(start) < 17*time.Minute {
+					return errors.New("queue offline")
+				}
+				recovered++
+				return nil
+			}
+			svc := New(exec, clock)
+			for minute := 0; minute < 24*60; minute++ {
+				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+				if minute == 17 {
+					svc = New(exec, clock)
+				}
+				_ = svc.Deliver(context.Background(), msg)
+			}
+			want := 1
+			if previouslyDelivered {
+				want = 0
+			}
+			t.Logf("healthy rounds=%d, restored outstanding first deliveries=%d", healthy, recovered)
+			if healthy != 5 || recovered != want {
+				t.Fatalf("healthy rounds=%d, recovered deliveries=%d; want 5 and %d", healthy, recovered, want)
+			}
+		})
+	}
+}
+
+func TestLegacyExplicitFirstDeliveryDebtResumesWithoutNewRounds(t *testing.T) {
+	start := time.Unix(100, 0)
+	now := start
+	msg := Message{Home: t.TempDir(), QuestionID: "q-old-debt", Origin: "codex:lagging"}
+	hops, _, _ := Resolve(msg)
+	rec := reminderRecord{
+		AtUnixNano: start.UnixNano(), GapNS: int64(16 * time.Minute),
+		CodexBudget: &legacyCodexProgress{},
+		Codex: map[string]legacyCodexProgress{
+			transportKey(hops[0]): {AttemptedAt: start, RetryGap: 16 * time.Minute},
+		},
+	}
+	if err := writeReminders(msg.Home, reminderFile{Questions: map[string]reminderRecord{msg.QuestionID: rec}}); err != nil {
+		t.Fatal(err)
+	}
+	var minutes []int
+	svc := New(func(context.Context, []string) error {
+		minutes = append(minutes, int(now.Sub(start)/time.Minute))
+		return nil
+	}, func() time.Time { return now })
+	for minute := 1; minute < 24*60; minute++ {
+		now = start.Add(time.Duration(minute) * time.Minute)
+		if err := svc.Deliver(context.Background(), msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("resumed legacy debt at minutes %v", minutes)
+	if !reflect.DeepEqual(minutes, []int{17}) {
+		t.Fatalf("resumed at %v, want one delivery after the saved backoff", minutes)
+	}
+}
+
+func TestLegacyFirstRoundCanProveNoExternalDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		completed map[string]bool
+		want      int
+	}{
+		{"all failed", nil, 1},
+		{"inbox only", map[string]bool{"inbox": true}, 1},
+		{"external success", map[string]bool{"inbox": true, "origin": true}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Unix(100, 0)
+			now := start
+			msg := Message{Home: t.TempDir(), QuestionID: "q-old-first", Origin: "codex:lagging", Fallback: "lark:healthy"}
+			rec := reminderRecord{
+				AtUnixNano: start.UnixNano(), GapNS: firstReminderGap.Nanoseconds(),
+				Completed: tc.completed,
+			}
+			if err := writeReminders(msg.Home, reminderFile{Questions: map[string]reminderRecord{msg.QuestionID: rec}}); err != nil {
+				t.Fatal(err)
+			}
+			healthy, recovered := 0, 0
+			exec := func(_ context.Context, argv []string) error {
+				if argv[0] == "lark-cli" {
+					healthy++
+					return nil
+				}
+				if now.Sub(start) < 17*time.Minute {
+					return errors.New("queue offline")
+				}
+				recovered++
+				return nil
+			}
+			clock := func() time.Time { return now }
+			svc := New(exec, clock)
+			for minute := 1; minute < 24*60; minute++ {
+				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+				if minute == 17 {
+					svc = New(exec, clock)
+				}
+				_ = svc.Deliver(context.Background(), msg)
+			}
+			t.Logf("remaining healthy rounds=%d, first deliveries after recovery=%d", healthy, recovered)
+			if healthy != 4 || recovered != tc.want {
+				t.Fatalf("remaining rounds=%d, recovered deliveries=%d; want 4 and %d", healthy, recovered, tc.want)
+			}
+		})
+	}
+}
+
+func TestLegacySuccessEvidenceIsDestinationSpecific(t *testing.T) {
+	msg := Message{Home: t.TempDir(), Origin: "codex:old", Fallback: "codex:other",
+		Receivers: []Receiver{{ID: "manager", Adapter: "hermes", Target: "profile/session",
+			Enabled: true, Scope: Scope{All: true}}}}
+	hops, _, _ := Resolve(msg)
+	keys := map[string]string{}
+	for _, hop := range hops {
+		keys[hop.Key] = transportKey(hop)
+	}
+	for _, tc := range []struct {
+		name string
+		rec  reminderRecord
+		want map[string]bool
+	}{
+		{"unaddressed Codex success leaves only non-Hermes routes ambiguous",
+			reminderRecord{GapNS: int64(time.Minute), Completed: map[string]bool{"origin": true, "inbox": true}},
+			map[string]bool{keys["receiver:manager"]: false, keys["inbox"]: true}},
+		{"addressed Codex success and failed first retry in a multi-round ledger",
+			reminderRecord{GapNS: int64(16 * time.Minute), Codex: map[string]legacyCodexProgress{
+				keys["origin"]:   {Delivered: true, RetryGap: time.Minute},
+				keys["fallback"]: {RetryGap: time.Minute},
+			}},
+			map[string]bool{keys["origin"]: true}},
+		{"last snapshot cannot rule out earlier success",
+			reminderRecord{GapNS: int64(2 * time.Minute), Completed: map[string]bool{"inbox": true}},
+			nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stateFromRecord(tc.rec)
+			st.inheritFirstRoundDestinations(msg, hops)
+			st = stateFromRecord(recordFromState(st))
+			if !reflect.DeepEqual(st.delivered, tc.want) {
+				t.Fatalf("destination receipts = %v, want %v", st.delivered, tc.want)
+			}
+			if tc.rec.Codex != nil && (st.retries[keys["origin"]].First || !st.retries[keys["fallback"]].First) {
+				t.Fatalf("expected only the failed Codex destination to retain debt: %v", st.retries)
+			}
+		})
+	}
+}
+
+func TestOpeningRoundAdmitsAnAlreadyBackingOffFirstDelivery(t *testing.T) {
+	start := time.Unix(100, 0)
+	now := start
+	msg := Message{Home: t.TempDir(), QuestionID: "q-admitted-debt", Origin: "codex:lagging"}
+	healthy, recovered := 0, 0
+	svc := New(func(_ context.Context, argv []string) error {
+		if argv[0] == "lark-cli" {
+			healthy++
+			return nil
+		}
+		if now.Sub(start) < 60*time.Minute {
+			return errors.New("queue offline")
+		}
+		recovered++
+		return nil
+	}, func() time.Time { return now })
+	for minute := 0; minute < 24*60; minute++ {
+		now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+		if minute == 32 {
+			msg.Fallback = "lark:healthy"
+		}
+		_ = svc.Deliver(context.Background(), msg)
+	}
+	if healthy != 5 || recovered != 1 {
+		t.Fatalf("healthy rounds=%d, recovered deliveries=%d; want 5 and 1", healthy, recovered)
+	}
+}
+
+func TestRotationKeepsQuestionReminderBudgetAcrossAdapters(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := start
+	calls := map[string]int{}
+	exec := func(_ context.Context, argv []string) error {
+		if argv[0] == "lark-cli" {
+			calls[argv[4]]++
+		} else {
+			calls[argv[3]]++
+		}
+		return nil
+	}
+	clock := func() time.Time { return now }
+	msg := Message{Home: t.TempDir(), QuestionID: "q-rotation", Objective: "obj",
+		Receivers: []Receiver{{ID: "old", Adapter: "lark", Target: "old-chat",
+			Scope: Scope{Objectives: []string{"obj"}}, Enabled: true}}}
+	svc := New(exec, clock)
+	for minute := 0; minute < 24*60; minute++ {
+		now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+		switch minute {
+		case 4:
+			msg.Receivers[0].ID, msg.Receivers[0].Adapter, msg.Receivers[0].Target = "new", "codex", "new-thread"
+			svc = New(exec, clock)
+		case 17:
+			msg.Receivers[0].ID, msg.Receivers[0].Target = "third", "third-thread"
+			svc = New(exec, clock)
+		}
+		if err := svc.Deliver(context.Background(), msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("cross-adapter rotation: %v", calls)
+	if calls["old-chat"] != 3 || calls["new-thread"] != 2 || calls["third-thread"] != 0 {
+		t.Fatalf("rotated deliveries = %v, want the remaining two reminders only", calls)
+	}
+}
+
+func TestExternalTransportRetriesPreserveReminderBudgetAcrossRestart(t *testing.T) {
+	for _, adapter := range []string{"hermes", "lark"} {
+		t.Run(adapter, func(t *testing.T) {
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			now := start
+			root := filepath.Join(t.TempDir(), "receiver")
+			if err := os.WriteFile(root, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			msg := rootMessage(t.TempDir(), root)
+			if adapter == "lark" {
+				msg.Origin, msg.Receivers = "lark:chat", nil
+			}
+			minute, sent := 0, 0
+			first := -1
+			clock := func() time.Time { return now }
+			exec := func(context.Context, []string) error {
+				if minute < 17 {
+					return errors.New("lark unavailable")
+				}
+				sent++
+				return nil
+			}
+			svc := New(exec, clock)
+			for minute = 0; minute < 24*60; minute++ {
+				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+				if minute == 17 {
+					if state, found, err := loadReminder(msg.Home, msg.QuestionID); err != nil || !found || state.gap != 0 {
+						t.Fatalf("failures spent a round: state=%+v found=%v err=%v", state, found, err)
+					}
+					if err := os.Remove(root); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(root, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					svc = New(exec, clock)
+				}
+				_ = svc.Deliver(context.Background(), msg)
+				if first == -1 && (sent != 0 || svc.sent[msg.QuestionID].wakeSeq != 0) {
+					first = minute
+				}
+			}
+			if adapter == "hermes" {
+				sent = len(hermesInboundFiles(t, root, svc.sent[msg.QuestionID].wakeSub))
+			}
+			t.Logf("%s recovery: first delivery at minute %d, %d distinct deliveries", adapter, first, sent)
+			if first != 31 || sent != 5 {
+				t.Fatalf("first delivery at %d, total %d; want minute 31 then at most four reminders", first, sent)
+			}
+		})
+	}
+}
+
+func TestCodexOutageRetryBackoffCapsAtSixHours(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := start
+	minute := 0
+	var attempts []int
+	unavailable := errors.New("queue unavailable")
+	exec := func(context.Context, []string) error {
+		attempts = append(attempts, minute)
+		return unavailable
+	}
+	clock := func() time.Time { return now }
+	svc := New(exec, clock)
+	msg := Message{Home: t.TempDir(), QuestionID: "q-backoff", Origin: "codex:manager"}
+	for minute = 0; minute < 24*60; minute++ {
+		now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
+		if minute == 17 || minute == 600 {
+			svc = New(exec, clock)
+		}
+		if err := svc.Deliver(context.Background(), msg); err != nil && !errors.Is(err, unavailable) {
+			t.Fatal(err)
+		}
+	}
+	want := []int{0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 871, 1231}
+	t.Logf("24h persistent Codex outage: %d attempts", len(attempts))
+	if len(attempts) != len(want) {
+		t.Fatalf("want %d attempts with capped backoff", len(want))
+	}
+	if !reflect.DeepEqual(attempts, want) {
+		t.Fatalf("attempt minutes = %v, want %v", attempts, want)
+	}
+}
+
+func TestReminderGapCeiling(t *testing.T) {
+	if got := ReminderGap(4 * time.Hour); got != 6*time.Hour {
+		t.Errorf("ReminderGap(4h) = %s, want 6h", got)
+	}
+	if got := ReminderGap(6 * time.Hour); got != 6*time.Hour {
+		t.Errorf("ReminderGap(6h) = %s, want 6h", got)
+	}
+}
+
 func TestDeliverDedupeAndIncreasingBackoff(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CARDEX_HOME", home)
@@ -258,7 +726,8 @@ func TestPartialFailureKeepsDedupeAndBackoff(t *testing.T) {
 				t.Fatalf("following gap %s is not longer than %s", g2, g1)
 			}
 			cur = reminderAt.Add(g1 + time.Nanosecond)
-			if err := svc.Deliver(context.Background(), msg); err != nil {
+			err = svc.Deliver(context.Background(), msg)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if len(trace) != after {

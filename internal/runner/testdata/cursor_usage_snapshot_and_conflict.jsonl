@@ -1,0 +1,3 @@
+{"type":"progress","usage":{"inputTokens":5,"outputTokens":2}}
+{"type":"result","subtype":"success","is_error":false,"usage":{"inputTokens":10,"outputTokens":4,"cacheReadTokens":3,"cacheWriteTokens":2}}
+{"type":"result","subtype":"success","is_error":false,"usage":{"inputTokens":12,"outputTokens":4,"cacheReadTokens":3,"cacheWriteTokens":2}}

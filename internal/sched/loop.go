@@ -40,6 +40,8 @@ const (
 	fillWindow = 2 * time.Hour
 	fillMargin = 0.20
 	hardDur    = "1h"
+
+	EventPromptMetrics = "prompt_metrics"
 )
 
 // Collaborators the default path calls. Tests replace them to observe the call.
@@ -1376,19 +1378,37 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		}
 		in.ReworkNote = material
 	}
-	stage, err := r.buildStageContext(ctx, db, card, obj, project.RepoPath, *attempt, dir)
+	stage, stageFallback, err := r.buildStageContext(ctx, db, card, obj, project.RepoPath, *attempt, dir)
 	if err != nil {
 		return err
 	}
 	in.Stage = stage
-	text, err := r.promptText(ctx, in)
+	var (
+		text     string
+		metrics  prompt.Measurement
+		measured bool
+	)
+	if r.Prompt != nil {
+		text, err = r.Prompt(ctx, in)
+	} else {
+		text, metrics, err = prompt.BuildMeasured(ctx, in)
+		measured = true
+	}
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(text) == "" {
 		text = strings.TrimSpace(card.Title + "\n" + card.Body)
+		measured = false
 	}
-	text = stripEmptyFacts(text)
+	var strippedSpans [][2]int
+	text, strippedSpans = stripEmptyFactsWithSpans(text)
+	if measured {
+		if len(strippedSpans) > 0 {
+			metrics = prompt.RecomputeAfterStrip(in, metrics, text, strippedSpans)
+		}
+		metrics.StageFallback = stageFallback
+	}
 	promptPath := filepath.Join(dir, "prompt.txt")
 	if err := os.WriteFile(promptPath, []byte(text), 0o644); err != nil {
 		return err
@@ -1400,6 +1420,9 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		if err := os.WriteFile(filepath.Join(dir, "script.json"), script, 0o644); err != nil {
 			return err
 		}
+	}
+	if measured {
+		recordPromptMetrics(ctx, db, attempt.ID, metrics)
 	}
 	if attempt.PromptPath != promptPath {
 		before := *attempt
@@ -1427,24 +1450,44 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 	return nil
 }
 
+func recordPromptMetrics(ctx context.Context, db *store.Store, attemptID string, m prompt.Measurement) {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	_ = db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + attemptID,
+		Type:   EventPromptMetrics,
+		Data:   raw,
+	})
+}
+
 // stripEmptyFacts drops a facts section that Build left empty.
 // Design, plan, and replan keep the card body's ## 事实摘要.
 func stripEmptyFacts(text string) string {
+	out, _ := stripEmptyFactsWithSpans(text)
+	return out
+}
+
+func stripEmptyFactsWithSpans(text string) (string, [][2]int) {
 	const start = "<!-- cardex-facts -->\n"
 	const end = "<!-- /cardex-facts -->\n"
+	var spans [][2]int
 	for {
 		i := strings.Index(text, start)
 		if i < 0 {
-			return text
+			return text, spans
 		}
 		rest := text[i+len(start):]
 		j := strings.Index(rest, end)
 		if j < 0 {
-			return text
+			return text, spans
 		}
 		if strings.TrimSpace(rest[:j]) != "" {
-			return text
+			return text, spans
 		}
+		dropped := len(start) + j + len(end)
+		spans = append(spans, [2]int{i, dropped})
 		text = text[:i] + rest[j+len(end):]
 	}
 }

@@ -32,3 +32,25 @@ type StageContext struct {
 	ReviewAcceptanceUnavailable bool // frozen Git range is known, but no acceptance evidence was imported
 	Rework                      bool // the previous review note has been captured from structured evidence
 }
+
+const MeasurementVersion = 1
+
+// Measurement records shadow byte counts and local digests from BuildMeasured.
+// It never contains prompt text or private filesystem paths.
+type Measurement struct {
+	Version            int    `json:"version"`
+	Kind               string `json:"kind"`
+	Stage              bool   `json:"stage"`
+	StageFallback      bool   `json:"stage_fallback"`
+	Base               string `json:"base,omitempty"`
+	ContextBlob        string `json:"context_blob,omitempty"`
+	GroupKey           string `json:"group_key"`
+	TemplateBytes      int    `json:"template_bytes"`
+	HardRulesBytes     int    `json:"hard_rules_bytes"`
+	SharedBytes        int    `json:"shared_bytes"`
+	FactsBytes         int    `json:"facts_bytes"`
+	CardBytes          int    `json:"card_bytes"`
+	TotalBytes         int    `json:"total_bytes"`
+	StablePrefixBytes  int    `json:"stable_prefix_bytes"`
+	StablePrefixDigest string `json:"stable_prefix_digest"`
+}

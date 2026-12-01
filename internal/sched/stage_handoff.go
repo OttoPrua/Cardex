@@ -437,17 +437,17 @@ func stageCommit(ctx context.Context, repo, ref string) string {
 	return id
 }
 
-func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, repo string, dest model.Attempt, dir string) (*prompt.StageContext, error) {
+func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, repo string, dest model.Attempt, dir string) (*prompt.StageContext, bool, error) {
 	link, err := stageLinkFor(ctx, db, card, dest)
 	if err != nil || link.Mode == "" {
-		return nil, err
+		return nil, false, err
 	}
 	strictScope := link.Mode == "independent_review" && card.UsesStrictReviewObjects(dest)
 	if strictScope {
 		ctx = proc.WithExactGitObjects(ctx)
 	}
 	const unsafeObjects = "strict_review_git_object_scope_unverified"
-	fallback := func(reason string) (*prompt.StageContext, error) {
+	fallback := func(reason string) (*prompt.StageContext, bool, error) {
 		// An unstarted attempt may resume after a previous prompt write.
 		// Do not leave a versioned artifact claiming that prompt used evidence.
 		if err := os.Remove(filepath.Join(dir, stageHandoffName)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -456,10 +456,10 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			reason += ":artifact_cleanup_failed"
 		}
 		if err := noteStageFallback(ctx, db, dest.ID, link.Mode, reason); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if link.Mode != "independent_review" {
-			return nil, nil
+			return nil, true, nil
 		}
 		// A cold review is an information boundary even when evidence
 		// cannot be loaded or recorded. Do not reopen the legacy context.
@@ -468,7 +468,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			var err error
 			diff, err = pinnedStageReviewRange(ctx, db, link.Card, card, obj, repo, dest)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if strictScope && diff != nil && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 				diff, reason = nil, unsafeObjects
@@ -486,16 +486,16 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			Diff    *stageDiff `json:"diff,omitempty"`
 		}{1, link.Mode, status, reason, diff})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return &prompt.StageContext{Data: body, Review: true, ReviewUnavailable: diff == nil, ReviewAcceptanceUnavailable: diff != nil, StrictReviewObjects: strictScope}, nil
+		return &prompt.StageContext{Data: body, Review: true, ReviewUnavailable: diff == nil, ReviewAcceptanceUnavailable: diff != nil, StrictReviewObjects: strictScope}, true, nil
 	}
 	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
 	}
 	sourceAttempt, err := stageSourceAttempt(ctx, db, link, dest)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if sourceAttempt.ID == "" {
 		return fallback("source_attempt_missing")
@@ -505,7 +505,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 		return fallback("source_card_missing")
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Do not open another objective's artifacts. An explicit review pin
 	// may still permit a Git-only range in a shared repository.
@@ -519,7 +519,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	sourceAttempt.HeadCommit = evidence.Candidate
 	compatible, err := validStageSource(ctx, db, link, card, source, sourceAttempt, dest, repo)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !compatible {
 		return fallback("source_not_current")
@@ -530,7 +530,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	}
 	project, err := db.GetProject(ctx, obj.Project)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	record := stageHandoff{
 		Version: 1, Stage: link.Mode, TargetCard: card.ID, TargetBase: dest.BaseCommit,
@@ -552,7 +552,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 		}
 		record.FrozenDiff, err = stageReviewDiff(ctx, db, source, sourceAttempt, repo)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if record.FrozenDiff == nil {
 			return fallback("frozen_diff_unavailable")
@@ -577,7 +577,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	}
 	if link.Mode != "independent_review" {
 		if err := record.collectScope(ctx, db, card, source, obj, project, repo); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
@@ -585,7 +585,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	}
 	data, err := json.Marshal(record)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(data) > stagePromptLimit {
 		return fallback("stage_evidence_exceeds_prompt_budget")
@@ -593,7 +593,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	if err := harvest.WriteStageJSON(dir, stageHandoffName, append(slices.Clone(data), '\n')); err != nil {
 		return fallback("stage_handoff_write_failed")
 	}
-	return &prompt.StageContext{Data: data, Review: link.Mode == "independent_review", StrictReviewObjects: strictScope, Rework: link.Mode == "review_rework"}, nil
+	return &prompt.StageContext{Data: data, Review: link.Mode == "independent_review", StrictReviewObjects: strictScope, Rework: link.Mode == "review_rework"}, false, nil
 }
 
 func stageFilePresent(dir, name string) bool {

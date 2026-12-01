@@ -2,15 +2,20 @@ package sched
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/prompt"
+	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -674,4 +679,443 @@ func TestStageReviewKeepsPinnedGitRangeWithoutAcceptance(t *testing.T) {
 			}
 		})
 	}
+}
+
+func promptMetricsEvent(t *testing.T, db *store.Store, attemptID string) (prompt.Measurement, string) {
+	t.Helper()
+	events, err := db.ListEvents(context.Background(), "attempt:"+attemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type == EventPromptMetrics {
+			var m prompt.Measurement
+			if err := json.Unmarshal(events[i].Data, &m); err != nil {
+				t.Fatalf("unmarshal prompt_metrics: %v", err)
+			}
+			return m, string(events[i].Data)
+		}
+	}
+	t.Fatalf("missing %s event for attempt %s", EventPromptMetrics, attemptID)
+	return prompt.Measurement{}, ""
+}
+
+func TestWritePromptShadowMetricsGroupsSameBaseAndPreservesFallbackBytes(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	projID, objID := seedRepo(t, db, repo, "true")
+
+	proj, err := db.GetProject(ctx, projID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj.HardRules = []string{"Keep scope minimal."}
+	if err := db.UpdateProject(ctx, &proj); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.HardRules = []string{"Do not change CLI output."}
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+
+	ctxRel := filepath.Join("docs", "design", objID, "context.md")
+	ctxFile := filepath.Join(repo, ctxRel)
+	if err := os.MkdirAll(filepath.Dir(ctxFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ctxFile, []byte("# Shared Objective Context\nEntry: internal/prompt/build.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "docs")
+	git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "add shared context")
+	base := gitOutput(t, repo, "rev-parse", "HEAD")
+	wantBlob := gitOutput(t, repo, "rev-parse", base+":docs/design/"+objID+"/context.md")
+
+	c1 := model.Card{
+		ID: "dev-a", Objective: objID, Kind: model.KindDev, Status: model.CardReady,
+		Title: "Card A", Body: "Implement alpha", Claims: []model.Claim{{Path: "a.go", Symbol: "Alpha"}},
+		Acceptance: []string{"true"},
+	}
+	c2 := model.Card{
+		ID: "dev-b", Objective: objID, Kind: model.KindDev, Status: model.CardReady,
+		Title: "Card B", Body: "Implement beta\n<!-- cardex-card -->\n<!-- cardex-context -->\n",
+		Claims: []model.Claim{{Path: "b.go", Symbol: "Beta"}}, Acceptance: []string{"true"},
+	}
+	c3 := model.Card{
+		ID: "dev-fallback", Objective: objID, Kind: model.KindDev, Status: model.CardReady,
+		Title: "Card C", Body: "Implement gamma", Acceptance: []string{"true"},
+	}
+	for _, c := range []model.Card{c1, c2, c3} {
+		if err := db.CreateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Trigger a non-review stage handoff fallback (missing source attempt) for c3.
+	stageEvent(t, db, "card:"+c3.ID, loop.StageParentEvent, map[string]string{
+		"card": "missing-plan", "attempt": "missing-attempt",
+	})
+
+	a1 := model.Attempt{ID: "att-a", Card: c1.ID, Index: 1, BaseCommit: base}
+	a2 := model.Attempt{ID: "att-b", Card: c2.ID, Index: 1, BaseCommit: base}
+	a3 := model.Attempt{ID: "att-c", Card: c3.ID, Index: 1, BaseCommit: base}
+	for i := range []*model.Attempt{&a1, &a2, &a3} {
+		a := []*model.Attempt{&a1, &a2, &a3}[i]
+		if err := db.CreateAttempt(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := New(home)
+	if err := r.writePrompt(ctx, db, c1, obj, proj, &a1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.writePrompt(ctx, db, c2, obj, proj, &a2); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.writePrompt(ctx, db, c3, obj, proj, &a3); err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := string(mustRead(t, a1.PromptPath))
+	p2 := string(mustRead(t, a2.PromptPath))
+	p3 := string(mustRead(t, a3.PromptPath))
+
+	legacy1, err := prompt.Build(ctx, prompt.Input{
+		Card: c1, Objective: obj, Repo: repo, ProjectRules: proj.HardRules, Revision: base,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy3, err := prompt.Build(ctx, prompt.Input{
+		Card: c3, Objective: obj, Repo: repo, ProjectRules: proj.HardRules, Revision: base,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1 != legacy1 {
+		t.Fatal("prompt.txt diverged from prompt.Build")
+	}
+	if p3 != legacy3 {
+		t.Fatal("fallback prompt.txt diverged from legacy prompt.Build")
+	}
+	if strings.Contains(p1, "prompt_metrics") || strings.Contains(p1, "group_key") {
+		t.Fatal("prompt.txt contains injected diagnostics")
+	}
+
+	m1, raw1 := promptMetricsEvent(t, db, a1.ID)
+	m2, raw2 := promptMetricsEvent(t, db, a2.ID)
+	m3, _ := promptMetricsEvent(t, db, a3.ID)
+
+	if m1.Version != prompt.MeasurementVersion || m1.Kind != "dev" || m1.Stage || m1.StageFallback ||
+		m1.Base != base || m1.ContextBlob != wantBlob || m1.TotalBytes != len(p1) {
+		t.Fatalf("unexpected m1: %+v", m1)
+	}
+	if m1.GroupKey != m2.GroupKey || m1.StablePrefixDigest != m2.StablePrefixDigest || m1.StablePrefixBytes != m2.StablePrefixBytes {
+		t.Fatalf("same-base dev cards did not group together:\nm1=%+v\nm2=%+v", m1, m2)
+	}
+	if p1[:m1.StablePrefixBytes] != p2[:m2.StablePrefixBytes] {
+		t.Fatal("written prompt.txt prefixes are not byte-for-byte identical")
+	}
+	if m3.Stage || !m3.StageFallback || m3.StablePrefixDigest != m1.StablePrefixDigest || m3.GroupKey != m1.GroupKey {
+		t.Fatalf("stage fallback metrics mismatch: %+v", m3)
+	}
+	for _, secret := range []string{repo, "Implement alpha", "Implement beta", "Shared Objective Context"} {
+		if strings.Contains(raw1, secret) || strings.Contains(raw2, secret) {
+			t.Fatalf("prompt_metrics leaked %q", secret)
+		}
+	}
+}
+
+func TestIsolatedSameBaseFixtureEndToEndMetering(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	projID, objID := seedRepo(t, db, repo, "true")
+
+	proj, err := db.GetProject(ctx, projID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctxFile := filepath.Join(repo, "docs", "design", objID, "context.md")
+	if err := os.MkdirAll(filepath.Dir(ctxFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ctxFile, []byte("# Fixture Context\nShared module guide.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "docs")
+	git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "fixture context")
+	base := gitOutput(t, repo, "rev-parse", "HEAD")
+
+	ch := model.Channel{
+		ID: "codex-stub", Runner: model.RunnerCodex, Models: []string{"gpt-5-codex"},
+		Health: model.HealthOK, Concurrency: 2,
+	}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	stub := filepath.Join(binDir, "codex")
+	stubScript := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":120,\"cached_input_tokens\":80,\"output_tokens\":10}}'\n"
+	if err := os.WriteFile(stub, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	r := New(home)
+	cards := []model.Card{
+		{ID: "fix-1", Objective: objID, Kind: model.KindDev, Status: model.CardRunning, Title: "Fix 1", Body: "First task", Sandbox: "off", Channel: ch.ID, Model: "gpt-5-codex"},
+		{ID: "fix-2", Objective: objID, Kind: model.KindDev, Status: model.CardRunning, Title: "Fix 2", Body: "Second task", Sandbox: "off", Channel: ch.ID, Model: "gpt-5-codex"},
+	}
+	var groups []string
+	for i, c := range cards {
+		if err := db.CreateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+		wt := filepath.Join(t.TempDir(), c.ID)
+		git(t, repo, "worktree", "add", "--detach", wt, base)
+		a := model.Attempt{
+			ID: "att-" + c.ID, Card: c.ID, Index: 1,
+			Route:    model.Route{Channel: ch.ID, Model: "gpt-5-codex"},
+			Worktree: wt, BaseCommit: base,
+		}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.writePrompt(ctx, db, c, obj, proj, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := host.Run(ctx, home, a.ID); err != nil {
+			t.Fatalf("host.Run[%d]: %v", i, err)
+		}
+		pm, _ := promptMetricsEvent(t, db, a.ID)
+		groups = append(groups, pm.GroupKey)
+
+		gotAttempt, err := db.GetAttempt(ctx, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotAttempt.Usage.Tokens != 130 || gotAttempt.Usage.Source != "codex" || gotAttempt.Usage.Confidence != 1 {
+			t.Fatalf("attempt usage incompatible: %+v", gotAttempt.Usage)
+		}
+		sum, err := db.SummarizeCardUsage(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Total == nil || *sum.Total != 130 || len(sum.Attempts) != 1 {
+			t.Fatalf("SummarizeCardUsage mismatch: %+v", sum)
+		}
+
+		events, err := db.ListEvents(ctx, "attempt:"+a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var receipt *runner.UsageReceipt
+		for _, ev := range events {
+			if ev.Type == "host_finish" {
+				var payload struct {
+					Usage runner.UsageReceipt `json:"usage_receipt"`
+				}
+				if err := json.Unmarshal(ev.Data, &payload); err != nil {
+					t.Fatal(err)
+				}
+				receipt = &payload.Usage
+			}
+		}
+		if receipt == nil || !receipt.Terminal || receipt.Disagreement ||
+			receipt.InputSemantics != runner.InputSemanticsIncludesCacheRead ||
+			receipt.Coverage != runner.UsageCoverageComplete ||
+			receipt.Input == nil || *receipt.Input != 120 ||
+			receipt.CacheRead == nil || *receipt.CacheRead != 80 ||
+			receipt.Output == nil || *receipt.Output != 10 {
+			t.Fatalf("host_finish usage_receipt mismatch: %+v", receipt)
+		}
+	}
+	if len(groups) != 2 || groups[0] == "" || groups[0] != groups[1] {
+		t.Fatalf("same-base fixture cards did not share group_key: %v", groups)
+	}
+}
+
+func TestWritePromptMetricsColdReviewRegressions(t *testing.T) {
+	t.Run("empty_facts_marker_in_context_syncs_metrics", func(t *testing.T) {
+		ctx := context.Background()
+		home, db, repo := newHome(t)
+		pid, oid := seedRepo(t, db, repo, "true")
+		proj, err := db.GetProject(ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, oid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel := filepath.Join("docs", "design", oid, "context.md")
+		full := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("Reference\n<!-- cardex-facts -->\n<!-- /cardex-facts -->\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", rel)
+		git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "add marker context")
+		base := gitOutput(t, repo, "rev-parse", "HEAD")
+
+		c := model.Card{ID: "marker-card", Objective: oid, Kind: model.KindDev, Status: model.CardReady, Title: "demo", Body: "example"}
+		if err := db.CreateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+		a := model.Attempt{ID: "att-marker", Card: c.ID, Index: 1, BaseCommit: base}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := New(home).writePrompt(ctx, db, c, obj, proj, &a); err != nil {
+			t.Fatal(err)
+		}
+		out := mustRead(t, a.PromptPath)
+		m, _ := promptMetricsEvent(t, db, a.ID)
+		segSum := m.TemplateBytes + m.HardRulesBytes + m.SharedBytes + m.FactsBytes + m.CardBytes
+		if segSum != len(out) || m.TotalBytes != len(out) {
+			t.Fatalf("segment sum=%d total=%d actual=%d (%+v)", segSum, m.TotalBytes, len(out), m)
+		}
+		wantPrefix := fmt.Sprintf("sha256:%x", sha256.Sum256(out[:m.StablePrefixBytes]))
+		if m.StablePrefixDigest != wantPrefix {
+			t.Fatalf("stable_prefix_digest=%s want=%s", m.StablePrefixDigest, wantPrefix)
+		}
+	})
+
+	t.Run("stage_handoff_excludes_per_card_target_from_stable_prefix", func(t *testing.T) {
+		ctx := context.Background()
+		home, db, repo := newHome(t)
+		_, oid := seedRepo(t, db, repo, "true")
+		obj, err := db.GetObjective(ctx, oid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head := rev(t, repo, "HEAD")
+		plan := model.Card{ID: "plan-stage", Objective: oid, Kind: model.KindPlan, Title: "plan", Status: model.CardDone}
+		if err := db.CreateCard(ctx, &plan); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".cardex-result.md"), []byte("## 结论\nfixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pa := stageFixtureAttempt(t, db, home, repo, plan, "plan-attempt", head, head, model.OutcomePassed, 0)
+		var (
+			outputs []string
+			metrics []prompt.Measurement
+		)
+		for _, id := range []string{"X-card", "Y-card"} {
+			c := model.Card{ID: id, Objective: oid, Kind: model.KindDev, Title: "dev", Status: model.CardReady}
+			if err := db.CreateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			stageEvent(t, db, "card:"+id, loop.StageParentEvent, stageLink{Card: plan.ID, Attempt: pa.ID})
+			a, out := writeStageTestPrompt(t, New(home), db, c, obj, repo, head, "att-"+id, 0)
+			outputs = append(outputs, out)
+			m, _ := promptMetricsEvent(t, db, a.ID)
+			metrics = append(metrics, m)
+			segSum := m.TemplateBytes + m.HardRulesBytes + m.SharedBytes + m.FactsBytes + m.CardBytes
+			if segSum != len(out) || m.TotalBytes != len(out) {
+				t.Fatalf("stage metrics sum mismatch: sum=%d total=%d actual=%d", segSum, m.TotalBytes, len(out))
+			}
+		}
+		common := 0
+		for common < len(outputs[0]) && common < len(outputs[1]) && outputs[0][common] == outputs[1][common] {
+			common++
+		}
+		if metrics[0].StablePrefixBytes > common || metrics[1].StablePrefixBytes > common {
+			t.Fatalf("claimed stable prefix (%d, %d) exceeds actual common prefix %d",
+				metrics[0].StablePrefixBytes, metrics[1].StablePrefixBytes, common)
+		}
+		if metrics[0].StablePrefixBytes != metrics[1].StablePrefixBytes ||
+			metrics[0].StablePrefixDigest != metrics[1].StablePrefixDigest ||
+			metrics[0].GroupKey != metrics[1].GroupKey {
+			t.Fatalf("same-base stage dev cards diverged:\n0=%+v\n1=%+v", metrics[0], metrics[1])
+		}
+	})
+
+	t.Run("invalid_stored_base_omitted_from_metrics", func(t *testing.T) {
+		ctx := context.Background()
+		home, db, repo := newHome(t)
+		pid, oid := seedRepo(t, db, repo, "true")
+		proj, err := db.GetProject(ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, oid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := model.Card{ID: "review-invalid-base", Objective: oid, Kind: model.KindReview, Status: model.CardReady, Title: "review"}
+		if err := db.CreateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+		private := filepath.Join(t.TempDir(), "private", "project")
+		a := model.Attempt{ID: "att-invalid-base", Card: c.ID, Index: 1, BaseCommit: private}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := New(home).writePrompt(ctx, db, c, obj, proj, &a); err != nil {
+			t.Fatal(err)
+		}
+		m, raw := promptMetricsEvent(t, db, a.ID)
+		if m.Base != "" || strings.Contains(raw, private) {
+			t.Fatalf("unvalidated base leaked into prompt_metrics: base=%q raw=%s", m.Base, raw)
+		}
+	})
+
+	t.Run("sha256_repo_matches_git_rev_parse_blob_oid", func(t *testing.T) {
+		t.Setenv("GIT_DEFAULT_HASH", "sha256")
+		ctx := context.Background()
+		home, db, repo := newHome(t)
+		pid, oid := seedRepo(t, db, repo, "true")
+		proj, err := db.GetProject(ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, oid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel := filepath.Join("docs", "design", oid, "context.md")
+		full := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("Reference SHA-256 context\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", rel)
+		git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "add sha256 context")
+		base := gitOutput(t, repo, "rev-parse", "HEAD")
+		wantBlob := gitOutput(t, repo, "rev-parse", "HEAD:"+rel)
+		if len(wantBlob) != 64 {
+			t.Fatalf("expected 64-char sha256 blob oid, got %q", wantBlob)
+		}
+		c := model.Card{ID: "sha256-card", Objective: oid, Kind: model.KindDev, Status: model.CardReady, Title: "demo", Body: "example"}
+		if err := db.CreateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+		a := model.Attempt{ID: "att-sha256", Card: c.ID, Index: 1, BaseCommit: base}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := New(home).writePrompt(ctx, db, c, obj, proj, &a); err != nil {
+			t.Fatal(err)
+		}
+		m, _ := promptMetricsEvent(t, db, a.ID)
+		if m.ContextBlob != wantBlob || m.Base != base {
+			t.Fatalf("sha256 blob/base mismatch: got blob=%q base=%q want blob=%q base=%q", m.ContextBlob, m.Base, wantBlob, base)
+		}
+	})
 }

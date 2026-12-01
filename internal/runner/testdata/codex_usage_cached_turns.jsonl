@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"th_1"}
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":99999,\"output_tokens\":99999}}"}}
+{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":80,"output_tokens":10}}
+{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":0,"output_tokens":5}}

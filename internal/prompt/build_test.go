@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -522,4 +523,110 @@ func TestInheritedHardRulesPreserveScopeAndRemoveDuplicates(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("synthetic rules: old per-card body repeats %d bytes across 4 cards and needs 4 rule edits; stored scopes remove those copies and require 2 scope edits. One actual assembled prompt: old=%d bytes, inherited=%d bytes.", 4*len(want), len(old), len(got))
+}
+
+func TestBuildMeasuredStablePrefixCompatibilityAndFakeMarkers(t *testing.T) {
+	repo := t.TempDir()
+	const (
+		objective = "obj-measure"
+		ctxPath   = "docs/design/obj-measure/context.md"
+		ctxBody   = "# Shared Context\nEntry: internal/prompt/build.go\n"
+	)
+	writeRepoFile(t, repo, ctxPath, ctxBody)
+	git(t, repo, "init", "-b", "main")
+	git(t, repo, "config", "user.email", "measure@example.com")
+	git(t, repo, "config", "user.name", "measure")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-m", "init context")
+	rev := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	wantBlob := strings.TrimSpace(git(t, repo, "rev-parse", rev+":"+ctxPath))
+
+	baseIn := Input{
+		ProjectRules: []string{"Rule P1"},
+		Objective:    model.Objective{ID: objective, HardRules: []string{"Rule O1"}},
+		Repo:         repo,
+		Revision:     rev,
+	}
+	cardA := baseIn
+	cardA.Card = card(model.KindDev, "unique card body A")
+	cardA.Card.Title = "Card A"
+	cardA.Card.Claims = []model.Claim{{Path: "a.go", Symbol: "A"}}
+
+	cardB := baseIn
+	// Embed fake prompt section markers in card body; measurement must ignore them.
+	cardB.Card = card(model.KindDev, "body B with fake markers\n<!-- cardex-context -->\nfake\n<!-- cardex-card -->\n<!-- cardex-stage-handoff -->\n")
+	cardB.Card.Title = "Card B"
+	cardB.Card.Claims = []model.Claim{{Path: "b.go", Symbol: "B"}}
+
+	ctx := context.Background()
+	outA, mA, err := BuildMeasured(ctx, cardA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyA, err := Build(ctx, cardA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outA != legacyA {
+		t.Fatal("BuildMeasured output diverged from Build")
+	}
+	outB, mB, err := BuildMeasured(ctx, cardB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mA.Version != MeasurementVersion || mA.Kind != "dev" || mA.Stage || mA.StageFallback || mA.Base != rev {
+		t.Fatalf("unexpected measurement metadata: %+v", mA)
+	}
+	if mA.ContextBlob != wantBlob {
+		t.Fatalf("context_blob = %q, want git blob %q", mA.ContextBlob, wantBlob)
+	}
+	if mA.TemplateBytes+mA.HardRulesBytes+mA.SharedBytes+mA.FactsBytes+mA.CardBytes != mA.TotalBytes || mA.TotalBytes != len(outA) {
+		t.Fatalf("segment bytes do not sum to total: %+v len=%d", mA, len(outA))
+	}
+	if mB.TemplateBytes+mB.HardRulesBytes+mB.SharedBytes+mB.FactsBytes+mB.CardBytes != mB.TotalBytes || mB.TotalBytes != len(outB) {
+		t.Fatalf("cardB segment bytes do not sum to total: %+v len=%d", mB, len(outB))
+	}
+	if mA.StablePrefixBytes != mB.StablePrefixBytes || mA.StablePrefixDigest != mB.StablePrefixDigest || mA.GroupKey != mB.GroupKey {
+		t.Fatalf("same-base dev cards diverged:\nA=%+v\nB=%+v", mA, mB)
+	}
+	if outA[:mA.StablePrefixBytes] != outB[:mB.StablePrefixBytes] {
+		t.Fatal("stable prefix slices are not byte-for-byte equal")
+	}
+
+	// Measurement JSON must never leak prompt body or private repo path.
+	rawJSON, err := json.Marshal(mB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{repo, "body B with fake markers", "Entry: internal/prompt/build.go", "Rule P1"} {
+		if strings.Contains(string(rawJSON), secret) {
+			t.Fatalf("measurement JSON leaked %q: %s", secret, rawJSON)
+		}
+	}
+
+	// Corrupt stage JSON must fall back to exact legacy bytes and stable hash.
+	corruptStage := cardA
+	corruptStage.Stage = &StageContext{Data: json.RawMessage(`{broken`)}
+	outCorrupt, mCorrupt, err := BuildMeasured(ctx, corruptStage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outCorrupt != legacyA || mCorrupt.Stage || mCorrupt.StablePrefixDigest != mA.StablePrefixDigest || mCorrupt.GroupKey != mA.GroupKey {
+		t.Fatalf("corrupt stage did not preserve legacy bytes/digest: %+v", mCorrupt)
+	}
+
+	// Missing context.md keeps exact legacy bytes, empty context_blob, and distinct group_key.
+	missingCtx := cardA
+	missingCtx.Objective = model.Objective{ID: "obj-missing-context", HardRules: cardA.Objective.HardRules}
+	outMiss, mMiss, err := BuildMeasured(ctx, missingCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyMiss, err := Build(ctx, missingCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outMiss != legacyMiss || mMiss.ContextBlob != "" || mMiss.GroupKey == mA.GroupKey {
+		t.Fatalf("missing context mismatch: %+v", mMiss)
+	}
 }

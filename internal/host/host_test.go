@@ -850,3 +850,84 @@ func TestNoServeEnv(t *testing.T) {
 		t.Fatalf("exit %v\n%s", attempt.Exit, log)
 	}
 }
+
+func TestHostFinishRecordsCodexUsageReceiptAndKeepsAttemptUsage(t *testing.T) {
+	binDir := t.TempDir()
+	stub := filepath.Join(binDir, "codex")
+	body := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":120,\"cached_input_tokens\":80,\"output_tokens\":10}}'\n"
+	if err := os.WriteFile(stub, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	home, id, _ := seedPreparedCard(t, t.TempDir(), model.RunnerCodex, "", 1, func(c *model.Card) {
+		c.Sandbox = "off"
+	}, nil)
+	if err := host.Run(context.Background(), home, id); err != nil {
+		t.Fatal(err)
+	}
+	attempt, events := loadAttempt(t, home, id)
+	if attempt.Usage.Tokens != 130 || attempt.Usage.Source != "codex" || attempt.Usage.Confidence != 1 {
+		t.Fatalf("attempt.Usage changed: %+v", attempt.Usage)
+	}
+	finish, ok := eventType(events, "host_finish")
+	if !ok {
+		t.Fatal("missing host_finish event")
+	}
+	var payload struct {
+		Usage runner.UsageReceipt `json:"usage_receipt"`
+	}
+	if err := json.Unmarshal(finish.Data, &payload); err != nil {
+		t.Fatalf("unmarshal host_finish: %v", err)
+	}
+	r := payload.Usage
+	if r.Version != runner.UsageReceiptVersion || r.Source != "codex" ||
+		r.InputSemantics != runner.InputSemanticsIncludesCacheRead ||
+		r.Coverage != runner.UsageCoverageComplete || !r.Terminal || r.Disagreement {
+		t.Fatalf("unexpected receipt metadata: %+v", r)
+	}
+	if r.Total == nil || *r.Total != 130 || r.Input == nil || *r.Input != 120 ||
+		r.CacheRead == nil || *r.CacheRead != 80 || r.Output == nil || *r.Output != 10 ||
+		r.CacheWrite != nil || r.ToolCalls != nil || r.ProviderTurns == nil || *r.ProviderTurns != 1 {
+		t.Fatalf("unexpected receipt breakdown: %+v", r)
+	}
+}
+
+func TestHostFinishMarksUnknownSemanticsForInheritedEndpointEnv(t *testing.T) {
+	binDir := t.TempDir()
+	stub := filepath.Join(binDir, "claude")
+	body := "#!/bin/sh\ncat >/dev/null\n[ \"$ANTHROPIC_BASE_URL\" = 'https://fixture.invalid' ] || exit 7\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"cache_read_input_tokens\":80}}'\n"
+	if err := os.WriteFile(stub, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ANTHROPIC_BASE_URL", "https://fixture.invalid")
+
+	home, id, _ := seedPreparedCard(t, t.TempDir(), model.RunnerClaude, "", 1, func(c *model.Card) {
+		c.Sandbox = "off"
+	}, nil)
+	if err := host.Run(context.Background(), home, id); err != nil {
+		t.Fatal(err)
+	}
+	attempt, events := loadAttempt(t, home, id)
+	if attempt.Exit == nil || *attempt.Exit != 0 {
+		t.Fatalf("exit=%v", attempt.Exit)
+	}
+	if attempt.Usage.Tokens != 190 || attempt.Usage.Source != "claude_result" || attempt.Usage.Confidence != 1 {
+		t.Fatalf("attempt.Usage changed: %+v", attempt.Usage)
+	}
+	finish, ok := eventType(events, "host_finish")
+	if !ok {
+		t.Fatal("missing host_finish event")
+	}
+	var payload struct {
+		Usage runner.UsageReceipt `json:"usage_receipt"`
+	}
+	if err := json.Unmarshal(finish.Data, &payload); err != nil {
+		t.Fatalf("unmarshal host_finish: %v", err)
+	}
+	r := payload.Usage
+	if r.InputSemantics != runner.InputSemanticsUnknown {
+		t.Fatalf("inherited non-default endpoint must keep input_semantics unknown, got %+v", r)
+	}
+}

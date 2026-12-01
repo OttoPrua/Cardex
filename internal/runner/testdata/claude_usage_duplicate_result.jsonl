@@ -1,0 +1,2 @@
+{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"first","usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":20}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"dup","usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":20}}

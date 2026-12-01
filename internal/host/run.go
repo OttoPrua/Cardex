@@ -701,11 +701,55 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		return nil
 	}
+	unknownBillingEndpoint := hasUnknownBillingEndpoint(channel, wrapped.Env)
 	if err := capture.Close(); err != nil {
-		_ = finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus)
+		_ = finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
 		return err
 	}
-	return finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus)
+	return finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
+}
+
+func hasUnknownBillingEndpoint(channel model.Channel, env []string) bool {
+	if strings.TrimSpace(channel.EngineProfile) != "" {
+		return true
+	}
+	var keys []string
+	switch channel.Runner {
+	case model.RunnerClaude:
+		keys = []string{
+			"ANTHROPIC_BASE_URL",
+			"ANTHROPIC_FOUNDRY_BASE_URL",
+			"ANTHROPIC_BEDROCK_BASE_URL",
+			"ANTHROPIC_VERTEX_BASE_URL",
+			"CLAUDE_CODE_USE_BEDROCK",
+			"CLAUDE_CODE_USE_VERTEX",
+			"CLAUDE_CODE_USE_FOUNDRY",
+		}
+	case model.RunnerCodex:
+		keys = []string{
+			"OPENAI_BASE_URL",
+			"OPENAI_API_BASE",
+			"CODEX_API_BASE_URL",
+		}
+	case model.RunnerCursor:
+		keys = []string{
+			"CURSOR_BASE_URL",
+			"OPENAI_BASE_URL",
+			"ANTHROPIC_BASE_URL",
+		}
+	case model.RunnerGrok:
+		keys = []string{
+			"XAI_BASE_URL",
+			"GROK_BASE_URL",
+			"OPENAI_BASE_URL",
+		}
+	}
+	for _, k := range keys {
+		if strings.TrimSpace(envLookup(env, k)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func projectScratch(ctx context.Context, db *store.Store, card model.Card) string {
@@ -876,7 +920,7 @@ func handoffReview(ctx context.Context, db *store.Store, attempt *model.Attempt,
 	return nil
 }
 
-func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string) error {
+func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, unknownBillingEndpoint bool) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
@@ -938,11 +982,15 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
 		return err
 	}
+	receipt := runner.DescribeUsage(r, output, attempt.Usage)
+	if unknownBillingEndpoint {
+		receipt.InputSemantics = runner.InputSemanticsUnknown
+	}
 	finishEvent := map[string]any{
 		"exit":          code,
 		"tokens":        attempt.Usage.Tokens,
 		"source":        attempt.Usage.Source,
-		"usage_receipt": runner.DescribeUsage(r, output, attempt.Usage),
+		"usage_receipt": receipt,
 		"error_class":   attempt.ErrorClass,
 	}
 	if timedOut {

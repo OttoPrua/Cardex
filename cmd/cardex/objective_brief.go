@@ -507,8 +507,10 @@ func cardSummaryLine(home string, card model.Card, attempts []model.Attempt) str
 			return reason
 		}
 	case model.CardFailed:
-		for i := len(attempts) - 1; i >= 0; i-- {
-			if excerpt := clipBriefText(attempts[i].ErrorExcerpt); excerpt != "" {
+		// ListAttempts orders by ID. A later retry can sort before the
+		// attempt that actually failed last, so the summary follows attemptNewer.
+		if latest, ok := latestBriefAttempt(attempts); ok {
+			if excerpt := clipBriefText(latest.ErrorExcerpt); excerpt != "" {
 				return excerpt
 			}
 		}
@@ -519,6 +521,18 @@ func cardSummaryLine(home string, card model.Card, attempts []model.Attempt) str
 		}
 	}
 	return clipBriefText(card.Title)
+}
+
+func latestBriefAttempt(attempts []model.Attempt) (model.Attempt, bool) {
+	var latest model.Attempt
+	found := false
+	for _, attempt := range attempts {
+		if !found || attemptNewer(attempt, latest) {
+			latest = attempt
+			found = true
+		}
+	}
+	return latest, found
 }
 
 func oneLineHarvestSummary(sum harvest.Summary) string {

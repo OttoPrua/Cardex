@@ -268,6 +268,67 @@ func TestObjectivePendingBriefCLI(t *testing.T) {
 	}
 }
 
+func TestObjectivePendingBriefLatestFailureExcerpt(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	db := openBriefDB(t, home)
+	o := model.Objective{ID: "o-retry", Project: "p-retry", Title: "Retried failure", Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+	if err := db.CreateProject(ctx, &model.Project{ID: o.Project}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &o); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c-retry", Objective: o.ID, Title: "Retried impl", Kind: model.KindDev, Tier: model.TierT1, Status: model.CardFailed}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	early := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	later := early.Add(4 * time.Hour)
+	const stale = "stale acceptance exit 1"
+	const latest = "latest runner timeout"
+	// z-old sorts after a-new by ID, and it is the earlier attempt by both
+	// start time and attempt index. ListAttempts orders by ID.
+	if err := db.CreateAttempt(ctx, &model.Attempt{ID: "z-old-attempt", Card: card.ID, Index: 1, StartedAt: early, EndedAt: early.Add(time.Minute), ErrorExcerpt: stale}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{ID: "a-new-attempt", Card: card.ID, Index: 2, StartedAt: later, EndedAt: later.Add(time.Minute), ErrorExcerpt: latest}); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := db.ListAttempts(ctx, card.ID)
+	if err != nil || len(listed) != 2 || listed[0].ID != "a-new-attempt" || listed[1].ID != "z-old-attempt" {
+		t.Fatalf("ListAttempts ID order %+v %v", listed, err)
+	}
+	if !attemptNewer(listed[0], listed[1]) {
+		t.Fatal("newer attempt is not newer by attemptNewer")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	code, text, stderr := runMain(t, "--home", home, "objective", "brief", o.ID, "--pending")
+	if code != 0 || stderr != "" {
+		t.Fatalf("text code %d: %s", code, stderr)
+	}
+	if !strings.Contains(text, latest) || strings.Contains(text, stale) {
+		t.Fatalf("text excerpt\n%s", text)
+	}
+	code, raw, stderr := runMain(t, "--home", home, "objective", "brief", o.ID, "--pending", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("json code %d: %s", code, stderr)
+	}
+	if strings.Contains(raw, stale) {
+		t.Fatalf("json kept the stale excerpt: %s", raw)
+	}
+	var view objectivePendingView
+	if err := json.Unmarshal([]byte(raw), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.BlockedCardsTotal != 1 || len(view.BlockedCards) != 1 || view.BlockedCards[0].ID != card.ID || view.BlockedCards[0].Summary != latest {
+		t.Fatalf("blocked %+v", view.BlockedCards)
+	}
+}
+
 func TestObjectivePendingBriefReadOnlyCLI(t *testing.T) {
 	t.Run("missing home", func(t *testing.T) {
 		home := filepath.Join(t.TempDir(), "missing-home")

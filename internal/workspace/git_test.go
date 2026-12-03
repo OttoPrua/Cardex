@@ -1059,3 +1059,145 @@ func TestRemoveStaleGitdirIsReportedNotDeleted(t *testing.T) {
 		t.Fatalf("orphan contents must stay for a person: %v", err)
 	}
 }
+
+func TestCommitCandidateOnlyProduct(t *testing.T) {
+	for _, mode := range []string{"products", "staged receipt", "author receipt", "historic receipt", "alternate index", "alternate directory", "missing branch", "detached review", "named detached review", "attached review", "unresolved merge", "uncommitted merge", "foreign checkout", "wrong base"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			repo := initRepo(t)
+			write := func(dir, name, value string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			commit := func(dir, message string) {
+				t.Helper()
+				gitOut(t, dir, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", message)
+			}
+			write(repo, "remove.md", "old")
+			gitOut(t, repo, "add", "--", "remove.md")
+			commit(repo, "fixture deletion base")
+			m := Git{}
+			req := CreateRequest{RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+				CardID: "candidate", AttemptID: "attempt", ObjectiveID: "obj", Detach: mode == "detached review"}
+			wt, err := m.Create(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			review := req.Detach || mode == "named detached review" || mode == "attached review"
+			if mode == "named detached review" {
+				gitOut(t, wt.Path, "checkout", "--detach", wt.BaseCommit)
+			}
+			const result = ".cardex-result.md"
+			const refs = ".cardex-strong-references.json"
+			write(wt.Path, result, "runtime result")
+			write(wt.Path, refs, "runtime metadata")
+			var originalHead, originalConflicts string
+			switch mode {
+			case "unresolved merge", "uncommitted merge":
+				gitOut(t, repo, "switch", "-c", "fixture-side")
+				write(repo, "README", "other branch")
+				gitOut(t, repo, "add", "README")
+				commit(repo, "alternate edit")
+				write(wt.Path, "README", "candidate branch")
+				gitOut(t, wt.Path, "add", "README")
+				commit(wt.Path, "candidate edit")
+				originalHead = gitOut(t, wt.Path, "rev-parse", "HEAD")
+				if _, err := gitOptional(wt.Path, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "merge", "fixture-side"); err == nil {
+					t.Fatal("fixture merge did not conflict")
+				}
+				if mode == "uncommitted merge" {
+					write(wt.Path, "README", "resolved edit")
+					gitOut(t, wt.Path, "add", "README")
+				} else {
+					gitOut(t, wt.Path, "merge", "--quit") // only the unmerged index remains
+				}
+				originalConflicts = gitOut(t, wt.Path, "ls-files", "--unmerged")
+				if (originalConflicts != "") != (mode == "unresolved merge") {
+					t.Fatalf("wrong fixture index conflict state: %q", originalConflicts)
+				}
+			case "products":
+				write(wt.Path, "keep.md", "new documentation")
+				nested := filepath.Join(wt.Path, "nested")
+				if err := os.Mkdir(nested, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				write(nested, result, "not a root runtime receipt")
+				if err := os.Remove(filepath.Join(wt.Path, "remove.md")); err != nil {
+					t.Fatal(err)
+				}
+				write(wt.Path, "README", "modified product")
+			case "staged receipt", "author receipt", "historic receipt":
+				gitOut(t, wt.Path, "add", "-f", "--", result)
+				if mode != "staged receipt" {
+					commit(wt.Path, "fixture tracked receipt")
+				}
+				if mode == "historic receipt" {
+					gitOut(t, wt.Path, "rm", "--", result)
+					commit(wt.Path, "fixture removed receipt")
+				}
+			case "alternate index":
+				t.Setenv("GIT_INDEX_FILE", filepath.Join(t.TempDir(), "index"))
+			case "alternate directory":
+				t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "git"))
+			case "missing branch":
+				wt.Branch = ""
+			}
+			candidateRepo, candidateBase := repo, wt.BaseCommit
+			switch mode {
+			case "foreign checkout":
+				candidateRepo = initRepo(t)
+			case "wrong base":
+				write(repo, "README", "new integration base")
+				gitOut(t, repo, "add", "README")
+				commit(repo, "unrelated to launched candidate")
+				candidateBase = gitOut(t, repo, "rev-parse", "HEAD")
+			}
+			before := wt.BaseCommit
+			head, err := m.CommitCandidate(ctx, candidateRepo, wt.Path, wt.Branch, candidateBase, "capture product", review)
+			if mode == "products" {
+				if err != nil || head == "" || head == before {
+					t.Fatalf("candidate = %q, %v", head, err)
+				}
+				if got := gitOut(t, wt.Path, "diff", "--name-status", before, head); got != "M\tREADME\nA\tkeep.md\nA\tnested/.cardex-result.md\nD\tremove.md" {
+					t.Fatalf("candidate paths = %q", got)
+				}
+				for _, receipt := range []string{result, refs} {
+					if _, err := os.Stat(filepath.Join(wt.Path, receipt)); err != nil {
+						t.Fatalf("receipt not preserved: %v", err)
+					}
+				}
+			} else if review && mode != "attached review" {
+				if err != nil || head != "" || gitOut(t, wt.Path, "rev-parse", "HEAD") != before {
+					t.Fatalf("read-only review changed candidate = %q, %v", head, err)
+				}
+				if wt.Branch != "" && gitOut(t, repo, "rev-parse", wt.Branch) != before {
+					t.Fatal("read-only review updated the author branch")
+				}
+				write(wt.Path, "unexpected.md", "product")
+				if _, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture review", true); err == nil {
+					t.Fatal("accepted modified read-only review")
+				}
+			} else {
+				if err == nil || head != "" {
+					t.Fatalf("accepted invalid candidate: %q, %v", head, err)
+				}
+				if originalHead != "" {
+					_, mergeErr := gitOptional(wt.Path, "rev-parse", "--verify", "MERGE_HEAD")
+					if gitOut(t, wt.Path, "rev-parse", "HEAD") != originalHead ||
+						gitOut(t, wt.Path, "ls-files", "--unmerged") != originalConflicts ||
+						(mergeErr == nil) != (mode == "uncommitted merge") {
+						t.Fatal("capture changed unfinished merge")
+					}
+				}
+				if mode == "staged receipt" && gitOut(t, wt.Path, "diff", "--cached", "--name-only") != result {
+					t.Fatal("receipt removed from index")
+				}
+				if mode == "author receipt" && gitOut(t, wt.Path, "show", "HEAD:"+result) != "runtime result" {
+					t.Fatal("receipt removed from author tree")
+				}
+			}
+		})
+	}
+}

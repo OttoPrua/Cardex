@@ -2,8 +2,10 @@ package loop
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -352,5 +354,145 @@ func TestDesignDisposeStaleSuccessAndFailureAreEvidenceOnly(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestReopenKeepsCurrentReplanNormalization(t *testing.T) {
+	for _, manuallyPaused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%t", manuallyPaused), func(t *testing.T) {
+			f := newFx(t, model.ModeAuto)
+			ctx := f.ctx
+			f.setNodeStatus(f.node.ID, model.NodeFrozen)
+			original := f.card(model.Card{ID: "original-replan", Kind: model.KindReplan})
+			sibling := f.card(model.Card{ID: "ordinary-ready", Status: model.CardReady})
+			norm, attempt := recoverFixtureReplan(t, f, original)
+			want := model.CardReady
+			if manuallyPaused {
+				want = model.CardPaused
+				if err := setCardStatus(t, f.db, norm.ID, want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := model.Question{Objective: f.obj.ID, Scope: f.node.ID, ScopeKind: "node", Kind: model.QuestionReopen, Text: "reopen", Options: []string{"yes", "no"}, Answer: "yes"}
+			if err := f.db.CreateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := loopStep(t, depsOf(f.db), f.obj.ID); err != nil {
+					t.Fatal(err)
+				}
+				if got := cardStatus(t, f.db, norm.ID); got != want {
+					t.Fatalf("normalizer=%s, want %s", got, want)
+				}
+				if got := cardStatus(t, f.db, original.ID); got != model.CardWaiting {
+					t.Fatalf("source=%s, want waiting", got)
+				}
+				if n := len(cardsKind(f, model.KindReplan)); n != 1 {
+					t.Fatalf("replans=%d, want 1", n)
+				}
+			}
+			if got := cardStatus(t, f.db, sibling.ID); got != model.CardPaused {
+				t.Fatalf("ordinary unused card=%s, want paused", got)
+			}
+			notes, err := depsOf(f.db).reopenNotes(ctx, f.node.ID)
+			if err != nil || len(notes) != 1 || notes[0].Question != q.ID || notes[0].Replan != original.ID {
+				t.Fatalf("reopen notes=%+v, err=%v", notes, err)
+			}
+			if manuallyPaused {
+				return
+			}
+			finishFixtureReplan(t, f, original, norm, attempt)
+			for range 2 {
+				if err := loopStep(t, depsOf(f.db), f.obj.ID); err != nil {
+					t.Fatal(err)
+				}
+				f.stepAt(replanNormalizeClock)
+				if len(cardsKind(f, model.KindReplan)) != 1 || len(normalizeCards(t, f.db, f.obj.ID, original.ID)) != 1 {
+					t.Fatal("reopen created duplicate work after absorption")
+				}
+			}
+		})
+	}
+}
+
+func recoverFixtureReplan(t *testing.T, f *fx, source model.Card) (model.Card, model.Attempt) {
+	t.Helper()
+	a := f.backdate(f.attempt(source, 0, model.OutcomePassed, "", ""), replanNormalizeClock.Add(-time.Hour), 0)
+	const result = "## 可冻结\n仍需讨论\n"
+	a.Worktree = t.TempDir()
+	writeResultFile(t, a.Worktree, result)
+	if err := f.db.UpdateAttempt(f.ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := AbsorbDisposed(f.ctx, depsOf(f.db), a.ID, model.OutcomePassed, result); err != nil {
+		t.Fatal(err)
+	}
+	norms := normalizeCards(t, f.db, f.obj.ID, source.ID)
+	if len(norms) != 1 || norms[0].Status != model.CardReady || f.mustCard(source.ID).Status != model.CardWaiting ||
+		eventCount(t, f.db, attemptKey(a.ID), NormalizePlannedEvent) != 1 {
+		t.Fatalf("invalid recovery fixture: source=%+v normalizers=%+v", f.mustCard(source.ID), norms)
+	}
+	return norms[0], a
+}
+
+var replanNormalizeClock = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+func finishFixtureReplan(t *testing.T, f *fx, source, norm model.Card, sourceAttempt model.Attempt) {
+	t.Helper()
+	if blocker, err := f.db.ExecutionDependencyBlocker(f.ctx, norm); err != nil || blocker != "" {
+		t.Fatalf("normalizer is not dispatchable: %q (%v)", blocker, err)
+	}
+	a := f.backdate(f.attempt(norm, 0, model.OutcomePassed, "", ""), replanNormalizeClock, 0)
+	const result = "## 可冻结\n是\n"
+	a.Worktree = t.TempDir()
+	writeResultFile(t, a.Worktree, result)
+	if err := f.db.UpdateAttempt(f.ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := AbsorbDisposed(f.ctx, depsOf(f.db), a.ID, model.OutcomePassed, result); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(source.ID).Status; got != model.CardDone ||
+		eventCount(t, f.db, attemptKey(sourceAttempt.ID), evAbsorbed) != 1 ||
+		eventCount(t, f.db, attemptKey(a.ID), normalizeResolvedEvent) != 1 {
+		t.Fatalf("replan did not absorb: status=%s", got)
+	}
+}
+
+func TestReopenDoesNotContinueUnrelatedNormalization(t *testing.T) {
+	for _, reason := range []string{"unrelated wait", "newer source attempt"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newFx(t, model.ModeAuto)
+			ctx := f.ctx
+			f.setNodeStatus(f.node.ID, model.NodeFrozen)
+			original := f.card(model.Card{ID: "original-replan", Kind: model.KindReplan})
+			norm, _ := recoverFixtureReplan(t, f, original)
+			current := f.mustCard(original.ID)
+			if reason == "unrelated wait" {
+				current.WaitReason = "different wait unrelated to normalization"
+				if err := f.db.UpdateCard(ctx, &current); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.backdate(f.attempt(original, 1, model.OutcomePassed, "", ""), replanNormalizeClock, 0)
+			}
+			q := model.Question{Objective: f.obj.ID, Scope: f.node.ID, ScopeKind: "node", Kind: model.QuestionReopen, Text: "reopen", Options: []string{"yes", "no"}, Answer: "yes"}
+			if err := f.db.CreateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			if err := loopStep(t, depsOf(f.db), f.obj.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.mustCard(original.ID); got.Status != model.CardPaused || got.WaitReason != current.WaitReason {
+				t.Fatalf("unrelated source wait was continued: %+v", got)
+			}
+			if got := f.mustCard(norm.ID).Status; got != model.CardPaused {
+				t.Fatalf("unrelated normalizer continued: %s", got)
+			}
+			notes, err := depsOf(f.db).reopenNotes(ctx, f.node.ID)
+			if err != nil || len(notes) != 1 || notes[0].Question != q.ID || notes[0].Replan == "" || notes[0].Replan == original.ID {
+				t.Fatalf("reopen should record distinct replan: notes=%+v err=%v", notes, err)
+			}
+		})
 	}
 }

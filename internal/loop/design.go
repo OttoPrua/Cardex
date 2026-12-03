@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -609,13 +608,19 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 	if !ok {
 		return nil
 	}
-	replanID, inFlight := replanInFlight(cards, node.ID)
+	keep, replanID, err := ContinuingReplanNormalization(ctx, d.Store, node.ID, cards)
+	if err != nil {
+		return err
+	}
+	if replanID == "" {
+		replanID, _ = replanInFlight(cards, node.ID)
+	}
 	node.Status = model.NodeReopened
 	if err := d.Store.UpdateNode(ctx, node); err != nil {
 		return err
 	}
 	for i := range cards {
-		if cards[i].Node != node.ID || !notStartedCard(cards[i].Status) {
+		if cards[i].Node != node.ID || keep[cards[i].ID] || !notStartedCard(cards[i].Status) {
 			continue
 		}
 		cards[i].Status = model.CardPaused
@@ -623,7 +628,7 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 			return err
 		}
 	}
-	if !inFlight {
+	if replanID == "" {
 		if err := d.createWorkCard(ctx, obj, *node, model.KindReplan, "重规划"); err != nil {
 			return err
 		}
@@ -1685,7 +1690,7 @@ func (d Deps) recoverUnparsed(ctx context.Context, obj model.Objective, card mod
 		if fresh.Status != model.CardMergeQueued && fresh.Status != model.CardMerged {
 			fresh.Status = model.CardWaiting
 		}
-		fresh.WaitReason = fmt.Sprintf("%s (source attempt %s; normalization %s)", reason, attemptID, existing.ID)
+		fresh.WaitReason = normalizationWaitReason(normalizationLink{SourceAttempt: attemptID, Normalize: existing.ID, Reason: reason})
 		return d.Store.UpdateCard(ctx, &fresh)
 	})
 	if err != nil {

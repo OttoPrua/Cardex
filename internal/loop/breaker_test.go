@@ -945,3 +945,36 @@ func gitSHA(t *testing.T, dir, rev string) string {
 	t.Helper()
 	return strings.TrimSpace(gitOut(t, dir, "rev-parse", rev))
 }
+
+func TestConsumedStallBreakerKeepsCurrentReplanNormalization(t *testing.T) {
+	f, ch := breakerWorld(t)
+	f.writeConfig(`{"loop":{"breaker_spend_tokens":10}}`)
+	dev := f.card(model.Card{ID: "spent-work", Channel: ch.ID})
+	f.backdate(f.attempt(dev, 0, model.OutcomePassed, ch.ID, ""), replanNormalizeClock.Add(-7*time.Hour), 11)
+	f.stepAt(replanNormalizeClock)
+	assertBreaker(t, f, model.StallBreakerReason)
+	replans := cardsKind(f, model.KindReplan)
+	source := replans[0]
+	if err := setCardStatus(t, f.db, source.ID, model.CardHarvesting); err != nil {
+		t.Fatal(err)
+	}
+	norm, sourceAttempt := recoverFixtureReplan(t, f, source)
+	f.card(model.Card{ID: "ordinary-after-breaker", Status: model.CardReady, Channel: ch.ID})
+	for range 2 {
+		f.stepAt(replanNormalizeClock)
+		if len(f.events("replan_consumed")) != 1 || len(cardsKind(f, model.KindReplan)) != 1 ||
+			len(normalizeCards(t, f.db, f.obj.ID, source.ID)) != 1 ||
+			f.mustCard(source.ID).Status != model.CardWaiting || f.mustCard(norm.ID).Status != model.CardReady ||
+			f.mustCard("ordinary-after-breaker").Status != model.CardPaused {
+			t.Fatalf("stalled recovery state: source=%s normalize=%s ordinary=%s",
+				f.mustCard(source.ID).Status, f.mustCard(norm.ID).Status, f.mustCard("ordinary-after-breaker").Status)
+		}
+	}
+	finishFixtureReplan(t, f, source, norm, sourceAttempt)
+	for range 2 {
+		f.stepAt(replanNormalizeClock)
+		if len(cardsKind(f, model.KindReplan)) != 1 || len(normalizeCards(t, f.db, f.obj.ID, source.ID)) != 1 {
+			t.Fatal("consumed breaker created duplicate work after absorption")
+		}
+	}
+}

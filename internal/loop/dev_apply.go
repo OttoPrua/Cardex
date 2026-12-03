@@ -2095,8 +2095,12 @@ func (st *step) breakerInput(nodeID string) BreakerInput {
 }
 
 func (st *step) pauseNode(nodeID string) error {
+	keep, _, err := ContinuingReplanNormalization(st.ctx, st.db, nodeID, st.snap.cards)
+	if err != nil {
+		return err
+	}
 	for _, card := range append([]model.Card{}, st.snap.cards...) {
-		if card.Node != nodeID || card.Kind == model.KindReplan || card.Status == model.CardRunning || TerminalCard(card.Status) {
+		if card.Node != nodeID || keep[card.ID] || card.Kind == model.KindReplan || card.Status == model.CardRunning || TerminalCard(card.Status) {
 			continue
 		}
 		card.Status = model.CardPaused

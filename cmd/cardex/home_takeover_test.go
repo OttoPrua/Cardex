@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -190,7 +191,11 @@ func TestDoctorSuggestions(t *testing.T) {
 	if strings.Contains(out, "outside ~/.cardex") || strings.Contains(out, "import-legacy") {
 		t.Fatalf("non-v1 suggestion\n%s", out)
 	}
-	if !strings.Contains(out, "pass a writable --home") {
+	generic := "pass a writable --home"
+	if runtime.GOOS == "windows" {
+		generic = "pass a home with an initialized database"
+	}
+	if !strings.Contains(out, generic) {
 		t.Fatalf("generic suggestion missing\n%s", out)
 	}
 }

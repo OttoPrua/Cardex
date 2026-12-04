@@ -32,6 +32,11 @@ func seedQuestionRetry(t *testing.T, change func(*questionRetryFixture)) (string
 	t.Helper()
 	home := t.TempDir()
 	db := openBriefDB(t, home)
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close fixture store: %v", err)
+		}
+	})
 	ctx := t.Context()
 	f := questionRetryFixture{
 		obj:   model.Objective{ID: retryObjectiveID, Project: "p-retry", Status: model.ObjectiveActive, Mode: model.ModeManual, FreezeMode: model.FreezeSafe},

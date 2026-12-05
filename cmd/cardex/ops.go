@@ -104,7 +104,7 @@ parameters:
   add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
   list    --project --json
   show    <id> --brief [--origin <kind:id>] --json
-  brief   <id> --json
+  brief   <id> [--pending] --json
   set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit
   pause   <id>
   resume  <id>

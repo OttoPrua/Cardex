@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/roots"
@@ -349,47 +350,191 @@ func (q *Service) failCard(ctx context.Context, card *model.Card, kind model.Car
 	if detail == "" {
 		detail = string(kind) + " failed"
 	}
-	id := prefix + card.ID
-	root, err := q.rootID(ctx, card)
+	return q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
+		follow, err := q.mergeFollow(ctx, *card, kind, prefix, detail)
+		if err != nil {
+			return err
+		}
+		if kind == model.KindRepair {
+			streak, err := q.unchangedRepairStreak(ctx, *card)
+			if err != nil {
+				return err
+			}
+			limit := mergeReworkLimit(q.DB.Home())
+			if streak >= limit {
+				return q.DB.StopUnchangedMergeRepair(ctx, follow, limit)
+			}
+		}
+		return q.DB.EnsureMergeRepairFollow(ctx, follow)
+	})
+}
+
+func (q *Service) mergeFollow(ctx context.Context, card model.Card, kind model.CardKind, prefix, detail string) (model.Card, error) {
+	root, err := q.rootID(ctx, &card)
 	if err != nil {
-		return err
+		return model.Card{}, err
 	}
 	events, err := q.DB.ListEvents(ctx, "card:"+card.ID)
 	if err != nil {
-		return err
+		return model.Card{}, err
 	}
-	if _, err := q.DB.GetCard(ctx, id); err != nil {
-		follow := model.Card{
-			ID:         id,
-			Objective:  card.Objective,
-			Node:       card.Node,
-			Kind:       kind,
-			Title:      string(kind) + " " + card.Title,
-			Body:       detail,
-			Tier:       model.TierT2,
-			Status:     model.CardReady,
-			Deps:       []string{card.ID},
-			Base:       CardBranch(card.Objective, root),
-			Acceptance: append([]string(nil), card.Acceptance...),
-			ReworkNote: detail,
-			Channel:    route.CardUserChannel(*card, events),
-		}
-		if err := q.DB.CreateCard(ctx, &follow); err != nil {
-			return err
-		}
+	return model.Card{
+		ID:         prefix + card.ID,
+		Objective:  card.Objective,
+		Node:       card.Node,
+		Kind:       kind,
+		Title:      string(kind) + " " + card.Title,
+		Body:       detail,
+		Tier:       model.TierT2,
+		Status:     model.CardReady,
+		Deps:       []string{card.ID},
+		Base:       CardBranch(card.Objective, root),
+		Acceptance: append([]string(nil), card.Acceptance...),
+		ReworkNote: detail,
+		Channel:    route.CardUserChannel(card, events),
+	}, nil
+}
+
+func mergeReworkLimit(home string) int {
+	limit := loop.LoadConfig(home).ReworkLimit
+	if limit <= 0 {
+		return 2
 	}
-	fresh, err := q.DB.GetCard(ctx, card.ID)
+	return limit
+}
+
+// unchangedRepairStreak counts only executed repairs whose latest ended
+// attempt has two equal, non-empty commits. Test names and card-local rework
+// counts are deliberately irrelevant. An approved stop is the new watermark.
+func (q *Service) unchangedRepairStreak(ctx context.Context, card model.Card) (int, error) {
+	questions, err := q.DB.ListQuestions(ctx, card.Objective)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if fresh.Status != model.CardMerged {
-		fresh.Status = model.CardWaiting
-		fresh.WaitReason = string(kind) + " " + id
-		if err := q.DB.UpdateCard(ctx, &fresh); err != nil {
-			return err
+	approved := map[string]bool{}
+	for _, item := range questions {
+		if item.Objective == card.Objective && item.Answer == "approve" && store.IsUnchangedMergeRepairQuestion(item) {
+			approved[item.Scope] = true
 		}
 	}
-	return nil
+	streak := 0
+	seen := map[string]bool{}
+	cur := card
+	for cur.Kind == model.KindRepair && !seen[cur.ID] {
+		seen[cur.ID] = true
+		if approved[cur.ID] {
+			break
+		}
+		attempts, err := q.DB.ListAttempts(ctx, cur.ID)
+		if err != nil {
+			return 0, err
+		}
+		if latest, ok := latestEndedAttempt(attempts); ok {
+			if repairMadeProgress(latest) {
+				break
+			}
+			streak++
+		}
+		if len(cur.Deps) == 0 || strings.TrimSpace(cur.Deps[0]) == "" {
+			break
+		}
+		parent, err := q.DB.GetCard(ctx, strings.TrimSpace(cur.Deps[0]))
+		if err != nil {
+			return 0, err
+		}
+		if parent.Kind != model.KindRepair {
+			break
+		}
+		cur = parent
+	}
+	return streak, nil
+}
+
+func latestEndedAttempt(attempts []model.Attempt) (model.Attempt, bool) {
+	var latest model.Attempt
+	found := false
+	for _, attempt := range attempts {
+		if attempt.EndedAt.IsZero() && attempt.Exit == nil && attempt.Outcome == "" {
+			continue
+		}
+		if !found || attempt.Index > latest.Index ||
+			(attempt.Index == latest.Index && attempt.EndedAt.After(latest.EndedAt)) ||
+			(attempt.Index == latest.Index && attempt.EndedAt.Equal(latest.EndedAt) && attempt.ID > latest.ID) {
+			latest = attempt
+			found = true
+		}
+	}
+	return latest, found
+}
+
+func repairMadeProgress(attempt model.Attempt) bool {
+	base := strings.TrimSpace(attempt.BaseCommit)
+	head := strings.TrimSpace(attempt.HeadCommit)
+	return base != "" && head != "" && base != head
+}
+
+func unstartedMergeRepair(attempts []model.Attempt) bool {
+	for _, attempt := range attempts {
+		if strings.TrimSpace(attempt.HeadCommit) != "" {
+			return false
+		}
+		if _, ok := latestEndedAttempt([]model.Attempt{attempt}); ok {
+			return false
+		}
+	}
+	return true
+}
+
+// HoldLegacyReadyTail applies the same budget before launching an old ready
+// descendant. Existing cards and attempts stay in place; only the tail is held.
+func HoldLegacyReadyTail(ctx context.Context, db *store.Store, card *model.Card) (bool, error) {
+	if card == nil || card.Kind != model.KindRepair || card.Status != model.CardReady {
+		return false, nil
+	}
+	q := New(db)
+	held := false
+	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
+		fresh, err := db.GetCard(ctx, card.ID)
+		if err != nil {
+			return err
+		}
+		if fresh.Kind != model.KindRepair || fresh.Status != model.CardReady {
+			return nil
+		}
+		attempts, err := db.ListAttempts(ctx, fresh.ID)
+		if err != nil {
+			return err
+		}
+		if !unstartedMergeRepair(attempts) {
+			return nil
+		}
+		streak, err := q.unchangedRepairStreak(ctx, fresh)
+		if err != nil {
+			return err
+		}
+		limit := mergeReworkLimit(db.Home())
+		if streak < limit {
+			return nil
+		}
+		detail := strings.TrimSpace(fresh.ReworkNote)
+		if detail == "" {
+			detail = strings.TrimSpace(fresh.Body)
+		}
+		if detail == "" {
+			detail = store.UnchangedMergeRepairReason(limit)
+		}
+		follow, err := q.mergeFollow(ctx, fresh, model.KindRepair, "rp-", detail)
+		if err != nil {
+			return err
+		}
+		if err := db.StopUnchangedMergeRepair(ctx, follow, limit); err != nil {
+			return err
+		}
+		held = true
+		*card, err = db.GetCard(ctx, fresh.ID)
+		return err
+	})
+	return held, err
 }
 
 func (q *Service) removeWorktrees(ctx context.Context, card *model.Card) error {

@@ -737,6 +737,9 @@ func lessCard(a, b model.Card, objs map[string]model.Objective) bool {
 }
 
 func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas) (string, error) {
+	if held, err := merge.HoldLegacyReadyTail(ctx, db, &card); err != nil || held {
+		return "", err
+	}
 	if open, err := openAttempt(ctx, db, card.ID); err != nil {
 		return "", err
 	} else if open != nil {

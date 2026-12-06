@@ -886,6 +886,7 @@ func seedRepairRetry(t *testing.T, seed repairRetrySeed) (string, string, *store
 		t.Fatal(err)
 	}
 	gitCmd(t, repo, "init", "-b", "main")
+	gitCmd(t, repo, "config", "core.autocrlf", "false")
 	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("base\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

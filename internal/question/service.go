@@ -217,7 +217,7 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 		}
 		if q.Answer == option {
 			if !manual {
-				return nil
+				return s.store.ResumeUnchangedMergeRepair(txCtx, q)
 			}
 			// Journal a validated manual answer if an older row lacks its
 			// durable decision; do not duplicate an existing decision.
@@ -252,8 +252,11 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 			}
 			if err := s.store.AppendEvent(txCtx, &model.Event{
 				Entity: "objective:" + q.Objective, Type: model.EventObjectiveDecision, Data: body,
-			}); err != nil || !manual {
+			}); err != nil {
 				return err
+			}
+			if !manual {
+				return s.store.ResumeUnchangedMergeRepair(txCtx, q)
 			}
 		}
 		body, err := json.Marshal(decision)

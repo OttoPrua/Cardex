@@ -54,7 +54,7 @@ func TestNotifySubprocessScrubsCompatibleCredentialEnv(t *testing.T) {
 	old := lifecycleExec
 	lifecycleExec = localOnly
 	t.Cleanup(func() { lifecycleExec = old })
-	if err := deliverOriginEvent(ctx, home, "fixture-lifecycle", store.LifecycleDelivery{
+	if _, err := deliverOriginEvent(ctx, nil, home, "fixture-lifecycle", store.LifecycleDelivery{
 		Objective: "fixture", Origin: "codex:fixture-thread", Payload: "fixture lifecycle",
 	}); err != nil {
 		t.Fatalf("synthetic lifecycle: %v", err)

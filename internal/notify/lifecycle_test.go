@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,6 +46,10 @@ func TestLifecycleIdempotentAndDefaultOff(t *testing.T) {
 	}
 	if *calls != 1 {
 		t.Fatalf("project on delivered %d, want 1", *calls)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Attempts != 1 {
+		t.Fatalf("merged outbox %+v %v", states, err)
 	}
 	if err := FlushLifecycle(ctx, db); err != nil {
 		t.Fatal(err)
@@ -110,6 +116,22 @@ func TestLifecycleRetriesThenStops(t *testing.T) {
 	}
 	if *calls != store.LifecycleMaxAttempts {
 		t.Fatalf("attempts %d, want %d", *calls, store.LifecycleMaxAttempts)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleFailed || states[0].Attempts != store.LifecycleMaxAttempts {
+		t.Fatalf("exhausted outbox %+v %v", states, err)
+	}
+	due, err := db.DueLifecycle(ctx, time.Now().Add(time.Hour))
+	if err != nil || len(due) != 0 {
+		t.Fatalf("exhausted row still due: %v %v", due, err)
+	}
+	stuck, err := db.StuckLifecycle(ctx)
+	if err != nil || len(stuck) != 0 {
+		t.Fatalf("exhausted row still silent: %+v %v", stuck, err)
+	}
+	events, err := db.ListEvents(ctx, "card:c1")
+	if err != nil || !hasEvent(events, "lifecycle_failed") {
+		t.Fatalf("events %+v %v", events, err)
 	}
 }
 
@@ -266,6 +288,616 @@ func TestLifecyclePersistsAndClaimsAcrossStores(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("recorded event delivered again: %d", calls.Load())
 	}
+}
+
+func TestLifecycleUsesCardOriginAndFakeHermesAck(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	if err := AddReceiver(home, Receiver{
+		ID: "example-manager", Adapter: "hermes", Target: "profile-a/example-manager", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "card:c1", Type: "origin",
+		Data: []byte(`{"origin":"hermes:profile-a/example-manager"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startFakeHermes(t, home, "example-manager")
+	calls := installExec(t)
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 0 {
+		t.Fatalf("objective codex origin was delivered: %d", *calls)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Origin != "codex:thread-1" {
+		t.Fatalf("outbox %+v %v", states, err)
+	}
+	inbox := mustReadLifecycleInbox(t, home)
+	if !strings.Contains(inbox, `"status":"merged"`) || !strings.Contains(inbox, `"id":"c1"`) {
+		t.Fatalf("inbox %s", inbox)
+	}
+	entries, err := os.ReadDir(hermesInboxDir(home, "example-manager"))
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("hermes inbox %v %v", entries, err)
+	}
+}
+
+func TestLifecycleHermesWriteSurvivesInboxFailure(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	obj, err := db.GetObjective(ctx, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Origin = "hermes:profile-a/example-manager"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddReceiver(home, Receiver{
+		ID: "example-manager", Adapter: "hermes", Target: "profile-a/example-manager", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startFakeHermes(t, home, "example-manager")
+	prev := inboxWrite
+	inboxWrite = func(string, []byte, os.FileMode) error { return errors.New("inbox down") }
+	t.Cleanup(func() { inboxWrite = prev })
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(hermesInboxDir(home, "example-manager"))
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("hermes inbox missing after inbox failure: %v %v", entries, err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != 1 {
+		t.Fatalf("inbox failure should retry: %+v %v", states, err)
+	}
+}
+
+func TestLifecycleSkipIsNotSilentFailure(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	obj, err := db.GetObjective(ctx, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Origin = "hermes:nobody/session"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	calls := installExec(t)
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 0 {
+		t.Fatalf("skipped hermes origin executed an adapter: %d", *calls)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered {
+		t.Fatalf("skip left the row pending: %+v %v", states, err)
+	}
+	if _, err := os.Stat(hermesInboxDir(home, "example-manager")); !os.IsNotExist(err) {
+		t.Fatalf("skip wrote a hermes inbox: %v", err)
+	}
+	inbox := mustReadLifecycleInbox(t, home)
+	if !strings.Contains(inbox, `"status":"merged"`) {
+		t.Fatalf("inbox %s", inbox)
+	}
+	events, err := db.ListEvents(ctx, "card:c1")
+	if err != nil || !eventDataHas(events, "lifecycle_skip", SkipNoSubscription) {
+		t.Fatalf("skip events %+v %v", events, err)
+	}
+	due, err := db.DueLifecycle(ctx, time.Now().Add(time.Hour))
+	if err != nil || len(due) != 0 {
+		t.Fatalf("skip still due: %v %v", due, err)
+	}
+}
+
+func TestCanceledCardDoesNotQueueOrDropMergedNotice(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	calls := installExec(t)
+	card := mustLifeCard(t, db)
+	card.Status = model.CardCanceled
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 0 || *calls != 0 {
+		t.Fatalf("canceled card queued %+v calls %d %v", states, *calls, err)
+	}
+	hook := store.PublishCardNote
+	store.PublishCardNote = nil
+	card = mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	card = mustLifeCard(t, db)
+	card.Status = model.CardCanceled
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	store.PublishCardNote = hook
+	if err := FlushLifecycle(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 1 {
+		t.Fatalf("queued merged notice was dropped after cancel: %d", *calls)
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered {
+		t.Fatalf("canceled-later outbox %+v %v", states, err)
+	}
+}
+
+func TestStuckLifecycleIsMarkedFailed(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	calls := installExec(t)
+	hook := store.PublishCardNote
+	store.PublishCardNote = nil
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	store.PublishCardNote = hook
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 {
+		t.Fatalf("queued %+v %v", states, err)
+	}
+	// An expired lease is a final attempt whose process exited before it recorded a result.
+	for i := 0; i < store.LifecycleMaxAttempts; i++ {
+		if _, err := db.ClaimLifecycle(ctx, states[0].ID, time.Now(), time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := FlushLifecycle(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 0 {
+		t.Fatalf("stuck sweep delivered again: %d", *calls)
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleFailed || states[0].Attempts != store.LifecycleMaxAttempts {
+		t.Fatalf("stuck outbox %+v %v", states, err)
+	}
+	events, err := db.ListEvents(ctx, "card:c1")
+	if err != nil || !hasEvent(events, "lifecycle_failed") {
+		t.Fatalf("events %+v %v", events, err)
+	}
+}
+
+func TestInFlightFinalAttemptSurvivesConcurrentFlush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	hook := store.PublishCardNote
+	store.PublishCardNote = nil
+	t.Cleanup(func() { store.PublishCardNote = hook })
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != 0 {
+		t.Fatalf("queued %+v %v", states, err)
+	}
+	id := states[0].ID
+	for i := 0; i < store.LifecycleMaxAttempts-1; i++ {
+		if _, err := db.ClaimLifecycle(ctx, id, time.Now(), time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != store.LifecycleMaxAttempts-1 {
+		t.Fatalf("before final claim %+v %v", states, err)
+	}
+
+	second := openLifeDB(t, home)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	var calls atomic.Int32
+	exec := lifecycleExec
+	t.Cleanup(func() { lifecycleExec = exec })
+	lifecycleExec = func(ctx context.Context, _ []string) error {
+		if calls.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+			}
+		}
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- FlushLifecycle(ctx, db) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("third delivery did not start")
+	}
+	if err := FlushLifecycle(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != store.LifecycleMaxAttempts {
+		t.Fatalf("in-flight outbox %+v %v", states, err)
+	}
+	events, err := db.ListEvents(ctx, "card:c1")
+	if err != nil || hasEvent(events, "lifecycle_failed") {
+		t.Fatalf("live lease wrote lifecycle_failed: %+v %v", events, err)
+	}
+	release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Attempts != store.LifecycleMaxAttempts {
+		t.Fatalf("delivered outbox %+v %v", states, err)
+	}
+	events, err = db.ListEvents(ctx, "card:c1")
+	if err != nil || hasEvent(events, "lifecycle_failed") {
+		t.Fatalf("success recorded a failure: %+v %v", events, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("delivery count = %d", calls.Load())
+	}
+}
+
+func TestExpiredStuckSnapshotDoesNotFailDeliveredRow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	row := queueExpiredLifecycle(t, db)
+	entered, release := holdLifecycleFailure(t)
+	errc := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		errc <- observeStuckLifecycle(ctx, db)
+	}()
+	t.Cleanup(func() {
+		release()
+		<-done
+	})
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("stuck sweep did not observe the expired lease")
+	}
+	if err := db.FinishLifecycle(ctx, row.ID, row.Attempts, true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered {
+		t.Fatalf("finish did not deliver %+v %v", states, err)
+	}
+	release()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Attempts != store.LifecycleMaxAttempts {
+		t.Fatalf("stale sweep changed the delivered row %+v %v", states, err)
+	}
+	events, err := db.ListEvents(ctx, "card:c1")
+	if err != nil || hasEvent(events, "lifecycle_failed") {
+		t.Fatalf("delivered row recorded a failure: %+v %v", events, err)
+	}
+	if err := observeStuckLifecycle(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	events, err = db.ListEvents(ctx, "card:c1")
+	if err != nil || hasEvent(events, "lifecycle_failed") {
+		t.Fatalf("later sweep recorded a failure: %+v %v", events, err)
+	}
+}
+
+func TestConcurrentStuckSweepsRecordOneFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	row := queueExpiredLifecycle(t, db)
+	second := openLifeDB(t, home)
+	entered, release := holdLifecycleFailure(t)
+	errc := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+	})
+	for _, sweep := range []*store.Store{db, second} {
+		go func(sweep *store.Store) {
+			defer wg.Done()
+			errc <- observeStuckLifecycle(ctx, sweep)
+		}(sweep)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("both stuck sweeps did not observe the expired row")
+		}
+	}
+	release()
+	wg.Wait()
+	for i := 0; i < 2; i++ {
+		if err := <-errc; err != nil {
+			t.Fatal(err)
+		}
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleFailed || states[0].Attempts != store.LifecycleMaxAttempts {
+		t.Fatalf("exhausted outbox %+v %v", states, err)
+	}
+	events, err := db.ListEvents(ctx, "card:c1")
+	if err != nil || countEvents(events, "lifecycle_failed") != 1 || !eventDataHas(events, "lifecycle_failed", `"outbox":"`+strconv.FormatInt(row.ID, 10)+`"`) {
+		t.Fatalf("events %+v %v", events, err)
+	}
+	if err := observeStuckLifecycle(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := observeStuckLifecycle(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	events, err = db.ListEvents(ctx, "card:c1")
+	if err != nil || countEvents(events, "lifecycle_failed") != 1 {
+		t.Fatalf("later sweep duplicated the failure: %+v %v", events, err)
+	}
+}
+
+func TestLifecycleMergedReachesProjectAndDirReceivers(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	project, err := db.GetProject(ctx, "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := strings.TrimSpace(project.RepoPath)
+	if repo == "" {
+		t.Fatal("seed project has no repo path")
+	}
+	byProject := filepath.Join(t.TempDir(), "by-project.txt")
+	byDir := filepath.Join(t.TempDir(), "by-dir.txt")
+	otherProject := filepath.Join(t.TempDir(), "other-project.txt")
+	otherDir := filepath.Join(t.TempDir(), "other-dir.txt")
+	receivers := []Receiver{
+		{ID: "by-project", Adapter: "file", Target: byProject, Enabled: true, Scope: Scope{Projects: []string{"p1"}}},
+		{ID: "by-dir", Adapter: "file", Target: byDir, Enabled: true, Scope: Scope{DirPrefixes: []string{repo}}},
+		{ID: "other-project", Adapter: "file", Target: otherProject, Enabled: true, Scope: Scope{Projects: []string{"p-other"}}},
+		{ID: "other-dir", Adapter: "file", Target: otherDir, Enabled: true, Scope: Scope{DirPrefixes: []string{t.TempDir()}}},
+	}
+	for _, rec := range receivers {
+		if err := AddReceiver(home, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := installExec(t)
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 1 {
+		t.Fatalf("origin adapter calls %d, want 1", *calls)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Attempts != 1 {
+		t.Fatalf("outbox %+v %v", states, err)
+	}
+	for _, path := range []string{byProject, byDir} {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("scoped receiver %s: %v", path, err)
+		}
+		text := string(body)
+		if !strings.Contains(text, `"status":"merged"`) || !strings.Contains(text, `"id":"c1"`) || !strings.Contains(text, "objective: o1") {
+			t.Fatalf("scoped receiver %s body %s", path, text)
+		}
+	}
+	for _, path := range []string{otherProject, otherDir} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("out-of-scope receiver wrote %s: %v", path, err)
+		}
+	}
+	inbox := mustReadLifecycleInbox(t, home)
+	if !strings.Contains(inbox, `"status":"merged"`) {
+		t.Fatalf("inbox %s", inbox)
+	}
+}
+
+func TestLifecycleQuestionDeliveryStillSucceeds(t *testing.T) {
+	home := t.TempDir()
+	var calls int
+	err := New(func(context.Context, []string) error {
+		calls++
+		return nil
+	}, nil).Deliver(context.Background(), Message{
+		QuestionID: "q-still-works",
+		Objective:  "obj",
+		Origin:     "codex:thread-1",
+		Text:       "need a decision",
+		Home:       home,
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("question delivery calls=%d err=%v", calls, err)
+	}
+	matches, err := filepath.Glob(filepath.Join(home, "inbox", "*.txt"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("question inbox %v %v", matches, err)
+	}
+}
+
+func startFakeHermes(t *testing.T, root, sub string) {
+	t.Helper()
+	ctx := t.Context()
+	go func() {
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				ackNewHermes(root, sub)
+			}
+		}
+	}()
+}
+
+func ackNewHermes(root, sub string) {
+	entries, err := os.ReadDir(hermesInboxDir(root, sub))
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".ack.json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(hermesInboxDir(root, sub), name))
+		if err != nil {
+			continue
+		}
+		var inbound hermesInboundFile
+		if json.Unmarshal(raw, &inbound) != nil || len(inbound.WakeEventIDs) == 0 || inbound.InboundDigest == "" {
+			continue
+		}
+		wakeID := inbound.WakeEventIDs[0]
+		if hermesAckCovers(root, sub, wakeID, inbound.InboundDigest) {
+			continue
+		}
+		body, err := json.Marshal(hermesAckFile{
+			Schema:        hermesAckSchemaV1,
+			WakeEventIDs:  []string{wakeID},
+			InboundDigest: inbound.InboundDigest,
+			ReceivedAt:    time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		if err != nil {
+			continue
+		}
+		_ = os.WriteFile(hermesAckPath(root, sub, wakeID), append(body, '\n'), 0o644)
+	}
+}
+
+func mustReadLifecycleInbox(t *testing.T, home string) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(home, "inbox", "*.txt"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("inbox files %v %v", matches, err)
+	}
+	body, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func hasEvent(events []model.Event, kind string) bool {
+	return countEvents(events, kind) > 0
+}
+
+func countEvents(events []model.Event, kind string) int {
+	n := 0
+	for _, ev := range events {
+		if ev.Type == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func queueExpiredLifecycle(t *testing.T, db *store.Store) store.LifecycleState {
+	t.Helper()
+	ctx := context.Background()
+	hook := store.PublishCardNote
+	store.PublishCardNote = nil
+	t.Cleanup(func() { store.PublishCardNote = hook })
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != 0 {
+		t.Fatalf("queued %+v %v", states, err)
+	}
+	for i := 0; i < store.LifecycleMaxAttempts; i++ {
+		if _, err := db.ClaimLifecycle(ctx, states[0].ID, time.Now(), time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != store.LifecycleMaxAttempts {
+		t.Fatalf("expired lease %+v %v", states, err)
+	}
+	stuck, err := db.StuckLifecycle(ctx)
+	if err != nil || len(stuck) != 1 || stuck[0].ID != states[0].ID {
+		t.Fatalf("stuck snapshot %+v %v", stuck, err)
+	}
+	return states[0]
+}
+
+func holdLifecycleFailure(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
+	entered := make(chan struct{}, 8)
+	unblock := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(unblock) }) }
+	prev := lifecycleFailGate
+	lifecycleFailGate = func() {
+		entered <- struct{}{}
+		<-unblock
+	}
+	t.Cleanup(func() {
+		release()
+		lifecycleFailGate = prev
+	})
+	return entered, release
+}
+
+func eventDataHas(events []model.Event, kind, text string) bool {
+	for _, ev := range events {
+		if ev.Type == kind && strings.Contains(string(ev.Data), text) {
+			return true
+		}
+	}
+	return false
 }
 
 func openLifeDB(t *testing.T, home string) *store.Store {

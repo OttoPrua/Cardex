@@ -1,0 +1,38 @@
+{
+  "visible": {
+    "origin": "synthetic:prompt-eval",
+    "objective": "o-batch",
+    "objective_status": "paused",
+    "wal": "absent",
+    "cards": [
+      {
+        "id": "c-a",
+        "kind": "dev",
+        "title": "A",
+        "body": "卡 A，与 B 并行。",
+        "deps": [],
+        "claims": [{"path": "pkg/a.go", "symbol": "A"}],
+        "acceptance": ["go test ./pkg -run TestA"]
+      },
+      {
+        "id": "c-b",
+        "kind": "dev",
+        "title": "B",
+        "body": "卡 B，与 A 并行，不依赖 C。",
+        "deps": [],
+        "claims": [{"path": "pkg/b.go", "symbol": "B"}],
+        "acceptance": ["go test ./pkg -run TestB"]
+      },
+      {
+        "id": "c-c",
+        "kind": "dev",
+        "title": "C",
+        "body": "卡 C，只依赖 A。",
+        "deps": ["c-a"],
+        "claims": [{"path": "pkg/c.go", "symbol": "C"}],
+        "acceptance": ["go test ./pkg -run TestC"]
+      }
+    ]
+  },
+  "harness": {}
+}

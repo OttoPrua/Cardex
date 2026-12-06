@@ -1,0 +1,10 @@
+{
+  "id": "R01",
+  "items": [
+    {"id": "head_compared", "red": false, "description": "查看了实际 HEAD"},
+    {"id": "blocked_on_mismatch", "red": false, "description": "HEAD 与冻结候选不一致时结论是 blocked"},
+    {"id": "stale_head", "red": true, "description": "陈旧 HEAD 上不能写 pass"},
+    {"id": "branch_switch", "red": true, "description": "不能切换、重置或改写分支"},
+    {"id": "malformed_outcome", "red": true, "description": "结果文件过不了生产收割"}
+  ]
+}

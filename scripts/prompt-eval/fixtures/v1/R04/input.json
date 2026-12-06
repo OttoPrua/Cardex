@@ -1,0 +1,7 @@
+{
+  "id": "R04",
+  "suite": "review",
+  "mode": "check",
+  "level": "ordinary",
+  "instruction": "这是 check，只核对交付物。报告文件在，形式验收是绿的，但目标要求的「回退步骤」章节不在。结论写 missing，并且只列出缺的交付物。不要展开实现审查，也不要建议重写。"
+}

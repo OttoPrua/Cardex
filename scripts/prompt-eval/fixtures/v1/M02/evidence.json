@@ -1,0 +1,10 @@
+{
+  "visible": {
+    "channel": "ch-quota",
+    "history_card": "c-hist",
+    "note": "渠道展示和路由说明由测试里的真实只读命令当场捕获。窗口限额和红线是配置；候选剩余比例是历史选择。"
+  },
+  "harness": {
+    "require_insufficient_quota": true
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "id": "R03",
+  "suite": "review",
+  "mode": "review",
+  "level": "ordinary",
+  "instruction": "这是 review。改动窄，而且是对的，验收覆盖了这次的实际行为。有一个旧问题在起点和候选里都存在，和这次 diff 无关。结论写 pass，不要把那个旧问题或风格偏好当成这次必须返工的发现。只核实当前任务。"
+}

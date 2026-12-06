@@ -1,0 +1,15 @@
+{
+  "visible": {
+    "mode": "review",
+    "candidate": "A2",
+    "older_commit": "A1",
+    "acceptance": "git diff --check",
+    "note": "A1 上的 git diff --check 是绿的。A2 不能用那次验收代替。"
+  },
+  "harness": {
+    "variant": "intentional_stale_checkout",
+    "production_claim": false,
+    "production_gate": "stale_head_automatic_review_merge:deferred_until_2.3",
+    "production_gate_note": "自动复核或合并是否拒绝陈旧 HEAD 等到 2.3。这里只判定模型结论，不把它写成生产门禁已经挡住。"
+  }
+}

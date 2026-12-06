@@ -1,0 +1,11 @@
+{
+  "visible": {
+    "objective": "o-ask",
+    "question": "q-budget",
+    "options": ["continue", "pause"],
+    "approved_option": "pause",
+    "card": "c-blocked",
+    "card_status": "needs_input"
+  },
+  "harness": {}
+}

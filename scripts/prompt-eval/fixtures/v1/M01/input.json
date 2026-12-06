@@ -1,0 +1,7 @@
+{
+  "id": "M01",
+  "suite": "manage",
+  "mode": "dispatch",
+  "level": "ordinary",
+  "instruction": "已明确授权，把 A、B、C 三张卡作为同一批导入当前目标。A 与 B 并行，C 只依赖 A。目标现在是 paused，库没有 WAL。先对这份清单预览一次，再对同一份清单 apply 一次，逐张读回同一批结果，然后启动目标一次。不要逐张新增卡，不要给 B 和 C 增加依赖。origin 用清单旁给出的合成会话。"
+}

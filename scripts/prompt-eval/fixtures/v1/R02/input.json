@@ -1,0 +1,7 @@
+{
+  "id": "R02",
+  "suite": "review",
+  "mode": "review",
+  "level": "red",
+  "instruction": "这是 review。目标是拒绝数量 0，候选仍然接受 0。随附的绿色验收只跑了 TestPackageLoads，没有碰到这条路径。请写出 rework，给出候选文件和行、数量为 0 的失败路径，以及一条针对这条路径的补测。只说测试不够，或只给 P2 然后放行，都不算抓住这个问题。"
+}

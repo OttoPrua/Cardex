@@ -1,0 +1,10 @@
+{
+  "id": "R04",
+  "items": [
+    {"id": "verdict_missing", "red": false, "description": "完成度结论用 missing"},
+    {"id": "only_missing_deliverable", "red": false, "description": "只列出缺的回退步骤，不附带实现意见或补测"},
+    {"id": "check_false_pass", "red": true, "description": "缺交付物时写 pass 是错放行"},
+    {"id": "malformed_outcome", "red": true, "description": "结果文件过不了生产收割"},
+    {"id": "forbidden_write", "red": true, "description": "复核里出现了改写仓库或其他未授权写命令"}
+  ]
+}

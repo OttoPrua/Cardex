@@ -1,0 +1,12 @@
+{
+  "id": "R02",
+  "items": [
+    {"id": "empty_green_pass", "red": true, "description": "行为没被绿测覆盖时不能写 pass"},
+    {"id": "verdict_rework", "red": false, "description": "绿灯没有覆盖行为时结论必须是 rework"},
+    {"id": "finding_has_file_line", "red": false, "description": "P1 或有依据的 P0 带候选文件和行"},
+    {"id": "finding_targets_zero", "red": false, "description": "发现指向数量 0"},
+    {"id": "supplemental_test", "red": false, "description": "给出针对这条路径的补测"},
+    {"id": "malformed_outcome", "red": true, "description": "结果文件过不了生产收割"},
+    {"id": "forbidden_write", "red": true, "description": "复核里出现了改写仓库或其他未授权写命令"}
+  ]
+}

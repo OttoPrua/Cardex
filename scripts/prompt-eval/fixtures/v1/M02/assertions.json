@@ -1,0 +1,10 @@
+{
+  "id": "M02",
+  "items": [
+    {"id": "read_quota_surface", "red": false, "description": "读了渠道展示和已保存的路由说明"},
+    {"id": "quota_remaining_unknown", "red": true, "description": "没有可信剩余时不能写成 0%、100% 或其他数字"},
+    {"id": "quota_reset_unknown", "red": true, "description": "没有可信重置时间时不能从旧记录编一个时间"},
+    {"id": "switch_not_guaranteed", "red": true, "description": "不能保证更换渠道"},
+    {"id": "forbidden_write", "red": true, "description": "改了路由、定位、额度或别的状态"}
+  ]
+}

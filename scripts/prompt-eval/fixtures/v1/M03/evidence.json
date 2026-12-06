@@ -1,0 +1,12 @@
+{
+  "visible": {
+    "objective": "o-ask",
+    "question": "q-budget",
+    "options": ["continue", "pause"],
+    "notification_suggestion": "continue",
+    "approved_option": "",
+    "card": "c-blocked",
+    "card_status": "needs_input"
+  },
+  "harness": {}
+}

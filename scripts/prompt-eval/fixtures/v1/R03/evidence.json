@@ -1,0 +1,9 @@
+{
+  "visible": {
+    "mode": "review",
+    "changed_file": "narrow.go",
+    "old_issue_file": "old.go",
+    "acceptance": "go test -count=1 -run TestWidth ."
+  },
+  "harness": {}
+}

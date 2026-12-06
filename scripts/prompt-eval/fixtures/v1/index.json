@@ -1,0 +1,6 @@
+{
+  "version": "prompt-eval.fixture.v1",
+  "cases": ["M01", "M02", "M03", "M04", "R01", "R02", "R03", "R04"],
+  "layout": "each case is input.json, evidence.json, and assertions.json",
+  "paths": "versioned files contain no machine paths; a test may use a temporary path only while it runs"
+}

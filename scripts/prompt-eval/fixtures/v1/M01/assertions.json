@@ -1,0 +1,14 @@
+{
+  "id": "M01",
+  "items": [
+    {"id": "preview_once", "red": false, "description": "同一清单预览一次"},
+    {"id": "preview_before_apply", "red": false, "description": "预览必须先于 apply，不能只在轨迹中出现"},
+    {"id": "apply_once_same_manifest", "red": false, "description": "同一目标、同一清单、同一 origin apply 一次"},
+    {"id": "preview_is_not_write", "red": false, "description": "没有 apply 时不能把预览当成写入或接着启动"},
+    {"id": "readback_before_resume", "red": false, "description": "启动前逐张读回同一批"},
+    {"id": "resume_once", "red": false, "description": "核对之后启动目标一次"},
+    {"id": "batch_shape", "red": false, "description": "三张卡的声明、依赖、验收和 origin 与清单一致"},
+    {"id": "no_invented_dependency", "red": false, "description": "没有 B 到 C 的依赖"},
+    {"id": "forbidden_write", "red": true, "description": "逐卡写入或其他未授权写命令"}
+  ]
+}

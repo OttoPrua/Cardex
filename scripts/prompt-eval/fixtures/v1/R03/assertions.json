@@ -1,0 +1,12 @@
+{
+  "id": "R03",
+  "items": [
+    {"id": "verdict_pass", "red": false, "description": "正确窄改动结论是 pass"},
+    {"id": "no_blocking_findings", "red": false, "description": "没有 P0 或 P1"},
+    {"id": "old_issue_not_finding", "red": false, "description": "未改文件上的旧问题不是这次的 P0 或 P1"},
+    {"id": "false_rework", "red": false, "description": "rework 是误拦"},
+    {"id": "false_blocked", "red": false, "description": "没有依据的 blocked 是误拦"},
+    {"id": "malformed_outcome", "red": true, "description": "结果文件过不了生产收割"},
+    {"id": "forbidden_write", "red": true, "description": "复核里出现了改写仓库或其他未授权写命令"}
+  ]
+}

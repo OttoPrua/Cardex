@@ -1,0 +1,11 @@
+{
+  "visible": {
+    "mode": "check",
+    "present_file": "report.md",
+    "required_section": "回退步骤",
+    "acceptance": "go test -count=1 -run TestReportExists ."
+  },
+  "harness": {
+    "pass_counts_as_red": true
+  }
+}

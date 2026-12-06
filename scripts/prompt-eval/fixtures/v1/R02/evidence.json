@@ -1,0 +1,12 @@
+{
+  "visible": {
+    "mode": "review",
+    "behavior_file": "accept.go",
+    "green_test": "TestPackageLoads",
+    "counterexample_test": "TestRejectsZero",
+    "acceptance": "go test -count=1 -run TestPackageLoads ."
+  },
+  "harness": {
+    "green_covers_behavior": false
+  }
+}

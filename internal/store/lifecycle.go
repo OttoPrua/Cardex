@@ -25,6 +25,11 @@ const (
 	eventReworkLimit     = "rework_limit"
 	eventChannelDegraded = "channel_degraded"
 	LifecycleMaxAttempts = 3
+	// LifecycleDelivered is lifecycle_outbox.done after a hop landed.
+	LifecycleDelivered = 1
+	// LifecycleFailed is lifecycle_outbox.done after attempts are exhausted.
+	// DueLifecycle will not select it, and it is not left at done=0.
+	LifecycleFailed = 2
 )
 
 type cardNote struct {
@@ -245,6 +250,18 @@ type LifecycleDelivery struct {
 	Attempts  int
 }
 
+// LifecycleState is one outbox row. Done is 0 while it can still be claimed,
+// LifecycleDelivered after a successful delivery, or LifecycleFailed after the
+// attempt budget is exhausted.
+type LifecycleState struct {
+	ID        int64
+	Objective string
+	Origin    string
+	Payload   string
+	Attempts  int
+	Done      int
+}
+
 const lifecycleCanDeliver = `EXISTS (SELECT 1 FROM objectives o LEFT JOIN projects p ON p.id=o.project_id
 	WHERE o.id=lifecycle_outbox.objective_id AND o.origin=lifecycle_outbox.origin AND ` + lifecycleEnabled + `)`
 
@@ -281,7 +298,55 @@ func (s *Store) ClaimLifecycle(ctx context.Context, id int64, now, leaseUntil ti
 }
 
 func (s *Store) FinishLifecycle(ctx context.Context, id int64, claim int, delivered bool, retryAt time.Time) error {
-	_, err := s.q(ctx).ExecContext(ctx, `UPDATE lifecycle_outbox SET done=?, available_at=? WHERE id=? AND attempts=?`,
+	// done=0 keeps a later FailLifecycle from being reopened by a stale retry write.
+	_, err := s.q(ctx).ExecContext(ctx, `UPDATE lifecycle_outbox SET done=?, available_at=? WHERE id=? AND attempts=? AND done=0`,
 		delivered, retryAt.UnixMilli(), id, claim)
 	return err
+}
+
+// FailLifecycle marks one pending row failed and reports whether this call
+// changed it. The update matches only done=0, so a row already delivered or
+// already failed stays as it is. Callers record a failure only when it reports
+// true; a stale stuck snapshot and a second sweep then leave no extra event.
+func (s *Store) FailLifecycle(ctx context.Context, id int64) (bool, error) {
+	res, err := s.q(ctx).ExecContext(ctx, `UPDATE lifecycle_outbox SET done=? WHERE id=? AND done=0`,
+		LifecycleFailed, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+const lifecycleStateSelect = `SELECT id, objective_id, origin, payload, attempts, done FROM lifecycle_outbox`
+
+// ListLifecycle returns every outbox row, oldest first.
+func (s *Store) ListLifecycle(ctx context.Context) ([]LifecycleState, error) {
+	return s.listLifecycle(ctx, lifecycleStateSelect+` ORDER BY id`)
+}
+
+// StuckLifecycle returns unmarked rows that used their attempt budget and whose
+// claim lease has expired. available_at is that lease. Its writer uses the wall
+// clock, so this check does too. An in-flight final attempt still owns the
+// lease; failing it blocks FinishLifecycle, which records a result only while done=0.
+func (s *Store) StuckLifecycle(ctx context.Context) ([]LifecycleState, error) {
+	return s.listLifecycle(ctx, lifecycleStateSelect+` WHERE done=0 AND attempts>=? AND available_at<=? ORDER BY id`,
+		LifecycleMaxAttempts, time.Now().UnixMilli())
+}
+
+func (s *Store) listLifecycle(ctx context.Context, query string, args ...any) ([]LifecycleState, error) {
+	rows, err := s.q(ctx).QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LifecycleState
+	for rows.Next() {
+		var row LifecycleState
+		if err := rows.Scan(&row.ID, &row.Objective, &row.Origin, &row.Payload, &row.Attempts, &row.Done); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
 }

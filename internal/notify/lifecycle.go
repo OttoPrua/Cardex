@@ -2,18 +2,32 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 const (
-	lifecycleTimeout = 5 * time.Second
-	lifecycleRetry   = time.Second
+	// lifecycleTimeout bounds one attempt, including the hermes ack wait.
+	// notify test waits 15s for the same ack; 5s returned before a receiver
+	// could write it, and each miss consumed one of three attempts.
+	lifecycleTimeout    = 20 * time.Second
+	lifecycleHermesWait = 15 * time.Second
+	lifecycleRetry      = time.Second
 )
 
 var lifecycleExec = CommandExec
+
+// lifecycleFailGate, when set, runs after a sweep has chosen an exhausted row
+// and before that row is marked failed. Tests use it to overlap that window.
+var lifecycleFailGate func()
 
 func init() {
 	store.PublishCardNote = func(ctx context.Context, db *store.Store, id int64) {
@@ -34,6 +48,9 @@ func flushLifecycle(ctx context.Context, db *store.Store, now time.Time) error {
 	for _, id := range ids {
 		deliverLifecycle(ctx, db, id, now)
 	}
+	if err := observeStuckLifecycle(ctx, db); err != nil {
+		return err
+	}
 	return ctx.Err()
 }
 
@@ -49,45 +66,280 @@ func deliverLifecycle(ctx context.Context, db *store.Store, id int64, now time.T
 	if err != nil {
 		return
 	}
-	err = deliverOriginEvent(ctx, db.Home(), fmt.Sprintf("lifecycle-%d", id), claim)
+	skips, err := deliverOriginEvent(ctx, db, db.Home(), fmt.Sprintf("lifecycle-%d", id), claim)
 	finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), lifecycleTimeout)
 	defer finish()
-	_ = db.FinishLifecycle(finishCtx, id, claim.Attempts, err == nil, now.Add(time.Since(started)+lifecycleRetry))
+	retryAt := now.Add(time.Since(started) + lifecycleRetry)
+	if err == nil {
+		noteLifecycleSkip(finishCtx, db, id, claim, skips)
+		_ = db.FinishLifecycle(finishCtx, id, claim.Attempts, true, retryAt)
+		return
+	}
+	if claim.Attempts >= store.LifecycleMaxAttempts {
+		noteLifecycleSkip(finishCtx, db, id, claim, skips)
+		observeLifecycleFailure(finishCtx, db, id, claim, err)
+		return
+	}
+	_ = db.FinishLifecycle(finishCtx, id, claim.Attempts, false, retryAt)
 }
 
-func deliverOriginEvent(ctx context.Context, home, eventID string, claim store.LifecycleDelivery) error {
-	msg := Message{QuestionID: eventID, Objective: claim.Objective, Origin: claim.Origin, Text: claim.Payload, Home: home}
-	kind, id, ok := ParseOrigin(msg.Origin)
-	if !ok {
-		return fmt.Errorf("notify: invalid lifecycle origin")
+func observeStuckLifecycle(ctx context.Context, db *store.Store) error {
+	if db == nil {
+		return nil
 	}
-	if kind == "hermes" {
-		receivers, _, err := LoadReceivers(home)
-		if err != nil {
-			return err
-		}
-		msg.Receivers = receivers
-	}
-	hop, skip, err := originHop("origin", kind, id, msg)
+	rows, err := db.StuckLifecycle(ctx)
 	if err != nil {
 		return err
 	}
-	if skip != "" {
-		return &SkipError{Reason: skip}
+	noteCtx := context.WithoutCancel(ctx)
+	for _, row := range rows {
+		observeLifecycleFailure(noteCtx, db, row.ID, store.LifecycleDelivery{
+			Objective: row.Objective,
+			Origin:    row.Origin,
+			Payload:   row.Payload,
+			Attempts:  row.Attempts,
+		}, errors.New("delivery attempts exhausted"))
 	}
-	if kind == "hermes" {
-		const seq = 1
-		root := hop.Root
-		if root == "" {
-			root = home
+	return nil
+}
+
+func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID string, claim store.LifecycleDelivery) ([]string, error) {
+	if strings.TrimSpace(home) == "" && db != nil {
+		home = db.Home()
+	}
+	// The outbox keeps the objective origin so the due-row gate still matches.
+	// Questions prefer a card origin event; lifecycle delivery follows that hop.
+	origin := claim.Origin
+	if _, cardOrigin := lifecycleCardOrigin(ctx, db, claim.Payload); cardOrigin != "" {
+		origin = cardOrigin
+	}
+	msg := Message{
+		QuestionID: eventID,
+		Objective:  claim.Objective,
+		Origin:     origin,
+		Text:       claim.Payload,
+		Home:       home,
+		Fallback:   configuredFallback(home),
+	}
+	// projects and dir_prefixes receivers are dropped by scopeMatches when these
+	// stay empty. Question delivery fills the same fields in sched.fillDelivery.
+	fillLifecycleScope(ctx, db, &msg)
+	if receivers, _, err := LoadReceivers(home); err == nil {
+		msg.Receivers = receivers
+	}
+	hops, skips, problems := Resolve(msg)
+	svc := New(lifecycleExec, nil)
+	var errs []error
+	errs = append(errs, problems...)
+	for _, hop := range hops {
+		hopErr := deliverLifecycleHop(ctx, svc, msg, hop)
+		if hopErr == nil {
+			continue
 		}
-		wake, ids := compactQuestionWake(hop.Sub, eventID, msg.Objective, seq)
-		if hermesAckCovers(root, hop.Sub, ids[0], inboundDigest(wake)) {
-			return nil
+		if reason := SkipReason(hopErr); reason != "" {
+			skips = append(skips, reason)
+			continue
 		}
-		if err := writeInbox(root, msg); err != nil {
-			return err
+		errs = append(errs, hopErr)
+	}
+	return skips, errors.Join(errs...)
+}
+
+func deliverLifecycleHop(ctx context.Context, svc *Service, msg Message, hop Hop) error {
+	if hop.Kind != "hermes" {
+		return svc.deliverHop(ctx, msg, hop, time.Now().UTC(), 1)
+	}
+	root := hop.Root
+	if strings.TrimSpace(root) == "" {
+		root = msg.Home
+	}
+	const seq = 1
+	wake, ids := compactQuestionWake(hop.Sub, msg.QuestionID, msg.Objective, seq)
+	digest := inboundDigest(wake)
+	if hermesAckCovers(root, hop.Sub, ids[0], digest) {
+		return nil
+	}
+	err := svc.deliverHop(ctx, msg, hop, time.Now().UTC(), seq)
+	if err == nil || hermesAckCovers(root, hop.Sub, ids[0], digest) {
+		return nil
+	}
+	if !strings.Contains(err.Error(), "hermes_ack_missing") {
+		return err
+	}
+	if waitLifecycleAck(ctx, root, hop.Sub, ids[0], digest) {
+		return nil
+	}
+	return err
+}
+
+func waitLifecycleAck(ctx context.Context, root, sub, wakeID, digest string) bool {
+	deadline := time.Now().Add(lifecycleHermesWait)
+	for {
+		if hermesAckCovers(root, sub, wakeID, digest) {
+			return true
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return false
+		}
+		wait := 20 * time.Millisecond
+		if remain := time.Until(deadline); remain < wait {
+			wait = remain
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return hermesAckCovers(root, sub, wakeID, digest)
+		case <-timer.C:
 		}
 	}
-	return New(lifecycleExec, nil).deliverHop(ctx, msg, hop, time.Now().UTC(), 1)
+}
+
+// fillLifecycleScope sets Message.Project from the objective and Message.Dir
+// from that project's repo path. A missing objective or project leaves the
+// fields empty and still lets origin and inbox delivery proceed.
+func fillLifecycleScope(ctx context.Context, db *store.Store, msg *Message) {
+	if db == nil || msg == nil {
+		return
+	}
+	objective := strings.TrimSpace(msg.Objective)
+	if objective == "" {
+		return
+	}
+	obj, err := db.GetObjective(ctx, objective)
+	if err != nil {
+		return
+	}
+	msg.Project = strings.TrimSpace(obj.Project)
+	if msg.Project == "" {
+		return
+	}
+	project, err := db.GetProject(ctx, msg.Project)
+	if err != nil {
+		return
+	}
+	msg.Dir = strings.TrimSpace(project.RepoPath)
+}
+
+func configuredFallback(home string) string {
+	doc, _, err := readConfigDoc(home)
+	if err != nil {
+		return ""
+	}
+	raw, ok := doc["notify"]
+	if !ok {
+		return ""
+	}
+	var body struct {
+		Fallback string `json:"fallback"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return ""
+	}
+	fallback := strings.TrimSpace(body.Fallback)
+	if _, _, ok := ParseOrigin(fallback); !ok {
+		return ""
+	}
+	return fallback
+}
+
+func lifecycleCardOrigin(ctx context.Context, db *store.Store, payload string) (cardID, origin string) {
+	var pulse store.Pulse
+	if json.Unmarshal([]byte(payload), &pulse) != nil {
+		return "", ""
+	}
+	cardID = pulse.ID
+	if db == nil || cardID == "" {
+		return cardID, ""
+	}
+	events, err := db.ListEvents(ctx, "card:"+cardID)
+	if err != nil {
+		return cardID, ""
+	}
+	for _, ev := range events {
+		if ev.Type != "origin" {
+			continue
+		}
+		var body struct {
+			Origin string `json:"origin"`
+		}
+		if json.Unmarshal(ev.Data, &body) == nil && strings.TrimSpace(body.Origin) != "" {
+			origin = strings.TrimSpace(body.Origin)
+		}
+	}
+	return cardID, origin
+}
+
+func noteLifecycleSkip(ctx context.Context, db *store.Store, id int64, claim store.LifecycleDelivery, skips []string) {
+	if db == nil || len(skips) == 0 {
+		return
+	}
+	reason := strings.Join(skips, "; ")
+	cardID, _ := lifecycleCardOrigin(ctx, db, claim.Payload)
+	fmt.Fprintf(os.Stderr, "lifecycle_skip outbox=%d card=%s objective=%s origin=%s reason=%s\n",
+		id, cardID, claim.Objective, claim.Origin, reason)
+	raw, err := json.Marshal(map[string]string{
+		"outbox":    strconv.FormatInt(id, 10),
+		"card":      cardID,
+		"objective": claim.Objective,
+		"origin":    claim.Origin,
+		"reason":    reason,
+	})
+	if err != nil {
+		return
+	}
+	_ = db.AppendEvent(ctx, &model.Event{
+		Entity: lifecycleEntity(cardID, claim.Objective),
+		Type:   "lifecycle_skip",
+		Data:   raw,
+	})
+}
+
+func observeLifecycleFailure(ctx context.Context, db *store.Store, id int64, claim store.LifecycleDelivery, cause error) {
+	if db == nil {
+		return
+	}
+	if lifecycleFailGate != nil {
+		lifecycleFailGate()
+	}
+	// Mark the pending row first. A delivered row and a row another sweep
+	// already failed both stay unchanged, and only the call that changed the
+	// row records the event.
+	marked, err := db.FailLifecycle(ctx, id)
+	if err != nil || !marked {
+		return
+	}
+	text := "delivery attempts exhausted"
+	if cause != nil && strings.TrimSpace(cause.Error()) != "" {
+		text = cause.Error()
+	}
+	if len(text) > 512 {
+		text = text[:512]
+	}
+	cardID, _ := lifecycleCardOrigin(ctx, db, claim.Payload)
+	fmt.Fprintf(os.Stderr, "lifecycle_failed outbox=%d card=%s objective=%s origin=%s attempts=%d error=%s\n",
+		id, cardID, claim.Objective, claim.Origin, claim.Attempts, text)
+	raw, err := json.Marshal(map[string]string{
+		"outbox":    strconv.FormatInt(id, 10),
+		"card":      cardID,
+		"objective": claim.Objective,
+		"origin":    claim.Origin,
+		"attempts":  strconv.Itoa(claim.Attempts),
+		"error":     text,
+	})
+	if err != nil {
+		return
+	}
+	_ = db.AppendEvent(ctx, &model.Event{
+		Entity: lifecycleEntity(cardID, claim.Objective),
+		Type:   "lifecycle_failed",
+		Data:   raw,
+	})
+}
+
+func lifecycleEntity(cardID, objective string) string {
+	if cardID != "" {
+		return "card:" + cardID
+	}
+	return "objective:" + objective
 }

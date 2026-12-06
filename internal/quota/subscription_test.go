@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -107,7 +108,9 @@ func TestSubscriptionPrivacyFreshnessAndGroups(t *testing.T) {
 		t.Fatal("non-allowlisted fields retained")
 	}
 	info, _ := os.Stat(path)
-	if info.Mode().Perm()&0o077 != 0 {
+	// Go on Windows reports 0666 or 0444 and does not carry Unix permission bits.
+	// CreateTemp still opens the snapshot with 0600; that mode is visible here only off Windows.
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		t.Fatal("snapshot is not private")
 	}
 	shared, err := ReadSubscription(home, "shared", "b", now)

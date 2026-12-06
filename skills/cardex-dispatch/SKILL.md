@@ -13,6 +13,29 @@ Use `--home` or `CARDEX_HOME`. One thread per objective.
 - **Investigate:** No source reads (`cat/sed/rg`), Git (`diff/log`), or direct SQLite. Dispatch a `--kind research` card; read only its `card show --summary` and the result's `## 事实` section.
 - **Decide:** [Read options](../../docs/v2/guide.md#回答问题) with `cardex --json question show <id>` before answering. Approving a positioning proposal uses `positioning approve <id>` only with owner approval.
 
+## Choosing a mode
+
+| `--mode` | What Cardex generates | Use when |
+| --- | --- | --- |
+| `auto` (default) | Repo inventory, direction and module design, fact research, splits, and replans. | The request is still fuzzy, or the change is large. |
+| `manual` | No inventory, design, split, or replan cards. `card add` cards are still dispatched and merged. Dispatch, harvest, review, and the merge queue keep running. | A clear, small change or bugfix. |
+
+`manual` does not stop dispatch or merge of cards already on the objective. To read cards back before they run, `objective pause <id>` before adding them, then `objective resume <id>` once. That pause is not `manual`. See [creating an objective](../../docs/v2/guide.md#创建目标) and [the scheduler loop](../../docs/v2/design.md#61-调度循环).
+
+## Writing a card
+
+One card is one independently acceptable change. `--title` is one sentence. `--body` states the background, what to change, what not to touch, and how done is judged. Fields stay fixed after `card add`; cancel the card and add another to change the approach. Full field table: [how to write a card](../../docs/v2/agent-guide.md#四怎么写一张卡).
+
+| Piece | Norm |
+| --- | --- |
+| `--objective`, `--title`, `--body` | On every card. `--kind` defaults to `dev`. |
+| `--claim` | `path` or `path=Symbol` for code this card changes. The lock is those symbols. |
+| `--dep` | Only a real predecessor. The card waits until it finishes. |
+| `--acceptance` | Result command. Repeat the flag for several. Empty uses the project `--test-cmd`. |
+| `--origin` | This session as `kind:id` (`codex:<thread>` or `hermes:<profile>/<session>`), or `CARDEX_ORIGIN`. Questions and breakers return here. |
+
+Use [batch import](../../docs/v2/guide.md#批量导入卡) when adding more than one card: `card import` previews a manifest, and `--apply` writes it. Each entry needs `id`, `kind`, `title`, and `body` or `body_file`. `claims`, `deps`, and `acceptance` are optional. Applied cards are `ready`, so a running scheduler can dispatch them.
+
 ## Dispatching parallel work
 
 Add every card of the batch in one go ([batch import](../../docs/v2/guide.md#批量导入卡)). Use precise `--claim`, real `--dep`, and current `--origin`. If staged paused, `objective resume` once. Check `cardex blockers` for stalls; see [review policy](../../docs/review-policy.md) for review mode.

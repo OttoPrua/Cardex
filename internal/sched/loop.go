@@ -795,7 +795,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		if err != nil {
 			return "", err
 		}
-		if len(route.ExplicitCompatibleHold(route.Request{Card: card, Objective: obj, Channels: configured})) != 0 {
+		if len(route.ExplicitCompatibleHold(routingRequest(card, obj, configured, nil))) != 0 {
 			return "", r.holdExplicitCompatibleCard(ctx, db, card, obj, card)
 		}
 	}
@@ -1189,6 +1189,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	return rt.Channel, nil
 }
 
+func routingRequest(card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning) route.Request {
+	return route.Request{Card: card, Objective: obj, Channels: channels, Positioning: pos}
+}
+
 func dispatchExpectation(card model.Card, obj model.Objective, classified model.Tier, channels []model.Channel, pos []model.Positioning) model.RouteDispatch {
 	if card.StrictComparison() {
 		_, digest := card.ComparisonInput()
@@ -1215,7 +1219,7 @@ func dispatchExpectation(card model.Card, obj model.Objective, classified model.
 			}
 		}
 	}
-	d.Channel, d.Model = route.EffectivePin(route.Request{Card: card, Objective: obj, Channels: channels, Positioning: pos})
+	d.Channel, d.Model = route.EffectivePin(routingRequest(card, obj, channels, pos))
 	return d
 }
 
@@ -1690,7 +1694,7 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 	var backlog []model.Card
 	for _, card := range cards {
 		if card.Status == model.CardReady && card.Kind == model.KindBacklog {
-			if obj, ok := objByID[card.Objective]; ok && !card.StrictComparison() && len(route.ExplicitCompatibleHold(route.Request{Card: card, Objective: obj, Channels: channels})) != 0 {
+			if obj, ok := objByID[card.Objective]; ok && !card.StrictComparison() && len(route.ExplicitCompatibleHold(routingRequest(card, obj, channels, nil))) != 0 {
 				if err := r.holdExplicitCompatibleCard(ctx, db, card, obj, card); err != nil {
 					return err
 				}

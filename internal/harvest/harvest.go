@@ -157,6 +157,9 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		if werr := saveStageEvidence(ctx, in, dir, frozenCandidate, outcome, runs, sum); werr != nil {
 			res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
 		}
+		if werr := saveShortEvidence(ctx, in, dir, frozenCandidate, outcome, runs, sum); werr != nil {
+			res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+		}
 	}
 	return res, nil
 }

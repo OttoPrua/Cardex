@@ -172,13 +172,21 @@ func WriteStageJSON(dir, name string, body []byte) (err error) {
 // attempt rewrites acceptance or result files. If removal is denied, do not
 // overwrite its evidence generation with unrelated output.
 func invalidateStageEvidence(in Input) error {
-	if in.Home == "" || !safeAttemptID(in.Attempt.ID) {
+	// A whitespace-only home is not a store. Joining it throws on Windows and
+	// would turn "write nothing" into a harvest error.
+	if strings.TrimSpace(in.Home) == "" || !safeAttemptID(in.Attempt.ID) {
 		return nil
 	}
 	outDir := roots.AttemptDir(in.Home, in.Attempt.ID, in.Attempt.PromptPath)
 	err := os.Remove(filepath.Join(outDir, StageEvidenceName))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("harvest: invalidate stage evidence: %w", err)
+	}
+	// A reharvest must not leave the previous short pack's conclusion in place
+	// when this attempt cannot bind a new one.
+	err = os.Remove(filepath.Join(outDir, ShortEvidenceName))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("harvest: invalidate short evidence: %w", err)
 	}
 	return nil
 }

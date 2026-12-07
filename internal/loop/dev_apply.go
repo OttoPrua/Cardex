@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -1344,14 +1345,60 @@ func reworkLimitQuestion(text string) bool {
 func (st *step) noteReviewVerdict(parent, review model.Card, attempt model.Attempt, verdict, opinion string, questionOpened bool) error {
 	text, truncated := truncateOpinion(opinion)
 	return st.event("card:"+parent.ID, "review_verdict", map[string]any{
-		"review_card_id":    review.ID,
-		"review_attempt_id": attempt.ID,
-		"verdict":           verdict,
-		"opinion":           text,
-		"truncated":         truncated,
-		"rework_count":      parent.ReworkCount,
-		"question_opened":   questionOpened,
+		"review_card_id":     review.ID,
+		"review_attempt_id":  attempt.ID,
+		"verdict":            verdict,
+		"opinion":            text,
+		"truncated":          truncated,
+		"rework_count":       parent.ReworkCount,
+		"question_opened":    questionOpened,
+		"verdict_coordinate": st.boundVerdictCoordinate(parent, attempt),
 	})
+}
+
+// boundVerdictCoordinate reads the short pack for the candidate this review
+// names. A missing, damaged, or differently bound pack yields unknown and
+// does not carry a previous conclusion or the author session.
+func (st *step) boundVerdictCoordinate(subject model.Card, review model.Attempt) harvest.VerdictCoordinate {
+	source, ok := st.shortEvidenceAttempt(subject, review)
+	if !ok {
+		return harvest.UnknownVerdict()
+	}
+	pack, err := harvest.LoadShortEvidence(st.home, source)
+	if err != nil || pack.Verdict.Status != harvest.VerdictBound {
+		return harvest.UnknownVerdict()
+	}
+	if got := strings.TrimSpace(review.BaseCommit); got != "" && got != pack.Head && got != pack.Base {
+		return harvest.UnknownVerdict()
+	}
+	return harvest.VerdictCoordinate{Status: harvest.VerdictBound, Base: pack.Base, Head: pack.Head, Points: pack.Verdict.Points}
+}
+
+// shortEvidenceAttempt is the candidate attempt whose pack may bind this
+// verdict. When the review names a head, an older attempt is not a substitute.
+func (st *step) shortEvidenceAttempt(subject model.Card, review model.Attempt) (model.Attempt, bool) {
+	if subject.ID == "" {
+		return model.Attempt{}, false
+	}
+	if subject.ID == review.Card {
+		return review, review.ID != ""
+	}
+	want := strings.TrimSpace(review.BaseCommit)
+	var chosen model.Attempt
+	found := false
+	for _, attempt := range st.snap.attempts[subject.ID] {
+		if attempt.ID == "" || strings.TrimSpace(attempt.BaseCommit) == "" {
+			continue
+		}
+		if want != "" && attempt.HeadCommit != want && attempt.BaseCommit != want {
+			continue
+		}
+		if !found || attempt.Index > chosen.Index {
+			chosen = attempt
+			found = true
+		}
+	}
+	return chosen, found
 }
 
 func (st *step) noteRework(card model.Card, attempt model.Attempt, source string, questionOpened bool) error {

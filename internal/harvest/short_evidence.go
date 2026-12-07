@@ -2,7 +2,6 @@ package harvest
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
-	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/roots"
 )
 
@@ -180,26 +178,19 @@ func shortPath(s string) bool {
 	return s != "" && len(s) <= 512 && !strings.ContainsAny(s, "\r\n\x00")
 }
 
-func saveShortEvidence(ctx context.Context, in Input, dir, frozenCandidate string, outcome model.Outcome, runs []commandRun, sum Summary) error {
-	if in.Card.UsesStrictReviewObjects(in.Attempt) {
-		ctx = proc.WithExactGitObjects(ctx)
-	}
+func saveShortEvidence(in Input, frozenCandidate string, paths []string, outcome model.Outcome, runs []commandRun, sum Summary) error {
 	switch outcome {
 	case model.OutcomePassed, model.OutcomeTestsFailed:
 	default:
 		return nil
 	}
-	if frozenCandidate == "" || stageCandidate(ctx, in, dir) != frozenCandidate || !IsCommitID(in.Attempt.BaseCommit) {
-		return nil
-	}
-	paths, err := FrozenStagePaths(ctx, dir, in.Attempt.BaseCommit, frozenCandidate)
-	if err != nil {
+	if frozenCandidate == "" || paths == nil || !IsCommitID(in.Attempt.BaseCommit) {
 		return nil
 	}
 	pack := ShortEvidencePack{
 		Version: ShortEvidenceVersion, Attempt: in.Attempt.ID, Card: in.Card.ID, Kind: in.Card.Kind,
 		Base: in.Attempt.BaseCommit, Head: frozenCandidate,
-		Checks: []ShortCheck{}, Paths: paths, Unverified: []UnverifiedItem{},
+		Checks: []ShortCheck{}, Paths: append([]string(nil), paths...), Unverified: []UnverifiedItem{},
 		Verdict: VerdictCoordinate{Status: VerdictBound, Base: in.Attempt.BaseCommit, Head: frozenCandidate},
 	}
 	if pack.Paths == nil {

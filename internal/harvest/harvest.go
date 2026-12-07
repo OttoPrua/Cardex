@@ -153,12 +153,16 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 	if werr := writeSummary(in.Home, in.Attempt, sum); werr != nil {
 		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
 	}
-	if frozenCandidate != "" {
-		if werr := saveStageEvidence(ctx, in, dir, frozenCandidate, outcome, runs, sum); werr != nil {
-			res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
-		}
-		if werr := saveShortEvidence(ctx, in, dir, frozenCandidate, outcome, runs, sum); werr != nil {
-			res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+	if frozenCandidate != "" && (outcome == model.OutcomePassed || outcome == model.OutcomeTestsFailed) {
+		// One frozen snapshot feeds both projections. Skipping it leaves both
+		// artifacts absent, which readers treat as unknown rather than stale.
+		if paths, ok := currentFrozenPaths(ctx, in, dir, frozenCandidate); ok {
+			if werr := saveStageEvidence(in, frozenCandidate, paths, outcome, runs, sum); werr != nil {
+				res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+			}
+			if werr := saveShortEvidence(in, frozenCandidate, paths, outcome, runs, sum); werr != nil {
+				res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+			}
 		}
 	}
 	return res, nil

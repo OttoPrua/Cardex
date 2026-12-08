@@ -47,6 +47,10 @@ type stageHandoff struct {
 	Unresolved         []stageDecision       `json:"unresolved"`
 	RepoReferences     []string              `json:"repo_references"`
 	EvidenceReferences []stageReference      `json:"evidence_references"`
+	// ShortEvidence reuses the harvest pack on the existing stage input.
+	// It is omitted when attaching it would replace that input with the
+	// cold/fallback path (#98). A missing pack is the unknown document.
+	ShortEvidence json.RawMessage `json:"short_evidence,omitempty"`
 }
 
 type stageDiff struct {
@@ -583,9 +587,28 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
 	}
+	// Attach the short pack onto the stage record. If the pack would push
+	// the handoff over the prompt budget, keep the stage input and drop only
+	// the pack; the cold/fallback path stays reserved for a stage that itself
+	// does not fit.
+	record.ShortEvidence = harvest.ShortEvidenceForHandoff(r.Home, sourceAttempt, evidence.Base, evidence.Candidate)
 	data, err := json.Marshal(record)
 	if err != nil {
 		return nil, false, err
+	}
+	if len(data) > stagePromptLimit {
+		record.ShortEvidence = harvest.UnknownShortEvidenceJSON()
+		data, err = json.Marshal(record)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if len(data) > stagePromptLimit {
+		record.ShortEvidence = nil
+		data, err = json.Marshal(record)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if len(data) > stagePromptLimit {
 		return fallback("stage_evidence_exceeds_prompt_budget")

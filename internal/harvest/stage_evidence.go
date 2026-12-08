@@ -108,21 +108,32 @@ func FrozenStagePaths(ctx context.Context, dir, base, candidate string) ([]strin
 	return slices.DeleteFunc(strings.Split(string(files), "\x00"), func(s string) bool { return s == "" }), nil
 }
 
-func saveStageEvidence(ctx context.Context, in Input, dir, frozenCandidate string, outcome model.Outcome, runs []commandRun, sum Summary) error {
+// currentFrozenPaths rechecks that the candidate harvested at the start is
+// still the clean HEAD, then lists its paths once. Stage evidence and the
+// short pack share that snapshot. A second status or diff would repeat the
+// same Git reads on every passed harvest.
+func currentFrozenPaths(ctx context.Context, in Input, dir, frozenCandidate string) ([]string, bool) {
 	if in.Card.UsesStrictReviewObjects(in.Attempt) {
 		ctx = proc.WithExactGitObjects(ctx)
 	}
+	if frozenCandidate == "" || stageCandidate(ctx, in, dir) != frozenCandidate {
+		return nil, false
+	}
+	paths, err := FrozenStagePaths(ctx, dir, in.Attempt.BaseCommit, frozenCandidate)
+	if err != nil {
+		// A missing source commit is unavailable evidence, not a harvest failure.
+		return nil, false
+	}
+	return paths, true
+}
+
+func saveStageEvidence(in Input, frozenCandidate string, paths []string, outcome model.Outcome, runs []commandRun, sum Summary) error {
 	switch outcome {
 	case model.OutcomePassed, model.OutcomeTestsFailed:
 	default:
 		return nil
 	}
-	if frozenCandidate == "" || stageCandidate(ctx, in, dir) != frozenCandidate {
-		return nil
-	}
-	paths, err := FrozenStagePaths(ctx, dir, in.Attempt.BaseCommit, frozenCandidate)
-	if err != nil {
-		// A missing source commit is unavailable evidence, not a harvest failure.
+	if frozenCandidate == "" || paths == nil || !IsCommitID(in.Attempt.BaseCommit) {
 		return nil
 	}
 	record := StageEvidence{
@@ -172,13 +183,21 @@ func WriteStageJSON(dir, name string, body []byte) (err error) {
 // attempt rewrites acceptance or result files. If removal is denied, do not
 // overwrite its evidence generation with unrelated output.
 func invalidateStageEvidence(in Input) error {
-	if in.Home == "" || !safeAttemptID(in.Attempt.ID) {
+	// A whitespace-only home is not a store. Joining it throws on Windows and
+	// would turn "write nothing" into a harvest error.
+	if strings.TrimSpace(in.Home) == "" || !safeAttemptID(in.Attempt.ID) {
 		return nil
 	}
 	outDir := roots.AttemptDir(in.Home, in.Attempt.ID, in.Attempt.PromptPath)
 	err := os.Remove(filepath.Join(outDir, StageEvidenceName))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("harvest: invalidate stage evidence: %w", err)
+	}
+	// A reharvest must not leave the previous short pack's conclusion in place
+	// when this attempt cannot bind a new one.
+	err = os.Remove(filepath.Join(outDir, ShortEvidenceName))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("harvest: invalidate short evidence: %w", err)
 	}
 	return nil
 }

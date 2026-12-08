@@ -618,8 +618,18 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 		if cards[i].Node != node.ID || !notStartedCard(cards[i].Status) {
 			continue
 		}
+		previous := cards[i].Status
 		cards[i].Status = model.CardPaused
 		if err := d.Store.UpdateCard(ctx, &cards[i]); err != nil {
+			return err
+		}
+		// needs_input is paused with the other unstarted cards, but it is not
+		// a system hold that recovery may clear. A not-yet-started card can
+		// still be deleted by the replan, so nothing is resumed here.
+		if previous == model.CardNeedsInput {
+			continue
+		}
+		if err := d.noteSystemNodePause(ctx, cards[i]); err != nil {
 			return err
 		}
 	}
@@ -1499,7 +1509,260 @@ func (d Deps) materializeReplan(ctx context.Context, obj model.Objective, source
 			return err
 		}
 	}
+	// source.ID is the replan being committed. Its status may still be
+	// non-terminal; the finishing id is what makes recovery due.
+	if _, err := d.protectRecoveredNormalizes(ctx, obj.ID, source.Node, source.ID); err != nil {
+		return err
+	}
 	return nil
+}
+
+const (
+	nodePauseEvent     = "loop.node_pause"
+	nodePauseOpPause   = "pause"
+	nodePauseOpRestore = "restore"
+)
+
+type nodePauseMark struct {
+	Node string `json:"node"`
+	Seq  int    `json:"seq"`
+	Op   string `json:"op"`
+}
+
+// protectRecoveredNormalizes resumes unstarted normalize cards, and the design
+// source that is waiting on them, after the reopen recovery replan commits.
+// The source goes back to waiting with the same wait text, so a later
+// applyNormalize does not record normalization_source_not_current.
+// A pause with no loop.node_pause mark was made by hand and stays paused.
+// Restored cards are ready, so the scheduler ready filter does not special-case
+// paused normalizes. The returned ids must not be paused again while that
+// replan stays committed and the node stays reopened: a latched breaker calls
+// pauseNode on every later dev step.
+func (d Deps) protectRecoveredNormalizes(ctx context.Context, objectiveID, nodeID, finishingReplan string) (map[string]bool, error) {
+	due, err := d.normalizeRecoveryDue(ctx, nodeID, finishingReplan)
+	if err != nil || !due {
+		return map[string]bool{}, err
+	}
+	cards, err := d.Store.ListCards(ctx, objectiveID)
+	if err != nil {
+		return nil, err
+	}
+	protected := map[string]bool{}
+	for _, card := range cards {
+		if card.Node != nodeID || card.Kind != model.KindNormalize {
+			continue
+		}
+		if card.Status != model.CardReady && card.Status != model.CardPaused {
+			continue
+		}
+		attempts, err := d.Store.ListAttempts(ctx, card.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(attempts) > 0 {
+			continue
+		}
+		fresh, err := d.Store.GetCard(ctx, card.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		if fresh.Status != model.CardReady && fresh.Status != model.CardPaused {
+			continue
+		}
+		if len(fresh.Deps) == 0 || strings.TrimSpace(fresh.Deps[0]) == "" {
+			continue
+		}
+		open, err := d.nodePauseOpen(ctx, fresh.ID)
+		if err != nil {
+			return nil, err
+		}
+		if fresh.Status == model.CardPaused && !open {
+			continue
+		}
+		source, err := d.Store.GetCard(ctx, fresh.Deps[0])
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		if !normalizeWaitNames(source.WaitReason, fresh.ID) {
+			continue
+		}
+		sourceOpen, err := d.nodePauseOpen(ctx, source.ID)
+		if err != nil {
+			return nil, err
+		}
+		switch source.Status {
+		case model.CardWaiting:
+		case model.CardPaused:
+			if !sourceOpen {
+				continue
+			}
+		default:
+			continue
+		}
+		if fresh.Status == model.CardPaused {
+			fresh.Status = model.CardReady
+			if err := d.Store.UpdateCard(ctx, &fresh); err != nil {
+				return nil, err
+			}
+		}
+		if open {
+			if err := d.markNodePause(ctx, fresh, nodePauseOpRestore); err != nil {
+				return nil, err
+			}
+		}
+		if source.Status == model.CardPaused {
+			source.Status = model.CardWaiting
+			if err := d.Store.UpdateCard(ctx, &source); err != nil {
+				return nil, err
+			}
+		}
+		if sourceOpen {
+			if err := d.markNodePause(ctx, source, nodePauseOpRestore); err != nil {
+				return nil, err
+			}
+		}
+		protected[fresh.ID] = true
+		protected[source.ID] = true
+	}
+	return protected, nil
+}
+
+// normalizeRecoveryDue is true only for the latest reopen note's replan, and
+// only while the node is still reopened. A failed, canceled, or needs_input
+// replan does not resume work. finishingReplan matches the replan whose list
+// is being committed before its status is terminal.
+func (d Deps) normalizeRecoveryDue(ctx context.Context, nodeID, finishingReplan string) (bool, error) {
+	if strings.TrimSpace(nodeID) == "" {
+		return false, nil
+	}
+	node, err := d.Store.GetNode(ctx, nodeID)
+	if err != nil {
+		return false, err
+	}
+	if node.Status != model.NodeReopened {
+		return false, nil
+	}
+	notes, err := d.reopenNotes(ctx, nodeID)
+	if err != nil {
+		return false, err
+	}
+	replanID := latestReopenReplan(notes)
+	if replanID == "" {
+		return false, nil
+	}
+	card, err := d.Store.GetCard(ctx, replanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	switch card.Status {
+	case model.CardFailed, model.CardCanceled, model.CardNeedsInput:
+		return false, nil
+	}
+	if finishingReplan != "" && finishingReplan == replanID {
+		return true, nil
+	}
+	switch card.Status {
+	case model.CardDone, model.CardMerged, model.CardMergeQueued:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func latestReopenReplan(notes []reopenNote) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(notes[len(notes)-1].Replan)
+}
+
+func systemNodePauseSubject(card model.Card) bool {
+	if card.Kind == model.KindNormalize {
+		return true
+	}
+	if !designOriginal(card.Kind) {
+		return false
+	}
+	reason := card.WaitReason
+	return strings.Contains(reason, "normalize:") || strings.Contains(reason, "normalization ")
+}
+
+func normalizeWaitNames(reason, id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" || reason == "" {
+		return false
+	}
+	return reason == "normalize:"+id || strings.Contains(reason, "normalize:"+id) || strings.Contains(reason, "normalization "+id)
+}
+
+// noteSystemNodePause records a system pause for a normalize or for the
+// design source waiting on one. Cards that are already paused are not marked
+// again, so a hand pause (no mark) cannot be mistaken for this one.
+func (d Deps) noteSystemNodePause(ctx context.Context, card model.Card) error {
+	if !systemNodePauseSubject(card) {
+		return nil
+	}
+	return d.markNodePause(ctx, card, nodePauseOpPause)
+}
+
+func (d Deps) nodePauseOpen(ctx context.Context, cardID string) (bool, error) {
+	marks, err := d.nodePauseMarks(ctx, cardID)
+	if err != nil || len(marks) == 0 {
+		return false, err
+	}
+	best := marks[0]
+	for _, mark := range marks[1:] {
+		if mark.Seq >= best.Seq {
+			best = mark
+		}
+	}
+	return best.Op == nodePauseOpPause, nil
+}
+
+func (d Deps) nodePauseMarks(ctx context.Context, cardID string) ([]nodePauseMark, error) {
+	events, err := d.Store.ListEvents(ctx, "card:"+cardID)
+	if err != nil {
+		return nil, err
+	}
+	var marks []nodePauseMark
+	for _, event := range events {
+		if event.Type != nodePauseEvent || len(event.Data) == 0 {
+			continue
+		}
+		var mark nodePauseMark
+		if json.Unmarshal(event.Data, &mark) != nil || mark.Op == "" {
+			continue
+		}
+		marks = append(marks, mark)
+	}
+	return marks, nil
+}
+
+func (d Deps) markNodePause(ctx context.Context, card model.Card, op string) error {
+	marks, err := d.nodePauseMarks(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	seq := 1
+	for _, mark := range marks {
+		if mark.Seq >= seq {
+			seq = mark.Seq + 1
+		}
+	}
+	raw, err := json.Marshal(nodePauseMark{Node: card.Node, Seq: seq, Op: op})
+	if err != nil {
+		return err
+	}
+	return d.Store.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: nodePauseEvent, Data: raw})
 }
 
 func (d Deps) insertListed(ctx context.Context, obj model.Objective, node string, creates []ListedCard) ([]string, error) {

@@ -1099,7 +1099,16 @@ func (st *step) finishDesignFamily(card model.Card, attempt model.Attempt) error
 	if err := d.markAbsorbed(st.ctx, card.ID, nil); err != nil {
 		return err
 	}
-	return d.markAttempt(st.ctx, attempt.ID)
+	if err := d.markAttempt(st.ctx, attempt.ID); err != nil {
+		return err
+	}
+	if fresh.Kind != model.KindReplan {
+		return nil
+	}
+	if _, err := d.protectRecoveredNormalizes(st.ctx, fresh.Objective, fresh.Node, fresh.ID); err != nil {
+		return err
+	}
+	return st.reloadCards()
 }
 
 func (st *step) absorbPlan(card model.Card, attempt model.Attempt) error {
@@ -2094,13 +2103,51 @@ func (st *step) breakerInput(nodeID string) BreakerInput {
 	return in
 }
 
+func (st *step) reloadCards() error {
+	cards, err := st.db.ListCards(st.ctx, st.snap.obj.ID)
+	if err != nil {
+		return err
+	}
+	st.snap.cards = cards
+	return nil
+}
+
+// pauseNode restores normalize cards whose recovery replan has committed,
+// then pauses the other non-running work. A latched breaker calls this on
+// later steps; cards already paused are not marked again.
 func (st *step) pauseNode(nodeID string) error {
+	d := Deps{Store: st.db}
+	protected, err := d.protectRecoveredNormalizes(st.ctx, st.snap.obj.ID, nodeID, "")
+	if err != nil {
+		return err
+	}
 	for _, card := range append([]model.Card{}, st.snap.cards...) {
-		if card.Node != nodeID || card.Kind == model.KindReplan || card.Status == model.CardRunning || TerminalCard(card.Status) {
+		if card.Node != nodeID || card.Kind == model.KindReplan {
 			continue
 		}
-		card.Status = model.CardPaused
-		if err := st.saveCard(card); err != nil {
+		fresh, err := st.db.GetCard(st.ctx, card.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		if fresh.Status == model.CardRunning || TerminalCard(fresh.Status) {
+			continue
+		}
+		if protected[fresh.ID] {
+			st.snap.putCard(fresh)
+			continue
+		}
+		if fresh.Status == model.CardPaused {
+			st.snap.putCard(fresh)
+			continue
+		}
+		fresh.Status = model.CardPaused
+		if err := st.saveCard(fresh); err != nil {
+			return err
+		}
+		if err := d.noteSystemNodePause(st.ctx, fresh); err != nil {
 			return err
 		}
 	}

@@ -26,7 +26,7 @@ func (st *step) doneReport() string {
 				latest = attempt
 			}
 		}
-		line := harvest.ResultSummaryLine(st.home, st.doneReportAttempt(card, latest))
+		line := harvest.ResultSummaryLine(st.home, st.doneReportAttempt(card, latest), card.Kind)
 		if line == "" {
 			line = "无可读摘要"
 			unverified = append(unverified, fmt.Sprintf("卡 %q 的执行摘要不可用", card.ID))

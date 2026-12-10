@@ -35,13 +35,7 @@ func (st *step) openStallQuestion(node string, in BreakerInput) error {
 	}
 	hadEpisode := false
 	evidence, historyErr := stallwake.Parse(st.snap.events)
-	for _, ev := range st.snap.events {
-		if ev.Entity != model.StallNoticeEntity {
-			continue
-		}
-		if ev.Type != model.EventStallNotice {
-			continue
-		}
+	for _, ev := range st.snap.eventsFor(model.StallNoticeEntity, model.EventStallNotice) {
 		var prior model.StallNotice
 		if json.Unmarshal(ev.Data, &prior) != nil || !prior.HasIdentity() {
 			if prior.Objective == notice.Objective && prior.Node == node && prior.Episode == notice.Episode {

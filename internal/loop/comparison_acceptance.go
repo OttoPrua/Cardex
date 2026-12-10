@@ -110,10 +110,7 @@ func (s *snap) comparisonMergeUnknown() bool {
 }
 
 func (st *step) acceptanceRejectedAlready(question string, pin comparisonAcceptancePin) bool {
-	for _, ev := range st.snap.events {
-		if ev.Entity != "question:"+question || ev.Type != comparisonAcceptanceRejected {
-			continue
-		}
+	for _, ev := range st.snap.eventsFor("question:"+question, comparisonAcceptanceRejected) {
 		var attempted comparisonAcceptancePin
 		if json.Unmarshal(ev.Data, &attempted) == nil && attempted == pin {
 			return true
@@ -222,10 +219,7 @@ func (st *step) prepareAcceptedComparison(approval model.Question) error {
 
 func (st *step) noteComparisonGitHeld(question, reason string, diagnostic error) error {
 	entity := "question:" + question
-	for _, ev := range st.snap.events {
-		if ev.Entity != entity || ev.Type != comparisonGitHeld {
-			continue
-		}
+	for _, ev := range st.snap.eventsFor(entity, comparisonGitHeld) {
 		var data map[string]string
 		if json.Unmarshal(ev.Data, &data) == nil && data["reason"] == reason {
 			return nil

@@ -83,7 +83,10 @@ func ListMappingConfirmations(home string) ([]MappingConfirmation, error) {
 }
 
 func writeMappingConfirmation(home string, m MappingConfirmation) error {
-	path := mappingPath(home, m.Key)
+	return writeSubscriptionRecord(mappingPath(home, m.Key), ".confirm-*", m)
+}
+
+func writeSubscriptionRecord(path, pattern string, value any) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -91,13 +94,13 @@ func writeMappingConfirmation(home string, m MappingConfirmation) error {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".confirm-*")
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if err := json.NewEncoder(f).Encode(m); err != nil {
+	if err := json.NewEncoder(f).Encode(value); err != nil {
 		f.Close()
 		return err
 	}

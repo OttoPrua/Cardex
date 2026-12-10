@@ -20,6 +20,8 @@ const (
 	ReasonUnknownQuota      = "unknown_quota" // 余量未知且配置为 exclude。
 	ReasonPriorFailure      = "prior_failure" // 此卡在本轮故障切换中已放弃该渠道。
 	ReasonFamily            = "family"        // 复核卡优先换族：本档有别族可用时，同族候选被滤掉。
+
+	ReasonSubscriptionRedline = "subscription_redline"
 )
 
 // ErrPinnedUnavailable means the explicit channel is missing or not healthy.
@@ -50,4 +52,6 @@ type Request struct {
 	Classified    model.Tier          // 入队分级结果。卡上已有 tier 时不用。
 	UnknownQuota  string              // allow 或 exclude，空为 allow。
 	Now           time.Time           // 判断封锁和 Pace 的时刻；零值用 time.Now。
+
+	SubscriptionPolicy *SubscriptionPolicy
 }

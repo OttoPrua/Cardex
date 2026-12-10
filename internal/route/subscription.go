@@ -1,0 +1,159 @@
+package route
+
+import (
+	"slices"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+)
+
+type SubscriptionPolicy struct {
+	EnforceRedline, ShadowRedline     bool
+	DefaultRedline                    float64
+	Holds                             map[string]*quota.RedlineHold
+	Confirmations                     map[string]*quota.MappingConfirmation
+	ApplySoftAvoid, ShadowSoftAvoid   bool
+	SoftFloor                         float64
+	ResetGrace                        time.Duration
+	ApplyResetBoost, ShadowResetBoost bool
+	ResetSoonWindow                   time.Duration
+	ResetSoonRatio                    float64
+	ResetSoonMinWindowMins            int
+	ResetSoonMinRemaining             float64
+	Groups                            map[string]bool
+	Signals                           map[string]quota.SubscriptionSignal
+}
+
+type subscriptionRank struct {
+	blocked, softDemoted, boosted bool
+	cycleReset                    time.Time
+	cycleRemaining                float64
+}
+
+type subscriptionSelection struct {
+	policy    *SubscriptionPolicy
+	evaluated map[string]subscriptionRank
+	evidence  []model.SubscriptionEvidence
+}
+
+func (s *subscriptionSelection) evaluate(ch model.Channel, now time.Time) (r subscriptionRank) {
+	p := s.policy
+	if p == nil {
+		return r
+	}
+	if cached, ok := s.evaluated[ch.ID]; ok {
+		return cached
+	}
+	key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+	if !p.Groups[key] && !p.Groups["*"] {
+		return r
+	}
+	sig, ok := p.Signals[ch.ID]
+	if !ok {
+		sig = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonMissing}
+	} else if sig.Key != "" && sig.Key != key {
+		sig = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonMappingChanged}
+	}
+	redline := ch.Redline
+	if redline == 0 {
+		redline = p.DefaultRedline
+	}
+	if p.EnforceRedline || p.ShadowRedline {
+		eval := quota.EvaluateRedline(sig, p.Holds[key], p.Confirmations[key], ch, redline, now)
+		r.blocked = p.EnforceRedline && eval.Active
+		e := model.SubscriptionEvidence{
+			Channel: ch.ID, Key: key, Provider: sig.Provider, State: string(sig.State), UnknownWhy: sig.UnknownWhy,
+			CapturedAt: optionalTime(sig.CapturedAt), FloorWindow: sig.FloorWindow, FloorReset: optionalTime(sig.FloorReset),
+			RedlineHeld: eval.Active, RedlineUntil: optionalTime(eval.Until), RedlineSource: eval.Source,
+		}
+		if sig.Floor != nil {
+			floor := *sig.Floor
+			e.Floor = &floor
+		}
+		s.evidence = append(s.evidence, e)
+	}
+	if sig.State == quota.SignalUsable {
+		r.softDemoted = sig.Floor != nil && *sig.Floor <= p.SoftFloor &&
+			(sig.FloorReset.IsZero() || sig.FloorReset.Sub(now) > p.ResetGrace)
+		if (p.ApplyResetBoost || p.ShadowResetBoost) && !r.softDemoted && p.resetSoon(sig, redline, now) {
+			r.boosted, r.cycleReset, r.cycleRemaining = true, sig.CycleReset, *sig.CycleRemaining
+		}
+	}
+	if s.evaluated == nil {
+		s.evaluated = make(map[string]subscriptionRank)
+	}
+	s.evaluated[ch.ID] = r
+	return r
+}
+
+func optionalTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func (p *SubscriptionPolicy) resetSoon(sig quota.SubscriptionSignal, redline float64, now time.Time) bool {
+	window, ratio := p.ResetSoonWindow, p.ResetSoonRatio
+	minWindow, minRemaining := p.ResetSoonMinWindowMins, p.ResetSoonMinRemaining
+	if window <= 0 {
+		window = 24 * time.Hour
+	}
+	if ratio <= 0 {
+		ratio = .25
+	}
+	if minWindow <= 0 {
+		minWindow = 1440
+	}
+	if minRemaining <= 0 {
+		minRemaining = .20
+	}
+	ttl := sig.CycleReset.Sub(now)
+	return sig.CycleRemaining != nil && !sig.CycleReset.IsZero() && sig.CycleMinutes >= minWindow && ttl > 0 &&
+		ttl.Minutes() <= min(window.Minutes(), float64(sig.CycleMinutes)*ratio) &&
+		*sig.CycleRemaining >= max(redline+.05, minRemaining)
+}
+
+func (s *subscriptionSelection) order(kept []ranked, reason *model.RouteReason) []ranked {
+	p := s.policy
+	if p == nil {
+		return kept
+	}
+	winner := func(r ranked) string { return r.ch.ID + "/" + r.modelName }
+	if p.ApplySoftAvoid || p.ShadowSoftAvoid {
+		soft := slices.Clone(kept)
+		sortRanked(soft, true, false)
+		record := model.SoftAvoidRecord{
+			Baseline: winner(kept[0]), Chosen: winner(soft[0]), Floor: p.SoftFloor, Demoted: subscriptionChannelIDs(soft, false),
+		}
+		if p.ShadowSoftAvoid {
+			shadow := record
+			reason.Shadow = &shadow
+		}
+		if p.ApplySoftAvoid {
+			record.Applied = true
+			reason.Soft, kept = &record, soft
+		}
+	}
+	if p.ApplyResetBoost || p.ShadowResetBoost {
+		boost := slices.Clone(kept)
+		sortRanked(boost, p.ApplySoftAvoid, true)
+		reason.ResetBoost = &model.ResetBoostRecord{Applied: p.ApplyResetBoost, Baseline: winner(kept[0]),
+			Chosen: winner(boost[0]), Boosted: subscriptionChannelIDs(boost, true)}
+		if p.ApplyResetBoost {
+			kept = boost
+		}
+	}
+	return kept
+}
+
+func subscriptionChannelIDs(ordered []ranked, boost bool) []string {
+	ids := []string{}
+	for _, r := range ordered {
+		if ((!boost && r.softDemoted) || (boost && r.boosted)) && !slices.Contains(ids, r.ch.ID) {
+			ids = append(ids, r.ch.ID)
+		}
+	}
+	return ids
+}

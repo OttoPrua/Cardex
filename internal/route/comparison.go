@@ -26,7 +26,7 @@ func selectStrictComparison(ctx context.Context, req Request, tier model.Tier, n
 			return model.Route{}, reason, ErrStrictComparisonUnavailable
 		}
 		est, known := fetchEst(ctx, req.Quota, ch.ID)
-		if why := rejectReason(cand{ch: ch, est: est, known: known}, req, now); why != "" {
+		if why := rejectReason(cand{ch: ch, est: est, known: known}, req, now, false); why != "" {
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: card.Model, Reason: why})
 			return model.Route{}, reason, ErrStrictComparisonUnavailable
 		}

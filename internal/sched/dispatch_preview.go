@@ -79,14 +79,6 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 				return nil, err
 			}
 			req := launchRequest(probe, goal, available, pos, inUse, quotas, "", r.now())
-			if channel, modelName := route.EffectivePin(req); channel != "" || modelName != "" {
-				req.Channels = nil
-				for _, ch := range available {
-					if ch.Concurrency <= 0 || inUse[ch.ID] < ch.Concurrency {
-						req.Channels = append(req.Channels, ch)
-					}
-				}
-			}
 			chosen, _, err := route.Select(ctx, req)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

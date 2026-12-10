@@ -126,7 +126,7 @@ func TestCardImportCleanPreviewLeavesHomeUnchanged(t *testing.T) {
 
 func TestCardImportDispatchPreview(t *testing.T) {
 	home, _ := seedImportHome(t)
-	mustHome(t, home, "objective", "add", "--id", "o2", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
+	mustHome(t, home, "objective", "add", "--id", "o2", "--project", "p1", "--title", "dispatch")
 	withDB(t, home, func(db *store.Store) {
 		ctx := context.Background()
 		ch, err := db.GetChannel(ctx, "ch-deploy")
@@ -135,6 +135,9 @@ func TestCardImportDispatchPreview(t *testing.T) {
 		}
 		ch.Concurrency = 1
 		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{ID: "p-dev", Model: ch.Models[0], Tiers: []model.Tier{model.DefaultTier(model.KindDev)}}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -174,6 +177,33 @@ func TestCardImportDispatchPreview(t *testing.T) {
 		t.Fatalf("incompatible: %d %s %s", code, out, errb)
 	}
 	assertImportFilesUnchanged(t, home, before)
+}
+
+func TestCardImportDispatchPreviewPinnedChannelIgnoresCapacity(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "pinned", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
+	withDB(t, home, func(db *store.Store) {
+		ctx := t.Context()
+		ch, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{
+			map[string]any{"id": "a", "kind": "dev", "title": "a", "body": ""},
+			map[string]any{"id": "b", "kind": "dev", "title": "b", "body": ""},
+		},
+	})
+	out := mustHome(t, home, "card", "import", "--objective", "pinned", "--file", file, "--dispatch-preview")
+	if strings.Count(out, "将并行（预估，渠道 ch-deploy）") != 2 {
+		t.Fatal(out)
+	}
 }
 
 func TestCardImportDispatchPreviewQuotesClaimDetails(t *testing.T) {

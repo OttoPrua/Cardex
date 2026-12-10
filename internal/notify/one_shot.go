@@ -94,6 +94,21 @@ func (s *Service) persistOneShotReceipt(home, id string, state deliveryState) er
 	return nil
 }
 
+// OneShotCompleted checks a delivery pinned to one hop before replacing its manifest.
+func (s *Service) OneShotCompleted(home, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.hydrateLocked(home, id)
+	state := s.sent[id]
+	if len(state.completed) == 0 {
+		return false, err
+	}
+	if state.receiptDirty {
+		return true, s.persistOneShotReceipt(home, id, state)
+	}
+	return true, nil
+}
+
 // ConfiguredDestinationFingerprints pins initial routing from one config read.
 // The local inbox is the only safe route if that configuration is unverifiable.
 func ConfiguredDestinationFingerprints(msg Message) []string {

@@ -168,6 +168,69 @@ func TestQuestionWakeCapAndRestartRetry(t *testing.T) {
 	}
 }
 
+func TestQuestionWakeRouteLossDoesNotBlockAuthorizedMembers(t *testing.T) {
+	ctx := t.Context()
+	db, home := stallWakeTestDB(t)
+	q1 := plantWakeQuestion(t, db, "a", "q-a", model.QuestionRefusal, "model refused")
+	q2 := plantWakeQuestion(t, db, "a", "q-b", model.QuestionRefusal, "model refused")
+	q2.ScopeKind, q2.Scope = "card", "c-other"
+	if err := db.UpdateQuestion(ctx, &q2); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(4000, 0).UTC()
+	var delivered []string
+	fail := true
+	run := func() {
+		t.Helper()
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		r.mail = notify.New(func(_ context.Context, argv []string) error {
+			if fail {
+				return errors.New("fake transport failure")
+			}
+			if argv[3] != "owner-a" {
+				t.Fatalf("sent to a replacement route: %v", argv)
+			}
+			delivered = append(delivered, argv[5])
+			return nil
+		}, r.Now)
+		if err := r.notify(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setOrigin := func(origin string) {
+		t.Helper()
+		data, err := json.Marshal(map[string]string{"origin": origin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + q2.Scope, Type: "origin", Data: data, TS: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	now = now.Add(stallWakeWindow)
+	run()
+	ledger, err := loadQuestionWakes(ctx, db)
+	if err != nil || len(ledger.batches) != 1 {
+		t.Fatalf("expected a persisted failed batch: %+v, %v", ledger, err)
+	}
+	now = now.Add(2 * time.Minute)
+	setOrigin("codex:other")
+	fail = false
+	run()
+	if len(delivered) != 1 || !strings.Contains(delivered[0], q1.ID) || strings.Contains(delivered[0], q2.ID) {
+		t.Fatalf("only the still-authorized question should land: %v", delivered)
+	}
+	now = now.Add(time.Minute)
+	setOrigin("codex:owner-a")
+	run()
+	run()
+	if len(delivered) != 2 || !strings.Contains(delivered[1], q2.ID) || strings.Contains(delivered[1], q1.ID) {
+		t.Fatalf("restored question should land without repeating its sibling: %v", delivered)
+	}
+}
+
 func TestQuestionWakeMalformedRemindersPreservesInbox(t *testing.T) {
 	ctx := t.Context()
 	db, home := stallWakeTestDB(t)

@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	questionWakeEntity  = "manager:question-wakes"
-	questionWakeQueued  = "question_wake_queued"
-	questionWakeBatched = "question_wake_batched"
-	questionWakeSettled = "question_wake_settled"
+	questionWakeEntity   = "manager:question-wakes"
+	questionWakeQueued   = "question_wake_queued"
+	questionWakeBatched  = "question_wake_batched"
+	questionWakeSettled  = "question_wake_settled"
+	questionWakeReplaced = "question_wake_replaced"
 )
 
 type questionWakeItem struct {
@@ -66,13 +67,14 @@ func noteQuestionWake(ctx context.Context, db *store.Store, kind string, body an
 }
 
 type questionWakeLedger struct {
-	items   map[string]questionWakeItem
-	batches map[string]questionWakeBatch
-	settled map[string]bool
+	items    map[string]questionWakeItem
+	batches  map[string]questionWakeBatch
+	settled  map[string]bool
+	replaced map[string]bool
 }
 
 func loadQuestionWakes(ctx context.Context, db *store.Store) (questionWakeLedger, error) {
-	l := questionWakeLedger{map[string]questionWakeItem{}, map[string]questionWakeBatch{}, map[string]bool{}}
+	l := questionWakeLedger{map[string]questionWakeItem{}, map[string]questionWakeBatch{}, map[string]bool{}, map[string]bool{}}
 	events, err := db.ListEvents(ctx, questionWakeEntity)
 	if err != nil {
 		return l, err
@@ -101,12 +103,16 @@ func loadQuestionWakes(ctx context.Context, db *store.Store) (questionWakeLedger
 				return l, bad
 			}
 			l.batches[b.id()] = b
-		case questionWakeSettled:
+		case questionWakeSettled, questionWakeReplaced:
 			var id string
 			if json.Unmarshal(e.Data, &id) != nil || id == "" {
 				return l, bad
 			}
-			l.settled[id] = true
+			if e.Type == questionWakeReplaced {
+				l.replaced[id] = true
+			} else {
+				l.settled[id] = true
+			}
 		default:
 			return l, bad
 		}
@@ -178,7 +184,7 @@ func (r *Runner) deliverQuestionWakes(ctx context.Context, db *store.Store, ques
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		if !l.settled[id] {
+		if !l.settled[id] && !l.replaced[id] {
 			if err := r.deliverQuestionWake(ctx, db, l, id, current, byID, now); err != nil {
 				return err
 			}
@@ -198,7 +204,10 @@ func hasSchedulerDelivery(q model.Question) bool {
 
 func (l questionWakeLedger) batch(ctx context.Context, db *store.Store, current map[string]notify.Message, now time.Time) error {
 	assigned := map[questionWakeKey]map[string]bool{}
-	for _, b := range l.batches {
+	for manifest, b := range l.batches {
+		if l.replaced[manifest] {
+			continue
+		}
 		if assigned[b.Key] == nil {
 			assigned[b.Key] = map[string]bool{}
 		}
@@ -264,8 +273,9 @@ func (r *Runner) deliverQuestionWake(ctx context.Context, db *store.Store, l que
 	if !hasOpen {
 		return noteQuestionWake(ctx, db, questionWakeSettled, id, now)
 	}
-	var body strings.Builder
-	fmt.Fprintf(&body, "%d CardeX questions (%s). Answer each separately.\n", len(b.IDs), b.Key.Objective)
+	var lines strings.Builder
+	ready := questionWakeBatch{Key: b.Key}
+	held := questionWakeBatch{Key: b.Key}
 	for _, qid := range b.IDs {
 		item, exists := l.items[qid]
 		pin := item.Pins[b.Key.Destination]
@@ -276,7 +286,8 @@ func (r *Runner) deliverQuestionWake(ctx context.Context, db *store.Store, l que
 		if !live {
 			q, known := all[qid]
 			if !known || !item.matches(q) || (q.Answer == "" && !cardFinished(ctx, db, q)) {
-				return nil
+				held.IDs = append(held.IDs, qid)
+				continue
 			}
 			var err error
 			msg, err = r.deliveryMessage(ctx, db, q)
@@ -285,25 +296,55 @@ func (r *Runner) deliverQuestionWake(ctx context.Context, db *store.Store, l que
 			}
 		}
 		if len(notify.MatchingPinnedDestinations(msg, []string{pin})) == 0 {
-			return nil
+			held.IDs = append(held.IDs, qid)
+			continue
 		}
+		ready.IDs = append(ready.IDs, qid)
 		if live {
 			anchor, anchorPin = msg, pin
 		}
 		summary, _, _ := strings.Cut(item.Text, "\n")
-		fmt.Fprintf(&body, "- %s: %s; cardex --json question show -- %s\n", qid,
+		fmt.Fprintf(&lines, "- %s: %s; cardex --json question show -- %s\n", qid,
 			strings.Join(strings.Fields(summary), " "), quoteQuestionArg(qid))
 	}
-	if anchor.QuestionID != "" {
-		pins := []string{anchorPin}
-		msg := notify.Message{Home: anchor.Home, Objective: anchor.Objective, Origin: anchor.Origin,
-			Fallback: anchor.Fallback, Receivers: anchor.Receivers, Kind: anchor.Kind, Project: anchor.Project, Dir: anchor.Dir,
-			QuestionID: id, Text: strings.TrimSpace(body.String()), Once: true, OnceDestinations: pins, OnceAllowed: pins}
-		r.ensureMail()
-		if err := r.mail.Deliver(ctx, msg); err != nil {
-			_, failure := splitStallWakeError(err)
-			return r.handoffDelivery(ctx, db, msg, failure)
+	if anchor.QuestionID == "" {
+		return nil
+	}
+	r.ensureMail()
+	mail, checksReceipts := r.mail.(*notify.Service)
+	if checksReceipts {
+		completed, err := mail.OneShotCompleted(anchor.Home, id)
+		if err != nil {
+			return r.handoffDelivery(ctx, db, notify.Message{QuestionID: id}, err)
 		}
+		if completed {
+			return noteQuestionWake(ctx, db, questionWakeSettled, id, now)
+		}
+	}
+	if len(held.IDs) != 0 {
+		if !checksReceipts {
+			return nil
+		}
+		if err := db.WithWriteTx(ctx, func(tx context.Context) error {
+			for _, child := range []questionWakeBatch{ready, held} {
+				if err := noteQuestionWake(tx, db, questionWakeBatched, child, now); err != nil {
+					return err
+				}
+			}
+			return noteQuestionWake(tx, db, questionWakeReplaced, id, now)
+		}); err != nil {
+			return err
+		}
+		id = ready.id()
+	}
+	pins := []string{anchorPin}
+	body := fmt.Sprintf("%d CardeX questions (%s). Answer each separately.\n%s", len(ready.IDs), b.Key.Objective, lines.String())
+	msg := notify.Message{Home: anchor.Home, Objective: anchor.Objective, Origin: anchor.Origin,
+		Fallback: anchor.Fallback, Receivers: anchor.Receivers, Kind: anchor.Kind, Project: anchor.Project, Dir: anchor.Dir,
+		QuestionID: id, Text: strings.TrimSpace(body), Once: true, OnceDestinations: pins, OnceAllowed: pins}
+	if err := r.mail.Deliver(ctx, msg); err != nil {
+		_, failure := splitStallWakeError(err)
+		return r.handoffDelivery(ctx, db, msg, failure)
 	}
 	return noteQuestionWake(ctx, db, questionWakeSettled, id, now)
 }

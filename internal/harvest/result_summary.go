@@ -32,27 +32,23 @@ func ResultSummaryLine(home string, attempt model.Attempt) string {
 		return ""
 	}
 	text := strings.ReplaceAll(strings.TrimPrefix(string(raw), "\uFEFF"), "\r\n", "\n")
-	headings := headingRE.FindAllStringSubmatchIndex(text, -1)
-	for i, h := range headings {
-		title := normHeading(text[h[4]:h[5]])
-		if title != "结论" && title != "复核结论" {
+	sections := splitSections(text)
+	for i, s := range sections {
+		if s.name != "结论" && s.name != "复核结论" {
 			continue
 		}
-		end := len(text)
-		for _, next := range headings[i+1:] {
-			if next[3]-next[2] <= h[3]-h[2] {
-				end = next[0]
+		line, _, _ := strings.Cut(strings.TrimSpace(s.body), "\n")
+		for _, next := range sections[i+1:] {
+			if line != "" {
 				break
 			}
-		}
-		line := ""
-		for candidate := range strings.SplitSeq(text[h[1]:end], "\n") {
-			candidate = strings.TrimSpace(candidate)
-			if candidate != "" && !headingRE.MatchString(candidate) {
-				line = candidate
+			_, known := knownHeadings[next.name]
+			if known || next.level <= s.level {
 				break
 			}
+			line, _, _ = strings.Cut(strings.TrimSpace(next.body), "\n")
 		}
+		line = strings.TrimSpace(line)
 		const limit = 240
 		if len(line) > limit {
 			end := limit

@@ -267,19 +267,30 @@ func (q *Service) rejectStaleMerge(ctx context.Context, card *model.Card, pass b
 			return nil
 		}
 		requeued := false
+		reviewActive := false
 		if pass.ReviewCardID != "" {
-			if rev, rerr := q.DB.GetCard(ctx, pass.ReviewCardID); rerr == nil &&
-				rev.Kind == model.KindReview && (rev.Status == model.CardDone || rev.Status == model.CardPaused) {
-				rev.Status = model.CardReady
-				rev.WaitReason = ""
-				if err := q.DB.UpdateCard(ctx, &rev); err != nil {
-					return err
+			if rev, rerr := q.DB.GetCard(ctx, pass.ReviewCardID); rerr == nil && rev.Kind == model.KindReview {
+				switch rev.Status {
+				case model.CardDone, model.CardPaused:
+					rev.Status = model.CardReady
+					rev.WaitReason = ""
+					if err := q.DB.UpdateCard(ctx, &rev); err != nil {
+						return err
+					}
+					requeued = true
+					reviewActive = true
+				case model.CardReady, model.CardRunning:
+					reviewActive = true
 				}
-				requeued = true
 			}
 		}
-		fresh.Status = model.CardReviewing
-		fresh.WaitReason = ""
+		if reviewActive {
+			fresh.Status = model.CardReviewing
+			fresh.WaitReason = ""
+		} else {
+			fresh.Status = model.CardNeedsInput
+			fresh.WaitReason = "review_stale_at_merge"
+		}
 		if err := q.DB.UpdateCard(ctx, &fresh); err != nil {
 			return err
 		}

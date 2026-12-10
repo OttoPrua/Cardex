@@ -1221,3 +1221,46 @@ func TestMergeQueueUsesReviewerAttemptCheckoutOnReReview(t *testing.T) {
 		}
 	})
 }
+
+func TestMergeQueueStalePassWithCanceledReviewNeedsInput(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	c := commitCard(t, db, repo, obj, "main", "c-canceled-rv", "f.txt", "v1\n")
+	baseMain, _ := gitRev(repo, "main")
+	head1, _ := gitRev(repo, CardBranch(obj, c.ID))
+	rev := model.Card{
+		ID:        "rv-canceled",
+		Objective: obj,
+		Kind:      model.KindReview,
+		Title:     "review",
+		Tier:      model.TierT2,
+		Status:    model.CardCanceled,
+		Deps:      []string{c.ID},
+	}
+	if err := db.CreateCard(ctx, &rev); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, c.ID, `{"review_card_id":"`+rev.ID+`","review_attempt_id":"a-rv-canceled","verdict":"pass","verdict_coordinate":{"status":"bound","base":"`+baseMain+`","head":"`+head1+`"}}`)
+	commitInWorktree(t, c.Worktree, "f.txt", "v2\n", "v2")
+
+	q := New(db)
+	if err := q.Enqueue(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Step(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	if gotMain, _ := gitRev(repo, "main"); gotMain != baseMain {
+		t.Fatalf("main moved %s -> %s despite stale pass", baseMain, gotMain)
+	}
+	got, err := db.GetCard(ctx, c.ID)
+	if err != nil || got.Status != model.CardNeedsInput || got.WaitReason != "review_stale_at_merge" {
+		t.Fatalf("card = %+v %v, want needs_input with wait_reason=review_stale_at_merge", got, err)
+	}
+	gotRev, err := db.GetCard(ctx, rev.ID)
+	if err != nil || gotRev.Status != model.CardCanceled {
+		t.Fatalf("review card = %+v %v, want canceled", gotRev, err)
+	}
+}

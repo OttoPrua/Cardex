@@ -167,12 +167,11 @@ func serveChannels(w http.ResponseWriter, r *http.Request, asJSON bool) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	view, err := loadChannels(r.Context(), db)
+	view, err := loadChannels(r.Context(), db, home)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	loadSubscriptions(home, view)
 	view.Tab = "models"
 	if r.URL.Query().Get("tab") == "quota" {
 		view.Tab = "quota"

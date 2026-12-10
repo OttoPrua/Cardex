@@ -63,7 +63,10 @@ func loadSubscriptionPolicy(home string, channels []model.Channel, now time.Time
 	if home == "" {
 		return nil
 	}
-	c := LoadConfig(home).SubscriptionRouting
+	return SubscriptionPolicyFor(home, channels, now, LoadConfig(home).SubscriptionRouting)
+}
+
+func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time, c SubscriptionRoutingConfig) *route.SubscriptionPolicy {
 	if c.Mode == "off" && c.RedlineMode == "off" && c.ResetBoostMode == "off" {
 		return nil
 	}

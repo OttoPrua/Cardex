@@ -1,0 +1,181 @@
+package sched
+
+import (
+	"context"
+	"errors"
+
+	"github.com/OttoPrua/Cardex/internal/host"
+	"github.com/OttoPrua/Cardex/internal/loop"
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
+	"github.com/OttoPrua/Cardex/internal/store"
+)
+
+type RouteSimulation struct {
+	Card     string                     `json:"card"`
+	Tier     model.Tier                 `json:"tier"`
+	Kind     model.CardKind             `json:"kind"`
+	Status   model.CardStatus           `json:"status"`
+	Path     string                     `json:"path"`
+	Current  *SimulatedRoute            `json:"current,omitempty"`
+	Soft     *SimulatedRoute            `json:"soft,omitempty"`
+	Full     *SimulatedRoute            `json:"full,omitempty"`
+	Diverged bool                       `json:"diverged"`
+	Signals  []quota.SubscriptionStatus `json:"signals,omitempty"`
+	Coverage []string                   `json:"coverage"`
+}
+
+type SimulatedRoute struct {
+	Route  model.Route       `json:"route"`
+	Reason model.RouteReason `json:"reason"`
+	Error  string            `json:"error,omitempty"`
+}
+
+func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy string) (RouteSimulation, error) {
+	card, err := db.GetCard(ctx, id)
+	if err != nil {
+		return RouteSimulation{}, err
+	}
+	out := RouteSimulation{Card: id, Tier: card.Tier, Kind: card.Kind, Status: card.Status, Path: "automatic",
+		Coverage: []string{"automatic routing only; no classification, checkout, claim, fill, pin release, or future occupancy changes"}}
+	if !out.Tier.Valid() || out.Tier == model.TierNone {
+		out.Tier = model.DefaultTier(card.Kind)
+	}
+	obj, err := db.GetObjective(ctx, card.Objective)
+	if err != nil {
+		return out, err
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		return out, err
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		return out, err
+	}
+	req := routingRequest(card, obj, channels, rows)
+	pinCh, pinModel := route.EffectivePin(req)
+	events, err := db.ListEvents(ctx, "card:"+id)
+	if err != nil {
+		return out, err
+	}
+	_, recovery := route.RecoveryPin(card, events)
+	_, _, _, held := loop.ReviewHold(card)
+	switch {
+	case card.StrictComparison():
+		out.Path = "strict_comparison"
+	case len(route.ExplicitCompatibleHold(req)) != 0:
+		out.Path = "api_hold"
+	case held:
+		out.Path = "held_review"
+	case recovery:
+		out.Path = "approved_recovery_pin"
+	default:
+		if pinCh == "" {
+			_, saved, err := savedLaunchRoute(ctx, db, id)
+			if err != nil {
+				return out, err
+			}
+			if saved {
+				out.Path = "saved_route"
+			}
+		}
+		if out.Path == "automatic" && (pinCh != "" || pinModel != "") {
+			out.Path = "pinned"
+		}
+	}
+	if out.Path != "automatic" {
+		return out, nil
+	}
+	inUse, resume, err := simulationOccupancy(ctx, db, card.ID)
+	if err != nil {
+		return out, err
+	}
+	if resume {
+		out.Path = "open_attempt"
+		return out, nil
+	}
+	quotas, err := r.quotaView(ctx, db, channels)
+	if err != nil {
+		return out, err
+	}
+	now := r.now()
+	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
+	out.Signals = quota.SubscriptionStatuses(r.Home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
+	req = BuildRouteRequest(RouteInputs{Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse}, card, now)
+	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {
+		req.SubscriptionPolicy = loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
+		picked, reason, err := route.Select(ctx, req)
+		result := &SimulatedRoute{Route: picked, Reason: reason}
+		if errors.Is(err, route.ErrNoCandidate) {
+			result.Error = err.Error()
+			err = nil
+		}
+		return result, err
+	}
+	out.Current, err = run(cfg)
+	if err != nil || policy == "current" {
+		return out, err
+	}
+	cfg.Mode, cfg.RedlineMode, cfg.ResetBoostMode = "soft", "off", "off"
+	if len(cfg.Groups) == 0 {
+		cfg.Groups = map[string]bool{"*": true}
+	}
+	if policy == "soft" {
+		out.Soft, err = run(cfg)
+		out.Diverged = out.Current.Route != out.Soft.Route
+	} else {
+		cfg.RedlineMode, cfg.ResetBoostMode = "enforce", "on"
+		out.Full, err = run(cfg)
+		out.Diverged = out.Current.Route != out.Full.Route
+	}
+	return out, err
+}
+
+func simulationOccupancy(ctx context.Context, db *store.Store, cardID string) (map[string]int, bool, error) {
+	cards, err := db.ListCards(ctx, "")
+	if err != nil {
+		return nil, false, err
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		return nil, false, err
+	}
+	byID, live := map[string]model.Card{}, map[string]bool{}
+	for _, c := range cards {
+		byID[c.ID] = c
+	}
+	for _, a := range attempts {
+		active := host.LiveHost(a)
+		if active {
+			live[a.Card] = true
+		}
+		if a.Card == cardID && (active || (a.PID == 0 && attemptOpen(a))) {
+			return nil, true, nil
+		}
+	}
+	inUse := map[string]int{}
+	for _, a := range attempts {
+		if !attemptOccupies(a) {
+			continue
+		}
+		c := byID[a.Card]
+		if a.PID == 0 {
+			if c.StrictDeps {
+				continue
+			}
+			if !live[c.ID] && (c.Status == model.CardReady || (c.Status == model.CardWaiting && c.WaitReason == model.PreparedRetainedCheckoutWait) || c.GeneratedFileClaimWait()) {
+				provisional, err := db.IsProvisionalRetainedPreparation(ctx, c, a)
+				if err != nil {
+					return nil, false, err
+				}
+				if provisional {
+					continue
+				}
+			}
+		}
+		inUse[a.Route.Channel]++
+	}
+	return inUse, false, nil
+}

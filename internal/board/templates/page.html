@@ -975,7 +975,8 @@ a.ic-title:hover{text-decoration:underline}
 <div class="kv" style="margin-top:16px"><span>占用 / 本地并发</span><b>{{.Occupied}} / {{if .Concurrency}}{{.Concurrency}}{{else}}不设上限{{end}}</b><span>渠道配置等级</span><b>{{if .Tier}}{{.Tier}}{{else}}unknown{{end}}</b><span>本地额度保留比例</span><b>{{.ReserveLabel}}</b></div>
 {{if .Concurrency}}<div class="bar"><i style="width:{{load .Occupied .Concurrency}}"></i></div>{{end}}
 <div class="subscription"><span>供应商订阅余量{{with .Subscription}} · {{.Provider}}{{end}}</span><b>{{if .Subscription}}{{.Subscription.StateLabel}}{{else}}unknown（未接入）{{end}}</b></div>
-{{with .Subscription}}
+{{if .Mapping}}<div class="meta"><span>映射确认：{{.Mapping}}</span>{{if .HeldUntil}}<span>红线锁存（held until <time datetime="{{.HeldUntil}}">{{.HeldUntil}}</time>）</span>{{end}}</div>
+{{end}}{{with .Subscription}}
 <div class="meta" style="margin-top:10px"><span>来源 CodexBar / {{if .Source}}{{.Source}}{{else}}unknown{{end}}</span><span>采集 {{if .CapturedAt}}<time data-measured datetime="{{.CapturedAt}}">{{.CapturedAt}}</time>{{else}}unknown{{end}}</span></div>
 {{if .Windows}}<ul class="rows" style="margin-top:6px">{{range .Windows}}<li class="win"><div class="grow"><div class="win-top"><b>{{.Name}}</b><span>订阅剩余 {{.PercentLabel}}</span></div><div class="bar{{if not .Remaining}} unknown{{end}}"><i style="width:{{pct .Remaining}}"></i></div><div class="meta"><span>重置 {{if .ResetAt}}<time datetime="{{.ResetAt}}">{{.ResetAt}}</time>{{else}}unknown{{end}}</span></div></div></li>{{end}}</ul>{{end}}
 {{if .Credits}}<div class="meta" style="margin-top:10px"><span>Codex 额外额度 {{.CreditsLabel}}（不是美元余额）</span><span>采集 <time data-measured datetime="{{.CreditsAt}}">{{.CreditsAt}}</time></span></div>{{end}}

@@ -37,7 +37,7 @@ func TestSubscriptionHTMLAndJSON(t *testing.T) {
 		}
 	}
 	body := do(t, http.MethodGet, "/channels?tab=quota").Body.String()
-	for _, want := range []string{"订阅剩余 0%", "有效快照", "unknown（未接入）", "15 分钟内有效", "不是供应商余额", `time data-measured datetime="` + now.Format(time.RFC3339)} {
+	for _, want := range []string{"订阅剩余 0%", "有效快照", "映射确认：unconfirmed", "unknown（未接入）", "15 分钟内有效", "不是供应商余额", `time data-measured datetime="` + now.Format(time.RFC3339)} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing %q", want)
 		}
@@ -61,6 +61,55 @@ func TestSubscriptionHTMLAndJSON(t *testing.T) {
 	if !reflect.DeepEqual(before, snapshot(t, db)) {
 		t.Fatal("read-only board modified database")
 	}
+}
+
+func TestPlainChannelMatchesPreSubscriptionMappingBoard(t *testing.T) {
+	db, _ := openHome(t)
+	must(t, db.CreateChannel(t.Context(), &model.Channel{
+		ID: "plain-channel", Runner: model.RunnerFake, Tier: model.TierT1, Models: []string{"plain-model"}, Health: model.HealthOK,
+	}))
+	const wantHTML = `<article class="panel channel">
+<div class="ch-head" id="channel-plain-channel"><div class="grow"><div class="title">plain-channel</div><div class="meta"><span>fake</span><span>订阅组 unknown（未标记）</span></div></div><span class="pill t-ok">正常</span></div>
+<div class="meta"><span class="chip">plain-model</span></div>
+<div class="kv" style="margin-top:16px"><span>占用 / 本地并发</span><b>0 / 不设上限</b><span>渠道配置等级</span><b>T1</b><span>本地额度保留比例</span><b>0%</b></div>
+
+<div class="subscription"><span>供应商订阅余量</span><b>unknown（未接入）</b></div>
+
+<p class="quota-caption">以下为 CardeX 本地窗口快照，不是供应商余额。</p>
+<span class="k">health ok redline 0 occupied 0 concurrency 0</span>
+<div class="empty">本地额度 unknown · 没有窗口记录。</div>
+</article>`
+	html := do(t, http.MethodGet, "/channels?tab=quota")
+	_, article, found := strings.Cut(html.Body.String(), `<article class="panel channel">`)
+	article, _, closed := strings.Cut(article, "</article>")
+	if got := `<article class="panel channel">` + article + "</article>"; html.Code != http.StatusOK || !found || !closed || got != wantHTML {
+		t.Errorf("plain channel HTML changed (HTTP %d):\n%s", html.Code, got)
+	}
+	api := do(t, http.MethodGet, "/api/channels?tab=quota")
+	var payload struct {
+		Channels []json.RawMessage `json:"channels"`
+	}
+	must(t, json.Unmarshal(api.Body.Bytes(), &payload))
+	const wantJSON = `{"id":"plain-channel","runner":"fake","source_group":"","tier":"T1","models":["plain-model"],"health":"ok","redline":0,"concurrency":0,"occupied":0,"windows":[]}`
+	if api.Code != http.StatusOK || len(payload.Channels) != 1 || string(payload.Channels[0]) != wantJSON {
+		t.Errorf("plain channel JSON changed (HTTP %d): %s", api.Code, api.Body)
+	}
+}
+
+func TestSubscriptionMappingAndHoldOnBoard(t *testing.T) {
+	db, home := seedCurrent(t)
+	ch, err := db.GetChannel(t.Context(), "ch-main")
+	must(t, err)
+	ch.Redline = .1
+	must(t, db.UpdateChannel(t.Context(), &ch))
+	now := time.Now().UTC().Truncate(time.Second)
+	confirm, err := quota.SaveMappingConfirmation(home, ch, "codex", now)
+	must(t, err)
+	reset := now.Add(time.Hour)
+	must(t, quota.SaveRedlineHold(home, quota.RedlineHold{Key: confirm.Key, Provider: confirm.Provider,
+		Fingerprint: confirm.Fingerprint, Floor: .05, Redline: .1, ResetAt: reset}))
+	assertContains(t, do(t, http.MethodGet, "/channels?tab=quota").Body.String(), "映射确认：confirmed", "held until", reset.Format(time.RFC3339))
+	assertContains(t, do(t, http.MethodGet, "/api/channels?tab=quota").Body.String(), `"subscription_mapping":"confirmed"`, `"subscription_held_until":"`+reset.Format(time.RFC3339)+`"`)
 }
 
 func TestModelActivityGroupsActualRoutes(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/apiusage"
 	"github.com/OttoPrua/Cardex/internal/host"
@@ -21,6 +22,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/positioning"
 	"github.com/OttoPrua/Cardex/internal/question"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/sched"
 	"github.com/OttoPrua/Cardex/internal/scorecard"
@@ -924,18 +926,26 @@ func channelCheck(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	return 0
 }
 
-const routeGroupUsage = `route — explain a card's recorded route
-purpose: print the stored structured route reason (candidates, filtered reasons, and scores)
+const routeGroupUsage = `route — inspect recorded and hypothetical routes
+purpose: explain, simulate, and summarize subscription routing without writing to the store
 
 parameters:
   explain <card> --json
+  simulate <card> [--policy current|soft|full] [--json]
+  shadow-report [--since 7d] [--compare <from>..<to>] [--json]
 `
 
 func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	if groupHelp(stdout, args, routeGroupUsage) {
 		return 0
 	}
-	if args[0] != "explain" {
+	switch args[0] {
+	case "simulate":
+		return routeSimulate(home, asJSON, args[1:], stdout, stderr)
+	case "shadow-report":
+		return routeShadowReport(home, asJSON, args[1:], stdout, stderr)
+	case "explain":
+	default:
 		fmt.Fprintf(stderr, "unknown route verb %q\n", args[0])
 		return 2
 	}
@@ -947,29 +957,50 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 		fmt.Fprintln(stderr, "route explain <card>")
 		return 2
 	}
-	db, err := openStore(home)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer db.Close()
 	cardID := fs.Arg(0)
-	if _, err := db.GetCard(context.Background(), cardID); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	attempts, err := db.ListAttempts(context.Background(), cardID)
+	var result routeExplanation
+	err := inspectRoutes(home, func(dir string, db *store.Store) error {
+		var err error
+		result, err = explainRoute(dir, db, cardID, !asJSON)
+		return err
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	reason := model.RouteReason{
+	if !asJSON {
+		fmt.Fprintf(stdout, "card %s\n", cardID)
+	}
+	code := writeJSON(stdout, result)
+	if !asJSON && code == 0 && result.note != "" {
+		fmt.Fprintln(stdout, result.note)
+	}
+	return code
+}
+
+type routeExplanation struct {
+	model.RouteReason
+	Comparison  *model.ComparisonResult    `json:"comparison_result,omitempty"`
+	Metering    *apiusage.View             `json:"api_metering,omitempty"`
+	Current     []quota.SubscriptionStatus `json:"current_subscription,omitempty"`
+	RedlineMode string                     `json:"subscription_redline_mode,omitempty"`
+	note        string
+}
+
+func explainRoute(home string, db *store.Store, cardID string, text bool) (routeExplanation, error) {
+	ctx := context.Background()
+	if _, err := db.GetCard(ctx, cardID); err != nil {
+		return routeExplanation{}, err
+	}
+	attempts, err := db.ListAttempts(ctx, cardID)
+	if err != nil {
+		return routeExplanation{}, err
+	}
+	out := routeExplanation{RouteReason: model.RouteReason{
 		Candidates: []model.RouteCandidate{},
 		Filtered:   []model.FilteredCandidate{},
 		Scores:     []model.RouteScore{},
-	}
-	var comparison *model.ComparisonResult
-	var metering *apiusage.View
+	}}
 	if len(attempts) > 0 {
 		best := attempts[0]
 		for _, attempt := range attempts[1:] {
@@ -977,33 +1008,31 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 				best = attempt
 			}
 		}
-		reason = best.RouteReason
-		if e, meteringErr := db.GetAPIAttemptMetering(context.Background(), best); meteringErr == nil && e != nil {
+		out.RouteReason = best.RouteReason
+		if e, meteringErr := db.GetAPIAttemptMetering(ctx, best); meteringErr == nil && e != nil {
 			v := e.View()
-			metering = &v
+			out.Metering = &v
 		}
 		if best.StrictComparison() {
-			comparison, err = db.GetStrictComparisonResult(context.Background(), best.ID)
+			out.Comparison, err = db.GetStrictComparisonResult(ctx, best.ID)
 			if err != nil {
-				fmt.Fprintln(stderr, err)
-				return 1
+				return out, err
 			}
 		}
 	}
-	if !asJSON {
-		fmt.Fprintf(stdout, "card %s\n", cardID)
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		return out, err
 	}
-	code := writeJSON(stdout, struct {
-		model.RouteReason
-		Comparison *model.ComparisonResult `json:"comparison_result,omitempty"`
-		Metering   *apiusage.View          `json:"api_metering,omitempty"`
-	}{reason, comparison, metering})
-	if !asJSON && code == 0 {
-		if line := lastNoCandidate(db, cardID); line != "" {
-			fmt.Fprintln(stdout, line)
-		}
+	cfg := loop.LoadConfig(home).SubscriptionRouting
+	out.Current = quota.SubscriptionStatuses(home, channels, time.Now(), cfg.MaxAge, cfg.DefaultRedline)
+	if len(out.Current) > 0 {
+		out.RedlineMode = cfg.RedlineMode
 	}
-	return code
+	if text {
+		out.note = lastNoCandidate(db, cardID)
+	}
+	return out, nil
 }
 
 // lastNoCandidate is the newest scheduler note on why the card was not dispatched.

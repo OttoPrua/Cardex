@@ -89,6 +89,9 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 			return nil, err
 		}
 		forecast := previewCardGate(c, obj, byID, sameRepo)
+		if forecast.Status == "" && len(route.ExplicitCompatibleHold(routingRequest(c, obj, channels, nil))) != 0 {
+			forecast = queuedPreview("channel", model.CompatibleRuntimeHold)
+		}
 		if forecast.Status == "" {
 			probe, goal, available, _, err := releaseUnusablePin(ctx, r.now(), c, obj, channels, quotas)
 			if err != nil {

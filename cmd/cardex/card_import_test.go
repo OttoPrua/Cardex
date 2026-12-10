@@ -276,6 +276,42 @@ func TestCardImportDispatchPreviewQuotesClaimDetails(t *testing.T) {
 	}
 }
 
+func TestCardImportDispatchPreviewDoesNotReleaseHeldAPIPin(t *testing.T) {
+	home, _ := seedImportHome(t)
+	withDB(t, home, func(db *store.Store) {
+		ctx := t.Context()
+		legacy, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{ID: "p-dev", Model: legacy.Models[0], Tiers: []model.Tier{model.DefaultTier(model.KindDev)}}); err != nil {
+			t.Fatal(err)
+		}
+		api := model.Channel{ID: "held-api", Runner: model.RunnerClaude, Tier: legacy.Tier,
+			Health: model.HealthDegraded, EngineProfile: model.CompatibleEnginePrefix + "fixture",
+			Models: legacy.Models}
+		if err := db.CreateChannel(ctx, &api); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, "o1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj.Channel = api.ID
+		if err := db.UpdateObjective(ctx, &obj); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards":   []any{map[string]any{"id": "a", "kind": "dev", "title": "a", "body": ""}},
+	})
+	out := mustHome(t, home, "card", "import", "--objective", "o1", "--file", file, "--dispatch-preview")
+	if !strings.Contains(out, model.CompatibleRuntimeHold) || strings.Contains(out, "将并行") {
+		t.Fatal(out)
+	}
+}
+
 func importFiles(t *testing.T, home string) map[string][]byte {
 	t.Helper()
 	entries, err := os.ReadDir(home)

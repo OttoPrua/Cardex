@@ -169,16 +169,20 @@ func TestCardShowReceipt(t *testing.T) {
 }
 
 func TestCardShowReceiptTemplateSummary(t *testing.T) {
-	for _, test := range []struct{ kind, result, want string }{
-		{"research", "## 事实\n\n### Q1\n结论：找到了定义\n证据：a.go:1", "结论：找到了定义"},
-		{"backlog", "## backlog\n\n整理导入说明\n第二行", "整理导入说明"},
-		{"uppercase backlog", "## BACKLOG\n\n整理导入说明", "整理导入说明"},
-		{"tab backlog", "##\tBacklog\n\n整理导入说明", "整理导入说明"},
+	for _, test := range []struct {
+		name         string
+		kind         model.CardKind
+		result, want string
+	}{
+		{"research", model.KindResearch, "## 事实\n\n### Q1\n结论：找到了定义\n证据：a.go:1", "结论：找到了定义"},
+		{"backlog", model.KindBacklog, "## backlog\n\n整理导入说明\n第二行", "整理导入说明"},
+		{"uppercase backlog", model.KindBacklog, "## BACKLOG\n\n整理导入说明", "整理导入说明"},
+		{"tab backlog", model.KindBacklog, "##\tBacklog\n\n整理导入说明", "整理导入说明"},
 	} {
-		t.Run(test.kind, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			home := t.TempDir()
 			writeShowFile(t, home, "a", "result.md", test.result)
-			if got := receiptSummaryLine(home, model.Attempt{ID: "a"}); got != test.want {
+			if got := receiptSummaryLine(home, model.Attempt{ID: "a"}, test.kind); got != test.want {
 				t.Fatalf("summary %q, want %q", got, test.want)
 			}
 		})

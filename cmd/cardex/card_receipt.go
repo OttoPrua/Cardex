@@ -107,7 +107,7 @@ func loadCardReceipt(ctx context.Context, db *store.Store, home, id string) (car
 	}
 	if latest.ID != "" {
 		r.Outcome = latest.Outcome
-		r.SummaryFirstLine = receiptSummaryLine(home, latest)
+		r.SummaryFirstLine = receiptSummaryLine(home, latest, c.Kind)
 	}
 	q, err := db.FindPendingCardQuestion(ctx, id)
 	if err != nil {
@@ -161,6 +161,6 @@ func receiptReviewHead(ctx context.Context, db *store.Store, home string, candid
 	return harvest.VerdictUnknown, nil
 }
 
-func receiptSummaryLine(home string, a model.Attempt) string {
-	return clipBriefText(harvest.ReceiptSummaryLine(home, a))
+func receiptSummaryLine(home string, a model.Attempt, kind model.CardKind) string {
+	return clipBriefText(harvest.ResultSummaryLine(home, a, kind))
 }

@@ -77,7 +77,8 @@ func decideFreeze(layer model.Layer, mode model.FreezeMode) freezeKind {
 	}
 }
 
-func blocksFreezable(q model.OpenQuestion) bool {
+// BlocksFreezable reports whether a design question prevents freezing a node.
+func BlocksFreezable(q model.OpenQuestion) bool {
 	if q.Type == model.OQOwner {
 		return false
 	}
@@ -86,7 +87,7 @@ func blocksFreezable(q model.OpenQuestion) bool {
 
 func nodeBlocked(n model.DesignNode) bool {
 	for _, q := range n.OpenQuestions {
-		if blocksFreezable(q) {
+		if BlocksFreezable(q) {
 			return true
 		}
 	}

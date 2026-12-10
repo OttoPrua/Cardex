@@ -37,6 +37,7 @@ type objectiveResumeView struct {
 	Recent           []objectiveResumeAnswer `json:"recent_decisions"`
 	DecisionTotal    int                     `json:"decisions_total"`
 	UndatedDecisions int                     `json:"undated_decisions"`
+	NodeTree         *[]objectiveBriefNode   `json:"node_tree,omitempty"`
 }
 
 type objectiveResumeNode struct {
@@ -84,8 +85,9 @@ type objectivePendingCard struct {
 }
 
 func objectiveResumeBrief(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("objective brief", "recover the current objective in one screen", "<id> [--pending] --json", stdout, stderr)
+	fs := newFlagSet("objective brief", "recover the current objective in one screen", "<id> [--pending | --node-tree] --json", stdout, stderr)
 	pending := fs.Bool("pending", false, "list unanswered questions with options, failed and needs_input cards, and recent merges")
+	nodeTree := fs.Bool("node-tree", false, "include the design node tree and current blockers")
 	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
 		return code
 	}
@@ -93,49 +95,84 @@ func objectiveResumeBrief(home string, asJSON bool, args []string, stdout, stder
 		fmt.Fprintln(stderr, "objective brief <id> [--pending]")
 		return 2
 	}
+	if *pending && *nodeTree {
+		fmt.Fprintln(stderr, "--pending and --node-tree select different output formats")
+		return 2
+	}
 	if *pending {
 		return objectivePendingBrief(home, asJSON, fs.Arg(0), stdout, stderr)
 	}
-	db, err := openStore(home)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer db.Close()
 	var view objectiveResumeView
-	err = db.WithTx(context.Background(), func(ctx context.Context) error {
-		o, err := db.GetObjective(ctx, fs.Arg(0))
-		if err != nil {
-			return err
-		}
-		nodes, err := db.ListNodes(ctx, o.ID)
-		if err != nil {
-			return err
-		}
-		cards, err := db.ListCardWaitStates(ctx, o.ID)
-		if err != nil {
-			return err
-		}
-		qs, err := db.ListQuestions(ctx, o.ID)
-		if err != nil {
-			return err
-		}
-		events, err := db.ListEvents(ctx, "objective:"+o.ID)
-		if err != nil {
-			return err
-		}
-		var visible []model.Question
-		for _, q := range qs {
-			projected := loop.PresentManualQuestion(ctx, db, q)
-			if projected.Kind == model.QuestionManualIntegration &&
-				(projected.Answer == model.OptionalManualHeld || projected.Answer == model.OptionalManualRetired) {
-				continue
+	read := func(db *store.Store) error {
+		return db.WithTx(context.Background(), func(ctx context.Context) error {
+			o, err := db.GetObjective(ctx, fs.Arg(0))
+			if err != nil {
+				return err
 			}
-			visible = append(visible, projected)
+			nodes, err := db.ListNodes(ctx, o.ID)
+			if err != nil {
+				return err
+			}
+			var cards []model.Card
+			if *nodeTree {
+				cards, err = db.ListCards(ctx, o.ID)
+			} else {
+				cards, err = db.ListCardWaitStates(ctx, o.ID)
+			}
+			if err != nil {
+				return err
+			}
+			qs, err := db.ListQuestions(ctx, o.ID)
+			if err != nil {
+				return err
+			}
+			events, err := db.ListEvents(ctx, "objective:"+o.ID)
+			if err != nil {
+				return err
+			}
+			var visible []model.Question
+			for _, q := range qs {
+				projected := loop.PresentManualQuestion(ctx, db, q)
+				if projected.Kind == model.QuestionManualIntegration &&
+					(projected.Answer == model.OptionalManualHeld || projected.Answer == model.OptionalManualRetired) {
+					continue
+				}
+				visible = append(visible, projected)
+			}
+			view = buildObjectiveResume(o, nodes, cards, visible, events)
+			if *nodeTree {
+				tree, err := loadObjectiveNodeTree(ctx, db, o.ID, nodes, cards, visible)
+				if err != nil {
+					return err
+				}
+				view.NodeTree = &tree
+			}
+			return nil
+		})
+	}
+	var err error
+	if *nodeTree {
+		dir, pathErr := homePath(home)
+		if pathErr == nil {
+			pathErr = homeguard.Check(dir)
 		}
-		view = buildObjectiveResume(o, nodes, cards, visible, events)
-		return nil
-	})
+		if pathErr != nil {
+			err = pathErr
+		} else {
+			var readErr error
+			err = store.Inspect(filepath.Join(dir, "cardex.db"), func(db *store.Store) { readErr = read(db) })
+			if err == nil {
+				err = readErr
+			}
+		}
+	} else {
+		db, openErr := openStore(home)
+		err = openErr
+		if err == nil {
+			defer db.Close()
+			err = read(db)
+		}
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -155,6 +192,9 @@ func objectiveResumeBrief(home string, asJSON bool, args []string, stdout, stder
 	fmt.Fprintf(stdout, "recent decisions\t%d dated / %d total\n", view.DecisionTotal-view.UndatedDecisions, view.DecisionTotal)
 	for _, q := range view.Recent {
 		fmt.Fprintf(stdout, "  %s\t%s → %s\n", q.ID, q.Text, q.Answer)
+	}
+	if view.NodeTree != nil {
+		printObjectiveNodeTree(stdout, *view.NodeTree)
 	}
 	return 0
 }
@@ -245,16 +285,14 @@ func hasObjectiveWork(cards []model.Card) bool {
 	return false
 }
 
-// pendingObjectiveBrief is true when this invocation is `objective brief --pending`.
-// Main uses it to skip home provisioning before the command runs.
-func pendingObjectiveBrief(rest []string) bool {
+func readOnlyObjectiveBrief(rest []string) bool {
 	if len(rest) < 2 || rest[0] != "objective" || rest[1] != "brief" {
 		return false
 	}
-	return pendingFlagOn(rest[2:])
+	return briefBoolFlagOn(rest[2:], "pending") || briefBoolFlagOn(rest[2:], "node-tree")
 }
 
-func pendingFlagOn(args []string) bool {
+func briefBoolFlagOn(args []string, flag string) bool {
 	on := false
 	for _, arg := range args {
 		if arg == "--" {
@@ -264,7 +302,7 @@ func pendingFlagOn(args []string) bool {
 			continue
 		}
 		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if name != "pending" {
+		if name != flag {
 			continue
 		}
 		if !hasValue {

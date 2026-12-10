@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -31,6 +32,30 @@ type noCandidateExplanation struct {
 	Tier   string `json:"tier"`
 	Reason string `json:"reason"`
 	Hint   string `json:"hint"`
+}
+
+type subscriptionNoCandidate struct {
+	reason model.RouteReason
+	tier   model.Tier
+}
+
+func (e subscriptionNoCandidate) Error() string { return route.ErrNoCandidate.Error() }
+func (e subscriptionNoCandidate) Unwrap() error { return route.ErrNoCandidate }
+
+func subscriptionRefusal(reason model.RouteReason, card model.Card, classified model.Tier) error {
+	for _, f := range reason.Filtered {
+		if f.Reason == route.ReasonSubscriptionRedline {
+			tier := card.Tier
+			if !tier.Valid() || tier == model.TierNone {
+				tier = classified
+			}
+			if !tier.Valid() || tier == model.TierNone {
+				tier = model.DefaultTier(card.Kind)
+			}
+			return subscriptionNoCandidate{reason, tier}
+		}
+	}
+	return nil
 }
 
 func hasModelRows(pos []model.Positioning) bool {
@@ -75,6 +100,10 @@ func explainNoCandidate(ctx context.Context, card model.Card, obj model.Objectiv
 		out.Hint = "list the model for this tier or add it to a channel, then cardex positioning propose / approve"
 		return out, true
 	}
+	return describeFiltered(out, channels, why)
+}
+
+func describeFiltered(out noCandidateExplanation, channels []model.Channel, why model.RouteReason) (noCandidateExplanation, bool) {
 	health := map[string]string{}
 	for _, ch := range channels {
 		health[ch.ID] = string(ch.Health)
@@ -105,6 +134,14 @@ func explainNoCandidate(ctx context.Context, card model.Card, obj model.Objectiv
 			}
 		case route.ReasonRedline, route.ReasonCutoff, route.ReasonBlocked:
 			h = "channel " + f.Channel + " is out of quota for now; it is retried after the reset, or add another channel"
+		case route.ReasonSubscriptionRedline:
+			h = "channel " + f.Channel + " reached its subscription redline"
+			for _, e := range why.Subscription {
+				if e.Channel == f.Channel && e.RedlineUntil != nil {
+					h += "; estimated reset_at " + e.RedlineUntil.UTC().Format(time.RFC3339)
+					break
+				}
+			}
 		case route.ReasonCompatibleRuntime:
 			h = model.CompatibleRuntimeHold
 		case route.ReasonUnknownQuota:
@@ -125,11 +162,18 @@ func explainNoCandidate(ctx context.Context, card model.Card, obj model.Objectiv
 }
 
 // noteNoCandidate writes EventRouteNoCandidate when card's explanation changed.
-func (r *Runner) noteNoCandidate(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas) {
+func (r *Runner) noteNoCandidate(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, err error) {
 	if r == nil || db == nil || ctx.Err() != nil {
 		return
 	}
-	ex, ok := explainNoCandidate(ctx, card, obj, channels, pos, inUse, quotas, r.now())
+	var refusal subscriptionNoCandidate
+	var ex noCandidateExplanation
+	var ok bool
+	if errors.As(err, &refusal) {
+		ex, ok = describeFiltered(noCandidateExplanation{Card: card.ID, Tier: string(refusal.tier)}, channels, refusal.reason)
+	} else {
+		ex, ok = explainNoCandidate(ctx, card, obj, channels, pos, inUse, quotas, r.now())
+	}
 	if !ok {
 		return
 	}

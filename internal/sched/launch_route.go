@@ -395,6 +395,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 	}
 	req := launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now())
+	req.SubscriptionPolicy = loop.TickSubscriptionPolicy(ctx)
 	if rel.released && rel.channel == card.Channel {
 		var err error
 		req.AvoidChannels, rel.failoverOrigin, err = loop.AutomaticFallbackExclusions(ctx, db, card)
@@ -405,6 +406,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	rt, reason, err := chooseRoute(ctx, req)
 	if err == nil {
 		return rt, reason, rel, false, nil
+	}
+	if blocked := subscriptionRefusal(reason, card, classified); errors.Is(err, route.ErrNoCandidate) && blocked != nil {
+		return model.Route{}, reason, pinRelease{}, false, blocked
 	}
 	routeErr := errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable)
 	if card.Kind == model.KindBacklog || !routeErr || (!rel.released && !errors.Is(err, route.ErrPinnedUnavailable)) {
@@ -426,9 +430,14 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			probeObj.Channel, probeObj.Model = "", ""
 		}
 		var err2 error
-		rt, reason, err2 = chooseRoute(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))
+		req := launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now())
+		req.SubscriptionPolicy = loop.TickSubscriptionPolicy(ctx)
+		rt, reason, err2 = chooseRoute(ctx, req)
 		if err2 == nil {
 			return rt, reason, rel, false, nil
+		}
+		if blocked := subscriptionRefusal(reason, card, classified); errors.Is(err2, route.ErrNoCandidate) && blocked != nil {
+			return model.Route{}, reason, pinRelease{}, false, blocked
 		}
 		if !errors.Is(err2, route.ErrNoCandidate) && !errors.Is(err2, route.ErrPinnedUnavailable) {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err2
@@ -441,17 +450,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 }
 
 func launchRequest(card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier, now time.Time) route.Request {
-	return route.Request{
-		Card:         card,
-		Objective:    obj,
-		AuthorFamily: card.AuthorFamily,
-		Channels:     channels,
-		Positioning:  pos,
-		InUse:        inUse,
-		Quota:        quotas,
-		Classified:   classified,
-		Now:          now,
-	}
+	return BuildRouteRequest(RouteInputs{
+		Objective: obj, Channels: channels, Positioning: pos, InUse: inUse, Quota: quotas, Classified: classified,
+	}, card, now)
 }
 
 // releaseUnusablePin drops an explicit channel or model route would keep launching.

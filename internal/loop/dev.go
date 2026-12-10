@@ -221,6 +221,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 		if err := st.releaseBackoff(); err != nil {
 			return err
 		}
+		if err := st.retrySubscriptionRoutes(); err != nil {
+			return err
+		}
 		if err := st.disposeAll(); err != nil {
 			return err
 		}

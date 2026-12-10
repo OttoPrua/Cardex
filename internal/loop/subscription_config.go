@@ -1,0 +1,78 @@
+package loop
+
+import (
+	"encoding/json"
+	"slices"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/quota"
+)
+
+type SubscriptionRoutingConfig struct {
+	Mode, RedlineMode, ResetBoostMode string
+	Groups                            map[string]bool
+	Floor, DefaultRedline             float64
+	MaxAge, ResetGrace                time.Duration
+}
+
+func defaultSubscriptionRouting() SubscriptionRoutingConfig {
+	return SubscriptionRoutingConfig{Mode: "off", RedlineMode: "off", ResetBoostMode: "off",
+		Floor: .15, MaxAge: quota.SubscriptionMaxAge, ResetGrace: 20 * time.Minute}
+}
+
+func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	c := defaultSubscriptionRouting()
+	body := struct {
+		Mode        string   `json:"mode"`
+		RedlineMode string   `json:"redline_mode"`
+		ResetBoost  string   `json:"reset_boost_mode"`
+		Groups      []string `json:"groups"`
+		Floor       float64  `json:"floor"`
+		Redline     float64  `json:"default_redline"`
+		MaxAge      string   `json:"max_age"`
+		ResetGrace  string   `json:"reset_grace"`
+	}{Mode: c.Mode, RedlineMode: c.RedlineMode, ResetBoost: c.ResetBoostMode, Floor: c.Floor,
+		MaxAge: c.MaxAge.String(), ResetGrace: c.ResetGrace.String()}
+	if err := json.Unmarshal(raw, &body); err != nil || string(raw) == "null" {
+		cfg.Warnings = append(cfg.Warnings, "subscription_routing config unparsable")
+		return
+	}
+	checkMode := func(name, value string, choices ...string) string {
+		if slices.Contains(choices, value) {
+			return value
+		}
+		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing."+name)
+		return "off"
+	}
+	c.Mode = checkMode("mode", body.Mode, "off", "shadow", "soft")
+	c.RedlineMode = checkMode("redline_mode", body.RedlineMode, "off", "shadow", "enforce")
+	c.ResetBoostMode = checkMode("reset_boost_mode", body.ResetBoost, "off", "shadow", "on")
+	if body.Floor > 0 && body.Floor < 1 {
+		c.Floor = body.Floor
+	} else {
+		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.floor")
+	}
+	if body.Redline >= 0 && body.Redline <= 1 {
+		c.DefaultRedline = body.Redline
+	} else {
+		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.default_redline")
+	}
+	if age, err := time.ParseDuration(body.MaxAge); err == nil && age > 0 {
+		c.MaxAge = min(age, quota.SubscriptionMaxAge)
+	} else {
+		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.max_age")
+	}
+	if grace, err := time.ParseDuration(body.ResetGrace); err == nil && grace >= 0 {
+		c.ResetGrace = grace
+	} else {
+		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.reset_grace")
+	}
+	c.Groups = make(map[string]bool, len(body.Groups))
+	for _, key := range body.Groups {
+		c.Groups[key] = true
+	}
+	cfg.SubscriptionRouting = c
+}

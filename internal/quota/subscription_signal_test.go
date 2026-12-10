@@ -335,6 +335,11 @@ func TestLoadSignals(t *testing.T) {
 		if got["c"].UnknownWhy != ReasonMissing || got["d"].UnknownWhy != ReasonMissing || got["d"].Key != "channel:d" {
 			t.Fatalf("c=%+v d=%+v", got["c"], got["d"])
 		}
+		*subs, *maps = 0, 0
+		signals, mappings := LoadSignalsWithConfirmations(home, []model.Channel{a, c, b, d}, now, SubscriptionMaxAge)
+		if *subs != 3 || *maps != 3 || len(mappings) != 1 || mappings["group:otto"] == nil || signals["b"].State != SignalUsable {
+			t.Fatalf("tick inputs: snapshot reads=%d mapping reads=%d mappings=%+v signals=%+v", *subs, *maps, mappings, signals)
+		}
 	})
 
 	t.Run("channel-key", func(t *testing.T) {

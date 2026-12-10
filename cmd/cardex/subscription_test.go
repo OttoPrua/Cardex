@@ -16,6 +16,46 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
+func TestChannelClearRedlineHold(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "a", Runner: model.RunnerCodex, SourceGroup: "shared", Tier: model.TierT2, Health: model.HealthOK}
+	withDB(t, home, func(db *store.Store) {
+		if err := db.CreateChannel(t.Context(), &ch); err != nil {
+			t.Fatal(err)
+		}
+		ch.ID = "peer"
+		if err := db.CreateChannel(t.Context(), &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+	other := quota.SubscriptionKey("", "other")
+	for _, k := range []string{key, other} {
+		if err := quota.SaveRedlineHold(home, quota.RedlineHold{Key: k, ResetAt: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := quota.SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustHome(t, home, "channel", "clear-redline-hold", "--id", "peer", "--json"); !strings.Contains(got, `"status": "cleared"`) || !strings.Contains(got, key) {
+		t.Fatal(got)
+	}
+	if hold, err := quota.ReadRedlineHold(home, key); err != nil || hold != nil {
+		t.Fatalf("hold=%+v err=%v", hold, err)
+	}
+	if hold, err := quota.ReadRedlineHold(home, other); err != nil || hold == nil {
+		t.Fatalf("unrelated hold=%+v err=%v", hold, err)
+	}
+	if list, err := quota.ListMappingConfirmations(home); err != nil || len(list) != 1 {
+		t.Fatalf("confirmations=%+v err=%v", list, err)
+	}
+	if code, _, err := callCLI(t, []string{"--home", home, "channel", "clear-redline-hold", "--id", "missing"}); code != 1 || !strings.Contains(err, "target channel not found") {
+		t.Fatalf("unknown channel code=%d err=%q", code, err)
+	}
+}
+
 func TestChannelImportUsage(t *testing.T) {
 	home := t.TempDir()
 	mustHome(t, home, "channel", "set", "--id", "sub", "--runner", "codex")

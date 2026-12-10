@@ -1,0 +1,98 @@
+package loop
+
+import (
+	"context"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
+)
+
+type RouteInputs struct {
+	Objective          model.Objective
+	Channels           []model.Channel
+	Positioning        []model.Positioning
+	InUse              map[string]int
+	Quota              route.Quotas
+	Classified         model.Tier
+	AvoidChannels      map[string]bool
+	SubscriptionPolicy *route.SubscriptionPolicy
+}
+
+func BuildRouteRequest(view RouteInputs, card model.Card, now time.Time) route.Request {
+	return route.Request{Card: card, Objective: view.Objective, AuthorFamily: card.AuthorFamily,
+		Channels: view.Channels, Positioning: view.Positioning, InUse: view.InUse, Quota: view.Quota,
+		Classified: view.Classified, AvoidChannels: view.AvoidChannels, Now: now, SubscriptionPolicy: view.SubscriptionPolicy}
+}
+
+type subscriptionTickKey struct{}
+
+type subscriptionTick struct {
+	home   string
+	loaded bool
+	policy *route.SubscriptionPolicy
+}
+
+func WithSubscriptionTick(ctx context.Context, home string) context.Context {
+	if ctx.Value(subscriptionTickKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, subscriptionTickKey{}, &subscriptionTick{home: home})
+}
+
+func TickSubscriptionPolicy(ctx context.Context) *route.SubscriptionPolicy {
+	if tick, ok := ctx.Value(subscriptionTickKey{}).(*subscriptionTick); ok {
+		return tick.policy
+	}
+	return nil
+}
+
+func LoadSubscriptionPolicy(ctx context.Context, channels []model.Channel, now time.Time) *route.SubscriptionPolicy {
+	if tick, ok := ctx.Value(subscriptionTickKey{}).(*subscriptionTick); ok {
+		if !tick.loaded {
+			tick.policy = loadSubscriptionPolicy(tick.home, channels, now)
+			tick.loaded = true
+		}
+		return tick.policy
+	}
+	return loadSubscriptionPolicy(rankingDir(ctx), channels, now)
+}
+
+func loadSubscriptionPolicy(home string, channels []model.Channel, now time.Time) *route.SubscriptionPolicy {
+	if home == "" {
+		return nil
+	}
+	c := LoadConfig(home).SubscriptionRouting
+	if c.Mode == "off" && c.RedlineMode == "off" && c.ResetBoostMode == "off" {
+		return nil
+	}
+	groups := c.Groups
+	if len(groups) == 0 && (c.RedlineMode != "off" || c.ResetBoostMode != "off") {
+		groups = map[string]bool{"*": true}
+	}
+	p := &route.SubscriptionPolicy{
+		EnforceRedline: c.RedlineMode == "enforce", ShadowRedline: c.RedlineMode == "shadow",
+		ApplySoftAvoid: c.Mode == "soft", ShadowSoftAvoid: c.Mode != "off",
+		ApplyResetBoost: c.ResetBoostMode == "on", ShadowResetBoost: c.ResetBoostMode == "shadow",
+		DefaultRedline: c.DefaultRedline, SoftFloor: c.Floor, ResetGrace: c.ResetGrace, Groups: groups,
+		Holds: make(map[string]*quota.RedlineHold), RecordSignals: true,
+	}
+	if c.Mode != "off" {
+		p.SoftGroups = c.Groups
+		if len(c.Groups) == 0 {
+			p.SoftGroups = map[string]bool{}
+		}
+		p.ShadowSoftGroups = map[string]bool{"*": true}
+	}
+	p.Signals, p.Confirmations = quota.LoadSignalsWithConfirmations(home, channels, now, c.MaxAge)
+	if p.EnforceRedline || p.ShadowRedline {
+		for _, ch := range channels {
+			key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+			if _, loaded := p.Holds[key]; !loaded && (groups[key] || groups["*"]) {
+				p.Holds[key], _ = quota.ReadRedlineHold(home, key)
+			}
+		}
+	}
+	return p
+}

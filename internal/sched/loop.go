@@ -143,6 +143,7 @@ func (r *Runner) Tick(ctx context.Context) error {
 		return err
 	}
 	ctx = runner.WithCompatibleCredentialEnv(ctx, r.Home)
+	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	var first error
 	keep := func(err error) bool {
 		if err == nil {
@@ -585,6 +586,19 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	for _, obj := range objs {
 		objByID[obj.ID] = obj
 	}
+	for i, card := range cards {
+		if objByID[card.Objective].Status != model.ObjectiveActive || !loop.WaitingForSubscriptionRetry(card) {
+			continue
+		}
+		if err := loop.ResumeSubscriptionRetry(ctx, db, r.Home, card, r.now()); err != nil {
+			return nil, err
+		}
+		fresh, err := db.GetCard(ctx, card.ID)
+		if err != nil {
+			return nil, err
+		}
+		cards[i] = fresh
+	}
 	if err := r.releaseRetainedCheckoutWaits(ctx, db, cards, objByID); err != nil {
 		return nil, err
 	}
@@ -656,6 +670,8 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	if err != nil {
 		return nil, err
 	}
+	ctx = loop.WithSubscriptionTick(ctx, r.Home)
+	r.prepareRouteInputs(ctx, db, channels)
 	for _, card := range ready {
 		if live[card.ID] {
 			continue
@@ -678,7 +694,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		ch, err := r.launchCard(ctx, db, card, obj, channels, pos, inUse, quotas)
 		if err != nil {
 			if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) {
-				r.noteNoCandidate(ctx, db, card, obj, channels, pos, inUse, quotas)
+				r.noteNoCandidate(ctx, db, card, obj, channels, pos, inUse, quotas, err)
 				continue
 			}
 			if ctx.Err() != nil {
@@ -1183,6 +1199,19 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		return "", nil
 	}
 	reportServeEvent(ctx, "transition state=attempt_started")
+	if shadow := reason.Shadow; shadow != nil && shadow.Baseline != shadow.Chosen {
+		data, _ := json.Marshal(struct {
+			Attempt     string   `json:"attempt"`
+			Baseline    string   `json:"baseline"`
+			WouldChoose string   `json:"would_choose"`
+			Demoted     []string `json:"demoted"`
+			Floor       float64  `json:"floor"`
+		}{attempt.ID, shadow.Baseline, shadow.Chosen, shadow.Demoted, shadow.Floor})
+		if err := appendRouteEvent(ctx, db, model.Event{TS: r.now(), Entity: "card:" + card.ID, Type: "route_shadow_diverged", Data: data},
+			card.ID, shadow.Baseline, shadow.Chosen); err != nil {
+			r.noteTickError(ctx, db, "subscription_routing", "card", card.ID, err)
+		}
+	}
 	if inUse != nil && rt.Channel != "" {
 		inUse[rt.Channel]++
 	}
@@ -1706,6 +1735,7 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 	if len(backlog) == 0 {
 		return nil
 	}
+	refusals := map[string]subscriptionNoCandidate{}
 	now := r.now()
 	for _, ch := range channels {
 		if ch.CompatibleRuntimeHeld() {
@@ -1751,6 +1781,14 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 		// One channel, not an explicit pin: Select still applies health, capability, concurrency, and redline.
 		started, err := r.launchCard(ctx, db, card, obj, []model.Channel{ch}, pos, inUse, quotas)
 		if err != nil {
+			var refusal subscriptionNoCandidate
+			if errors.As(err, &refusal) {
+				combined := refusals[card.ID]
+				combined.tier = refusal.tier
+				combined.reason.Filtered = append(combined.reason.Filtered, refusal.reason.Filtered...)
+				combined.reason.Subscription = append(combined.reason.Subscription, refusal.reason.Subscription...)
+				refusals[card.ID] = combined
+			}
 			if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) {
 				continue
 			}
@@ -1773,6 +1811,11 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 		if len(card.Claims) > 0 {
 			card.Status = model.CardRunning
 			occupy = append(occupy, card)
+		}
+	}
+	for _, card := range backlog {
+		if refusal, ok := refusals[card.ID]; ok {
+			r.noteNoCandidate(ctx, db, card, objByID[card.Objective], channels, pos, inUse, quotas, refusal)
 		}
 	}
 	return nil

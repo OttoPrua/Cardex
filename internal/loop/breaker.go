@@ -32,6 +32,8 @@ type Config struct {
 	Budgets            map[model.CardKind]model.Budget
 	NotifyFallback     string
 	Warnings           []string
+
+	SubscriptionRouting SubscriptionRoutingConfig
 }
 
 // DefaultConfig returns the design defaults. Research is one quarter of design.
@@ -47,6 +49,8 @@ func DefaultConfig() Config {
 		BreakerStall:       6 * time.Hour,
 		BreakerSpend:       defaultStallSpend,
 		Budgets:            map[model.CardKind]model.Budget{},
+
+		SubscriptionRouting: defaultSubscriptionRouting(),
 	}
 	for _, kind := range model.AllCardKinds() {
 		cfg.Budgets[kind] = design
@@ -104,6 +108,7 @@ func LoadConfig(home string) Config {
 		}
 	}
 	applyNotify(&cfg, top)
+	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	raw, ok := top["loop"]
 	if !ok {
 		return cfg
@@ -216,7 +221,7 @@ func applyNotify(cfg *Config, top map[string]json.RawMessage) {
 
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing":
 		return true
 	default:
 		return false

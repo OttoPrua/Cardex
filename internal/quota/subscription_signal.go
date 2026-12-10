@@ -136,27 +136,40 @@ func Signal(s *Subscription, readErr error, m *MappingConfirmation, ch model.Cha
 // share one snapshot read and, when that snapshot exists, one confirmation read.
 // It creates nothing and does not touch the database.
 func LoadSignals(home string, chans []model.Channel, now time.Time, maxAge time.Duration) map[string]SubscriptionSignal {
+	signals, _ := loadSignals(home, chans, now, maxAge, false)
+	return signals
+}
+
+func LoadSignalsWithConfirmations(home string, chans []model.Channel, now time.Time, maxAge time.Duration) (map[string]SubscriptionSignal, map[string]*MappingConfirmation) {
+	return loadSignals(home, chans, now, maxAge, true)
+}
+
+func loadSignals(home string, chans []model.Channel, now time.Time, maxAge time.Duration, includeMappings bool) (map[string]SubscriptionSignal, map[string]*MappingConfirmation) {
 	out := make(map[string]SubscriptionSignal, len(chans))
+	mappings := make(map[string]*MappingConfirmation)
 	cache := make(map[string]loadedSnapshot, len(chans))
 	for _, ch := range chans {
 		key := SubscriptionKey(ch.SourceGroup, ch.ID)
 		loaded, ok := cache[key]
 		if !ok {
 			loaded.sub, loaded.err = readSubscription(home, ch.SourceGroup, ch.ID, now)
-			if loaded.err == nil && loaded.sub != nil {
+			if includeMappings || (loaded.err == nil && loaded.sub != nil) {
 				loaded.mapping, loaded.mapErr = readMappingConfirm(home, key)
+			}
+			if loaded.mapErr == nil && loaded.mapping != nil {
+				mappings[key] = loaded.mapping
 			}
 			cache[key] = loaded
 		}
 		err := loaded.err
 		mapping := loaded.mapping
-		if err == nil && loaded.mapErr != nil {
+		if err == nil && loaded.sub != nil && loaded.mapErr != nil {
 			err = loaded.mapErr
 			mapping = nil
 		}
 		out[ch.ID] = Signal(loaded.sub, err, mapping, ch, now, maxAge)
 	}
-	return out
+	return out, mappings
 }
 
 type loadedSnapshot struct {

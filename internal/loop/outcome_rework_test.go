@@ -821,6 +821,98 @@ func TestScenarioSwitchShapes(t *testing.T) {
 	})
 }
 
+func TestSubscriptionFallbackWaitsForReset(t *testing.T) {
+	f := newFx(t, model.ModeManual)
+	a := f.channel("ch-a", "ch-a")
+	b := f.channel("ch-b", "ch-b")
+	now := time.Now().UTC()
+	reset := now.Add(time.Hour)
+	if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte(`{"subscription_routing":{"redline_mode":"enforce","default_redline":0.1}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	confirm, err := quota.SaveMappingConfirmation(f.home, b, "codex", now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.SaveRedlineHold(f.home, quota.RedlineHold{Key: confirm.Key, Provider: confirm.Provider,
+		Fingerprint: confirm.Fingerprint, Floor: .05, Redline: .1, ResetAt: reset, CapturedAt: now.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	card := f.card(model.Card{ID: "c", Channel: a.ID, Status: model.CardHarvesting})
+	f.attempt(card, 0, model.OutcomeNoOutput, a.ID, "")
+	f.stepAt(now)
+	busy := f.card(model.Card{ID: "busy", Channel: b.ID, Status: model.CardRunning})
+	for _, at := range []time.Time{now, now.Add(time.Minute), reset} {
+		card = f.mustCard(card.ID)
+		if !WaitingForSubscriptionRetry(card) || len(f.questions()) != 0 {
+			t.Fatalf("expected temporary wait without question: %+v", card)
+		}
+		if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	card = f.mustCard(card.ID)
+	if !WaitingForSubscriptionRetry(card) || len(f.questions()) != 0 || len(f.events("auto_route")) != 0 {
+		t.Fatalf("fallback is still busy at the reset, expected no switch or question: %+v", card)
+	}
+	busy.Status = model.CardPaused
+	if err := f.db.UpdateCard(f.ctx, &busy); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, reset.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Channel != b.ID || len(f.questions()) != 0 || len(f.events("auto_route")) != 1 {
+		t.Fatalf("expected exactly one switch after reset: %+v", got)
+	}
+}
+
+func TestSubscriptionFallbackWaitsForHeldOrBusyChannel(t *testing.T) {
+	for _, release := range []string{"reset", "slot"} {
+		t.Run(release, func(t *testing.T) {
+			f := newFx(t, model.ModeManual)
+			failed := f.channel("failed", "failed")
+			held := f.channel("held", "held")
+			full := f.channel("full", "full")
+			now := time.Now().UTC()
+			reset := now.Add(time.Hour)
+			if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte(`{"subscription_routing":{"redline_mode":"enforce","default_redline":0.1}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			confirm, err := quota.SaveMappingConfirmation(f.home, held, "codex", now.Add(-time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := quota.SaveRedlineHold(f.home, quota.RedlineHold{Key: confirm.Key, Provider: confirm.Provider,
+				Fingerprint: confirm.Fingerprint, Floor: .05, Redline: .1, ResetAt: reset, CapturedAt: now.Add(-time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			occupant := f.card(model.Card{ID: "occupant", Channel: full.ID, Status: model.CardRunning})
+			card := f.card(model.Card{ID: "work", Channel: failed.ID, Status: model.CardHarvesting})
+			f.attempt(card, 0, model.OutcomeNoOutput, failed.ID, "")
+			f.stepAt(now)
+			card = f.mustCard(card.ID)
+			if !WaitingForSubscriptionRetry(card) || len(f.questions()) != 0 || len(f.events("auto_route")) != 0 {
+				t.Fatalf("expected wait with a locked candidate and a full candidate, got %s; questions=%d", card.Status, len(f.questions()))
+			}
+			at, want := reset, held.ID
+			if release == "slot" {
+				occupant.Status = model.CardPaused
+				if err := f.db.UpdateCard(f.ctx, &occupant); err != nil {
+					t.Fatal(err)
+				}
+				at, want = now.Add(time.Minute), full.ID
+			}
+			if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, at); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Channel != want || len(f.questions()) != 0 || len(f.events("auto_route")) != 1 {
+				t.Fatalf("expected one automatic switch to %s after %s: %+v", want, release, got)
+			}
+		})
+	}
+}
+
 func noticeFile(t *testing.T, dir, kind string) string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

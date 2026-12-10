@@ -143,6 +143,7 @@ func (r *Runner) Tick(ctx context.Context) error {
 		return err
 	}
 	ctx = runner.WithCompatibleCredentialEnv(ctx, r.Home)
+	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	var first error
 	keep := func(err error) bool {
 		if err == nil {
@@ -656,6 +657,8 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	if err != nil {
 		return nil, err
 	}
+	ctx = loop.WithSubscriptionTick(ctx, r.Home)
+	r.prepareRouteInputs(ctx, db, channels)
 	for _, card := range ready {
 		if live[card.ID] {
 			continue
@@ -678,7 +681,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		ch, err := r.launchCard(ctx, db, card, obj, channels, pos, inUse, quotas)
 		if err != nil {
 			if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) {
-				r.noteNoCandidate(ctx, db, card, obj, channels, pos, inUse, quotas)
+				r.noteNoCandidate(ctx, db, card, obj, channels, pos, inUse, quotas, err)
 				continue
 			}
 			if ctx.Err() != nil {
@@ -1183,6 +1186,19 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		return "", nil
 	}
 	reportServeEvent(ctx, "transition state=attempt_started")
+	if shadow := reason.Shadow; shadow != nil && shadow.Baseline != shadow.Chosen {
+		data, _ := json.Marshal(struct {
+			Attempt     string   `json:"attempt"`
+			Baseline    string   `json:"baseline"`
+			WouldChoose string   `json:"would_choose"`
+			Demoted     []string `json:"demoted"`
+			Floor       float64  `json:"floor"`
+		}{attempt.ID, shadow.Baseline, shadow.Chosen, shadow.Demoted, shadow.Floor})
+		if err := appendRouteEvent(ctx, db, model.Event{TS: r.now(), Entity: "card:" + card.ID, Type: "route_shadow_diverged", Data: data},
+			card.ID, shadow.Baseline, shadow.Chosen); err != nil {
+			r.noteTickError(ctx, db, "subscription_routing", "card", card.ID, err)
+		}
+	}
 	if inUse != nil && rt.Channel != "" {
 		inUse[rt.Channel]++
 	}
@@ -1751,6 +1767,10 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 		// One channel, not an explicit pin: Select still applies health, capability, concurrency, and redline.
 		started, err := r.launchCard(ctx, db, card, obj, []model.Channel{ch}, pos, inUse, quotas)
 		if err != nil {
+			var refusal subscriptionNoCandidate
+			if errors.As(err, &refusal) {
+				r.noteNoCandidate(ctx, db, card, obj, []model.Channel{ch}, pos, inUse, quotas, err)
+			}
 			if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) {
 				continue
 			}

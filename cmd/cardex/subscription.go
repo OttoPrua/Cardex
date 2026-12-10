@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -66,8 +68,51 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 
 const confirmUsageParams = "--id <channel> --provider <provider> | --id <channel> --revoke | --list [--json]"
 
-func isChannelConfirmUsage(args []string) bool {
-	return len(args) > 1 && args[0] == "channel" && args[1] == "confirm-usage"
+func isChannelSubscriptionRecord(args []string) bool {
+	return len(args) > 1 && args[0] == "channel" && (args[1] == "confirm-usage" || args[1] == "clear-redline-hold")
+}
+
+func channelClearRedlineHold(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("channel clear-redline-hold", "remove the persisted subscription hold; a fresh snapshot can still trigger the redline", "--id <channel> [--json]", stdout, stderr)
+	id := fs.String("id", "", "target channel (shares hold with its source_group)")
+	if code, ok := parseSet(fs, args); !ok {
+		return code
+	}
+	if *id == "" || fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "channel clear-redline-hold requires --id <channel>")
+		return 2
+	}
+	dir, err := homePath(home)
+	if err == nil {
+		err = homeguard.Check(dir)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	var ch model.Channel
+	var readErr error
+	err = store.Inspect(filepath.Join(dir, "cardex.db"), func(db *store.Store) {
+		ch, readErr = db.GetChannel(context.Background(), *id)
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
+		fmt.Fprintln(stderr, readErr)
+		return 1
+	}
+	if ch.ID == "" {
+		fmt.Fprintln(stderr, "target channel not found")
+		return 1
+	}
+	key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+	if err := quota.DeleteRedlineHold(dir, key); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return emit(stdout, asJSON, map[string]string{"key": key, "status": "cleared"}, key+"\tcleared")
 }
 
 func channelConfirmUsage(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {

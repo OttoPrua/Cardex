@@ -22,13 +22,15 @@ type SubscriptionPolicy struct {
 	ResetSoonMinWindowMins            int
 	ResetSoonMinRemaining             float64
 	Groups                            map[string]bool
+	SoftGroups, ShadowSoftGroups      map[string]bool
+	RecordSignals                     bool
 	Signals                           map[string]quota.SubscriptionSignal
 }
 
 type subscriptionRank struct {
-	blocked, softDemoted, boosted bool
-	cycleReset                    time.Time
-	cycleRemaining                float64
+	blocked, softDemoted, shadowDemoted, boosted bool
+	cycleReset                                   time.Time
+	cycleRemaining                               float64
 }
 
 type subscriptionSelection struct {
@@ -46,7 +48,16 @@ func (s *subscriptionSelection) evaluate(ch model.Channel, now time.Time) (r sub
 		return cached
 	}
 	key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
-	if !p.Groups[key] && !p.Groups["*"] {
+	inGroup := p.Groups[key] || p.Groups["*"]
+	softGroup := inGroup
+	if p.SoftGroups != nil {
+		softGroup = p.SoftGroups[key] || p.SoftGroups["*"]
+	}
+	shadowGroup := softGroup
+	if p.ShadowSoftGroups != nil {
+		shadowGroup = p.ShadowSoftGroups[key] || p.ShadowSoftGroups["*"]
+	}
+	if !inGroup && !softGroup && !shadowGroup {
 		return r
 	}
 	sig, ok := p.Signals[ch.ID]
@@ -59,9 +70,12 @@ func (s *subscriptionSelection) evaluate(ch model.Channel, now time.Time) (r sub
 	if redline == 0 {
 		redline = p.DefaultRedline
 	}
-	if p.EnforceRedline || p.ShadowRedline {
-		eval := quota.EvaluateRedline(sig, p.Holds[key], p.Confirmations[key], ch, redline, now)
+	var eval quota.RedlineEval
+	if inGroup && (p.EnforceRedline || p.ShadowRedline) {
+		eval = quota.EvaluateRedline(sig, p.Holds[key], p.Confirmations[key], ch, redline, now)
 		r.blocked = p.EnforceRedline && eval.Active
+	}
+	if p.RecordSignals || (inGroup && (p.EnforceRedline || p.ShadowRedline)) {
 		e := model.SubscriptionEvidence{
 			Channel: ch.ID, Key: key, Provider: sig.Provider, State: string(sig.State), UnknownWhy: sig.UnknownWhy,
 			CapturedAt: optionalTime(sig.CapturedAt), FloorWindow: sig.FloorWindow, FloorReset: optionalTime(sig.FloorReset),
@@ -74,9 +88,10 @@ func (s *subscriptionSelection) evaluate(ch model.Channel, now time.Time) (r sub
 		s.evidence = append(s.evidence, e)
 	}
 	if sig.State == quota.SignalUsable {
-		r.softDemoted = sig.Floor != nil && *sig.Floor <= p.SoftFloor &&
+		demoted := sig.Floor != nil && *sig.Floor <= p.SoftFloor &&
 			(sig.FloorReset.IsZero() || sig.FloorReset.Sub(now) > p.ResetGrace)
-		if (p.ApplyResetBoost || p.ShadowResetBoost) && !r.softDemoted && p.resetSoon(sig, redline, now) {
+		r.softDemoted, r.shadowDemoted = demoted && softGroup, demoted && shadowGroup
+		if inGroup && (p.ApplyResetBoost || p.ShadowResetBoost) && !demoted && p.resetSoon(sig, redline, now) {
 			r.boosted, r.cycleReset, r.cycleRemaining = true, sig.CycleReset, *sig.CycleRemaining
 		}
 	}
@@ -121,20 +136,23 @@ func (s *subscriptionSelection) order(kept []ranked, reason *model.RouteReason) 
 		return kept
 	}
 	winner := func(r ranked) string { return r.ch.ID + "/" + r.modelName }
-	if p.ApplySoftAvoid || p.ShadowSoftAvoid {
+	if p.ShadowSoftAvoid {
+		shadow := slices.Clone(kept)
+		for i := range shadow {
+			shadow[i].softDemoted = shadow[i].shadowDemoted
+		}
+		sortRanked(shadow, true, false)
+		reason.Shadow = &model.SoftAvoidRecord{Baseline: winner(kept[0]), Chosen: winner(shadow[0]),
+			Floor: p.SoftFloor, Demoted: subscriptionChannelIDs(shadow, false)}
+	}
+	if p.ApplySoftAvoid {
 		soft := slices.Clone(kept)
 		sortRanked(soft, true, false)
 		record := model.SoftAvoidRecord{
 			Baseline: winner(kept[0]), Chosen: winner(soft[0]), Floor: p.SoftFloor, Demoted: subscriptionChannelIDs(soft, false),
 		}
-		if p.ShadowSoftAvoid {
-			shadow := record
-			reason.Shadow = &shadow
-		}
-		if p.ApplySoftAvoid {
-			record.Applied = true
-			reason.Soft, kept = &record, soft
-		}
+		record.Applied = true
+		reason.Soft, kept = &record, soft
 	}
 	if p.ApplyResetBoost || p.ShadowResetBoost {
 		boost := slices.Clone(kept)

@@ -115,17 +115,10 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 			omit = ""
 		}
 	}
-	return route.Request{
-		Card:          probe,
-		Objective:     obj,
-		AuthorFamily:  card.AuthorFamily,
-		Channels:      withoutChannel(channels, omit),
-		Positioning:   rows,
-		InUse:         inUse,
-		Quota:         led,
-		Now:           now,
-		AvoidChannels: excluded,
-	}, nil
+	return BuildRouteRequest(RouteInputs{
+		Objective: obj, Channels: withoutChannel(channels, omit), Positioning: rows, InUse: inUse,
+		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: LoadSubscriptionPolicy(ctx, channels, now),
+	}, probe, now), nil
 }
 
 // AutomaticFallbackExclusions returns the active chain's exclusions and event

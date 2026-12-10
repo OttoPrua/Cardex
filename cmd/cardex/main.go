@@ -103,7 +103,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if isOfflineChannelQuote(rest) {
 		return channelQuoteFixture(rest[2:], stdout, stderr)
 	}
-	if isChannelConfirmUsage(rest) {
+	if isChannelSubscriptionRecord(rest) {
 		return cmdChannel(home, asJSON, rest[1:], stdout, stderr)
 	}
 	if rest[0] == "research" {

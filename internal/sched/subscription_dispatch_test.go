@@ -1,0 +1,240 @@
+package sched
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/prompt"
+	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/store"
+)
+
+func subscriptionDispatch(t *testing.T) (*Runner, *store.Store, string, *time.Time) {
+	t.Helper()
+	home, db, repo := newHome(t)
+	_, obj := seedRepo(t, db, repo, "true")
+	now := time.Now().UTC().Truncate(time.Second)
+	r := New(home)
+	r.Now = func() time.Time { return now }
+	r.Prompt = func(context.Context, prompt.Input) (string, error) { return "synthetic", nil }
+	r.Launch = func(ctx context.Context, _, id string) (int, error) {
+		a, err := db.GetAttempt(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		a.PID = os.Getpid()
+		return a.PID, db.UpdateAttempt(ctx, &a)
+	}
+	return r, db, obj, &now
+}
+
+func subscriptionConfig(t *testing.T, home, config string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"schedules":[],"subscription_routing":`+config+`}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeSubscription(t *testing.T, home string, db *store.Store, id string, captured, reset time.Time, remaining float64) {
+	t.Helper()
+	ch, err := db.GetChannel(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := quota.Subscription{Provider: "codex", Source: "codex-cli", State: "known", CapturedAt: captured,
+		Windows: []quota.SubscriptionWindow{{Name: "weekly", Remaining: &remaining, ResetAt: reset, WindowMinutes: 10080}}}
+	if err := quota.SaveSubscription(home, ch.SourceGroup, ch.ID, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(home, ch, s.Provider, captured); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func subscriptionCard(t *testing.T, db *store.Store, obj, id string, tier model.Tier, kind model.CardKind, author string) {
+	t.Helper()
+	if err := db.CreateCard(t.Context(), &model.Card{ID: id, Objective: obj, Kind: kind, Tier: tier, AuthorFamily: author, Status: model.CardReady}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func subscriptionAttempt(t *testing.T, db *store.Store, id string) model.Attempt {
+	t.Helper()
+	a, err := db.ListAttempts(t.Context(), id)
+	if err != nil || len(a) != 1 {
+		t.Fatalf("%s: expected one attempt, got %+v / %v", id, a, err)
+	}
+	return a[0]
+}
+
+func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
+	for _, release := range []string{"expiry", "off", "clear", "recovery"} {
+		t.Run(release, func(t *testing.T) {
+			ctx := t.Context()
+			r, db, obj, now := subscriptionDispatch(t)
+			subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+			addPinChannel(t, db, pinChannel{id: "primary", modelName: "m", pref: 1, redline: .10})
+			addClassifierChannel(t, db)
+			r.Classify = func(context.Context, string, string) (string, error) {
+				return "TIER: T1\nREASON: synthetic classification\n", nil
+			}
+			reset := now.Add(time.Hour)
+			writeSubscription(t, r.Home, db, "primary", *now, reset, .05)
+			subscriptionCard(t, db, obj, "work", model.TierNone, model.KindDev, "")
+			key := quota.SubscriptionKey("primary", "primary")
+			blocked := func() {
+				t.Helper()
+				if err := r.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+				card, err := db.GetCard(ctx, "work")
+				a, aerr := db.ListAttempts(ctx, "work")
+				if err != nil || aerr != nil || card.Status != model.CardReady || len(a) != 0 {
+					t.Fatalf("not ready without attempts: %+v %+v %v %v", card, a, err, aerr)
+				}
+			}
+			blocked()
+			*now = now.Add(20 * time.Minute)
+			blocked()
+			hold, err := quota.ReadRedlineHold(r.Home, key)
+			if err != nil || hold == nil || !hold.ResetAt.Equal(reset) {
+				t.Fatalf("hold=%+v err=%v", hold, err)
+			}
+			events, err := db.ListEvents(ctx, "card:work")
+			if err != nil || len(events) != 1 || events[0].Type != EventRouteNoCandidate ||
+				!strings.Contains(string(events[0].Data), "subscription_redline") ||
+				!strings.Contains(string(events[0].Data), `"tier":"T1"`) ||
+				!strings.Contains(string(events[0].Data), reset.Format(time.RFC3339)) {
+				t.Fatalf("deduplicated no-candidate with reset_at missing: %+v %v", events, err)
+			}
+			switch release {
+			case "expiry":
+				*now = reset
+			case "off":
+				subscriptionConfig(t, r.Home, `{"mode":"off","redline_mode":"off","reset_boost_mode":"off"}`)
+			case "clear":
+				if err := quota.DeleteRedlineHold(r.Home, key); err != nil {
+					t.Fatal(err)
+				}
+			case "recovery":
+				writeSubscription(t, r.Home, db, "primary", *now, reset, .8)
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			a := subscriptionAttempt(t, db, "work")
+			if a.Route.Channel != "primary" || ((release == "off") != (len(a.RouteReason.Subscription) == 0)) {
+				t.Fatalf("release did not dispatch with expected evidence: %+v", a.RouteReason)
+			}
+			hold, err = quota.ReadRedlineHold(r.Home, key)
+			if err != nil || (hold != nil) != (release == "off") {
+				t.Fatalf("hold=%+v err=%v after %s", hold, err, release)
+			}
+			events, err = db.ListEvents(ctx, key)
+			wantEvents := 1
+			if release == "expiry" || release == "recovery" {
+				wantEvents = 2
+			}
+			if err != nil || len(events) != wantEvents || events[0].Type != "subscription_redline_hold" ||
+				(wantEvents == 2 && events[1].Type != "subscription_redline_released") {
+				t.Fatalf("hold episode events: %+v %v", events, err)
+			}
+			ch, err := db.GetChannel(ctx, "primary")
+			if err != nil || ch.Health != model.HealthOK || len(ch.QuotaWindows) != 0 {
+				t.Fatalf("subscription modified channel health/quota: %+v %v", ch, err)
+			}
+			all, err := db.ListEvents(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range all {
+				if e.Type == "quota_block" || e.Type == "unavailable_strike" {
+					t.Fatalf("subscription was treated as a failure: %+v", e)
+				}
+			}
+		})
+	}
+}
+
+func TestSubscriptionDispatchSharesTickInputs(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	subscriptionConfig(t, r.Home, `{"reset_boost_mode":"on"}`)
+	addPinChannel(t, db, pinChannel{id: "preferred", modelName: "ma", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "resetting", modelName: "mb", pref: 2})
+	writeSubscription(t, r.Home, db, "preferred", *now, now.Add(5*24*time.Hour), .4)
+	writeSubscription(t, r.Home, db, "resetting", *now, now.Add(10*time.Hour), .4)
+	subscriptionCard(t, db, obj, "first", model.TierT2, model.KindDev, "")
+	subscriptionCard(t, db, obj, "second", model.TierT2, model.KindDev, "")
+	subscriptionCard(t, db, obj, "review", model.TierT2, model.KindReview, "resetting")
+	launch := r.Launch
+	launches := 0
+	r.Launch = func(ctx context.Context, home, id string) (int, error) {
+		if launches == 0 {
+			writeSubscription(t, home, db, "resetting", *now, now.Add(5*24*time.Hour), .4)
+		}
+		launches++
+		return launch(ctx, home, id)
+	}
+	if err := r.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "second"} {
+		a := subscriptionAttempt(t, db, id)
+		if a.Route.Channel != "resetting" || a.RouteReason.SelectedTier(a.Route) != model.TierT2 ||
+			a.RouteReason.ResetBoost == nil || a.RouteReason.ResetBoost.Baseline != "preferred/ma" {
+			t.Fatalf("%s: expected same tick subscription snapshot and tier: %+v", id, a.RouteReason)
+		}
+	}
+	review := subscriptionAttempt(t, db, "review")
+	if review.Route.Channel != "preferred" || review.RouteReason.SelectedTier(review.Route) != model.TierT2 {
+		t.Fatalf("boost crossed review family/tier: %+v", review.RouteReason)
+	}
+	subscriptionCard(t, db, obj, "next", model.TierT2, model.KindDev, "")
+	if err := r.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if a := subscriptionAttempt(t, db, "next"); a.Route.Channel != "preferred" {
+		t.Fatalf("next tick did not refresh subscription inputs: %+v", a.RouteReason)
+	}
+}
+
+func TestSubscriptionDispatchShadowAndSoftGroups(t *testing.T) {
+	for _, tc := range []struct{ name, config, want string }{
+		{"shadow", `{"mode":"shadow"}`, "preferred"},
+		{"unlisted", `{"mode":"soft","groups":["group:alternate"]}`, "preferred"},
+		{"listed", `{"mode":"soft","groups":["group:0-preferred"]}`, "alternate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			subscriptionConfig(t, r.Home, tc.config)
+			addPinChannel(t, db, pinChannel{id: "preferred", modelName: "ma", pref: 1})
+			addPinChannel(t, db, pinChannel{id: "alternate", modelName: "mb", pref: 1})
+			ch, err := db.GetChannel(t.Context(), "preferred")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch.SourceGroup = "0-preferred"
+			if err := db.UpdateChannel(t.Context(), &ch); err != nil {
+				t.Fatal(err)
+			}
+			writeSubscription(t, r.Home, db, "preferred", *now, now.Add(time.Hour), .1)
+			subscriptionCard(t, db, obj, "work", model.TierT2, model.KindDev, "")
+			if err := r.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			a := subscriptionAttempt(t, db, "work")
+			if sh := a.RouteReason.Shadow; a.Route.Channel != tc.want || sh == nil || sh.Applied ||
+				sh.Baseline != "preferred/ma" || sh.Chosen != "alternate/mb" || len(a.RouteReason.Subscription) != 2 {
+				t.Fatalf("shadow/soft evidence: %+v", a.RouteReason)
+			}
+			if count := countEvents(t, db, "card:work", "route_shadow_diverged"); count != 1 {
+				t.Fatalf("shadow divergence events=%d", count)
+			}
+		})
+	}
+}

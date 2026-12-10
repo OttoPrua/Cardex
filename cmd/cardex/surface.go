@@ -514,6 +514,7 @@ parameters:
   check  [--probe --channel ID --model ID --confirm-possible-charge]
   import-usage --id <channel> --provider <provider> --input <CodexBar JSON file or ->
   confirm-usage ` + confirmUsageParams + `
+  clear-redline-hold --id <channel> [--json]
   quote-fixture --help   read offline fixtures; show synthetic amounts only by explicit flag
 `
 
@@ -534,6 +535,8 @@ func cmdChannel(home string, asJSON bool, args []string, stdout, stderr io.Write
 		return channelImportUsage(home, asJSON, args[1:], stdout, stderr)
 	case "confirm-usage":
 		return channelConfirmUsage(home, asJSON, args[1:], stdout, stderr)
+	case "clear-redline-hold":
+		return channelClearRedlineHold(home, asJSON, args[1:], stdout, stderr)
 	case "quote-fixture":
 		return channelQuoteFixture(args[1:], stdout, stderr)
 	default:

@@ -522,8 +522,8 @@ func TestReviewProgressMarksStaleAfterHeadMoves(t *testing.T) {
 	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "dev", "--review-progress", "--json")), &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Verdict != "" || p.VerdictState != store.VerdictStateStale || p.ReviewedHead != head1 {
-		t.Fatalf("expected stale projection without active verdict: %+v", p)
+	if p.Phase != "absorbed" || p.Verdict != "" || p.VerdictState != store.VerdictStateStale || p.ReviewedHead != head1 {
+		t.Fatalf("expected absorbed stale projection without active verdict: %+v", p)
 	}
 	if len(p.Previous) != 1 || p.Previous[0].Verdict != "pass" || p.Previous[0].ReviewAttemptID != "rev-1" || p.Previous[0].ReviewedHead != head1 || p.Previous[0].State != store.VerdictStateStale {
 		t.Fatalf("unexpected previous history: %+v", p.Previous)

@@ -416,7 +416,7 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 		}
 		return progress.phase("unknown"), nil
 	case model.CardDone, model.CardMerged:
-		if progress.Verdict != "" {
+		if progress.Verdict != "" || currentVerdict != nil {
 			return progress.phase("absorbed"), nil
 		}
 		return progress.phase("unknown"), nil

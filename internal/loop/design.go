@@ -681,6 +681,22 @@ func (d Deps) freezeNode(ctx context.Context, obj model.Objective, node model.De
 	return d.createWorkCard(ctx, obj, node, model.KindPlan, "拆卡")
 }
 
+// PendingFreezeApproval returns the unanswered approval used by advanceNode.
+func (d Deps) PendingFreezeApproval(ctx context.Context, obj model.Objective, node model.DesignNode, questions []model.Question) (model.Question, error) {
+	if node.Status != model.NodeFreezable || decideFreeze(node.Layer, obj.FreezeMode) != freezeAsk {
+		return model.Question{}, nil
+	}
+	notes, err := d.reopenNotes(ctx, node.ID)
+	if err != nil {
+		return model.Question{}, err
+	}
+	q, ok := currentFreeze(questions, node.ID, spentFreeze(notes))
+	if ok && strings.TrimSpace(q.Answer) == "" {
+		return q, nil
+	}
+	return model.Question{}, nil
+}
+
 func currentFreeze(questions []model.Question, nodeID string, spent map[string]bool) (model.Question, bool) {
 	for _, q := range questions {
 		if q.Kind == model.QuestionFreeze && q.Scope == nodeID && !spent[q.ID] {

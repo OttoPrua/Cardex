@@ -141,7 +141,7 @@ func objectiveResumeBrief(home string, asJSON bool, args []string, stdout, stder
 			}
 			view = buildObjectiveResume(o, nodes, cards, visible, events)
 			if *nodeTree {
-				tree, err := loadObjectiveNodeTree(ctx, db, o.ID, nodes, cards, visible)
+				tree, err := loadObjectiveNodeTree(ctx, db, o, nodes, cards, visible)
 				if err != nil {
 					return err
 				}

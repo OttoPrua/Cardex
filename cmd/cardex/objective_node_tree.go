@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
@@ -21,20 +22,36 @@ type objectiveBriefNode struct {
 	BlockedReasons []string         `json:"blocked_reasons"`
 }
 
-func loadObjectiveNodeTree(ctx context.Context, db *store.Store, id string, nodes []model.DesignNode, cards []model.Card, qs []model.Question) ([]objectiveBriefNode, error) {
+func loadObjectiveNodeTree(ctx context.Context, db *store.Store, obj model.Objective, nodes []model.DesignNode, cards []model.Card, qs []model.Question) ([]objectiveBriefNode, error) {
 	tree := make([]objectiveBriefNode, 0, len(nodes))
 	if len(nodes) == 0 {
 		return tree, nil
 	}
 	byNode := make(map[string]int, len(nodes))
+	design := loop.Deps{Store: db}
 	for _, node := range nodes {
 		byNode[node.ID] = len(tree)
-		tree = append(tree, objectiveBriefNode{
+		row := objectiveBriefNode{
 			ID: node.ID, Parent: node.Parent, Layer: node.Layer, Status: node.Status,
 			InProgress: node.Status != model.NodeFrozen, BlockedReasons: []string{},
-		})
+		}
+		if node.Status != model.NodeFrozen {
+			for _, q := range node.OpenQuestions {
+				if loop.BlocksFreezable(q) {
+					row.BlockedReasons = append(row.BlockedReasons, clipBriefText(q.ID+": "+q.Text))
+				}
+			}
+		}
+		approval, err := design.PendingFreezeApproval(ctx, obj, node, qs)
+		if err != nil {
+			return nil, err
+		}
+		if approval.ID != "" {
+			row.BlockedReasons = append(row.BlockedReasons, clipBriefText(approval.ID+": "+approval.Text))
+		}
+		tree = append(tree, row)
 	}
-	blockers, err := collectBlockers(ctx, db, id)
+	blockers, err := collectBlockers(ctx, db, obj.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +88,7 @@ func loadObjectiveNodeTree(ctx context.Context, db *store.Store, id string, node
 				Text      string             `json:"text"`
 			}
 			if e.Type == "notice_due" && json.Unmarshal(e.Data, &data) == nil &&
-				data.Kind == q.Kind && data.Objective == id && data.Text != "" {
+				data.Kind == q.Kind && data.Objective == obj.ID && data.Text != "" {
 				reason = data.Text
 				break
 			}

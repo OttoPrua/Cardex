@@ -70,6 +70,16 @@ cardex channel show cursor --json
 - `--model`：可以写多个。第一个是这条渠道的默认模型，只指定渠道、不指定模型时就用它。
 - 额度会单独耗尽的模型，比如订阅里单独计量的 Opus，放在列表最后，而且**不要**写进定位表。只有显式指定时才会用到它，这样它额度用完也不会拖着整条渠道一起被停用，因为额度停用是按整条渠道算的。
 
+## 订阅选路
+
+1. 显式导入获准的 CodexBar 快照，再用 `cardex channel confirm-usage --id <channel> --provider <provider>` 确认映射。`channel confirm-usage --list` 可核对映射；看板「模型与额度 → 渠道与额度」显示确认和锁存到期时间。同组共享一份快照，不累加；未确认、过期或渠道配置变化时，快照本身不参与选路。
+2. 用 `cardex route explain <card> --json` 查看保存的选路依据及 `current_subscription`，用 `cardex route simulate <card> --policy full --json` 对比当前与完整订阅策略；`soft` 仅假设软避让，`current` 只跑当前配置。模拟不会派卡、改变占用、写锁存或改数据库；分类、checkout、复用/释放 pin 不在模拟范围。
+3. 可先在 `$CARDEX_HOME/config.json` 设置 `"subscription_routing": {"mode":"shadow","floor":0.15}`，观察 `cardex route shadow-report --since 7d --json`。`--compare 2026-12-01..2026-12-08` 比较该 UTC 半开区间与前一个等长区间。影子目标未实际运行；没有可靠 ready 时间戳时，不用卡创建时间冒充排队时间。
+4. 经确认后可按 `groups`（如 `["group:my-codex"]`）启用 `mode: "soft"`，仅做同档降位；单独用 `redline_mode: "enforce"` 启用红线、`reset_boost_mode: "on"` 启用重置优先。用 `cardex channel set --id <channel> --redline 0.1` 设置渠道红线。显式 pin 等不走订阅自动选路；红线不改本地额度和渠道健康。
+5. 三种模式默认都是 `off`，全部设回 `off` 下一 tick 恢复旧行为。`cardex channel clear-redline-hold --id <channel>` 只清锁存，不删除确认或快照；新鲜快照仍触线时，实时红线仍然生效。
+
+试行前应有至少 7 天或 30 次分歧的同组影子数据。经 Otto 确认先只打开一组，试行 7–14 天，其他组保留影子观察。每周对比该组的撞线率、撞线后跨渠道重派、实测改选撞线率和排队等待；仅当前两项下降、改选撞线率未上升、排队中位数上升不超过 20% 时考虑扩大。没有可信排队样本时不能判定该项达标。改选连续两次撞线、归因于避让的等待超过一小时、可用信号年龄中位数超过 10 分钟，或人工判断选路失常时，改回 `shadow` 并记录原因。
+
 ## 4. 加进自动路由池（定位表）
 
 渠道建好以后，它只会在被显式指定时才用到。想让自动路由选它，要给它的模型加一行定位：

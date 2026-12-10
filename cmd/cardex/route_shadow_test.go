@@ -1,0 +1,57 @@
+package main
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+)
+
+func TestRouteShadowReportFixture(t *testing.T) {
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "objective")
+	for _, id := range []string{"one", "two", "three", "four"} {
+		mustHome(t, home, "card", "add", "--id", id, "--objective", "o1", "--title", id)
+	}
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	capture1, capture2 := start.Add(-2*time.Minute), start
+	db := openBriefDB(t, home)
+	for _, a := range []model.Attempt{
+		{ID: "a1", Card: "one", Route: model.Route{Channel: "a", Model: "m"}, StartedAt: start, EndedAt: start.Add(5 * time.Minute), Outcome: model.OutcomeQuotaHit,
+			RouteReason: model.RouteReason{Shadow: &model.SoftAvoidRecord{Baseline: "a/m", Chosen: "b/m"}, Subscription: []model.SubscriptionEvidence{
+				{Channel: "a", Key: "group:history", State: "usable", CapturedAt: &capture1}, {Channel: "b", State: "unknown", UnknownWhy: "stale"},
+			}}},
+		{ID: "a2", Card: "one", Index: 1, Route: model.Route{Channel: "b", Model: "m"}, StartedAt: start.Add(6 * time.Minute), Outcome: model.OutcomePassed},
+		{ID: "b1", Card: "two", Route: model.Route{Channel: "b", Model: "m"}, StartedAt: start.Add(time.Minute), EndedAt: start.Add(3 * time.Minute), Outcome: model.OutcomeQuotaHit},
+		{ID: "c1", Card: "three", Route: model.Route{Channel: "a", Model: "m"}, StartedAt: start.Add(4 * time.Minute),
+			RouteReason: model.RouteReason{Shadow: &model.SoftAvoidRecord{Baseline: "a/m", Chosen: "a/m"}, Soft: &model.SoftAvoidRecord{Applied: true, Baseline: "b/m", Chosen: "a/m"}, Subscription: []model.SubscriptionEvidence{
+				{Channel: "a", Key: "group:history", State: "usable", CapturedAt: &capture2}, {Channel: "b", State: "unknown", UnknownWhy: "unconfirmed"},
+			}}},
+		{ID: "d1", Card: "four", Route: model.Route{Channel: "a", Model: "m"}, StartedAt: start.Add(-time.Hour), Outcome: model.OutcomeQuotaHit,
+			RouteReason: model.RouteReason{Subscription: []model.SubscriptionEvidence{{Channel: "a", Key: "group:history"}}}},
+	} {
+		if err := db.CreateAttempt(t.Context(), &a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustHome(t, home, "route", "shadow-report", "--compare", "2026-12-01..2026-12-08", "--json")
+	var got struct{ Periods []shadowPeriod }
+	if err := json.Unmarshal([]byte(raw), &got); err != nil || len(got.Periods) != 2 {
+		t.Fatalf("%v: %s", err, raw)
+	}
+	before, after := got.Periods[0].Groups["group:history"], got.Periods[1].Groups["group:history"]
+	if before == nil || before.Attempts != 1 || before.QuotaHitRate != 1 ||
+		after == nil || after.Attempts != 2 || after.QuotaHitRate != .5 || after.Redispatches != 1 ||
+		after.Decisions != 2 || after.Diverged != 1 || after.DivergedShare != .5 ||
+		after.SoftSwitches != 1 || after.SoftSwitchHitRate == nil || *after.SoftSwitchHitRate != 0 ||
+		after.BaselineQuotaHit != 1 || after.RedispatchAfterHit != 1 || after.WouldTargetHit != 1 ||
+		after.UnknownShare != .5 || after.Unknown["stale"] != 1 || after.Unknown["unconfirmed"] != 1 ||
+		after.MedianAgeSeconds == nil || *after.MedianAgeSeconds != 180 || after.MedianQueueSeconds != nil {
+		t.Fatalf("unexpected report: %s", raw)
+	}
+}

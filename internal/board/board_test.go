@@ -63,6 +63,22 @@ func TestSubscriptionHTMLAndJSON(t *testing.T) {
 	}
 }
 
+func TestSubscriptionMappingAndHoldOnBoard(t *testing.T) {
+	db, home := seedCurrent(t)
+	ch, err := db.GetChannel(t.Context(), "ch-main")
+	must(t, err)
+	ch.Redline = .1
+	must(t, db.UpdateChannel(t.Context(), &ch))
+	now := time.Now().UTC().Truncate(time.Second)
+	confirm, err := quota.SaveMappingConfirmation(home, ch, "codex", now)
+	must(t, err)
+	reset := now.Add(time.Hour)
+	must(t, quota.SaveRedlineHold(home, quota.RedlineHold{Key: confirm.Key, Provider: confirm.Provider,
+		Fingerprint: confirm.Fingerprint, Floor: .05, Redline: .1, ResetAt: reset}))
+	assertContains(t, do(t, http.MethodGet, "/channels?tab=quota").Body.String(), "映射确认：confirmed", "held until", reset.Format(time.RFC3339))
+	assertContains(t, do(t, http.MethodGet, "/api/channels?tab=quota").Body.String(), `"subscription_mapping":"confirmed"`, `"subscription_held_until":"`+reset.Format(time.RFC3339)+`"`)
+}
+
 func TestModelActivityGroupsActualRoutes(t *testing.T) {
 	channels := []model.Channel{
 		{ID: "sub-b", Models: []string{"grok-code", "gpt-review"}},

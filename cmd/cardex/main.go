@@ -38,7 +38,7 @@ commands:
   verify <card-id>       verify recorded evidence for the latest attempt
   question list|show|answer
   channel list|show|set|check
-  route explain <card>
+  route explain|simulate|shadow-report
   positioning show|propose|proposals|approve|reject
   schedule list|run <name>
   scorecard
@@ -106,6 +106,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if isChannelSubscriptionRecord(rest) {
 		return cmdChannel(home, asJSON, rest[1:], stdout, stderr)
 	}
+	if rest[0] == "route" {
+		return cmdRoute(home, asJSON, rest[1:], stdout, stderr)
+	}
 	if rest[0] == "research" {
 		return cmdResearch(home, rest[1:], stdout, stderr)
 	}
@@ -141,8 +144,6 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return cmdQuestion(home, asJSON, rest[1:], stdout, stderr)
 	case "channel":
 		return cmdChannel(home, asJSON, rest[1:], stdout, stderr)
-	case "route":
-		return cmdRoute(home, asJSON, rest[1:], stdout, stderr)
 	case "positioning":
 		return cmdPositioning(home, asJSON, rest[1:], stdout, stderr)
 	case "scorecard":

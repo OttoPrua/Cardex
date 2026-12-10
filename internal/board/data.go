@@ -170,6 +170,8 @@ type channelView struct {
 	Occupied     int               `json:"occupied"`
 	Windows      []windowView      `json:"windows"`
 	Subscription *subscriptionView `json:"subscription,omitempty"`
+	Mapping      string            `json:"subscription_mapping"`
+	HeldUntil    string            `json:"subscription_held_until,omitempty"`
 }
 
 type subscriptionView struct {
@@ -214,10 +216,16 @@ func (s subscriptionView) CreditsLabel() string {
 	return strconv.FormatFloat(*s.Credits, 'f', -1, 64) + " credits"
 }
 
-func loadSubscriptions(home string, view *channelsView) {
+func loadSubscriptions(home string, view *channelsView, channels []model.Channel) {
 	now := time.Now()
+	cfg := loop.LoadConfig(home).SubscriptionRouting
+	status := quota.SubscriptionStatuses(home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
 	for i := range view.Channels {
 		ch := &view.Channels[i]
+		ch.Mapping = status[i].Mapping
+		if status[i].HoldUntil != nil {
+			ch.HeldUntil = formatReset(*status[i].HoldUntil)
+		}
 		s, err := quota.ReadSubscription(home, ch.SourceGroup, ch.ID, now)
 		if err != nil {
 			ch.Subscription = &subscriptionView{State: "read_failed"}
@@ -646,7 +654,7 @@ func legacyImported(c model.Card) bool {
 	return c.Legacy.Status != "" || c.Legacy.SourcePath != "" || c.Legacy.Reason != ""
 }
 
-func loadChannels(ctx context.Context, db *store.Store) (*channelsView, error) {
+func loadChannels(ctx context.Context, db *store.Store, home string) (*channelsView, error) {
 	channels, err := db.ListChannels(ctx)
 	if err != nil {
 		return nil, err
@@ -713,6 +721,7 @@ func loadChannels(ctx context.Context, db *store.Store) (*channelsView, error) {
 		}
 		view.Channels = append(view.Channels, row)
 	}
+	loadSubscriptions(home, view, channels)
 	return view, nil
 }
 

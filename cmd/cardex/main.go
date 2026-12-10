@@ -111,6 +111,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if pendingObjectiveBrief(rest) {
 		return cmdObjective(home, asJSON, rest[1:], stdout, stderr)
 	}
+	if isCardReceipt(rest) {
+		return cmdCard(home, asJSON, rest[1:], stdout, stderr)
+	}
 	applyCommandProxy(home, stderr)
 	switch rest[0] {
 	case "proxy":

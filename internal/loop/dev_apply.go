@@ -613,13 +613,7 @@ func (st *step) releaseBackoff() error {
 }
 
 func (st *step) backoffHolds(cardID string) int {
-	n := 0
-	for _, event := range st.snap.events {
-		if event.Type == "retry_backoff" && event.Entity == "card:"+cardID {
-			n++
-		}
-	}
-	return n
+	return st.snap.retryBackoffCount("card:" + cardID)
 }
 
 func backoffDeadline(reason string) (time.Time, bool) {
@@ -875,8 +869,8 @@ func (st *step) queueRedelivery() error {
 		episode   string
 	}
 	due := map[string]dueNotice{}
-	for _, event := range st.snap.events {
-		if event.Type != "notice_due" || !strings.HasPrefix(event.Entity, "notice:") {
+	for _, event := range st.snap.noticeDueEvents() {
+		if !strings.HasPrefix(event.Entity, "notice:") {
 			continue
 		}
 		id := strings.TrimPrefix(event.Entity, "notice:")
@@ -991,28 +985,6 @@ func eventEpisode(event model.Event) string {
 		return ""
 	}
 	return data.Episode
-}
-
-func (s *snap) episodeDelivered(id, episode string) bool {
-	for _, event := range s.events {
-		if event.Entity == "notice:"+id && event.Type == "notice_delivered" && eventEpisode(event) == episode {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *snap) dueEpisode(id string) (string, bool) {
-	found := false
-	episode := ""
-	for _, event := range s.events {
-		if event.Entity != "notice:"+id || event.Type != "notice_due" {
-			continue
-		}
-		episode = eventEpisode(event)
-		found = true
-	}
-	return episode, found
 }
 
 func (st *step) absorb(card model.Card, attempt model.Attempt) error {
@@ -1694,29 +1666,7 @@ func latestPinnedReview(s *snap, reviewID string) (subject string, standalone, o
 	if len(attempts) == 0 {
 		return "", false, false
 	}
-	return pinnedReviewSubject(s.events, attempts[0].ID)
-}
-
-func pinnedReviewSubject(events []model.Event, attemptID string) (subject string, standalone, ok bool) {
-	if attemptID == "" {
-		return "", false, false
-	}
-	entity := "attempt:" + attemptID
-	var found model.PinnedReviewSubject
-	seen := false
-	for _, event := range events {
-		if event.Entity != entity || event.Type != model.ReviewSubjectEvent {
-			continue
-		}
-		if json.Unmarshal(event.Data, &found) != nil {
-			continue
-		}
-		seen = true
-	}
-	if !seen {
-		return "", false, false
-	}
-	return found.Subject, found.Standalone, true
+	return s.pinnedReviewSubject(attempts[0].ID)
 }
 
 // reviewParent resolves the card a review verdict is written to.
@@ -1724,7 +1674,7 @@ func pinnedReviewSubject(events []model.Event, attemptID string) (subject string
 // standalone means the verdict stays on the review. missing is a subject
 // that is not stored; that id is never written.
 func (st *step) reviewParent(card model.Card, attempt model.Attempt) (parent model.Card, foreign, standalone bool, missing string, err error) {
-	if subject, alone, ok := pinnedReviewSubject(st.snap.events, attempt.ID); ok {
+	if subject, alone, ok := st.snap.pinnedReviewSubject(attempt.ID); ok {
 		if alone || subject == "" || subject == card.ID {
 			return model.Card{}, false, true, "", nil
 		}
@@ -1858,13 +1808,7 @@ func (st *step) noteReopenGap(node model.DesignNode) error {
 }
 
 func (st *step) reopenKey(nodeID string) string {
-	n := 0
-	for _, event := range st.snap.events {
-		if event.Type == "reopen_gap" && event.Entity == "node:"+nodeID {
-			n++
-		}
-	}
-	return strconvReopen(n)
+	return strconvReopen(st.snap.reopenGapCount("node:" + nodeID))
 }
 
 func strconvReopen(n int) string {
@@ -1872,24 +1816,7 @@ func strconvReopen(n int) string {
 }
 
 func (st *step) reopenConsumedSinceGap(nodeID string) bool {
-	consumed := false
-	for _, event := range st.snap.events {
-		if event.Entity != "node:"+nodeID {
-			continue
-		}
-		switch event.Type {
-		case "reopen_gap":
-			consumed = false
-		case "replan_consumed":
-			var data struct {
-				Kind string `json:"kind"`
-			}
-			if json.Unmarshal(event.Data, &data) == nil && data.Kind == "reopen" {
-				consumed = true
-			}
-		}
-	}
-	return consumed
+	return st.snap.reopenConsumedSinceGap("node:" + nodeID)
 }
 
 // breakerKey names the evidence a breaker replan already handled. A failure
@@ -2026,10 +1953,7 @@ func stallAnchorKey(in BreakerInput, facts []AttemptFact) string {
 
 func (st *step) triggerConsumed(nodeID, kind, key string) bool {
 	var batches []string
-	for _, event := range st.snap.events {
-		if event.Type != "replan_consumed" || event.Entity != "node:"+nodeID {
-			continue
-		}
+	for _, event := range st.snap.replanConsumedEvents("node:" + nodeID) {
 		var data struct {
 			Kind string `json:"kind"`
 			Key  string `json:"key"`
@@ -2123,13 +2047,7 @@ func (st *step) breakerInput(nodeID string) BreakerInput {
 				in.Spend += attempt.Usage.Tokens
 			}
 		}
-		cardMerge := time.Time{}
-		for _, event := range st.snap.events {
-			if event.Entity != "card:"+card.ID || event.Type != "merge_success" || !event.TS.After(cardMerge) {
-				continue
-			}
-			cardMerge = event.TS
-		}
+		cardMerge := st.snap.latestMergeSuccess("card:" + card.ID)
 		if card.Status == model.CardMerged && cardMerge.IsZero() {
 			mergedMissing = true
 		}
@@ -2211,10 +2129,7 @@ func (st *step) outstandingReplan(nodeID string) bool {
 }
 
 func (st *step) completedSplit(nodeID string) string {
-	for _, event := range st.snap.events {
-		if event.Type != "plan_split" {
-			continue
-		}
+	for _, event := range st.snap.planSplitEvents() {
 		var data struct {
 			Node  string   `json:"node"`
 			Cards []string `json:"cards"`

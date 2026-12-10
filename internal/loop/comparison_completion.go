@@ -33,10 +33,7 @@ func (s *snap) comparisonCompletionReceipt() (comparisonExemption, bool) {
 func (s *snap) comparisonCustodyReceipt(receipt comparisonExemption) (comparisonExemption, bool) {
 	known, _, _ := model.OptionalReceiptHistory(s.obj.ID, s.receipts)
 	receipt.Cards = slices.Clone(receipt.Cards)
-	for _, e := range s.events {
-		if e.Type != comparisonExemptionObservedEvent || e.Entity != "objective:"+s.obj.ID {
-			continue
-		}
+	for _, e := range s.eventsFor("objective:"+s.obj.ID, comparisonExemptionObservedEvent) {
 		var observation comparisonExemptionObservation
 		if !model.UniqueHistoricalJSON(e.Data) || json.Unmarshal(e.Data, &observation) != nil || known[observation.Parent].Question == "" || len(observation.Cards) == 0 {
 			return comparisonExemption{}, false

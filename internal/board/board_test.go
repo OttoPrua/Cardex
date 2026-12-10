@@ -171,6 +171,10 @@ func TestViewsHTMLAndJSON(t *testing.T) {
 	t.Chdir(t.TempDir())
 	db, home := seedCurrent(t)
 	before := snapshot(t, db)
+	mainChannel, err := db.GetChannel(context.Background(), "ch-main")
+	must(t, err)
+	reset5h := mainChannel.QuotaWindows[0].ResetAt.Format(time.RFC3339)
+	resetWeekly := mainChannel.QuotaWindows[1].ResetAt.Format(time.RFC3339)
 
 	paths := []string{
 		"/", "/api/work",
@@ -266,8 +270,8 @@ func TestViewsHTMLAndJSON(t *testing.T) {
 	jsonCh := do(t, http.MethodGet, "/api/channels")
 	chBody := htmlCh.Body.String()
 	assertContains(t, chBody, "health degraded", "redline 0.25", "occupied 1 concurrency 4",
-		"window 5h remaining 0.5 confidence 1 reset 2026-10-31T12:00:00Z",
-		"window weekly remaining 0.25 confidence 0.5 reset 2026-11-02T00:00:00Z",
+		"window 5h remaining 0.5 confidence 1 reset "+reset5h,
+		"window weekly remaining 0.25 confidence 0.5 reset "+resetWeekly,
 		"occupied 0 concurrency 2")
 	assertPollerReloads(t, chBody)
 	channels := decode[channelsView](t, jsonCh)
@@ -275,8 +279,11 @@ func TestViewsHTMLAndJSON(t *testing.T) {
 	if main.Health != "degraded" || main.Redline != 0.25 || main.Occupied != 1 || main.Concurrency != 4 {
 		t.Fatalf("channel %#v", main)
 	}
-	if len(main.Windows) != 2 || main.Windows[0].Name != "5h" || main.Windows[0].Remaining == nil || *main.Windows[0].Remaining != 0.5 || main.Windows[0].Confidence != 1 || main.Windows[0].ResetAt != "2026-10-31T12:00:00Z" {
+	if len(main.Windows) != 2 || main.Windows[0].Name != "5h" || main.Windows[0].Remaining == nil || *main.Windows[0].Remaining != 0.5 || main.Windows[0].Confidence != 1 || main.Windows[0].ResetAt != reset5h {
 		t.Fatalf("windows %#v", main.Windows)
+	}
+	if current := main.Windows[0].CurrentRemaining; current == nil || *current != 0.5 {
+		t.Fatalf("unexpired window has no current remaining quota: %+v", main.Windows[0])
 	}
 	idle := channelByID(channels.Channels, "ch-idle")
 	if idle.Occupied != 0 || idle.Concurrency != 2 || idle.Health != "ok" {
@@ -1709,19 +1716,20 @@ func seedCurrent(t *testing.T) (*store.Store, string) {
 		ErrorClass:   model.ErrorTestsFailed,
 		ErrorExcerpt: "boom-excerpt",
 	}))
+	now := time.Now().UTC().Truncate(time.Second)
 	must(t, db.CreateChannel(ctx, &model.Channel{
 		ID: "ch-main", Runner: model.RunnerFake, Family: "fake", Tier: model.TierT2, Health: model.HealthDegraded,
 		Concurrency: 4, Redline: 0.25,
 		QuotaWindows: []model.QuotaWindow{
-			{Name: "5h", LimitTokens: 1000, Remaining: 0.5, Confidence: 1, ResetAt: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)},
-			{Name: "weekly", LimitTokens: 1000, Remaining: 0.25, Confidence: 0.5, ResetAt: time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)},
+			{Name: "5h", LimitTokens: 1000, Remaining: 0.5, Confidence: 1, ResetAt: now.Add(5 * time.Hour)},
+			{Name: "weekly", LimitTokens: 1000, Remaining: 0.25, Confidence: 0.5, ResetAt: now.Add(7 * 24 * time.Hour)},
 		},
 	}))
 	must(t, db.CreateChannel(ctx, &model.Channel{
 		ID: "ch-idle", Runner: model.RunnerFake, Family: "fake", Tier: model.TierT1, Health: model.HealthOK,
 		Concurrency: 2, Redline: 0.5,
 		QuotaWindows: []model.QuotaWindow{
-			{Name: "daily", LimitRequests: 10, Remaining: 1, Confidence: 1, ResetAt: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)},
+			{Name: "daily", LimitRequests: 10, Remaining: 1, Confidence: 1, ResetAt: now.Add(24 * time.Hour)},
 		},
 	}))
 	must(t, db.CreateQuestion(ctx, &model.Question{

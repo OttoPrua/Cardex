@@ -73,3 +73,39 @@ func TestDoneReport(t *testing.T) {
 		}
 	})
 }
+
+func TestDoneReportUsesAppliedNormalization(t *testing.T) {
+	f := newFx(t, model.ModeAuto)
+	source := f.card(model.Card{ID: "design", Kind: model.KindDesign, Status: model.CardMerged})
+	original := f.attempt(source, 0, model.OutcomePassed, "", "")
+	normalizer := f.card(model.Card{ID: "normalize", Kind: model.KindNormalize, Status: model.CardDone, Deps: []string{source.ID}})
+	applied := f.attempt(normalizer, 0, model.OutcomePassed, "", "")
+	retry := f.attempt(normalizer, 1, model.OutcomePassed, "", "")
+	d := Deps{Store: f.db}
+	if err := d.noteNormalizeResolution(f.ctx, normalizationLink{
+		SourceCard: source.ID, SourceAttempt: original.ID, Normalize: normalizer.ID, NormalizeAttempt: applied.ID, Reason: normalizeApplied,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []struct {
+		attempt model.Attempt
+		summary string
+	}{{original, "old"}, {applied, "corrected"}, {retry, "unused"}} {
+		attempt, summary := fixture.attempt, fixture.summary
+		dir := roots.AttemptDir(f.home, attempt.ID, attempt.PromptPath)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "result.md"), []byte("## 结论\n"+summary), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := loadSnap(f.ctx, f.db, f.obj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := step{ctx: f.ctx, db: f.db, home: f.home, snap: snapshot}
+	if out := st.doneReport(); !strings.Contains(out, "- design：corrected\n") {
+		t.Fatal(out)
+	}
+}

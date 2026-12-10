@@ -1,6 +1,7 @@
 package loop
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -25,7 +26,7 @@ func (st *step) doneReport() string {
 				latest = attempt
 			}
 		}
-		line := harvest.ResultSummaryLine(st.home, latest)
+		line := harvest.ResultSummaryLine(st.home, st.doneReportAttempt(card, latest))
 		if line == "" {
 			line = "无可读摘要"
 			unverified = append(unverified, fmt.Sprintf("卡 %q 的执行摘要不可用", card.ID))
@@ -54,4 +55,30 @@ func (st *step) doneReport() string {
 		report.WriteString("- 未记录其他待核验项；仅以上命令有自动验收结果。\n")
 	}
 	return strings.TrimSuffix(report.String(), "\n")
+}
+
+func (st *step) doneReportAttempt(card model.Card, source model.Attempt) model.Attempt {
+	if source.ID == "" || !designOriginal(card.Kind) {
+		return source
+	}
+	for _, normalizer := range st.snap.cards {
+		if normalizer.Kind != model.KindNormalize || len(normalizer.Deps) != 1 || normalizer.Deps[0] != card.ID {
+			continue
+		}
+		for _, attempt := range st.snap.attempts[normalizer.ID] {
+			events, err := st.db.ListEvents(st.ctx, attemptKey(attempt.ID))
+			if err != nil {
+				return model.Attempt{}
+			}
+			for _, event := range events {
+				var link normalizationLink
+				if event.Type == normalizeResolvedEvent && json.Unmarshal(event.Data, &link) == nil &&
+					link.Reason == normalizeApplied && link.SourceCard == card.ID && link.SourceAttempt == source.ID &&
+					link.Normalize == normalizer.ID && link.NormalizeAttempt == attempt.ID {
+					return attempt
+				}
+			}
+		}
+	}
+	return source
 }

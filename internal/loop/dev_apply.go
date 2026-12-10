@@ -509,6 +509,7 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 	if dec.UseBranch && attempt.Branch != "" {
 		card.Base = attempt.Branch
 	}
+	previousWait := card.WaitReason
 	card.WaitReason = ""
 	if dec.SameChannel {
 		// Capture the user limit before the attempt channel is stored.
@@ -535,11 +536,19 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		return nil
 	}
 	if dec.OtherChannel {
-		channelID, modelName, ok, err := st.nextRoute(card, attempt.Route.Channel)
+		channelID, modelName, waiting, err := st.nextRoute(card, attempt.Route.Channel)
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if waiting {
+			card.Status = model.CardWaiting
+			card.WaitReason = subscriptionRetryPrefix + attempt.ID
+			if card.WaitReason == previousWait {
+				return nil
+			}
+			return st.saveCard(card)
+		}
+		if channelID == "" {
 			_, err := st.blockOnRetryQuestion(&card, model.QuestionCustom, noOtherChannelText(attempt, st.snap.channels),
 				attempt, model.CardRetryChannelsExhausted)
 			return err
@@ -635,7 +644,49 @@ func backoffDeadline(reason string) (time.Time, bool) {
 	return until, true
 }
 
-func (st *step) nextRoute(card model.Card, failed string) (string, string, bool, error) {
+const subscriptionRetryPrefix = "subscription-redline-retry:"
+
+func WaitingForSubscriptionRetry(card model.Card) bool {
+	return card.Status == model.CardWaiting && strings.HasPrefix(card.WaitReason, subscriptionRetryPrefix)
+}
+
+// ResumeSubscriptionRetry also serves manual objectives, which Tick does not advance via DevStep.
+func ResumeSubscriptionRetry(ctx context.Context, db *store.Store, home string, card model.Card, now time.Time) error {
+	st := &step{db: db, home: home, now: now}
+	return db.WithTx(ctx, func(tx context.Context) error {
+		st.ctx = tx
+		s, err := loadSnap(tx, db, card.Objective)
+		if err != nil {
+			return err
+		}
+		st.snap = s
+		if fresh, ok := s.card(card.ID); ok {
+			return st.retrySubscriptionRoute(fresh)
+		}
+		return nil
+	})
+}
+
+func (st *step) retrySubscriptionRoutes() error {
+	for _, card := range st.snap.cards {
+		if err := st.retrySubscriptionRoute(card); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (st *step) retrySubscriptionRoute(card model.Card) error {
+	if WaitingForSubscriptionRetry(card) {
+		id := strings.TrimPrefix(card.WaitReason, subscriptionRetryPrefix)
+		if attempt := st.attempt(card.ID, id); attempt.ID != "" {
+			return st.reschedule(card, attempt, Decision{OtherChannel: true})
+		}
+	}
+	return nil
+}
+
+func (st *step) nextRoute(card model.Card, failed string) (channel, name string, waiting bool, err error) {
 	// A recovery has been approved for one named channel, not for sending
 	// the repair to a different provider if that channel fails again.
 	if pin, ok := route.RecoveryPin(card, st.snap.events); ok && pin.Channel == failed {
@@ -646,10 +697,19 @@ func (st *step) nextRoute(card model.Card, failed string) (string, string, bool,
 		return "", "", false, err
 	}
 	picked, _, err := route.Select(st.ctx, req)
+	if errors.Is(err, route.ErrNoCandidate) && req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline {
+		probe := *req.SubscriptionPolicy
+		probe.EnforceRedline = false
+		req.SubscriptionPolicy = &probe
+		otherwise, _, probeErr := route.Select(st.ctx, req)
+		if probeErr == nil && otherwise.Channel != "" && otherwise.Channel != failed {
+			return "", "", true, nil
+		}
+	}
 	if err != nil || picked.Channel == "" || picked.Channel == failed {
 		return "", "", false, nil
 	}
-	return picked.Channel, surfaceModel(picked.Model), true, nil
+	return picked.Channel, surfaceModel(picked.Model), false, nil
 }
 
 func rowsWithModel(rows []model.Positioning) []model.Positioning {

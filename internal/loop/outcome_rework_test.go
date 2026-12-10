@@ -821,6 +821,40 @@ func TestScenarioSwitchShapes(t *testing.T) {
 	})
 }
 
+func TestSubscriptionFallbackWaitsForReset(t *testing.T) {
+	f := newFx(t, model.ModeManual)
+	a := f.channel("ch-a", "ch-a")
+	b := f.channel("ch-b", "ch-b")
+	now := time.Now().UTC()
+	reset := now.Add(time.Hour)
+	if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte(`{"subscription_routing":{"redline_mode":"enforce","default_redline":0.1}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	confirm, err := quota.SaveMappingConfirmation(f.home, b, "codex", now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.SaveRedlineHold(f.home, quota.RedlineHold{Key: confirm.Key, Provider: confirm.Provider,
+		Fingerprint: confirm.Fingerprint, Floor: .05, Redline: .1, ResetAt: reset, CapturedAt: now.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	card := f.card(model.Card{ID: "c", Channel: a.ID, Status: model.CardHarvesting})
+	f.attempt(card, 0, model.OutcomeNoOutput, a.ID, "")
+	f.stepAt(now)
+	for _, at := range []time.Time{now, now.Add(time.Minute), reset} {
+		card = f.mustCard(card.ID)
+		if !WaitingForSubscriptionRetry(card) || len(f.questions()) != 0 {
+			t.Fatalf("expected temporary wait without question: %+v", card)
+		}
+		if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Channel != b.ID || len(f.questions()) != 0 || len(f.events("auto_route")) != 1 {
+		t.Fatalf("expected exactly one switch after reset: %+v", got)
+	}
+}
+
 func noticeFile(t *testing.T, dir, kind string) string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

@@ -586,6 +586,19 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	for _, obj := range objs {
 		objByID[obj.ID] = obj
 	}
+	for i, card := range cards {
+		if objByID[card.Objective].Status != model.ObjectiveActive || !loop.WaitingForSubscriptionRetry(card) {
+			continue
+		}
+		if err := loop.ResumeSubscriptionRetry(ctx, db, r.Home, card, r.now()); err != nil {
+			return nil, err
+		}
+		fresh, err := db.GetCard(ctx, card.ID)
+		if err != nil {
+			return nil, err
+		}
+		cards[i] = fresh
+	}
 	if err := r.releaseRetainedCheckoutWaits(ctx, db, cards, objByID); err != nil {
 		return nil, err
 	}

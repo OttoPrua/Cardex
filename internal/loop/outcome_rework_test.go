@@ -841,6 +841,7 @@ func TestSubscriptionFallbackWaitsForReset(t *testing.T) {
 	card := f.card(model.Card{ID: "c", Channel: a.ID, Status: model.CardHarvesting})
 	f.attempt(card, 0, model.OutcomeNoOutput, a.ID, "")
 	f.stepAt(now)
+	busy := f.card(model.Card{ID: "busy", Channel: b.ID, Status: model.CardRunning})
 	for _, at := range []time.Time{now, now.Add(time.Minute), reset} {
 		card = f.mustCard(card.ID)
 		if !WaitingForSubscriptionRetry(card) || len(f.questions()) != 0 {
@@ -849,6 +850,17 @@ func TestSubscriptionFallbackWaitsForReset(t *testing.T) {
 		if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, at); err != nil {
 			t.Fatal(err)
 		}
+	}
+	card = f.mustCard(card.ID)
+	if !WaitingForSubscriptionRetry(card) || len(f.questions()) != 0 || len(f.events("auto_route")) != 0 {
+		t.Fatalf("fallback is still busy at the reset, expected no switch or question: %+v", card)
+	}
+	busy.Status = model.CardPaused
+	if err := f.db.UpdateCard(f.ctx, &busy); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, reset.Add(time.Second)); err != nil {
+		t.Fatal(err)
 	}
 	if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Channel != b.ID || len(f.questions()) != 0 || len(f.events("auto_route")) != 1 {
 		t.Fatalf("expected exactly one switch after reset: %+v", got)

@@ -510,6 +510,7 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		card.Base = attempt.Branch
 	}
 	previousWait := card.WaitReason
+	subscriptionWaiting := WaitingForSubscriptionRetry(card)
 	card.WaitReason = ""
 	if dec.SameChannel {
 		// Capture the user limit before the attempt channel is stored.
@@ -536,7 +537,7 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		return nil
 	}
 	if dec.OtherChannel {
-		channelID, modelName, waiting, err := st.nextRoute(card, attempt.Route.Channel)
+		channelID, modelName, waiting, err := st.nextRoute(card, attempt.Route.Channel, subscriptionWaiting)
 		if err != nil {
 			return err
 		}
@@ -686,7 +687,7 @@ func (st *step) retrySubscriptionRoute(card model.Card) error {
 	return nil
 }
 
-func (st *step) nextRoute(card model.Card, failed string) (channel, name string, waiting bool, err error) {
+func (st *step) nextRoute(card model.Card, failed string, alreadyWaiting bool) (channel, name string, waiting bool, err error) {
 	// A recovery has been approved for one named channel, not for sending
 	// the repair to a different provider if that channel fails again.
 	if pin, ok := route.RecoveryPin(card, st.snap.events); ok && pin.Channel == failed {
@@ -697,19 +698,33 @@ func (st *step) nextRoute(card model.Card, failed string) (channel, name string,
 		return "", "", false, err
 	}
 	picked, _, err := route.Select(st.ctx, req)
-	if errors.Is(err, route.ErrNoCandidate) && req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline {
+	if usableFallback(picked, failed, err) {
+		return picked.Channel, surfaceModel(picked.Model), false, nil
+	}
+	enforcing := req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline
+	if !errors.Is(err, route.ErrNoCandidate) || (!enforcing && !alreadyWaiting) {
+		return "", "", false, nil
+	}
+	// Occupancy is transient. It must not hide the subscription gate or
+	// turn an existing wait into exhaustion before a slot becomes free.
+	req.InUse = nil
+	if !alreadyWaiting {
+		available, _, err := route.Select(st.ctx, req)
+		if usableFallback(available, failed, err) {
+			return "", "", false, nil
+		}
+	}
+	if enforcing {
 		probe := *req.SubscriptionPolicy
 		probe.EnforceRedline = false
 		req.SubscriptionPolicy = &probe
-		otherwise, _, probeErr := route.Select(st.ctx, req)
-		if probeErr == nil && otherwise.Channel != "" && otherwise.Channel != failed {
-			return "", "", true, nil
-		}
 	}
-	if err != nil || picked.Channel == "" || picked.Channel == failed {
-		return "", "", false, nil
-	}
-	return picked.Channel, surfaceModel(picked.Model), false, nil
+	otherwise, _, probeErr := route.Select(st.ctx, req)
+	return "", "", usableFallback(otherwise, failed, probeErr), nil
+}
+
+func usableFallback(picked model.Route, failed string, err error) bool {
+	return err == nil && picked.Channel != "" && picked.Channel != failed
 }
 
 func rowsWithModel(rows []model.Positioning) []model.Positioning {

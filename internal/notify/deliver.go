@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/runner"
 )
 
@@ -22,6 +23,7 @@ const (
 	firstReminderGap     = time.Minute
 	maxReminderGap       = 6 * time.Hour
 	maxQuestionReminders = 4
+	regularRoundsSpent   = firstReminderGap << maxQuestionReminders
 )
 
 // ReminderGap doubles the wait for the next reminder, up to six hours.
@@ -114,7 +116,7 @@ func New(exec Exec, now func() time.Time) *Service {
 
 var _ Deliverer = (*Service)(nil)
 
-// Deliver opens at most five delivery rounds per question, regardless of route.
+// Deliver opens up to five regular rounds and a six-hour tail for decisions.
 // A failed round backs off without spending a reminder. An authorized unacked
 // Hermes wake can be rewritten without opening a new round.
 func (s *Service) Deliver(ctx context.Context, msg Message) error {
@@ -132,14 +134,15 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 		return errors.Join(diag, s.deliverOneShotLocked(ctx, msg, home, now, state))
 	}
 	s.hops = nil
-	roundDue := state.gap < firstReminderGap<<maxQuestionReminders &&
-		(state.gap == 0 || s.dueLocked(msg.QuestionID, now))
+	roundDue := state.roundDue(msg.Kind, now)
 	next := state
 	completed, opened, attempted, err := s.deliverRound(ctx, msg, now, max(1, state.wakeSeq+1), roundDue, &next)
 	freshWakes := s.hops
 	if opened {
 		next.at = now
-		next.gap = ReminderGap(state.gap)
+		if state.gap < regularRoundsSpent {
+			next.gap = ReminderGap(state.gap)
+		}
 		next.completed = completed
 		next.wakes, next.wakeRoot, next.wakeSub, next.wakeKey = nil, "", "", ""
 		next.wakeID, next.digest = "", ""
@@ -171,6 +174,19 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 		return errors.Join(diag, err, saveErr)
 	}
 	return errors.Join(diag, err)
+}
+
+func (state deliveryState) roundDue(kind string, now time.Time) bool {
+	if state.gap < regularRoundsSpent {
+		return state.gap == 0 || now.Sub(state.at) > state.gap
+	}
+	switch model.QuestionKind(kind) {
+	case model.QuestionFreeze, model.QuestionReopen, model.QuestionBreaker, model.QuestionBudget,
+		model.QuestionManualIntegration, model.QuestionDone:
+		return now.Sub(state.at) >= maxReminderGap
+	default:
+		return false
+	}
 }
 
 // hydrateLocked loads this question's reminder bookkeeping from home when

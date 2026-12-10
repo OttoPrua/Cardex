@@ -24,6 +24,7 @@ type verifyView struct {
 	Head              string           `json:"head,omitempty"`
 	Result            string           `json:"result"`
 	Reason            string           `json:"reason"`
+	ReviewState       string           `json:"review_state,omitempty"`
 	AcceptanceCount   int              `json:"acceptance_count"`
 	AcceptanceMissing int              `json:"acceptance_missing"`
 	AcceptanceFailed  int              `json:"acceptance_failed"`
@@ -53,6 +54,7 @@ func cmdVerify(home string, asJSON bool, args []string, stdout, stderr io.Writer
 	err = store.InspectClean(filepath.Join(dir, "cardex.db"), func(db *store.Store) {
 		var card model.Card
 		var attempt model.Attempt
+		var reviewState string
 		readErr = db.WithTx(ctx, func(readCtx context.Context) error {
 			var err error
 			card, err = db.GetCard(readCtx, fs.Arg(0))
@@ -60,10 +62,19 @@ func cmdVerify(home string, asJSON bool, args []string, stdout, stderr io.Writer
 				return err
 			}
 			attempt, err = latestStoredAttempt(readCtx, db, card.ID)
-			return err
+			if err != nil {
+				return err
+			}
+			if card.Kind == model.KindReview {
+				reviewState = db.ReviewCardFreshness(readCtx, card, attempt)
+			} else if progress, perr := db.ReviewProgress(readCtx, card.ID); perr == nil {
+				reviewState = progress.VerdictState
+			}
+			return nil
 		})
 		if readErr == nil {
 			row = verifyAttempt(dir, card, attempt)
+			row.ReviewState = reviewState
 		}
 	})
 	if err != nil {
@@ -85,6 +96,9 @@ func cmdVerify(home string, asJSON bool, args []string, stdout, stderr io.Writer
 		}
 		if row.Head != "" {
 			fmt.Fprintf(stdout, "head\t%s\n", clipBriefText(row.Head))
+		}
+		if row.ReviewState != "" {
+			fmt.Fprintf(stdout, "review_state\t%s\n", row.ReviewState)
 		}
 		fmt.Fprintf(stdout, "recorded acceptance\t%d passed / %d total\n", row.acceptancePassed, row.AcceptanceCount)
 	}

@@ -191,6 +191,7 @@ func (r *Runner) deliverStallWakes(ctx context.Context, db *store.Store, questio
 		}
 		msg.QuestionID, msg.OnceDestinations, msg.OnceAllowed = batch.ID, batch.Destinations, allowed
 		msg.Text, msg.Once = stallWakeText(batch), true
+		msg.OwnerOnly = false
 		var err error
 		if r.Notify != nil {
 			// An injected notifier may not implement the pin contract. Only

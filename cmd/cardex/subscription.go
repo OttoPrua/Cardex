@@ -5,9 +5,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/homeguard"
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
@@ -57,4 +62,116 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		return 1
 	}
 	return emit(stdout, asJSON, s, fmt.Sprintf("%s\t%s\t%s", ch.ID, s.Provider, s.State))
+}
+
+const confirmUsageParams = "--id <channel> --provider <provider> | --id <channel> --revoke | --list [--json]"
+
+func isChannelConfirmUsage(args []string) bool {
+	return len(args) > 1 && args[0] == "channel" && args[1] == "confirm-usage"
+}
+
+func channelConfirmUsage(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("channel confirm-usage", "confirm, revoke, or list explicitly imported subscription mappings", confirmUsageParams, stdout, stderr)
+	id := fs.String("id", "", "target channel (shares confirmation with its source_group)")
+	provider := fs.String("provider", "", "provider of the imported snapshot")
+	revoke := fs.Bool("revoke", false, "remove the mapping confirmation, not the snapshot")
+	list := fs.Bool("list", false, "list confirmations and all channels sharing each key")
+	if code, ok := parseSet(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 0 || (*list && (flagSeen(fs, "id") || flagSeen(fs, "provider") || flagSeen(fs, "revoke"))) ||
+		(!*list && (*id == "" || (*revoke && flagSeen(fs, "provider")) || (!*revoke && *provider == ""))) {
+		fmt.Fprintln(stderr, "channel confirm-usage", confirmUsageParams)
+		return 2
+	}
+	if !*list && !*revoke && !quota.IsSubscriptionProvider(*provider) {
+		fmt.Fprintln(stderr, "unknown subscription provider")
+		return 1
+	}
+	dir, err := homePath(home)
+	if err == nil {
+		err = homeguard.Check(dir)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	var channels []model.Channel
+	var ch model.Channel
+	var readErr error
+	ctx := context.Background()
+	err = store.Inspect(filepath.Join(dir, "cardex.db"), func(db *store.Store) {
+		if *list {
+			channels, readErr = db.ListChannels(ctx)
+		} else {
+			ch, readErr = db.GetChannel(ctx, *id)
+		}
+	})
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if *list {
+		if readErr != nil {
+			fmt.Fprintln(stderr, readErr)
+			return 1
+		}
+		return listUsageConfirmations(dir, channels, asJSON, stdout, stderr)
+	}
+	if ch.ID == "" || readErr != nil {
+		fmt.Fprintln(stderr, "target channel not found")
+		return 1
+	}
+	if *revoke {
+		if err := quota.RevokeMappingConfirmation(dir, ch); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+		return emit(stdout, asJSON, map[string]string{"key": key, "status": "revoked"}, key+"\trevoked")
+	}
+	now := time.Now().UTC()
+	snapshot, err := quota.ReadSubscription(dir, ch.SourceGroup, ch.ID, now)
+	if err != nil || snapshot == nil || snapshot.Provider != *provider {
+		fmt.Fprintln(stderr, "no readable snapshot for the requested provider; run channel import-usage first")
+		return 1
+	}
+	m, err := quota.SaveMappingConfirmation(dir, ch, *provider, now)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return emit(stdout, asJSON, m, m.Key+"\t"+m.Provider+"\t"+m.ConfirmedAt.Format(time.RFC3339Nano))
+}
+
+func listUsageConfirmations(dir string, channels []model.Channel, asJSON bool, stdout, stderr io.Writer) int {
+	mappings, err := quota.ListMappingConfirmations(dir)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	byKey := make(map[string][]string)
+	for _, ch := range channels {
+		key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+		byKey[key] = append(byKey[key], ch.ID)
+	}
+	type item struct {
+		quota.MappingConfirmation
+		Channels []string `json:"channels"`
+	}
+	items := make([]item, 0, len(mappings))
+	for _, m := range mappings {
+		ids := byKey[m.Key]
+		if ids == nil {
+			ids = []string{}
+		}
+		items = append(items, item{m, ids})
+	}
+	if asJSON {
+		return writeJSON(stdout, items)
+	}
+	for _, entry := range items {
+		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", entry.Key, entry.Provider, entry.ConfirmedAt.Format(time.RFC3339Nano), strings.Join(entry.Channels, ","))
+	}
+	return 0
 }

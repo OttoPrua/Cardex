@@ -494,6 +494,7 @@ parameters:
   set    --id <id> --if-models <token> [--add-model <name>] [--remove-model <name>]
   check  [--probe --channel ID --model ID --confirm-possible-charge]
   import-usage --id <channel> --provider <provider> --input <CodexBar JSON file or ->
+  confirm-usage ` + confirmUsageParams + `
   quote-fixture --help   read offline fixtures; show synthetic amounts only by explicit flag
 `
 
@@ -512,6 +513,8 @@ func cmdChannel(home string, asJSON bool, args []string, stdout, stderr io.Write
 		return channelCheck(home, asJSON, args[1:], stdout, stderr)
 	case "import-usage":
 		return channelImportUsage(home, asJSON, args[1:], stdout, stderr)
+	case "confirm-usage":
+		return channelConfirmUsage(home, asJSON, args[1:], stdout, stderr)
 	case "quote-fixture":
 		return channelQuoteFixture(args[1:], stdout, stderr)
 	default:

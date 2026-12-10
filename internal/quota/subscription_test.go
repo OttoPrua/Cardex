@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -152,6 +153,66 @@ func TestCodexCreditsMustBeFreshAndConfirmed(t *testing.T) {
 		if err != nil || s.Credits != nil {
 			t.Fatal("unconfirmed or stale credits were accepted")
 		}
+	}
+}
+
+func TestSubscriptionWindowMinutes(t *testing.T) {
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	p := subscriptionPayload(now)
+	primary(p)["windowMinutes"] = 300
+	usage(p)["secondary"].(map[string]any)["windowMinutes"] = 10080
+	b, err := json.Marshal([]any{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := ParseCodexBar(strings.NewReader(string(b)), "codex", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Windows) != 3 || s.Windows[0].WindowMinutes != 300 || s.Windows[1].WindowMinutes != 10080 || s.Windows[2].WindowMinutes != 0 {
+		t.Fatalf("window minutes: %+v", s.Windows)
+	}
+	if s.Windows[0].Name != "5 hours" || s.Windows[0].Remaining == nil || *s.Windows[0].Remaining != .75 {
+		t.Fatalf("minutes replaced the parsed window: %+v", s.Windows[0])
+	}
+
+	home := t.TempDir()
+	if err := SaveSubscription(home, "shared", "a", s); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := os.ReadFile(subscriptionPath(home, "shared", "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stored), `"window_minutes":300`) || !strings.Contains(string(stored), `"window_minutes":10080`) {
+		t.Fatalf("stored snapshot dropped window minutes: %s", stored)
+	}
+	got, err := ReadSubscription(home, "shared", "a", now)
+	if err != nil || got == nil || got.Windows[0].WindowMinutes != 300 || got.Windows[1].WindowMinutes != 10080 || got.Windows[2].WindowMinutes != 0 {
+		t.Fatalf("read back: %+v %v", got, err)
+	}
+
+	legacy := Subscription{
+		Provider: "codex", Source: "codex-cli", CapturedAt: now, State: "known",
+		Windows: []SubscriptionWindow{{Name: "5 hours", Remaining: ptr(0.5), ResetAt: now.Add(time.Hour)}},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "window_minutes") {
+		t.Fatalf("zero minutes were persisted: %s", raw)
+	}
+	legacyHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(subscriptionPath(legacyHome, "old", "a")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subscriptionPath(legacyHome, "old", "a"), append(raw, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := ReadSubscription(legacyHome, "old", "a", now)
+	if err != nil || old == nil || old.State != "known" || old.Windows[0].WindowMinutes != 0 || old.Windows[0].Remaining == nil || *old.Windows[0].Remaining != 0.5 {
+		t.Fatalf("old snapshot: %+v %v", old, err)
 	}
 }
 

@@ -32,7 +32,7 @@ const nodeGroupUsage = `node — read and change design nodes
 purpose: list, show, freeze, or reopen a design node
 
 parameters:
-  list    --objective --json
+  list    [--objective <id>] [--pending] --json
   show    <id> --json
   freeze  <id>
   reopen  <id>
@@ -359,6 +359,7 @@ parameters:
   list    --objective --json
   show    <id> --json
   answer  <id> <option> [--retry] --json
+  answer  --file <answers.json> --json
 `
 
 func cmdQuestion(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
@@ -381,6 +382,7 @@ func cmdQuestion(home string, asJSON bool, args []string, stdout, stderr io.Writ
 func questionList(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("question list", "list stored questions", "--json", stdout, stderr)
 	objective := fs.String("objective", "", "objective id")
+	pending := fs.Bool("pending", false, "show only questions awaiting an answer")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
@@ -397,6 +399,15 @@ func questionList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	}
 	for i := range items {
 		items[i] = loop.PresentManualQuestion(context.Background(), db, items[i])
+	}
+	if *pending {
+		unanswered := items[:0]
+		for _, item := range items {
+			if item.Answer == "" {
+				unanswered = append(unanswered, item)
+			}
+		}
+		items = unanswered
 	}
 	if asJSON {
 		return writeJSON(stdout, items)
@@ -436,8 +447,9 @@ func questionShow(home string, asJSON bool, args []string, stdout, stderr io.Wri
 }
 
 func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("question answer", "save one stored option; optionally queue an approved transient retry", "<id> <option> [--retry] --json", stdout, stderr)
+	fs := newFlagSet("question answer", "save a stored option or a JSON batch of answers", "<id> <option> [--retry] --json\n  --file <answers.json> --json", stdout, stderr)
 	retry := fs.Bool("retry", false, "atomically save approve and return this card to the ready queue")
+	file := fs.String("file", "", "read [{\"id\":\"question-id\",\"option\":\"answer\"}]; save in order, stop at the first error")
 	for _, arg := range args {
 		if arg == "--" {
 			break
@@ -449,6 +461,13 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 	}
 	if code, ok := parseSet(fs, args); !ok {
 		return code
+	}
+	if flagSeen(fs, "file") {
+		if *file == "" || flagSeen(fs, "retry") || fs.NArg() != 0 {
+			fmt.Fprintln(stderr, "question answer --file <answers.json> cannot be combined with an id, option, or --retry")
+			return 2
+		}
+		return questionAnswerFile(home, asJSON, *file, stdout, stderr)
 	}
 	if fs.NArg() < 1 || (*retry && fs.NArg() != 2) {
 		fmt.Fprintln(stderr, "question answer <id> <option> [--retry]")

@@ -116,7 +116,7 @@ func (idx *snapEventIndex) syncTyped(events []model.Event) {
 			}
 			idx.noticeDelivered[noticeEpisodeKey{entity: e.Entity, episode: eventEpisode(*e)}] = struct{}{}
 		case model.ReviewSubjectEvent:
-			var found model.PinnedReviewSubject
+			found := idx.reviewSubject[e.Entity]
 			if json.Unmarshal(e.Data, &found) == nil {
 				if idx.reviewSubject == nil {
 					idx.reviewSubject = make(map[string]model.PinnedReviewSubject)

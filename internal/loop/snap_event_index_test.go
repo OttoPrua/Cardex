@@ -225,6 +225,7 @@ func TestSnapEventIndexMatchesFullScan(t *testing.T) {
 			{ID: "14", Entity: "attempt:a1", Type: "dev_disposed"},
 			{ID: "15", Entity: "attempt:a1", Type: model.ReviewSubjectEvent, Data: []byte(`{"subject":"c1","standalone":false}`)},
 			{ID: "16", Entity: "attempt:a1", Type: model.ReviewSubjectEvent, Data: []byte(`invalid-json`)},
+			{ID: "16b", Entity: "attempt:a1", Type: model.ReviewSubjectEvent, Data: []byte(`{"standalone":true}`)}, // omits subject: must preserve "c1"
 			{ID: "17", Entity: "attempt:a2", Type: model.ReviewSubjectEvent, Data: []byte(`{"subject":"","standalone":true}`)},
 			{ID: "18", Entity: "objective:obj1", Type: comparisonExemptionObservedEvent, Data: []byte(`{}`)},
 			{ID: "19", Entity: "question:q1", Type: comparisonAcceptanceRejected, Data: []byte(`{}`)},

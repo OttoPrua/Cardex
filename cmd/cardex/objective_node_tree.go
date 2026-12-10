@@ -29,11 +29,16 @@ func loadObjectiveNodeTree(ctx context.Context, db *store.Store, obj model.Objec
 	}
 	byNode := make(map[string]int, len(nodes))
 	design := loop.Deps{Store: db}
+	canceled := obj.Status == model.ObjectiveCanceled
 	for _, node := range nodes {
 		byNode[node.ID] = len(tree)
 		row := objectiveBriefNode{
 			ID: node.ID, Parent: node.Parent, Layer: node.Layer, Status: node.Status,
-			InProgress: node.Status != model.NodeFrozen, BlockedReasons: []string{},
+			InProgress: !canceled && node.Status != model.NodeFrozen, BlockedReasons: []string{},
+		}
+		if canceled {
+			tree = append(tree, row)
+			continue
 		}
 		if node.Status != model.NodeFrozen {
 			for _, q := range node.OpenQuestions {
@@ -50,6 +55,9 @@ func loadObjectiveNodeTree(ctx context.Context, db *store.Store, obj model.Objec
 			row.BlockedReasons = append(row.BlockedReasons, clipBriefText(approval.ID+": "+approval.Text))
 		}
 		tree = append(tree, row)
+	}
+	if canceled {
+		return tree, nil
 	}
 	blockers, err := collectBlockers(ctx, db, obj.ID)
 	if err != nil {

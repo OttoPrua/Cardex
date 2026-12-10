@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func TestObjectiveBriefNodeTree(t *testing.T) {
@@ -63,6 +64,21 @@ func TestObjectiveBriefNodeTree(t *testing.T) {
 	child, root := (*view.NodeTree)[0], (*view.NodeTree)[1]
 	if child.Parent != "root" || !child.InProgress || root.Status != model.NodeFrozen || root.InProgress || len(root.BlockedReasons) != 1 {
 		t.Fatalf("bad node tree: %+v", *view.NodeTree)
+	}
+	withDB(t, home, func(db *store.Store) {
+		obj, err := db.GetObjective(ctx, "o")
+		must(err)
+		obj.Status = model.ObjectiveCanceled
+		must(db.UpdateObjective(ctx, &obj))
+	})
+	must(json.Unmarshal([]byte(run("--node-tree", "--json")), &view))
+	if view.NodeTree == nil || len(*view.NodeTree) != 2 {
+		t.Fatalf("missing canceled objective nodes: %+v", view)
+	}
+	for _, node := range *view.NodeTree {
+		if node.InProgress || len(node.BlockedReasons) != 0 {
+			t.Fatalf("canceled objective node shows active work: %+v", node)
+		}
 	}
 	absent := filepath.Join(home, "absent")
 	if code, _, _ := runMain(t, "--home", absent, "objective", "brief", "o", "--node-tree"); code != 1 {

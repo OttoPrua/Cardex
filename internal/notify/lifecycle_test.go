@@ -321,7 +321,7 @@ func testLifecycleHermesPayload(t *testing.T, pending bool) {
 	card := mustLifeCard(t, db)
 	card.Status = model.CardMerged
 	attemptID, questionID := "", ""
-	command := "cardex --json card show --brief -- 'c1'"
+	command := "cardex --json card show --brief -- c1"
 	if pending {
 		attemptID, questionID = "a1", "q1"
 		if err := db.CreateAttempt(ctx, &model.Attempt{ID: attemptID, Card: card.ID}); err != nil {
@@ -333,7 +333,7 @@ func testLifecycleHermesPayload(t *testing.T, pending bool) {
 		}
 		card.Status = model.CardNeedsInput
 		card.WaitQuestionID = q.ID
-		command = "cardex --json question show -- 'q1'"
+		command = "cardex --json question show -- q1"
 	}
 	if err := db.UpdateCard(ctx, &card); err != nil {
 		t.Fatal(err)

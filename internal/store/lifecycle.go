@@ -171,11 +171,20 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 }
 
 func lifecycleNextCommand(cardID, questionID string) string {
-	quote := func(id string) string { return "'" + strings.ReplaceAll(id, "'", "'\"'\"'") + "'" }
 	if questionID != "" {
-		return "cardex --json question show -- " + quote(questionID)
+		return "cardex --json question show -- " + lifecycleCommandArg(questionID)
 	}
-	return "cardex --json card show --brief -- " + quote(cardID)
+	return "cardex --json card show --brief -- " + lifecycleCommandArg(cardID)
+}
+
+func lifecycleCommandArg(id string) string {
+	if id != "" && strings.IndexFunc(id, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
+	}) == -1 {
+		return id
+	}
+	return "'" + strings.ReplaceAll(id, "'", "'\"'\"'") + "'"
 }
 
 // CardPulse reports observed attempt metadata and unanswered question, if any.

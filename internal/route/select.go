@@ -45,13 +45,14 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}, nil
 	}
 
-	kept, filtered := rankTier(ctx, req, tier, now)
+	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
+	kept, filtered := rankTier(ctx, req, tier, now, &sub)
 	if len(kept) == 0 || allSameFamily(kept) {
 		// Borrow one tier up when this tier is unusable, and for a review
 		// whose tier only has the author's family when the next tier has
 		// another family. Otherwise the same-family fallback stays.
 		if next, ok := upOne(tier); ok {
-			more, extra := rankTier(ctx, req, next, now)
+			more, extra := rankTier(ctx, req, next, now, &sub)
 			if len(kept) == 0 || (len(more) > 0 && !allSameFamily(more)) {
 				for _, item := range kept {
 					filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: ReasonFamily})
@@ -64,12 +65,14 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 
 	reason := emptyReason()
 	reason.Filtered = filtered
+	reason.Subscription = sub.evidence
 	if reason.Filtered == nil {
 		reason.Filtered = []model.FilteredCandidate{}
 	}
 	if len(kept) == 0 {
 		return model.Route{}, reason, ErrNoCandidate
 	}
+	kept = sub.order(kept, &reason)
 	for _, item := range kept {
 		reason.Candidates = append(reason.Candidates, model.RouteCandidate{
 			Channel:    item.ch.ID,
@@ -91,21 +94,23 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 
 type ranked struct {
 	cand
+	subscriptionRank
 	demoted bool
 	pace    float64
 }
 
-// rankTier filters one tier and orders whoever remains. Borrow looks at this
+// rankTier filters one tier and preserves the baseline order. Borrow looks at this
 // result, so a tier full of unusable candidates does not count as available.
-func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time) ([]ranked, []model.FilteredCandidate) {
+func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, sub *subscriptionSelection) ([]ranked, []model.FilteredCandidate) {
 	cands, filtered := collect(ctx, req, tier)
 	kept := make([]ranked, 0, len(cands))
 	for _, c := range cands {
-		if reason := rejectReason(c, req, now); reason != "" {
+		subRank := sub.evaluate(c.ch, now)
+		if reason := rejectReason(c, req, now, subRank.blocked); reason != "" {
 			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: reason})
 			continue
 		}
-		item := ranked{cand: c}
+		item := ranked{cand: c, subscriptionRank: subRank}
 		if c.known {
 			item.demoted = overUsed(c.est, 90)
 			item.pace = paceOf(c.est.Ratio, c.est.Reset, now)
@@ -130,8 +135,26 @@ func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time) 
 		}
 		kept = cross
 	}
+	sortRanked(kept, false, false)
+	return kept, filtered
+}
+
+func sortRanked(kept []ranked, soft, boost bool) {
 	sort.SliceStable(kept, func(i, j int) bool {
 		a, b := kept[i], kept[j]
+		if boost {
+			if a.boosted != b.boosted {
+				return a.boosted
+			}
+			if a.boosted {
+				if !a.cycleReset.Equal(b.cycleReset) {
+					return a.cycleReset.Before(b.cycleReset)
+				}
+				if a.cycleRemaining != b.cycleRemaining {
+					return a.cycleRemaining > b.cycleRemaining
+				}
+			}
+		}
 		if a.pref != b.pref {
 			return a.pref < b.pref
 		}
@@ -140,6 +163,9 @@ func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time) 
 		}
 		if a.known != b.known {
 			return a.known
+		}
+		if soft && a.softDemoted != b.softDemoted {
+			return !a.softDemoted
 		}
 		// SourceGroup is a group key, like preference: demotion and Pace
 		// compare only after two candidates share that group.
@@ -157,7 +183,6 @@ func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time) 
 		}
 		return a.modelName < b.modelName
 	})
-	return kept, filtered
 }
 
 type cand struct {
@@ -433,7 +458,7 @@ func dedupeCands(in []cand) []cand {
 	return out
 }
 
-func rejectReason(c cand, req Request, now time.Time) string {
+func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) string {
 	if req.AvoidChannels[c.ch.ID] {
 		return ReasonPriorFailure
 	}
@@ -458,6 +483,9 @@ func rejectReason(c cand, req Request, now time.Time) string {
 	}
 	if !c.known && excludeUnknown(req) {
 		return ReasonUnknownQuota
+	}
+	if subscriptionBlocked {
+		return ReasonSubscriptionRedline
 	}
 	return ""
 }

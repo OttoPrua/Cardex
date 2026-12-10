@@ -161,6 +161,40 @@ type RouteReason struct {
 	Scores        []RouteScore           `json:"scores"`     // 最终分数。
 	Dispatch      *RouteDispatch         `json:"dispatch,omitempty"`
 	ProviderModel *ProviderModelEvidence `json:"provider_model,omitempty"`
+	Subscription  []SubscriptionEvidence `json:"subscription,omitempty"`
+	Soft          *SoftAvoidRecord       `json:"soft,omitempty"`
+	Shadow        *SoftAvoidRecord       `json:"shadow,omitempty"`
+	ResetBoost    *ResetBoostRecord      `json:"reset_boost,omitempty"`
+}
+
+type SubscriptionEvidence struct {
+	Channel       string     `json:"channel"`
+	Key           string     `json:"key"`
+	Provider      string     `json:"provider,omitempty"`
+	State         string     `json:"state"`
+	UnknownWhy    string     `json:"unknown_why,omitempty"`
+	CapturedAt    *time.Time `json:"captured_at,omitempty"`
+	Floor         *float64   `json:"floor,omitempty"`
+	FloorWindow   string     `json:"floor_window,omitempty"`
+	FloorReset    *time.Time `json:"floor_reset,omitempty"`
+	RedlineHeld   bool       `json:"redline_held,omitempty"`
+	RedlineUntil  *time.Time `json:"redline_until,omitempty"`
+	RedlineSource string     `json:"redline_source,omitempty"`
+}
+
+type SoftAvoidRecord struct {
+	Applied  bool     `json:"applied"`
+	Baseline string   `json:"baseline"`
+	Chosen   string   `json:"chosen"`
+	Demoted  []string `json:"demoted"`
+	Floor    float64  `json:"floor"`
+}
+
+type ResetBoostRecord struct {
+	Applied  bool     `json:"applied"`
+	Baseline string   `json:"baseline"`
+	Chosen   string   `json:"chosen"`
+	Boosted  []string `json:"boosted"`
 }
 
 // RouteDispatch snapshots the runner and constraints before fallback updates a card's pin.

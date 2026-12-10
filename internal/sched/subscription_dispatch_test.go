@@ -161,6 +161,27 @@ func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
 	}
 }
 
+func TestSubscriptionFillDeduplicatesAcrossHeldChannels(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce","default_redline":0.1}`)
+	for _, id := range []string{"alpha", "beta"} {
+		channelNear(t, db, id, now.Add(20*time.Minute), .9, 0)
+		writeSubscription(t, r.Home, db, id, *now, now.Add(time.Hour), .05)
+	}
+	subscriptionCard(t, db, obj, "backlog", model.TierT3, model.KindBacklog, "")
+	for range 3 {
+		if err := r.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := db.ListEvents(t.Context(), "card:backlog")
+	if err != nil || len(events) != 1 || events[0].Type != EventRouteNoCandidate ||
+		!strings.Contains(string(events[0].Data), "alpha/model-a: subscription_redline") ||
+		!strings.Contains(string(events[0].Data), "beta/model-a: subscription_redline") {
+		t.Fatalf("expected one combined refusal over three ticks: %+v, %v", events, err)
+	}
+}
+
 func TestSubscriptionDispatchSharesTickInputs(t *testing.T) {
 	r, db, obj, now := subscriptionDispatch(t)
 	subscriptionConfig(t, r.Home, `{"reset_boost_mode":"on"}`)

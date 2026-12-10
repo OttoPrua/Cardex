@@ -1735,6 +1735,7 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 	if len(backlog) == 0 {
 		return nil
 	}
+	refusals := map[string]subscriptionNoCandidate{}
 	now := r.now()
 	for _, ch := range channels {
 		if ch.CompatibleRuntimeHeld() {
@@ -1782,7 +1783,11 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 		if err != nil {
 			var refusal subscriptionNoCandidate
 			if errors.As(err, &refusal) {
-				r.noteNoCandidate(ctx, db, card, obj, []model.Channel{ch}, pos, inUse, quotas, err)
+				combined := refusals[card.ID]
+				combined.tier = refusal.tier
+				combined.reason.Filtered = append(combined.reason.Filtered, refusal.reason.Filtered...)
+				combined.reason.Subscription = append(combined.reason.Subscription, refusal.reason.Subscription...)
+				refusals[card.ID] = combined
 			}
 			if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) {
 				continue
@@ -1806,6 +1811,11 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 		if len(card.Claims) > 0 {
 			card.Status = model.CardRunning
 			occupy = append(occupy, card)
+		}
+	}
+	for _, card := range backlog {
+		if refusal, ok := refusals[card.ID]; ok {
+			r.noteNoCandidate(ctx, db, card, objByID[card.Objective], channels, pos, inUse, quotas, refusal)
 		}
 	}
 	return nil

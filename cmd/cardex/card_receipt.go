@@ -125,7 +125,7 @@ func loadCardReceipt(ctx context.Context, db *store.Store, home, id string) (car
 	}
 	if progress.Verdict != "" {
 		r.ReviewVerdict = progress.Verdict
-		if r.Merged && latest.ID != "" {
+		if latest.ID != "" {
 			r.ReviewHead, err = receiptReviewHead(ctx, db, home, latest, progress)
 		}
 	}

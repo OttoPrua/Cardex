@@ -98,6 +98,28 @@ func TestCardShowReceipt(t *testing.T) {
 			t.Fatalf("got %+v; want %+v", got, want)
 		}
 	})
+	t.Run("bound verdict reports head before merge", func(t *testing.T) {
+		withDB(t, home, func(db *store.Store) {
+			card, err := db.GetCard(ctx, "merged")
+			must(err)
+			card.Status = model.CardMergeQueued
+			must(db.UpdateCard(ctx, &card))
+		})
+		t.Cleanup(func() {
+			withDB(t, home, func(db *store.Store) {
+				card, err := db.GetCard(ctx, "merged")
+				must(err)
+				card.Status = model.CardMerged
+				must(db.UpdateCard(ctx, &card))
+			})
+		})
+		var got []cardReceipt
+		must(json.Unmarshal([]byte(run(0, "merged", "--receipt", "--json")), &got))
+		if len(got) != 1 || got[0].Status != model.CardMergeQueued || got[0].Merged ||
+			got[0].ReviewVerdict != "pass" || got[0].ReviewHead != head {
+			t.Fatalf("receipt %+v", got)
+		}
+	})
 	t.Run("damaged pack does not report a head", func(t *testing.T) {
 		writeShowFile(t, home, "a-final", harvest.ShortEvidenceName, "{")
 		var got []cardReceipt

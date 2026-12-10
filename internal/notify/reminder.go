@@ -229,8 +229,7 @@ func stateFromRecord(rec reminderRecord) deliveryState {
 	// count them conservatively rather than assuming they all overlapped.
 	inherit := func(gap time.Duration, at time.Time) {
 		if gap > 0 {
-			const exhausted = firstReminderGap << maxQuestionReminders
-			for spent := firstReminderGap; spent <= gap && st.gap < exhausted; spent <<= 1 {
+			for spent := firstReminderGap; spent <= gap && st.gap < regularRoundsSpent; spent <<= 1 {
 				st.gap = ReminderGap(st.gap)
 			}
 			if at.After(st.at) {

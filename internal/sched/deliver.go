@@ -66,12 +66,14 @@ func (r *Runner) fillDelivery(ctx context.Context, db *store.Store, msg *notify.
 		return nil
 	}
 	msg.Kind = string(q.Kind)
+	msg.OwnerOnly = ownerOnlyQuestion(q)
 	if msg.Objective == "" {
 		msg.Objective = q.Objective
 	}
 	origin := ""
 	if obj, objErr := db.GetObjective(ctx, q.Objective); objErr == nil {
 		origin = strings.TrimSpace(obj.Origin)
+		msg.StopLongTail = obj.Status == model.ObjectiveCanceled || obj.Status == model.ObjectiveDone
 		msg.Project = strings.TrimSpace(obj.Project)
 		msg.Dir = r.projectDir(ctx, db, obj.Project)
 	}
@@ -82,6 +84,17 @@ func (r *Runner) fillDelivery(ctx context.Context, db *store.Store, msg *notify.
 	}
 	msg.Origin = origin
 	return nil
+}
+
+func ownerOnlyQuestion(q model.Question) bool {
+	switch q.Kind {
+	case model.QuestionFreeze, model.QuestionReopen, model.QuestionBudget, model.QuestionManualIntegration, model.QuestionDone:
+		return true
+	case model.QuestionBreaker:
+		return !q.IsStallWake()
+	default:
+		return false
+	}
 }
 
 // notifyFallback reads <home>/config.json top-level notify.fallback.

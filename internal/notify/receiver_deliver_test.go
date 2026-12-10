@@ -64,6 +64,7 @@ func TestHermesRewriteFailureBackoffSurvivesRestart(t *testing.T) {
 func TestLegacyHermesWakeDoesNotHideFailedCodexFirstDelivery(t *testing.T) {
 	home := t.TempDir()
 	msg := rootMessage(home, filepath.Join(home, "hermes-root"))
+	msg.Kind = "custom"
 	msg.Fallback = "codex:lagging"
 	start := time.Unix(100, 0)
 	now := start

@@ -156,8 +156,8 @@ func deliverLifecycleHop(ctx context.Context, svc *Service, msg Message, hop Hop
 		root = msg.Home
 	}
 	const seq = 1
-	wake, ids := compactQuestionWake(hop.Sub, msg.QuestionID, msg.Objective, seq)
-	digest := inboundDigest(addHermesHeader(wake, msg.hermesHeader))
+	wake, ids := msg.hermesWake(hop.Sub, seq)
+	digest := inboundDigest(wake)
 	if hermesAckCovers(root, hop.Sub, ids[0], digest) {
 		return nil
 	}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/runner"
 )
 
@@ -22,6 +23,7 @@ const (
 	firstReminderGap     = time.Minute
 	maxReminderGap       = 6 * time.Hour
 	maxQuestionReminders = 4
+	regularRoundsSpent   = firstReminderGap << maxQuestionReminders
 )
 
 // ReminderGap doubles the wait for the next reminder, up to six hours.
@@ -114,7 +116,7 @@ func New(exec Exec, now func() time.Time) *Service {
 
 var _ Deliverer = (*Service)(nil)
 
-// Deliver opens at most five delivery rounds per question, regardless of route.
+// Deliver opens up to five regular rounds and a six-hour tail for decisions.
 // A failed round backs off without spending a reminder. An authorized unacked
 // Hermes wake can be rewritten without opening a new round.
 func (s *Service) Deliver(ctx context.Context, msg Message) error {
@@ -132,14 +134,15 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 		return errors.Join(diag, s.deliverOneShotLocked(ctx, msg, home, now, state))
 	}
 	s.hops = nil
-	roundDue := state.gap < firstReminderGap<<maxQuestionReminders &&
-		(state.gap == 0 || s.dueLocked(msg.QuestionID, now))
+	roundDue := state.roundDue(msg, now)
 	next := state
 	completed, opened, attempted, err := s.deliverRound(ctx, msg, now, max(1, state.wakeSeq+1), roundDue, &next)
 	freshWakes := s.hops
 	if opened {
 		next.at = now
-		next.gap = ReminderGap(state.gap)
+		if state.gap < regularRoundsSpent {
+			next.gap = ReminderGap(state.gap)
+		}
 		next.completed = completed
 		next.wakes, next.wakeRoot, next.wakeSub, next.wakeKey = nil, "", "", ""
 		next.wakeID, next.digest = "", ""
@@ -171,6 +174,22 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 		return errors.Join(diag, err, saveErr)
 	}
 	return errors.Join(diag, err)
+}
+
+func (state deliveryState) roundDue(msg Message, now time.Time) bool {
+	if state.gap < regularRoundsSpent {
+		return state.gap == 0 || now.Sub(state.at) > state.gap
+	}
+	if msg.StopLongTail {
+		return false
+	}
+	switch model.QuestionKind(msg.Kind) {
+	case model.QuestionFreeze, model.QuestionReopen, model.QuestionBreaker, model.QuestionBudget,
+		model.QuestionManualIntegration, model.QuestionDone:
+		return now.Sub(state.at) >= maxReminderGap
+	default:
+		return false
+	}
 }
 
 // hydrateLocked loads this question's reminder bookkeeping from home when
@@ -241,7 +260,15 @@ func (s *Service) settleHermes(ctx context.Context, home string, msg Message, no
 		}
 		key := transportKey(hop)
 		_, retrying := state.retries[key]
-		attempted, written, err := s.tryHop(ctx, msg, hop, now, max(1, wake.Seq), key, state)
+		seq := max(1, wake.Seq)
+		retryMsg := msg
+		if msg.OwnerOnly {
+			legacyBody, _ := compactQuestionWake(sub, msg.QuestionID, msg.Objective, seq)
+			if wake.Digest == inboundDigest(legacyBody) {
+				retryMsg.OwnerOnly = false
+			}
+		}
+		attempted, written, err := s.tryHop(ctx, retryMsg, hop, now, seq, key, state)
 		if attempted && (!written || retrying) {
 			changed = true
 		}
@@ -387,11 +414,11 @@ func (s *Service) deliverHop(ctx context.Context, msg Message, hop Hop, now time
 func (s *Service) deliverAdapter(ctx context.Context, home, kind, id string, msg Message, now time.Time, seq int) error {
 	switch kind {
 	case "codex":
-		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), codexArgv(id, msg.Text))
+		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), codexArgv(id, msg.withOwnerMarker(msg.Text)))
 	case "hermes":
 		return s.deliverHermes(home, id, msg, now, seq, "hermes")
 	case "lark":
-		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), larkArgv(id, msg.Text))
+		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), larkArgv(id, msg.withOwnerMarker(msg.Text)))
 	case "file":
 		return writeInbox(home, msg)
 	default:
@@ -437,8 +464,15 @@ func writeInbox(home string, msg Message) error {
 }
 
 func noticeBody(msg Message) string {
-	return fmt.Sprintf("question_id: %s\nobjective: %s\norigin: %s\n\n%s\n",
-		msg.QuestionID, msg.Objective, msg.Origin, msg.Text)
+	return msg.withOwnerMarker(fmt.Sprintf("question_id: %s\nobjective: %s\norigin: %s\n\n%s\n",
+		msg.QuestionID, msg.Objective, msg.Origin, msg.Text))
+}
+
+func (msg Message) withOwnerMarker(body string) string {
+	if msg.OwnerOnly {
+		return "owner-only\n" + body
+	}
+	return body
 }
 
 // writeReceiverFile writes one file-receiver notice to its configured path.

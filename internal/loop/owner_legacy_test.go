@@ -23,10 +23,10 @@ func TestLegacyOwnerTagParsesAsOwner(t *testing.T) {
 			t.Fatalf("%s type %s", text, got[text])
 		}
 	}
-	if blocksFreezable(model.OpenQuestion{Type: model.OQOwner, Status: model.OQOpen}) {
+	if BlocksFreezable(model.OpenQuestion{Type: model.OQOwner, Status: model.OQOpen}) {
 		t.Fatal("open owner question blocked freezable")
 	}
-	if !blocksFreezable(model.OpenQuestion{Type: model.OQFact, Status: model.OQOpen}) {
+	if !BlocksFreezable(model.OpenQuestion{Type: model.OQFact, Status: model.OQOpen}) {
 		t.Fatal("open fact question did not block freezable")
 	}
 }

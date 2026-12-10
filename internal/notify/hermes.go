@@ -108,6 +108,14 @@ func addHermesHeader(body, fields string) string {
 	return header + " " + fields + "\n" + rows
 }
 
+func (msg Message) hermesWake(subscriptionID string, seq int) (string, []string) {
+	body, ids := compactQuestionWake(subscriptionID, msg.QuestionID, msg.Objective, seq)
+	if msg.OwnerOnly {
+		body = addHermesHeader(body, "owner-only=true")
+	}
+	return addHermesHeader(body, msg.hermesHeader), ids
+}
+
 const (
 	deliveryIDMax   = 80
 	deliveryDigestN = 16
@@ -208,12 +216,11 @@ func writeHermesInbound(home, originID string, msg Message, now time.Time, seq i
 		return "", "", fmt.Errorf("invalid_subscription_id")
 	}
 	profile, session := splitHermesID(originID)
-	message, wakeIDs := compactQuestionWake(msg.SubscriptionID, msg.QuestionID, msg.Objective, seq)
+	message, wakeIDs := msg.hermesWake(msg.SubscriptionID, seq)
 	wakeID = wakeIDs[0]
 	if wakeID == "" || strings.Contains(wakeID, "/") || strings.Contains(wakeID, "..") {
 		return "", "", fmt.Errorf("invalid_wake_id")
 	}
-	message = addHermesHeader(message, msg.hermesHeader)
 	digest = inboundDigest(message)
 	body := hermesInboundFile{
 		Schema:         hermesInboundSchemaV1,

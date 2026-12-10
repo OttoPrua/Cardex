@@ -935,6 +935,27 @@ type briefPayload struct {
 	Commit string `json:"commit"`
 }
 
+func TestBriefReviewVerdictKeepsOpinionWithOversizedCoordinate(t *testing.T) {
+	data, err := json.Marshal(map[string]any{
+		"verdict": "blocked",
+		"opinion": "missing evidence",
+		"verdict_coordinate": map[string]any{
+			"points": []string{strings.Repeat("p", briefTextLimit)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := latestBriefEvent([]model.Event{{Type: "review_verdict", Data: data}})
+	var got map[string]string
+	if err := json.Unmarshal(event.Data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["verdict"] != "blocked" || got["opinion"] != "missing evidence" || len(got) != 2 {
+		t.Fatalf("brief review verdict = %s", event.Data)
+	}
+}
+
 func decodeBrief(t *testing.T, raw string) briefPayload {
 	t.Helper()
 	var view briefPayload

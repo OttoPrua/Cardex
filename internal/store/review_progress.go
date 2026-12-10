@@ -517,16 +517,38 @@ func applyVerdictFreshness(p ReviewProgress, events []reviewProgressEvent, subje
 }
 
 func (s *Store) candidateHeadForCard(ctx context.Context, cardID string) string {
+	branchCardID := s.candidateBranchCardID(ctx, cardID)
 	var objID, repoPath string
 	err := s.q(ctx).QueryRowContext(ctx, `SELECT c.objective_id, p.repo_path
 		FROM cards c
 		JOIN objectives o ON o.id = c.objective_id
 		JOIN projects p ON p.id = o.project_id
-		WHERE c.id = ?`, cardID).Scan(&objID, &repoPath)
+		WHERE c.id = ?`, branchCardID).Scan(&objID, &repoPath)
 	if err != nil {
 		return ""
 	}
-	return CandidateHead(ctx, repoPath, objID, cardID)
+	return CandidateHead(ctx, repoPath, objID, branchCardID)
+}
+
+func (s *Store) candidateBranchCardID(ctx context.Context, cardID string) string {
+	cur, err := s.GetCard(ctx, cardID)
+	if err != nil {
+		return cardID
+	}
+	seen := map[string]bool{cur.ID: true}
+	for (cur.Kind == model.KindRepair || cur.Kind == model.KindRebase) && len(cur.Deps) > 0 {
+		nextID := strings.TrimSpace(cur.Deps[0])
+		if nextID == "" || seen[nextID] {
+			break
+		}
+		seen[nextID] = true
+		parent, err := s.GetCard(ctx, nextID)
+		if err != nil {
+			break
+		}
+		cur = parent
+	}
+	return cur.ID
 }
 
 // ReviewCardFreshness evaluates whether the latest review verdict for a review

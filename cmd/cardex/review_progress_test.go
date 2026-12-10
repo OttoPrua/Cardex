@@ -621,3 +621,32 @@ func TestCandidateHeadIgnoresAmbientGitDir(t *testing.T) {
 		t.Fatalf("CandidateHead with ambient GIT_DIR = %q, want %q", got, head1)
 	}
 }
+
+func TestReviewProgressRepairUsesRootBranch(t *testing.T) {
+	f := reviewProgressTest(t)
+	repo, base, head1 := f.setupRepoCard("dev")
+	f.card("dev", "o", model.KindDev, model.CardDone)
+	f.card("rp-dev", "o", model.KindRepair, model.CardMergeQueued, "dev")
+	f.card("rv-rp", "o", model.KindReview, model.CardDone, "rp-dev")
+	f.attempt("a-rp", "rp-dev", 0, -5, model.OutcomePassed, false)
+	f.plan("rp-dev", "rv-rp", 0)
+	f.attempt("a-rv", "rv-rp", 0, 1, model.OutcomePassed, false)
+	f.subject("a-rv", "rp-dev", 1, false)
+	f.boundVerdict("v1", "rp-dev", "rv-rp", "a-rv", "pass", base, head1, 4)
+
+	var got store.ReviewProgress
+	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "rp-dev", "--review-progress", "--json")), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.VerdictState != store.VerdictStateCurrent || got.Verdict != "pass" {
+		t.Fatalf("repair card progress = %+v, want current/pass", got)
+	}
+	f.advanceCandidate(repo, "dev", "v2\n")
+	got = store.ReviewProgress{}
+	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "rp-dev", "--review-progress", "--json")), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.VerdictState != store.VerdictStateStale || got.Verdict != "" {
+		t.Fatalf("repair card progress after root advance = %+v, want stale with empty verdict", got)
+	}
+}

@@ -11,7 +11,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
-// Pulse is the compact wait result and lifecycle delivery payload.
+// Pulse is the compact wait result.
 type Pulse struct {
 	ID         string `json:"id"`
 	Status     string `json:"status"`
@@ -19,6 +19,13 @@ type Pulse struct {
 	Model      string `json:"model"`
 	SHA        string `json:"sha"`
 	QuestionID string `json:"question_id"`
+}
+
+type LifecyclePayload struct {
+	Pulse
+	CardID      string `json:"card_id"`
+	AttemptID   string `json:"attempt_id"`
+	NextCommand string `json:"next_command"`
 }
 
 const (
@@ -148,7 +155,8 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	body, err := json.Marshal(pulse)
+	body, err := json.Marshal(LifecyclePayload{Pulse: pulse, CardID: note.card.ID, AttemptID: attemptID,
+		NextCommand: lifecycleNextCommand(note.card.ID, pulse.QuestionID)})
 	if err != nil {
 		return 0, err
 	}
@@ -160,6 +168,14 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 		err = nil
 	}
 	return id, err
+}
+
+func lifecycleNextCommand(cardID, questionID string) string {
+	quote := func(id string) string { return "'" + strings.ReplaceAll(id, "'", "'\"'\"'") + "'" }
+	if questionID != "" {
+		return "cardex --json question show -- " + quote(questionID)
+	}
+	return "cardex --json card show --brief -- " + quote(cardID)
 }
 
 // CardPulse reports observed attempt metadata and unanswered question, if any.

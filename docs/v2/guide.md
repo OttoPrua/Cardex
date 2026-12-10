@@ -42,6 +42,8 @@ cardex channel set --id ch1 --runner grok --redline 0.25 --model lumen-model --w
 
 `objective add` 至少要 `--project`。常用的还有 `--title`、`--mode`、`--freeze-mode`、`--origin`。`--mode` 默认 `auto`，`--freeze-mode` 默认 `safe`。标题空着时目标会暂停。
 
+显式指定有效的 `--origin` 时，新目标默认开启卡片 lifecycle 推送；可用 `--events off` 关闭，或用 `--events inherit` 沿用项目设置。不指定 `--origin` 时沿用项目设置，项目默认关闭。推送包含 `card_id`、`attempt_id`、`question_id` 和只读的 `next_command`。
+
 `auto` 会自己做仓库盘点、方向和模块设计、事实研究和拆卡。`manual` 不自动生成卡，你用 `card add` 放入的卡仍会派发和合并。
 
 `safe` 下，方向和模块冻结都来问你；细节层先走复核。`fast` 下，模块和细节在设计写明可冻结后直接冻结；方向层仍然来问你。方向层不论 `safe` 还是 `fast` 都不会自己冻结。

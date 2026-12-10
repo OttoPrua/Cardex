@@ -100,6 +100,14 @@ func compactQuestionWake(subscriptionID, questionID, objective string, seq int) 
 	return b.String(), []string{wake}
 }
 
+func addHermesHeader(body, fields string) string {
+	if fields == "" {
+		return body
+	}
+	header, rows, _ := strings.Cut(body, "\n")
+	return header + " " + fields + "\n" + rows
+}
+
 const (
 	deliveryIDMax   = 80
 	deliveryDigestN = 16
@@ -205,6 +213,7 @@ func writeHermesInbound(home, originID string, msg Message, now time.Time, seq i
 	if wakeID == "" || strings.Contains(wakeID, "/") || strings.Contains(wakeID, "..") {
 		return "", "", fmt.Errorf("invalid_wake_id")
 	}
+	message = addHermesHeader(message, msg.hermesHeader)
 	digest = inboundDigest(message)
 	body := hermesInboundFile{
 		Schema:         hermesInboundSchemaV1,

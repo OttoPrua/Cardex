@@ -36,6 +36,7 @@ type Message struct {
 	// Neither field carries destination addresses or credentials.
 	OnceDestinations []string
 	OnceAllowed      []string
+	hermesHeader     string
 }
 
 // Deliverer sends a message once and reminds later if it is still unanswered.

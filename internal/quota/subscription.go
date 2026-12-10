@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -28,9 +27,10 @@ type Subscription struct {
 }
 
 type SubscriptionWindow struct {
-	Name      string    `json:"name"`
-	Remaining *float64  `json:"remaining"`
-	ResetAt   time.Time `json:"reset_at"`
+	Name          string    `json:"name"`
+	Remaining     *float64  `json:"remaining"`
+	ResetAt       time.Time `json:"reset_at"`
+	WindowMinutes int       `json:"window_minutes,omitempty"`
 }
 
 type codexBarWindow struct {
@@ -75,7 +75,7 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 	if err != nil || len(b) > subscriptionMaxBytes || json.Unmarshal(b, &rows) != nil {
 		return Subscription{}, errors.New("invalid CodexBar usage JSON (maximum 1 MiB)")
 	}
-	if len(rows) != 1 || rows[0].Provider != provider || !subscriptionProvider(provider) {
+	if len(rows) != 1 || rows[0].Provider != provider || !IsSubscriptionProvider(provider) {
 		return Subscription{}, errors.New("select exactly one matching CodexBar provider and account")
 	}
 	row := rows[0]
@@ -105,7 +105,7 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 				label = "quota"
 			}
 			label = string([]rune(label)[:min(len([]rune(label)), 96)])
-			v := SubscriptionWindow{Name: label, ResetAt: w.ResetAt}
+			v := SubscriptionWindow{Name: label, ResetAt: w.ResetAt, WindowMinutes: w.Minutes}
 			if known && reported && !w.Placeholder && w.UsedPercent != nil && finite(*w.UsedPercent) && *w.UsedPercent >= 0 && *w.UsedPercent <= 100 {
 				left := math.Max(0, 1-*w.UsedPercent/100)
 				v.Remaining = &left
@@ -126,7 +126,7 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 	return s.current(now), nil
 }
 
-func subscriptionProvider(provider string) bool {
+func IsSubscriptionProvider(provider string) bool {
 	switch provider {
 	case "codex", "claude", "cursor", "grok", "gemini", "kimi":
 		return true
@@ -181,10 +181,7 @@ func (s Subscription) current(now time.Time) Subscription {
 }
 
 func subscriptionPath(home, group, channel string) string {
-	key := "channel:" + channel
-	if strings.TrimSpace(group) != "" {
-		key = "group:" + group
-	}
+	key := SubscriptionKey(group, channel)
 	return filepath.Join(home, "subscription-usage", fmt.Sprintf("%x.json", sha256.Sum256([]byte(key))))
 }
 

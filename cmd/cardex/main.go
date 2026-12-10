@@ -103,6 +103,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if isOfflineChannelQuote(rest) {
 		return channelQuoteFixture(rest[2:], stdout, stderr)
 	}
+	if isChannelConfirmUsage(rest) {
+		return cmdChannel(home, asJSON, rest[1:], stdout, stderr)
+	}
 	if rest[0] == "research" {
 		return cmdResearch(home, rest[1:], stdout, stderr)
 	}
@@ -110,6 +113,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	// through MkdirAll before the command can refuse a missing database.
 	if readOnlyObjectiveBrief(rest) {
 		return cmdObjective(home, asJSON, rest[1:], stdout, stderr)
+	}
+	if isCardReceipt(rest) {
+		return cmdCard(home, asJSON, rest[1:], stdout, stderr)
 	}
 	applyCommandProxy(home, stderr)
 	switch rest[0] {

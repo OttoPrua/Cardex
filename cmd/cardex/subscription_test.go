@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func TestChannelImportUsage(t *testing.T) {
@@ -50,5 +55,93 @@ func TestChannelImportUsage(t *testing.T) {
 	s, err = quota.ReadSubscription(home, "", "sub", now)
 	if err != nil || s == nil || s.State != "unavailable" || len(s.Windows) != 0 {
 		t.Fatal("provider failure retained previously known balance")
+	}
+}
+
+func TestChannelConfirmUsage(t *testing.T) {
+	home := t.TempDir()
+	if out := mustHome(t, home, "channel", "confirm-usage", "--list", "--json"); out != "[]\n" {
+		t.Fatalf("empty listing: %s", out)
+	}
+	ch := model.Channel{ID: "a", Runner: model.RunnerCodex, SourceGroup: "shared", Tier: model.TierT2, Health: model.HealthOK, Redline: 0.9}
+	withDB(t, home, func(db *store.Store) {
+		for _, id := range []string{"z", "a", "unrelated"} {
+			peer := ch
+			peer.ID = id
+			if id == "unrelated" {
+				peer.SourceGroup = ""
+			}
+			if err := db.CreateChannel(context.Background(), &peer); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	fail := func(wantCode int, wantError string, args ...string) {
+		t.Helper()
+		code, out, stderr := callCLI(t, append([]string{"--home", home, "channel", "confirm-usage"}, args...))
+		if code != wantCode || out != "" || !strings.Contains(stderr, wantError) {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", args, code, out, stderr)
+		}
+	}
+	fail(1, "import-usage", "--id", "a", "--provider", "codex")
+	fail(1, "target channel not found", "--id", "missing", "--provider", "codex")
+	fail(1, "unknown subscription provider", "--id", "a", "--provider", "other")
+	fail(2, "channel confirm-usage", "--list", "--revoke")
+	fail(2, "channel confirm-usage", "--id", "a", "--provider", "codex", "--revoke")
+	if out := mustHome(t, home, "channel", "confirm-usage", "--list", "--json"); out != "[]\n" {
+		t.Fatalf("rejected confirmations were written: %s", out)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	input := filepath.Join(t.TempDir(), "usage.json")
+	raw := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":25,"windowMinutes":300,"resetsAt":%q}}}]`, now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(input, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := mustHome(t, home, "channel", "list", "--json")
+	mustHome(t, home, "channel", "import-usage", "--id", "a", "--provider", "codex", "--input", input)
+	fail(1, "import-usage", "--id", "z", "--provider", "claude")
+	if got := quota.LoadSignals(home, []model.Channel{ch}, now, 0)[ch.ID]; got.UnknownWhy != quota.ReasonUnconfirmed || got.CycleRemaining != nil {
+		t.Fatalf("import alone confirmed the mapping: %+v", got)
+	}
+	mustHome(t, home, "channel", "confirm-usage", "--id", "z", "--provider", "codex")
+	if got := quota.LoadSignals(home, []model.Channel{ch}, now, 0)[ch.ID]; got.State != quota.SignalUsable || got.CycleMinutes != 300 {
+		t.Fatalf("peer confirmation was not usable: %+v", got)
+	}
+	var listed []struct {
+		quota.MappingConfirmation
+		Channels []string `json:"channels"`
+	}
+	out := mustHome(t, home, "channel", "confirm-usage", "--list", "--json")
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || len(listed) != 1 {
+		t.Fatalf("list: %s (%v)", out, err)
+	}
+	entry := listed[0]
+	if entry.Key != "group:shared" || entry.Provider != "codex" || entry.ConfirmedAt.IsZero() ||
+		entry.Fingerprint != quota.MappingFingerprint(ch, "codex") || !reflect.DeepEqual(entry.Channels, []string{"a", "z"}) {
+		t.Fatalf("wrong association: %+v", entry)
+	}
+	wantText := fmt.Sprintf("group:shared\tcodex\t%s\ta,z\n", entry.ConfirmedAt.Format(time.RFC3339Nano))
+	if text := mustHome(t, home, "channel", "confirm-usage", "--list"); text != wantText {
+		t.Fatalf("got %q, want %q", text, wantText)
+	}
+	if after := mustHome(t, home, "channel", "list", "--json"); before != after {
+		t.Fatalf("default channel/quota configuration changed:\nbefore: %s\nafter: %s", before, after)
+	}
+	wal := filepath.Join(home, "cardex.db-wal")
+	if err := os.WriteFile(wal, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fail(1, "cannot inspect the WAL", "--list")
+	if err := os.Remove(wal); err != nil {
+		t.Fatal(err)
+	}
+	mustHome(t, home, "channel", "confirm-usage", "--id", "a", "--revoke")
+	if out := mustHome(t, home, "channel", "confirm-usage", "--list", "--json"); out != "[]\n" {
+		t.Fatalf("revoked mapping is still listed: %s", out)
+	}
+	if snapshot, err := quota.ReadSubscription(home, ch.SourceGroup, ch.ID, now); err != nil || snapshot == nil ||
+		len(snapshot.Windows) != 1 || snapshot.Windows[0].WindowMinutes != 300 {
+		t.Fatalf("revoke changed the snapshot: %+v (%v)", snapshot, err)
 	}
 }

@@ -23,8 +23,9 @@ var knownHeadings = map[string]struct{}{
 }
 
 type section struct {
-	name string
-	body string
+	name  string
+	body  string
+	level int
 }
 
 func readResult(path string) (string, resultState, error) {
@@ -82,7 +83,7 @@ func splitSections(raw string) []section {
 		if i+1 < len(idx) {
 			bodyEnd = idx[i+1][0]
 		}
-		out = append(out, section{name: normHeading(title), body: raw[bodyStart:bodyEnd]})
+		out = append(out, section{name: normHeading(title), body: raw[bodyStart:bodyEnd], level: m[3] - m[2]})
 	}
 	return out
 }

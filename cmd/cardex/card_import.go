@@ -146,6 +146,9 @@ func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Write
 		return 1
 	}
 	report := cardImportReport{Objective: *objective, Mode: mode, Cards: views, Conflicts: conflicts}
+	if *dispatchPreview {
+		report.DispatchScope = "仅估算本次导入的非复核卡；计入已占用资源，不模拟已有队列、重试或复核调度"
+	}
 	if report.Conflicts == nil {
 		report.Conflicts = []string{}
 	}
@@ -162,10 +165,11 @@ func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Write
 }
 
 type cardImportReport struct {
-	Objective string           `json:"objective"`
-	Mode      string           `json:"mode"`
-	Cards     []cardImportView `json:"cards"`
-	Conflicts []string         `json:"conflicts"`
+	Objective     string           `json:"objective"`
+	Mode          string           `json:"mode"`
+	Cards         []cardImportView `json:"cards"`
+	Conflicts     []string         `json:"conflicts"`
+	DispatchScope string           `json:"dispatch_scope,omitempty"`
 }
 
 type cardImportView struct {
@@ -655,6 +659,9 @@ func writeImportReport(stdout io.Writer, asJSON bool, report cardImportReport) i
 	}
 	fmt.Fprintf(stdout, "card import %s\n", report.Mode)
 	fmt.Fprintf(stdout, "objective: %s\n", report.Objective)
+	if report.DispatchScope != "" {
+		fmt.Fprintf(stdout, "dispatch scope: %s\n", report.DispatchScope)
+	}
 	fmt.Fprintln(stdout, "cards:")
 	if len(report.Cards) == 0 {
 		fmt.Fprintln(stdout, "- none")
@@ -667,6 +674,8 @@ func writeImportReport(stdout io.Writer, asJSON bool, report cardImportReport) i
 		if d := card.Dispatch; d != nil {
 			if d.Status == "parallel" {
 				fmt.Fprintf(stdout, "  dispatch: 将并行（预估，渠道 %s）\n", d.Channel)
+			} else if d.Status == "not_estimated" {
+				fmt.Fprintf(stdout, "  dispatch: 不估算（%s: %q）\n", d.Reason, d.Detail)
 			} else {
 				fmt.Fprintf(stdout, "  dispatch: 将排队（预估，%s: %q）\n", d.Reason, d.Detail)
 			}

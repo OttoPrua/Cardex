@@ -206,7 +206,7 @@ func TestCardImportDispatchPreviewPinnedChannelIgnoresCapacity(t *testing.T) {
 	}
 }
 
-func TestCardImportDispatchPreviewAccountsForReadyCards(t *testing.T) {
+func TestCardImportDispatchPreviewEstimatesOnlyNewNonReviewCards(t *testing.T) {
 	home, _ := seedImportHome(t)
 	mustHome(t, home, "objective", "add", "--id", "imported", "--project", "p1", "--title", "dispatch")
 	withDB(t, home, func(db *store.Store) {
@@ -227,6 +227,7 @@ func TestCardImportDispatchPreviewAccountsForReadyCards(t *testing.T) {
 			t.Fatal(err)
 		}
 		obj.Priority++
+		obj.Project = "missing-project"
 		if err := db.UpdateObjective(ctx, &obj); err != nil {
 			t.Fatal(err)
 		}
@@ -244,16 +245,20 @@ func TestCardImportDispatchPreviewAccountsForReadyCards(t *testing.T) {
 		"cards": []any{
 			map[string]any{"id": "a-claim", "kind": "dev", "title": "claim", "body": "", "claims": []map[string]string{{"path": "shared.go"}}},
 			map[string]any{"id": "b-channel", "kind": "dev", "title": "channel", "body": ""},
+			map[string]any{"id": "rv-0", "kind": "review", "title": "fresh review", "body": ""},
 		},
 	})
 	before := importFiles(t, home)
 	out := mustHome(t, home, "card", "import", "--objective", "imported", "--file", file, "--dispatch-preview", "--json")
 	var report cardImportReport
-	if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Cards) != 2 {
+	if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Cards) != 3 ||
+		!strings.Contains(report.DispatchScope, "不模拟已有队列、重试或复核调度") {
 		t.Fatalf("preview: %s (%v)", out, err)
 	}
-	for i, reason := range []string{"claim_overlap", "channel"} {
-		if got := report.Cards[i].Dispatch; got == nil || got.Status != "queued" || got.Reason != reason {
+	for i, want := range []struct{ status, reason string }{
+		{"parallel", ""}, {"queued", "channel"}, {"not_estimated", "review"},
+	} {
+		if got := report.Cards[i].Dispatch; got == nil || got.Status != want.status || got.Reason != want.reason {
 			t.Fatalf("card %d: %s", i, out)
 		}
 	}

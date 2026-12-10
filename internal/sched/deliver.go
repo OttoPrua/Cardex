@@ -72,6 +72,7 @@ func (r *Runner) fillDelivery(ctx context.Context, db *store.Store, msg *notify.
 	origin := ""
 	if obj, objErr := db.GetObjective(ctx, q.Objective); objErr == nil {
 		origin = strings.TrimSpace(obj.Origin)
+		msg.StopLongTail = obj.Status == model.ObjectiveCanceled || obj.Status == model.ObjectiveDone
 		msg.Project = strings.TrimSpace(obj.Project)
 		msg.Dir = r.projectDir(ctx, db, obj.Project)
 	}

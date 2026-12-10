@@ -70,3 +70,18 @@ func TestQuestionPendingAndBatchAnswer(t *testing.T) {
 	check(mustHome(t, home, "question", "list", "--objective", "o1", "--pending", "--json"), nil)
 	check(mustHome(t, home, "question", "list", "--objective", "o2", "--pending", "--json"), nil)
 }
+
+func TestQuestionAnswerPreservesLiteralFileOption(t *testing.T) {
+	const option = "--file=report.json"
+	home, _ := seedQuestionRetry(t, func(f *questionRetryFixture) {
+		f.q.Options = []string{option}
+	})
+	code, out, stderr := runMain(t, "--home", home, "question", "answer", retryQuestionID, option)
+	if code != 0 || out != retryQuestionID+"\t"+option+"\n" || stderr != "" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, stderr)
+	}
+	var got model.Question
+	if err := json.Unmarshal([]byte(mustHome(t, home, "question", "show", retryQuestionID, "--json")), &got); err != nil || got.Answer != option {
+		t.Fatalf("stored answer=%q err=%v", got.Answer, err)
+	}
+}

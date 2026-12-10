@@ -454,7 +454,7 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 		if arg == "--" {
 			break
 		}
-		if token := flagToken(arg); token == "retry" || token == "file" {
+		if flagToken(arg) == "retry" {
 			args = hoistFlags(fs, args)
 			break
 		}

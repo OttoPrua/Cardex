@@ -175,10 +175,15 @@ func receiptSummaryLine(home string, a model.Attempt) string {
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	inConclusion := false
+	inFacts := false
 	for scanner.Scan() {
 		line := strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "\uFEFF"))
 		if strings.HasPrefix(line, "## ") {
-			inConclusion = line == "## 结论" || line == "## 复核结论"
+			inFacts = line == "## 事实"
+			inConclusion = inFacts || line == "## 结论" || line == "## 复核结论" || line == "## backlog"
+			continue
+		}
+		if inFacts && strings.HasPrefix(line, "### ") {
 			continue
 		}
 		if inConclusion && line != "" {

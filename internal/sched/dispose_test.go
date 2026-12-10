@@ -95,9 +95,14 @@ func TestDefaultHarvestDisposition(t *testing.T) {
 			}
 		}},
 		{name: "review pass", run: func(t *testing.T) {
-			_, home, db, repo, obj := dispositionHome(t)
+			ctx, home, db, repo, obj := dispositionHome(t)
 			pauseObjective(t, db, obj)
 			plantReview(t, db, home, repo, obj, passText)
+			review := mustAttempt(t, db, "a-rv")
+			review.BaseCommit = rev(t, repo, "refs/heads/cardex/"+obj+"/c/c1")
+			if err := db.UpdateAttempt(ctx, &review); err != nil {
+				t.Fatal(err)
+			}
 			tickDefault(t, home)
 			parent := mustCard(t, db, "c1")
 			if parent.Status != model.CardMergeQueued {

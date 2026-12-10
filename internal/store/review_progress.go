@@ -507,8 +507,8 @@ func applyVerdictFreshness(p ReviewProgress, events []reviewProgressEvent, subje
 			break
 		}
 	}
-	if p.Verdict == "" && p.VerdictState == "" && len(p.Previous) > 0 {
-		p.VerdictState = p.Previous[0].State
+	if p.Verdict == "" && p.VerdictState == "" && len(p.Previous) > 0 && p.Previous[0].State == VerdictStateStale {
+		p.VerdictState = VerdictStateStale
 		if p.ReviewedHead == "" && p.Previous[0].ReviewedHead != "" {
 			p.ReviewedHead = p.Previous[0].ReviewedHead
 		}

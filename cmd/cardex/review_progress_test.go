@@ -650,3 +650,32 @@ func TestReviewProgressRepairUsesRootBranch(t *testing.T) {
 		t.Fatalf("repair card progress after root advance = %+v, want stale with empty verdict", got)
 	}
 }
+
+func TestReviewProgressPendingEscalationDoesNotInheritCurrentFreshness(t *testing.T) {
+	f := reviewProgressTest(t)
+	_, base, head1 := f.setupRepoCard("dev")
+	f.card("dev", "o", model.KindDev, model.CardReviewing)
+	f.card("rv-1", "o", model.KindReview, model.CardDone, "dev")
+	f.card("rv-2", "o", model.KindReview, model.CardReady, "dev")
+	f.attempt("author-1", "dev", 0, -5, model.OutcomePassed, false)
+	f.plan("dev", "rv-1", 0)
+	f.attempt("rev-1", "rv-1", 0, 1, model.OutcomePassed, false)
+	f.subject("rev-1", "dev", 1, false)
+	f.boundVerdict("v1", "dev", "rv-1", "rev-1", "escalate", base, head1, 4)
+	// Escalation opens a replacement review on the same unchanged head.
+	f.event("e-esc", "card:dev", "review_escalated", 5, map[string]any{"card": "dev", "from": "rv-1", "review": "rv-2", "tier": "T1"})
+
+	var got store.ReviewProgress
+	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "dev", "--review-progress", "--json")), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ReviewCardID != "rv-2" || got.Phase != "planned" {
+		t.Fatalf("unexpected pending escalation progress: %+v", got)
+	}
+	if got.Verdict != "" || got.VerdictState != "" {
+		t.Fatalf("pending replacement review must not inherit verdict/freshness: %+v", got)
+	}
+	if len(got.Previous) != 1 || got.Previous[0].Verdict != "escalate" {
+		t.Fatalf("expected superseded escalate verdict in previous: %+v", got.Previous)
+	}
+}

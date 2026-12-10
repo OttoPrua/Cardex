@@ -114,7 +114,7 @@ func Resolve(msg Message) (hops []Hop, skips []string, problems []error) {
 func resolveHops(msg Message, uniqueAddresses bool) (hops []Hop, skips []string, problems []error) {
 	seen := map[string]bool{}
 	add := func(hop Hop) {
-		if hop.Address == "" || (uniqueAddresses && seen[hop.Address]) {
+		if hop.Address == "" || (msg.SuppressCodex && hop.Kind == "codex") || (uniqueAddresses && seen[hop.Address]) {
 			return
 		}
 		seen[hop.Address] = true

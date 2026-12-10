@@ -64,6 +64,15 @@ func reminderPath(home string) string {
 	return filepath.Join(home, "notify", "reminders.json")
 }
 
+func StartedQuestionDeliveries(home string) (map[string]bool, error) {
+	all, err := readReminders(home)
+	started := make(map[string]bool, len(all.Questions))
+	for id := range all.Questions {
+		started[id] = true
+	}
+	return started, err
+}
+
 func loadReminder(home, id string) (deliveryState, bool, error) {
 	if strings.TrimSpace(home) == "" {
 		return deliveryState{}, false, nil

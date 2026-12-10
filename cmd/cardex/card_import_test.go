@@ -176,6 +176,22 @@ func TestCardImportDispatchPreview(t *testing.T) {
 	assertImportFilesUnchanged(t, home, before)
 }
 
+func TestCardImportDispatchPreviewQuotesClaimDetails(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "pinned", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
+	path := "dir/line\n\x1b[2J.go"
+	var cards []any
+	for _, id := range []string{"a", "b"} {
+		cards = append(cards, map[string]any{"id": id, "kind": "dev", "title": id, "body": "",
+			"claims": []map[string]string{{"path": path}}})
+	}
+	file := writeManifest(t, t.TempDir(), map[string]any{"version": 1, "cards": cards})
+	out := mustHome(t, home, "card", "import", "--objective", "pinned", "--file", file, "--dispatch-preview")
+	if !strings.Contains(out, `claim_overlap: "被卡 a 占用 dir/line\n\x1b[2J.go"`) || strings.Contains(out, path) {
+		t.Fatalf("claim details are not safely displayed: %q", out)
+	}
+}
+
 func importFiles(t *testing.T, home string) map[string][]byte {
 	t.Helper()
 	entries, err := os.ReadDir(home)

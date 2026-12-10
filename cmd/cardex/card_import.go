@@ -668,7 +668,7 @@ func writeImportReport(stdout io.Writer, asJSON bool, report cardImportReport) i
 			if d.Status == "parallel" {
 				fmt.Fprintf(stdout, "  dispatch: 将并行（预估，渠道 %s）\n", d.Channel)
 			} else {
-				fmt.Fprintf(stdout, "  dispatch: 将排队（预估，%s: %s）\n", d.Reason, d.Detail)
+				fmt.Fprintf(stdout, "  dispatch: 将排队（预估，%s: %q）\n", d.Reason, d.Detail)
 			}
 		}
 	}

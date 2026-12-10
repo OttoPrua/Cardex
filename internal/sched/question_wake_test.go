@@ -168,6 +168,36 @@ func TestQuestionWakeCapAndRestartRetry(t *testing.T) {
 	}
 }
 
+func TestQuestionWakeMalformedRemindersPreservesInbox(t *testing.T) {
+	ctx := t.Context()
+	db, home := stallWakeTestDB(t)
+	dir := filepath.Join(home, "notify")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "reminders.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q := plantWakeQuestion(t, db, "a", "q-refusal", model.QuestionRefusal, "model refused")
+	r := New(home)
+	r.mail = notify.New(func(context.Context, []string) error { return nil }, r.Now)
+	if err := r.notify(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(home, "inbox", "*.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("immediate inbox delivery %v: %v", files, err)
+	}
+	body, err := os.ReadFile(files[0])
+	if err != nil || !strings.Contains(string(body), q.ID) {
+		t.Fatalf("inbox %q: %v", body, err)
+	}
+	events, err := db.ListEvents(ctx, questionWakeEntity)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("uncertain reminder history must not grant new batches: %v, %v", events, err)
+	}
+}
+
 func TestQuestionWakeDefaultWithoutCodexPreservesInbox(t *testing.T) {
 	ctx := t.Context()
 	db, home := stallWakeTestDB(t)

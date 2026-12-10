@@ -126,6 +126,7 @@ func (r *Runner) deliverQuestionWakes(ctx context.Context, db *store.Store, ques
 	current := map[string]notify.Message{}
 	suppress := map[string]bool{}
 	var started map[string]bool
+	var reminderErr error
 	for _, q := range questions {
 		if cardFinished(ctx, db, q) {
 			continue
@@ -149,13 +150,10 @@ func (r *Runner) deliverQuestionWakes(ctx context.Context, db *store.Store, ques
 		if q.Objective == "" || len(pins) == 0 || hasSchedulerDelivery(q) {
 			continue
 		}
-		if started == nil {
-			started, err = notify.StartedQuestionDeliveries(r.Home)
-			if err != nil {
-				return err
-			}
+		if started == nil && reminderErr == nil {
+			started, reminderErr = notify.StartedQuestionDeliveries(r.Home)
 		}
-		if started[q.ID] {
+		if reminderErr != nil || started[q.ID] {
 			continue
 		}
 		item := questionWakeItem{q.ID, q.Objective, q.Scope, q.ScopeKind, q.Text, q.Kind, now, pins}

@@ -124,6 +124,199 @@ func TestCardImportCleanPreviewLeavesHomeUnchanged(t *testing.T) {
 	assertImportFilesUnchanged(t, home, before)
 }
 
+func TestCardImportDispatchPreview(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "o2", "--project", "p1", "--title", "dispatch")
+	withDB(t, home, func(db *store.Store) {
+		ctx := context.Background()
+		ch, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{ID: "p-dev", Model: ch.Models[0], Tiers: []model.Tier{model.DefaultTier(model.KindDev)}}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{
+			map[string]any{"id": "d-channel", "kind": "dev", "title": "channel", "body": ""},
+			map[string]any{"id": "a-first", "kind": "dev", "title": "first", "body": "", "claims": []map[string]string{{"path": "code.go"}}},
+			map[string]any{"id": "b-dep", "kind": "dev", "title": "dep", "body": "", "deps": []string{"a-first"}},
+			map[string]any{"id": "c-claim", "kind": "dev", "title": "claim", "body": "", "claims": []map[string]string{{"path": "code.go"}}},
+		},
+	})
+	before := importFiles(t, home)
+	args := []string{"--home", home, "--json", "card", "import", "--objective", "o2", "--file", file}
+	code, out, errb := callCLI(t, args)
+	if code != 0 || strings.Contains(out, "dispatch\":") {
+		t.Fatalf("default: %d %s %s", code, out, errb)
+	}
+	code, out, errb = callCLI(t, append(args, "--dispatch-preview"))
+	var report cardImportReport
+	if code != 0 || json.Unmarshal([]byte(out), &report) != nil || len(report.Cards) != 4 {
+		t.Fatalf("preview: %d %s %s", code, out, errb)
+	}
+	for i, want := range []struct{ id, status, reason string }{
+		{"d-channel", "queued", "channel"},
+		{"a-first", "parallel", ""},
+		{"b-dep", "queued", "dep"},
+		{"c-claim", "queued", "claim_overlap"},
+	} {
+		got := report.Cards[i]
+		if got.ID != want.id || got.Dispatch == nil || got.Dispatch.Status != want.status || got.Dispatch.Reason != want.reason {
+			t.Fatalf("card %d: %s", i, out)
+		}
+	}
+	code, out, errb = callCLI(t, append(args, "--dispatch-preview", "--apply"))
+	if code != 2 || !strings.Contains(errb, "cannot be used with --apply") {
+		t.Fatalf("incompatible: %d %s %s", code, out, errb)
+	}
+	assertImportFilesUnchanged(t, home, before)
+}
+
+func TestCardImportDispatchPreviewPinnedChannelIgnoresCapacity(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "pinned", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
+	withDB(t, home, func(db *store.Store) {
+		ctx := t.Context()
+		ch, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{
+			map[string]any{"id": "a", "kind": "dev", "title": "a", "body": ""},
+			map[string]any{"id": "b", "kind": "dev", "title": "b", "body": ""},
+		},
+	})
+	out := mustHome(t, home, "card", "import", "--objective", "pinned", "--file", file, "--dispatch-preview")
+	if strings.Count(out, "将并行（预估，渠道 ch-deploy）") != 2 {
+		t.Fatal(out)
+	}
+}
+
+func TestCardImportDispatchPreviewEstimatesOnlyNewNonReviewCards(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "imported", "--project", "p1", "--title", "dispatch")
+	withDB(t, home, func(db *store.Store) {
+		ctx := t.Context()
+		ch, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{ID: "p-dev", Model: ch.Models[0], Tiers: []model.Tier{model.DefaultTier(model.KindDev)}}); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, "o1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj.Priority++
+		obj.Project = "missing-project"
+		if err := db.UpdateObjective(ctx, &obj); err != nil {
+			t.Fatal(err)
+		}
+		card, err := db.GetCard(ctx, "c-keep")
+		if err != nil {
+			t.Fatal(err)
+		}
+		card.Claims = []model.Claim{{Path: "shared.go"}}
+		if err := db.UpdateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{
+			map[string]any{"id": "a-claim", "kind": "dev", "title": "claim", "body": "", "claims": []map[string]string{{"path": "shared.go"}}},
+			map[string]any{"id": "b-channel", "kind": "dev", "title": "channel", "body": ""},
+			map[string]any{"id": "rv-0", "kind": "review", "title": "fresh review", "body": ""},
+		},
+	})
+	before := importFiles(t, home)
+	out := mustHome(t, home, "card", "import", "--objective", "imported", "--file", file, "--dispatch-preview", "--json")
+	var report cardImportReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Cards) != 3 ||
+		!strings.Contains(report.DispatchScope, "不模拟已有队列、重试或复核调度") {
+		t.Fatalf("preview: %s (%v)", out, err)
+	}
+	for i, want := range []struct{ status, reason string }{
+		{"parallel", ""}, {"queued", "channel"}, {"not_estimated", "review"},
+	} {
+		if got := report.Cards[i].Dispatch; got == nil || got.Status != want.status || got.Reason != want.reason {
+			t.Fatalf("card %d: %s", i, out)
+		}
+	}
+	assertImportFilesUnchanged(t, home, before)
+}
+
+func TestCardImportDispatchPreviewQuotesClaimDetails(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "pinned", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
+	path := "dir/line\n\x1b[2J.go"
+	var cards []any
+	for _, id := range []string{"a", "b"} {
+		cards = append(cards, map[string]any{"id": id, "kind": "dev", "title": id, "body": "",
+			"claims": []map[string]string{{"path": path}}})
+	}
+	file := writeManifest(t, t.TempDir(), map[string]any{"version": 1, "cards": cards})
+	out := mustHome(t, home, "card", "import", "--objective", "pinned", "--file", file, "--dispatch-preview")
+	if !strings.Contains(out, `claim_overlap: "被卡 a 占用 dir/line\n\x1b[2J.go"`) || strings.Contains(out, path) {
+		t.Fatalf("claim details are not safely displayed: %q", out)
+	}
+}
+
+func TestCardImportDispatchPreviewDoesNotReleaseHeldAPIPin(t *testing.T) {
+	home, _ := seedImportHome(t)
+	withDB(t, home, func(db *store.Store) {
+		ctx := t.Context()
+		legacy, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{ID: "p-dev", Model: legacy.Models[0], Tiers: []model.Tier{model.DefaultTier(model.KindDev)}}); err != nil {
+			t.Fatal(err)
+		}
+		api := model.Channel{ID: "held-api", Runner: model.RunnerClaude, Tier: legacy.Tier,
+			Health: model.HealthDegraded, EngineProfile: model.CompatibleEnginePrefix + "fixture",
+			Models: legacy.Models}
+		if err := db.CreateChannel(ctx, &api); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, "o1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj.Channel = api.ID
+		if err := db.UpdateObjective(ctx, &obj); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards":   []any{map[string]any{"id": "a", "kind": "dev", "title": "a", "body": ""}},
+	})
+	out := mustHome(t, home, "card", "import", "--objective", "o1", "--file", file, "--dispatch-preview")
+	if !strings.Contains(out, model.CompatibleRuntimeHold) || strings.Contains(out, "将并行") {
+		t.Fatal(out)
+	}
+}
+
 func importFiles(t *testing.T, home string) map[string][]byte {
 	t.Helper()
 	entries, err := os.ReadDir(home)

@@ -251,7 +251,7 @@ purpose: add, import, list, show, cancel, retry, pause, resume, revive, absorb, 
 
 parameters:
   add     --id --objective --node --kind --title --body --tier --require --dep [--strict-deps] --acceptance --claim --base --status --origin
-  import  --objective <id> --file <manifest.json> [--apply] [--origin <kind:id>] --json
+  import  --objective <id> --file <manifest.json> [--dispatch-preview | --apply] [--origin <kind:id>] --json
   list    --objective --changed-since <RFC3339> --fields <name> [--origin <kind:id>] --json
   show    <id> --brief --claims --attempts all [--origin <kind:id>] --json --summary
   cancel  <id>

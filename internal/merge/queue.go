@@ -226,6 +226,9 @@ func (q *Service) boundPassForMerge(ctx context.Context, repo string, card *mode
 		if json.Unmarshal(e.Data, &r) != nil || strings.TrimSpace(r.Verdict) != "pass" {
 			return boundReviewPass{}, false, nil
 		}
+		if r.VerdictCoordinate == nil && strings.TrimSpace(r.ReviewedHead) == "" {
+			return boundReviewPass{}, false, nil
+		}
 		reviewAttemptID := strings.TrimSpace(r.ReviewAttemptID)
 		head := ""
 		if reviewAttemptID != "" {

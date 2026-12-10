@@ -1106,7 +1106,31 @@ func TestMergeQueueLegacyPassWithoutBinding(t *testing.T) {
 	proj := seedProject(t, db, repo, "p", "true")
 	obj := seedObjective(t, db, repo, proj, "o", "main")
 	c := commitCard(t, db, repo, obj, "main", "c-legacy", "legacy.txt", "v1\n")
-	appendVerdictEvent(t, db, c.ID, `{"review_card_id":"rv-legacy","verdict":"pass"}`)
+	head1, _ := gitRev(repo, CardBranch(obj, c.ID))
+	rev := model.Card{
+		ID:        "rv-legacy",
+		Objective: obj,
+		Kind:      model.KindReview,
+		Title:     "review",
+		Tier:      model.TierT2,
+		Status:    model.CardDone,
+		Deps:      []string{c.ID},
+	}
+	if err := db.CreateCard(ctx, &rev); err != nil {
+		t.Fatal(err)
+	}
+	att := model.Attempt{
+		ID:         "a-rv-legacy",
+		Card:       rev.ID,
+		Index:      0,
+		BaseCommit: head1,
+		StartedAt:  time.Now().UTC(),
+		EndedAt:    time.Now().UTC(),
+	}
+	if err := db.CreateAttempt(ctx, &att); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, c.ID, `{"review_card_id":"rv-legacy","review_attempt_id":"a-rv-legacy","verdict":"pass"}`)
 	commitInWorktree(t, c.Worktree, "legacy.txt", "v2\n", "v2")
 
 	q := New(db)

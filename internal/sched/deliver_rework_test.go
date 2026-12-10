@@ -97,6 +97,9 @@ func TestDeliveryFieldsSameAcrossPaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			msg := tc.run(t)
 			assertDeliveryFields(t, msg, home, origin, fallback)
+			if want := tc.name == "design"; msg.OwnerOnly != want {
+				t.Fatalf("owner-only = %v, want %v", msg.OwnerOnly, want)
+			}
 			if i == 0 {
 				first = msg
 				return
@@ -121,6 +124,23 @@ func TestDeliveryFieldsSameAcrossPaths(t *testing.T) {
 	}
 	assertTreeLacks(t, filepath.Join(home, "inbox"), channelAccountLeak)
 	assertNoHermesAccount(t, home, channelAccountLeak)
+}
+
+func TestOwnerOnlyDeliveryClassification(t *testing.T) {
+	for _, kind := range model.AllQuestionKinds() {
+		t.Run(string(kind), func(t *testing.T) {
+			q := model.Question{Kind: kind, ScopeKind: "node"}
+			want := kind != model.QuestionCustom && kind != model.QuestionRefusal
+			if ownerOnlyQuestion(q) != want {
+				t.Fatalf("owner-only = %v, want %v for %s", !want, want, kind)
+			}
+		})
+	}
+	legacyStall := model.Question{Kind: model.QuestionBreaker, ScopeKind: "node", Text: "breaker: " + model.StallBreakerReason}
+	markedStall := model.Question{Kind: model.QuestionBreaker, ScopeKind: "node", Text: "edited", Deliveries: []model.Delivery{{StallEpisode: "episode"}}}
+	if ownerOnlyQuestion(legacyStall) || ownerOnlyQuestion(markedStall) {
+		t.Fatal("a stall breaker must not get the owner-only marker")
+	}
 }
 
 func TestCardOriginPreferredOverTarget(t *testing.T) {

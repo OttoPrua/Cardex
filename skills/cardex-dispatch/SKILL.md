@@ -43,3 +43,5 @@ Add every card of the batch in one go ([batch import](../../docs/v2/guide.md#批
 ## Handing a decision to 使用者（owner）
 
 Handing a decision to 使用者（owner） is required for a direction freeze, a safe-mode module freeze, a reopen of an already frozen node, a budget exhaustion, a breaker, and an objective-done question. Do not pick those options in this session. A fast-mode module freeze and a detail-layer freeze stay automatic.
+
+If the first line is `owner-only` (or a Hermes wake header contains `owner-only=true`), relay the question to 使用者（owner） at most once, or take no action. Do not investigate or answer it.

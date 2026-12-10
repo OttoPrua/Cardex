@@ -100,6 +100,15 @@ func compactQuestionWake(subscriptionID, questionID, objective string, seq int) 
 	return b.String(), []string{wake}
 }
 
+func (msg Message) hermesWake(subscriptionID string, seq int) (string, []string) {
+	body, ids := compactQuestionWake(subscriptionID, msg.QuestionID, msg.Objective, seq)
+	if msg.OwnerOnly {
+		header, rows, _ := strings.Cut(body, "\n")
+		body = header + " owner-only=true\n" + rows
+	}
+	return body, ids
+}
+
 const (
 	deliveryIDMax   = 80
 	deliveryDigestN = 16
@@ -200,7 +209,7 @@ func writeHermesInbound(home, originID string, msg Message, now time.Time, seq i
 		return "", "", fmt.Errorf("invalid_subscription_id")
 	}
 	profile, session := splitHermesID(originID)
-	message, wakeIDs := compactQuestionWake(msg.SubscriptionID, msg.QuestionID, msg.Objective, seq)
+	message, wakeIDs := msg.hermesWake(msg.SubscriptionID, seq)
 	wakeID = wakeIDs[0]
 	if wakeID == "" || strings.Contains(wakeID, "/") || strings.Contains(wakeID, "..") {
 		return "", "", fmt.Errorf("invalid_wake_id")

@@ -20,9 +20,16 @@ type DispatchPreview struct {
 // PreviewDispatch estimates the first wave for a validated batch against
 // stored state. It neither classifies cards remotely nor reserves capacity.
 func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective string, batch []model.Card) (map[string]DispatchPreview, error) {
-	obj, err := db.GetObjective(ctx, objective)
+	objectives, err := db.ListObjectives(ctx, "")
 	if err != nil {
 		return nil, err
+	}
+	objByID := make(map[string]model.Objective, len(objectives))
+	for _, obj := range objectives {
+		objByID[obj.ID] = obj
+	}
+	if _, ok := objByID[objective]; !ok {
+		return nil, fmt.Errorf("objective %s not found", objective)
 	}
 	cards, err := db.ListCards(ctx, "")
 	if err != nil {
@@ -46,15 +53,15 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 	}
 	byID := make(map[string]model.Card, len(cards)+len(batch))
 	var occupants []model.Card
+	ordered := append([]model.Card(nil), batch...)
 	for _, c := range cards {
 		byID[c.ID] = c
 		if c.Status == model.CardRunning || c.Status == model.CardHarvesting {
 			occupants = append(occupants, c)
 		}
-	}
-	occupants, err = occupySameRepo(ctx, db, obj, occupants)
-	if err != nil {
-		return nil, err
+		if (c.Status == model.CardReady || claimWait(c)) && c.Kind != model.KindBacklog {
+			ordered = append(ordered, c)
+		}
 	}
 	inUse := make(map[string]int)
 	for _, a := range attempts {
@@ -62,17 +69,26 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 			inUse[a.Route.Channel]++
 		}
 	}
-	ordered := append([]model.Card(nil), batch...)
-	sortCards(ordered, nil)
-	for _, c := range ordered {
+	sortCards(ordered, objByID)
+	imported := make(map[string]bool, len(batch))
+	for _, c := range batch {
 		byID[c.ID] = c
+		imported[c.ID] = true
 	}
 	result := make(map[string]DispatchPreview, len(batch))
 	for _, c := range ordered {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		forecast := previewCardGate(c, obj, byID, occupants)
+		obj, ok := objByID[c.Objective]
+		if !ok {
+			continue
+		}
+		sameRepo, err := occupySameRepo(ctx, db, obj, occupants)
+		if err != nil {
+			return nil, err
+		}
+		forecast := previewCardGate(c, obj, byID, sameRepo)
 		if forecast.Status == "" {
 			probe, goal, available, _, err := releaseUnusablePin(ctx, r.now(), c, obj, channels, quotas)
 			if err != nil {
@@ -93,7 +109,9 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 				}
 			}
 		}
-		result[c.ID] = forecast
+		if imported[c.ID] {
+			result[c.ID] = forecast
+		}
 	}
 	return result, nil
 }

@@ -206,6 +206,60 @@ func TestCardImportDispatchPreviewPinnedChannelIgnoresCapacity(t *testing.T) {
 	}
 }
 
+func TestCardImportDispatchPreviewAccountsForReadyCards(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "imported", "--project", "p1", "--title", "dispatch")
+	withDB(t, home, func(db *store.Store) {
+		ctx := t.Context()
+		ch, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{ID: "p-dev", Model: ch.Models[0], Tiers: []model.Tier{model.DefaultTier(model.KindDev)}}); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, "o1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj.Priority++
+		if err := db.UpdateObjective(ctx, &obj); err != nil {
+			t.Fatal(err)
+		}
+		card, err := db.GetCard(ctx, "c-keep")
+		if err != nil {
+			t.Fatal(err)
+		}
+		card.Claims = []model.Claim{{Path: "shared.go"}}
+		if err := db.UpdateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{
+			map[string]any{"id": "a-claim", "kind": "dev", "title": "claim", "body": "", "claims": []map[string]string{{"path": "shared.go"}}},
+			map[string]any{"id": "b-channel", "kind": "dev", "title": "channel", "body": ""},
+		},
+	})
+	before := importFiles(t, home)
+	out := mustHome(t, home, "card", "import", "--objective", "imported", "--file", file, "--dispatch-preview", "--json")
+	var report cardImportReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Cards) != 2 {
+		t.Fatalf("preview: %s (%v)", out, err)
+	}
+	for i, reason := range []string{"claim_overlap", "channel"} {
+		if got := report.Cards[i].Dispatch; got == nil || got.Status != "queued" || got.Reason != reason {
+			t.Fatalf("card %d: %s", i, out)
+		}
+	}
+	assertImportFilesUnchanged(t, home, before)
+}
+
 func TestCardImportDispatchPreviewQuotesClaimDetails(t *testing.T) {
 	home, _ := seedImportHome(t)
 	mustHome(t, home, "objective", "add", "--id", "pinned", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")

@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -15,7 +13,6 @@ import (
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/homeguard"
 	"github.com/OttoPrua/Cardex/internal/model"
-	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -165,30 +162,5 @@ func receiptReviewHead(ctx context.Context, db *store.Store, home string, candid
 }
 
 func receiptSummaryLine(home string, a model.Attempt) string {
-	if !cardSafeID(a.ID) {
-		return ""
-	}
-	f, err := os.Open(filepath.Join(roots.AttemptDir(home, a.ID, a.PromptPath), "result.md"))
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	inConclusion := false
-	inFacts := false
-	for scanner.Scan() {
-		line := strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "\uFEFF"))
-		if strings.HasPrefix(line, "## ") {
-			inFacts = line == "## 事实"
-			inConclusion = inFacts || line == "## 结论" || line == "## 复核结论" || line == "## backlog"
-			continue
-		}
-		if inFacts && strings.HasPrefix(line, "### ") {
-			continue
-		}
-		if inConclusion && line != "" {
-			return clipBriefText(line)
-		}
-	}
-	return ""
+	return clipBriefText(harvest.ReceiptSummaryLine(home, a))
 }

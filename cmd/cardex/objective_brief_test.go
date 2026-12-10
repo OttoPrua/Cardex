@@ -58,6 +58,17 @@ func TestObjectiveResumeBriefCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Times follow the answer order. IDs sort the other way, so a tie would surface q-05.
+	answered := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	pinObjectiveDecisions(t, home, []pinnedDecision{
+		{question: "q-05", id: "e-dec-9", ts: answered},
+		{question: "q-03", id: "e-dec-7", ts: answered.Add(time.Second)},
+		{question: "q-02", id: "e-dec-5", ts: answered.Add(2 * time.Second)},
+		{question: "q-01", id: "e-dec-1", ts: answered.Add(3 * time.Second)},
+	})
 	code, out, stderr := runMain(t, "--home", home, "objective", "brief", o.ID)
 	if code != 0 || stderr != "" {
 		t.Fatalf("code %d: %s", code, stderr)
@@ -718,4 +729,42 @@ func immutableSchemaVersion(t *testing.T, path string) int {
 		t.Fatal(err)
 	}
 	return version
+}
+
+type pinnedDecision struct {
+	question string
+	id       string
+	ts       time.Time
+}
+
+// pinObjectiveDecisions replaces live decision stamps with one explicit row per answer.
+// A repeated answer must leave a single row, so each update matches exactly one event.
+func pinObjectiveDecisions(t *testing.T, home string, rows []pinnedDecision) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(home, "cardex.db"))+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for _, row := range rows {
+		body, err := json.Marshal(struct {
+			Question string `json:"question"`
+		}{row.question})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := raw.Exec(
+			`UPDATE events SET id=?, ts=? WHERE event_type=? AND data=?`,
+			row.id, row.ts.UTC().Format(time.RFC3339Nano), model.EventObjectiveDecision, string(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("decision %s updated %d rows", row.question, n)
+		}
+	}
 }

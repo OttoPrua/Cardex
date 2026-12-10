@@ -109,7 +109,7 @@ func (f reviewProgressFixture) get(path string) string {
 func progressJSON(t *testing.T, raw string, want map[string]string) map[string]string {
 	t.Helper()
 	var progress struct {
-		Progress map[string]string `json:"review_progress"`
+		Progress map[string]any `json:"review_progress"`
 	}
 	if err := json.Unmarshal([]byte(raw), &progress); err != nil {
 		t.Fatal(err)
@@ -117,12 +117,18 @@ func progressJSON(t *testing.T, raw string, want map[string]string) map[string]s
 	if progress.Progress == nil {
 		t.Fatalf("no current review projection in %d-byte payload", len(raw))
 	}
+	flat := make(map[string]string, len(progress.Progress))
+	for k, v := range progress.Progress {
+		if s, ok := v.(string); ok {
+			flat[k] = s
+		}
+	}
 	for k, v := range want {
-		if got := progress.Progress[k]; got != v {
+		if got := flat[k]; got != v {
 			t.Errorf("%s: got %q, want %q (progress %v)", k, got, v, progress.Progress)
 		}
 	}
-	return progress.Progress
+	return flat
 }
 
 func TestReviewProgressPinnedAttemptAcrossSurfaces(t *testing.T) {
@@ -425,4 +431,180 @@ func TestReviewProgressReadsActualDispositionReceipt(t *testing.T) {
 		"phase": "absorbed", "verdict": "pass", "review_attempt_id": actual.ID,
 		"actual_channel": actual.Route.Channel, "actual_model": actual.Route.Model, "reviewed_base": head,
 	})
+}
+
+func (f reviewProgressFixture) setupRepoCard(cardID string) (repo, base, head1 string) {
+	f.t.Helper()
+	repo = f.t.TempDir()
+	initGit(f.t, repo, "main")
+	base = gitRev(f.t, repo, "HEAD")
+	branch := "cardex/o/c/" + cardID
+	gitCmd(f.t, repo, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v1\n"), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	gitCmd(f.t, repo, "add", "work.txt")
+	gitCmd(f.t, repo, "commit", "-m", "v1")
+	head1 = gitRev(f.t, repo, "HEAD")
+	if err := f.db.CreateProject(f.ctx, &model.Project{ID: "p", RepoPath: repo}); err != nil {
+		f.t.Fatal(err)
+	}
+	obj := model.Objective{ID: "o", Project: "p", Title: "Freshness", Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+	if err := f.db.CreateObjective(f.ctx, &obj); err != nil {
+		f.t.Fatal(err)
+	}
+	return repo, base, head1
+}
+
+func (f reviewProgressFixture) advanceCandidate(repo, cardID, content string) string {
+	f.t.Helper()
+	branch := "cardex/o/c/" + cardID
+	gitCmd(f.t, repo, "checkout", branch)
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte(content), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	gitCmd(f.t, repo, "add", "work.txt")
+	gitCmd(f.t, repo, "commit", "-m", "advance")
+	return gitRev(f.t, repo, "HEAD")
+}
+
+func (f reviewProgressFixture) boundVerdict(id, subject, review, attempt, v, base, head string, offset int) {
+	f.event(id, "card:"+subject, "review_verdict", offset, map[string]any{
+		"review_card_id":    review,
+		"review_attempt_id": attempt,
+		"verdict":           v,
+		"verdict_coordinate": harvest.VerdictCoordinate{
+			Status: harvest.VerdictBound,
+			Base:   base,
+			Head:   head,
+		},
+	})
+}
+
+func TestReviewProgressCurrentWhenHeadSame(t *testing.T) {
+	f := reviewProgressTest(t)
+	_, base, head1 := f.setupRepoCard("dev")
+	f.card("dev", "o", model.KindDev, model.CardMergeQueued)
+	f.card("rv", "o", model.KindReview, model.CardDone, "dev")
+	f.attempt("author-1", "dev", 0, -5, model.OutcomePassed, false)
+	f.plan("dev", "rv", 0)
+	f.attempt("rev-1", "rv", 0, 1, model.OutcomePassed, false)
+	f.subject("rev-1", "dev", 1, false)
+	f.boundVerdict("v1", "dev", "rv", "rev-1", "pass", base, head1, 4)
+
+	var p store.ReviewProgress
+	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "dev", "--review-progress", "--json")), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Phase != "absorbed" || p.Verdict != "pass" || p.VerdictState != store.VerdictStateCurrent || p.ReviewedHead != head1 || len(p.Previous) != 0 {
+		t.Fatalf("unexpected current progress: %+v", p)
+	}
+}
+
+func TestReviewProgressMarksStaleAfterHeadMoves(t *testing.T) {
+	f := reviewProgressTest(t)
+	repo, base, head1 := f.setupRepoCard("dev")
+	f.card("dev", "o", model.KindDev, model.CardMergeQueued)
+	f.card("rv", "o", model.KindReview, model.CardDone, "dev")
+	f.attempt("author-1", "dev", 0, -5, model.OutcomePassed, false)
+	f.plan("dev", "rv", 0)
+	f.attempt("rev-1", "rv", 0, 1, model.OutcomePassed, false)
+	f.subject("rev-1", "dev", 1, false)
+	f.boundVerdict("v1", "dev", "rv", "rev-1", "pass", base, head1, 4)
+
+	// Author pushes a new commit after review passed.
+	head2 := f.advanceCandidate(repo, "dev", "v2\n")
+	if head2 == head1 {
+		t.Fatal("head did not advance")
+	}
+
+	var p store.ReviewProgress
+	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "dev", "--review-progress", "--json")), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Verdict != "" || p.VerdictState != store.VerdictStateStale || p.ReviewedHead != head1 {
+		t.Fatalf("expected stale projection without active verdict: %+v", p)
+	}
+	if len(p.Previous) != 1 || p.Previous[0].Verdict != "pass" || p.Previous[0].ReviewAttemptID != "rev-1" || p.Previous[0].ReviewedHead != head1 || p.Previous[0].State != store.VerdictStateStale {
+		t.Fatalf("unexpected previous history: %+v", p.Previous)
+	}
+
+	// Starting a newer author attempt must still preserve previous history.
+	f.attempt("author-2", "dev", 1, 10, "", true)
+	var afterNewAuthor store.ReviewProgress
+	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "dev", "--review-progress", "--json")), &afterNewAuthor); err != nil {
+		t.Fatal(err)
+	}
+	if afterNewAuthor.Verdict != "" || afterNewAuthor.VerdictState != store.VerdictStateStale || len(afterNewAuthor.Previous) != 1 || afterNewAuthor.Previous[0].Verdict != "pass" {
+		t.Fatalf("previous lost after newer author attempt: %+v", afterNewAuthor)
+	}
+}
+
+func TestReviewProgressUnknownForLegacyVerdict(t *testing.T) {
+	f := reviewProgressTest(t)
+	f.setupRepoCard("dev")
+	f.card("dev", "o", model.KindDev, model.CardMergeQueued)
+	f.card("rv", "o", model.KindReview, model.CardDone, "dev")
+	f.attempt("author-1", "dev", 0, -5, model.OutcomePassed, false)
+	f.plan("dev", "rv", 0)
+	f.attempt("rev-1", "rv", 0, 1, model.OutcomePassed, false)
+	f.subject("rev-1", "dev", 1, false)
+	// Legacy review_verdict event without verdict_coordinate / reviewed_head.
+	f.verdict("v-legacy", "dev", "rv", "rev-1", "pass", 4)
+
+	var p store.ReviewProgress
+	if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "dev", "--review-progress", "--json")), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Phase != "absorbed" || p.Verdict != "pass" || p.VerdictState != store.VerdictStateUnknown {
+		t.Fatalf("unexpected legacy progress: %+v", p)
+	}
+}
+
+func TestReviewProgressSurfacesAgree(t *testing.T) {
+	f := reviewProgressTest(t)
+	repo, base, head1 := f.setupRepoCard("dev")
+	f.card("dev", "o", model.KindDev, model.CardMergeQueued)
+	f.card("rv", "o", model.KindReview, model.CardDone, "dev")
+	f.attempt("author-1", "dev", 0, -5, model.OutcomePassed, false)
+	f.plan("dev", "rv", 0)
+	f.attempt("rev-1", "rv", 0, 1, model.OutcomePassed, false)
+	f.subject("rev-1", "dev", 1, false)
+	f.boundVerdict("v1", "dev", "rv", "rev-1", "pass", base, head1, 4)
+
+	checkAll := func(wantState, wantVerdict string) {
+		t.Helper()
+		text := f.cli(0, "card", "show", "dev", "--review-progress")
+		if !strings.Contains(text, "verdict_state="+wantState) {
+			t.Fatalf("CLI text missing verdict_state=%s: %q", wantState, text)
+		}
+		var cliCompact store.ReviewProgress
+		if err := json.Unmarshal([]byte(f.cli(0, "card", "show", "dev", "--review-progress", "--json")), &cliCompact); err != nil {
+			t.Fatal(err)
+		}
+		var apiCard struct {
+			ReviewProgress store.ReviewProgress `json:"review_progress"`
+		}
+		if err := json.Unmarshal([]byte(f.get("/api/cards/dev")), &apiCard); err != nil {
+			t.Fatal(err)
+		}
+		if cliCompact.VerdictState != wantState || apiCard.ReviewProgress.VerdictState != wantState {
+			t.Fatalf("surface verdict_state mismatch: cli=%q api=%q want=%q", cliCompact.VerdictState, apiCard.ReviewProgress.VerdictState, wantState)
+		}
+		if cliCompact.Verdict != wantVerdict || apiCard.ReviewProgress.Verdict != wantVerdict {
+			t.Fatalf("surface verdict mismatch: cli=%q api=%q want=%q", cliCompact.Verdict, apiCard.ReviewProgress.Verdict, wantVerdict)
+		}
+		if len(cliCompact.Previous) != len(apiCard.ReviewProgress.Previous) {
+			t.Fatalf("surface previous mismatch: cli=%+v api=%+v", cliCompact.Previous, apiCard.ReviewProgress.Previous)
+		}
+	}
+
+	checkAll(store.VerdictStateCurrent, "pass")
+	f.advanceCandidate(repo, "dev", "v2\n")
+	checkAll(store.VerdictStateStale, "")
+	html := f.get("/cards/dev")
+	shortHead := head1[:7]
+	if !strings.Contains(html, "已过期") || !strings.Contains(html, shortHead) {
+		t.Fatalf("board card HTML missing stale badge with short SHA %s", shortHead)
+	}
 }

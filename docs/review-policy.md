@@ -72,3 +72,11 @@ review 模式的提示词借用 Codex 本地 review 的结构：只报这次改�
 ### 查看当前复核
 
 `cardex card show <id> --review-progress` 只输出该卡的当前复核记录，可加 `--json`。普通 `card show --json` 和看板卡片也带有同一份投影；既有单行文本、`--brief` 和 `--summary` 不变。投影区分排队、暂停、等待、无路由、已启动和已吸收，并按实际尝试显示模型和复核提交。仅显示能归属于当前尝试的结论；归属冲突或缺少证据时不会猜测已通过。此信息不作为合并许可，也不改变调度或复核资格。
+
+投影在读时比对复核结论绑定的 `reviewed_head` 与被审卡当前候选分支（`refs/heads/cardex/<obj>/c/<card>`）提交，给出 `verdict_state`：
+
+- `current`：复核提交与当前候选一致，`verdict` 为当前有效结论。
+- `stale`：候选分支已推进到新提交，旧结论不再出现在 `verdict`，而是记入 `previous`（最多保留 3 条历史结论）；看板显示灰色「已过期 · 审的是 `<短 SHA>`」。
+- `unknown`：旧格式事件缺少 `verdict_coordinate` / `reviewed_head`，或候选分支已不存在，不猜测、不倒推历史。
+
+`cardex verify <card-id> [--json]` 保持核对最新存档证据的原语义和退出码规则，额外输出 `review_state`（`current` / `stale` / `unknown`），将「历史存档证据可验证」与「当前复核结论是否仍有效」分开展示。

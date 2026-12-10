@@ -571,7 +571,7 @@ func TestS08(t *testing.T) {
 	f := newDev(t, model.ModeManual, "file:origin", model.Budget{})
 	a := f.channel("ch-a")
 	b := f.channel("ch-b")
-	reset := time.Date(2026, 12, 1, 3, 4, 5, 0, time.UTC)
+	reset := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
 	card := f.card("c", a.ID, model.KindDev, model.CardHarvesting, "")
 	attempt := f.attempt(card, 0, model.OutcomeQuotaHit, a.ID, "quota reset "+reset.Format(time.RFC3339), 0)
 	f.step()

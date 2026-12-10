@@ -5,31 +5,91 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/proc"
 )
+
+const (
+	VerdictStateCurrent = "current"
+	VerdictStateStale   = "stale"
+	VerdictStateUnknown = "unknown"
+)
+
+// ReviewProgressPrevious records a prior (or stale) review verdict on the card.
+type ReviewProgressPrevious struct {
+	Verdict         string `json:"verdict"`
+	ReviewAttemptID string `json:"review_attempt_id,omitempty"`
+	ReviewedHead    string `json:"reviewed_head,omitempty"`
+	State           string `json:"state"`
+}
 
 // ReviewProgress is an informational projection, not an authorization or
 // merge check. Verdict is nonempty only for an attributable current receipt.
 type ReviewProgress struct {
-	Phase         string           `json:"phase"`
-	Label         string           `json:"label"`
-	ReviewCardID  string           `json:"review_card_id,omitempty"`
-	Relation      string           `json:"relation,omitempty"`
-	Mode          string           `json:"mode,omitempty"`
-	Tier          string           `json:"tier,omitempty"`
-	Reason        string           `json:"reason,omitempty"`
-	Verdict       string           `json:"verdict,omitempty"`
-	ReviewStatus  model.CardStatus `json:"review_status,omitempty"`
-	RouteReason   string           `json:"route_reason,omitempty"`
-	RouteHint     string           `json:"route_hint,omitempty"`
-	AttemptID     string           `json:"review_attempt_id,omitempty"`
-	ActualChannel string           `json:"actual_channel,omitempty"`
-	ActualModel   string           `json:"actual_model,omitempty"`
-	ReviewedBase  string           `json:"reviewed_base,omitempty"`
+	Phase         string                   `json:"phase"`
+	Label         string                   `json:"label"`
+	ReviewCardID  string                   `json:"review_card_id,omitempty"`
+	Relation      string                   `json:"relation,omitempty"`
+	Mode          string                   `json:"mode,omitempty"`
+	Tier          string                   `json:"tier,omitempty"`
+	Reason        string                   `json:"reason,omitempty"`
+	Verdict       string                   `json:"verdict,omitempty"`
+	VerdictState  string                   `json:"verdict_state,omitempty"`
+	ReviewedHead  string                   `json:"reviewed_head,omitempty"`
+	Previous      []ReviewProgressPrevious `json:"previous,omitempty"`
+	ReviewStatus  model.CardStatus         `json:"review_status,omitempty"`
+	RouteReason   string                   `json:"route_reason,omitempty"`
+	RouteHint     string                   `json:"route_hint,omitempty"`
+	AttemptID     string                   `json:"review_attempt_id,omitempty"`
+	ActualChannel string                   `json:"actual_channel,omitempty"`
+	ActualModel   string                   `json:"actual_model,omitempty"`
+	ReviewedBase  string                   `json:"reviewed_base,omitempty"`
+}
+
+// CandidateHead resolves refs/heads/cardex/<objective>/c/<cardID> in repo.
+// It returns an empty string when the repo, objective, card, or ref is unavailable.
+func CandidateHead(ctx context.Context, repo, objective, cardID string) string {
+	repo = strings.TrimSpace(repo)
+	objective = strings.TrimSpace(objective)
+	cardID = strings.TrimSpace(cardID)
+	if repo == "" || objective == "" || cardID == "" {
+		return ""
+	}
+	ref := "refs/heads/cardex/" + objective + "/c/" + cardID
+	out, err := proc.Git(ctx, cleanGitEnv(), "-C", repo, "--no-replace-objects", "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func cleanGitEnv() []string {
+	var out []string
+	for _, env := range os.Environ() {
+		if strings.HasPrefix(env, "GIT_DIR=") || strings.HasPrefix(env, "GIT_WORK_TREE=") || strings.HasPrefix(env, "GIT_INDEX_FILE=") {
+			continue
+		}
+		out = append(out, env)
+	}
+	return out
+}
+
+// VerdictFreshness classifies a bound reviewed_head against the current candidate tip.
+func VerdictFreshness(reviewedHead, candidateHead string) string {
+	r := strings.TrimSpace(reviewedHead)
+	c := strings.TrimSpace(candidateHead)
+	if r == "" || c == "" {
+		return VerdictStateUnknown
+	}
+	if r == c {
+		return VerdictStateCurrent
+	}
+	return VerdictStateStale
 }
 
 var reviewPhaseLabel = map[string]string{
@@ -51,7 +111,8 @@ func (p ReviewProgress) Line() string {
 	fields := []string{"review_progress", "phase=" + p.Phase, "label=" + p.Label}
 	for _, item := range [][2]string{
 		{"review_card_id", p.ReviewCardID}, {"relation", p.Relation}, {"mode", p.Mode}, {"tier", p.Tier},
-		{"reason", p.Reason}, {"verdict", p.Verdict}, {"review_status", string(p.ReviewStatus)},
+		{"reason", p.Reason}, {"verdict", p.Verdict}, {"verdict_state", p.VerdictState},
+		{"reviewed_head", p.ReviewedHead}, {"review_status", string(p.ReviewStatus)},
 		{"route_reason", p.RouteReason}, {"route_hint", p.RouteHint}, {"attempt", p.AttemptID},
 		{"actual_channel", p.ActualChannel}, {"actual_model", p.ActualModel}, {"reviewed_base", p.ReviewedBase},
 	} {
@@ -76,18 +137,36 @@ func reviewProgressText(raw string) string {
 	return b.String()
 }
 
+type reviewVerdictCoord struct {
+	Status string `json:"status"`
+	Base   string `json:"base"`
+	Head   string `json:"head"`
+}
+
 type reviewReceipt struct {
-	Card           string `json:"card"`
-	Review         string `json:"review"`
-	From           string `json:"from"`
-	ReviewCard     string `json:"review_card_id"`
-	ReviewAttempt  string `json:"review_attempt_id"`
-	Mode           string `json:"mode"`
-	Tier           string `json:"tier"`
-	TierConvention string `json:"tier_convention"`
-	Reason         string `json:"reason"`
-	Hint           string `json:"hint"`
-	Verdict        string `json:"verdict"`
+	Card              string              `json:"card"`
+	Review            string              `json:"review"`
+	From              string              `json:"from"`
+	ReviewCard        string              `json:"review_card_id"`
+	ReviewAttempt     string              `json:"review_attempt_id"`
+	Mode              string              `json:"mode"`
+	Tier              string              `json:"tier"`
+	TierConvention    string              `json:"tier_convention"`
+	Reason            string              `json:"reason"`
+	Hint              string              `json:"hint"`
+	Verdict           string              `json:"verdict"`
+	ReviewedHead      string              `json:"reviewed_head"`
+	VerdictCoordinate *reviewVerdictCoord `json:"verdict_coordinate"`
+}
+
+func (r reviewReceipt) boundHead() string {
+	if r.VerdictCoordinate != nil {
+		if r.VerdictCoordinate.Status == "bound" {
+			return strings.TrimSpace(r.VerdictCoordinate.Head)
+		}
+		return ""
+	}
+	return strings.TrimSpace(r.ReviewedHead)
 }
 
 type reviewProgressEvent struct {
@@ -181,6 +260,10 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 		return ReviewProgress{}, err
 	}
 	events := progressEvents(parentEvents)
+	candidateHead := s.candidateHeadForCard(ctx, cardID)
+	finish := func(p ReviewProgress, cur *reviewProgressEvent) ReviewProgress {
+		return applyVerdictFreshness(p, events, cardID, candidateHead, cur)
+	}
 	var plan reviewProgressEvent
 	var currentNamed string
 	for _, e := range events {
@@ -207,9 +290,9 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 	}
 	switch plan.Type {
 	case "review_skipped":
-		return progress.phase("skipped"), nil
+		return finish(progress.phase("skipped"), nil), nil
 	case "review_hold_unmet":
-		return progress.phase("needs_input"), nil
+		return finish(progress.phase("needs_input"), nil), nil
 	case "review_planned":
 		progress.Relation = "planned"
 	case "review_reused":
@@ -259,11 +342,11 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 		fallback = append(fallback, obs)
 	}
 	if currentNamed != "" && current.card.ID == "" {
-		return progress.phase("unknown"), nil
+		return finish(progress.phase("unknown"), nil), nil
 	}
 	if currentNamed == "" {
 		if ambiguous {
-			return progress.phase("unknown"), nil
+			return finish(progress.phase("unknown"), nil), nil
 		}
 		var active []reviewObservation
 		for _, obs := range fallback {
@@ -276,11 +359,11 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 		}
 		switch len(fallback) {
 		case 0:
-			return progress.phase("not_triggered"), nil
+			return finish(progress.phase("not_triggered"), nil), nil
 		case 1:
 			current = fallback[0]
 		default:
-			return progress.phase("unknown"), nil
+			return finish(progress.phase("unknown"), nil), nil
 		}
 	} else if current.card.Status == model.CardCanceled && plan.Type == "review_escalated" {
 		// A canceled escalation may be followed by a retry of the previous
@@ -288,7 +371,7 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 		for _, obs := range fallback {
 			if obs.card.ID == plan.From && obs.attempt.StartedAt.After(plan.TS) && obs.card.Status != model.CardCanceled {
 				if current.card.ID != currentNamed {
-					return (ReviewProgress{}).phase("unknown"), nil
+					return finish((ReviewProgress{}).phase("unknown"), nil), nil
 				}
 				current, progress = obs, ReviewProgress{}
 			}
@@ -297,10 +380,14 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 
 	progress.ReviewCardID, progress.ReviewStatus = current.card.ID, current.card.Status
 	a := current.attempt
+	var currentVerdict *reviewProgressEvent
 	if current.attemptIsCurrent(cardID, author, plan) {
 		if (current.card.Status == model.CardDone || current.card.Status == model.CardMerged) &&
 			(current.card.ID == cardID || (parent.Status != model.CardRunning && parent.Status != model.CardHarvesting)) {
-			progress.Verdict = currentReviewVerdict(events, cardID, a, current.card, plan)
+			if ev, ok := currentReviewVerdictEvent(events, cardID, a, current.card, plan); ok {
+				currentVerdict = &ev
+				progress.Verdict = ev.Verdict
+			}
 		}
 		// Dependencies describe the card now, not what a past attempt
 		// reviewed. For legacy unpinned attempts an exact settled receipt
@@ -311,6 +398,7 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 			progress.ReviewedBase = reviewProgressText(a.BaseCommit)
 		}
 	}
+	progress = finish(progress, currentVerdict)
 	switch current.card.Status {
 	case model.CardCanceled, model.CardFailed:
 		return progress.phase("closed"), nil
@@ -328,7 +416,7 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 		}
 		return progress.phase("unknown"), nil
 	case model.CardDone, model.CardMerged:
-		if progress.Verdict != "" {
+		if progress.Verdict != "" || currentVerdict != nil {
 			return progress.phase("absorbed"), nil
 		}
 		return progress.phase("unknown"), nil
@@ -365,9 +453,9 @@ func reviewQueued(status model.CardStatus) bool {
 	}
 }
 
-func currentReviewVerdict(events []reviewProgressEvent, subject string, attempt model.Attempt, review model.Card, plan reviewProgressEvent) string {
+func currentReviewVerdictEvent(events []reviewProgressEvent, subject string, attempt model.Attempt, review model.Card, plan reviewProgressEvent) (reviewProgressEvent, bool) {
 	if attempt.Outcome != model.OutcomePassed || attempt.EndedAt.IsZero() || attempt.EndedAt.Before(attempt.StartedAt) {
-		return ""
+		return reviewProgressEvent{}, false
 	}
 	for _, e := range slices.Backward(events) {
 		if e.Type != "review_verdict" || e.ReviewCard != review.ID || e.ReviewAttempt != attempt.ID ||
@@ -376,12 +464,141 @@ func currentReviewVerdict(events []reviewProgressEvent, subject string, attempt 
 		}
 		switch e.Verdict {
 		case "pass", "rework", "blocked", "escalate":
-			return e.Verdict
+			return e, true
 		default:
-			return ""
+			return reviewProgressEvent{}, false
 		}
 	}
-	return ""
+	return reviewProgressEvent{}, false
+}
+
+func applyVerdictFreshness(p ReviewProgress, events []reviewProgressEvent, subject, candidateHead string, current *reviewProgressEvent) ReviewProgress {
+	const maxPrevious = 3
+	if p.Verdict != "" && current != nil {
+		head := current.boundHead()
+		state := VerdictFreshness(head, candidateHead)
+		p.VerdictState = state
+		p.ReviewedHead = reviewProgressText(head)
+		if state == VerdictStateStale {
+			p.Verdict = ""
+			current = nil
+		}
+	}
+	for _, e := range slices.Backward(events) {
+		if e.Type != "review_verdict" || (e.Card != "" && e.Card != subject) {
+			continue
+		}
+		switch e.Verdict {
+		case "pass", "rework", "blocked", "escalate":
+		default:
+			continue
+		}
+		if current != nil && e.ID == current.ID && e.ReviewAttempt == current.ReviewAttempt {
+			continue
+		}
+		head := e.boundHead()
+		p.Previous = append(p.Previous, ReviewProgressPrevious{
+			Verdict:         e.Verdict,
+			ReviewAttemptID: reviewProgressText(e.ReviewAttempt),
+			ReviewedHead:    reviewProgressText(head),
+			State:           VerdictFreshness(head, candidateHead),
+		})
+		if len(p.Previous) >= maxPrevious {
+			break
+		}
+	}
+	if p.Verdict == "" && p.VerdictState == "" && len(p.Previous) > 0 && p.Previous[0].State == VerdictStateStale {
+		p.VerdictState = VerdictStateStale
+		if p.ReviewedHead == "" && p.Previous[0].ReviewedHead != "" {
+			p.ReviewedHead = p.Previous[0].ReviewedHead
+		}
+	}
+	return p
+}
+
+func (s *Store) candidateHeadForCard(ctx context.Context, cardID string) string {
+	branchCardID := s.candidateBranchCardID(ctx, cardID)
+	var objID, repoPath string
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT c.objective_id, p.repo_path
+		FROM cards c
+		JOIN objectives o ON o.id = c.objective_id
+		JOIN projects p ON p.id = o.project_id
+		WHERE c.id = ?`, branchCardID).Scan(&objID, &repoPath)
+	if err != nil {
+		return ""
+	}
+	return CandidateHead(ctx, repoPath, objID, branchCardID)
+}
+
+func (s *Store) candidateBranchCardID(ctx context.Context, cardID string) string {
+	cur, err := s.GetCard(ctx, cardID)
+	if err != nil {
+		return cardID
+	}
+	seen := map[string]bool{cur.ID: true}
+	for (cur.Kind == model.KindRepair || cur.Kind == model.KindRebase) && len(cur.Deps) > 0 {
+		nextID := strings.TrimSpace(cur.Deps[0])
+		if nextID == "" || seen[nextID] {
+			break
+		}
+		seen[nextID] = true
+		parent, err := s.GetCard(ctx, nextID)
+		if err != nil {
+			break
+		}
+		cur = parent
+	}
+	return cur.ID
+}
+
+// ReviewCardFreshness evaluates whether the latest review verdict for a review
+// card's attempt still matches its subject card's current candidate branch tip.
+func (s *Store) ReviewCardFreshness(ctx context.Context, reviewCard model.Card, attempt model.Attempt) string {
+	if reviewCard.Kind != model.KindReview || attempt.ID == "" {
+		return VerdictStateUnknown
+	}
+	subject := ""
+	if events, err := s.ListEvents(ctx, "attempt:"+attempt.ID); err == nil {
+		var pin *model.PinnedReviewSubject
+		for _, e := range events {
+			if e.Type != model.ReviewSubjectEvent {
+				continue
+			}
+			var p model.PinnedReviewSubject
+			if json.Unmarshal(e.Data, &p) != nil || p.Subject == "" || (pin != nil && p != *pin) {
+				return VerdictStateUnknown
+			}
+			pin = &p
+		}
+		if pin != nil {
+			if pin.Standalone {
+				return VerdictStateUnknown
+			}
+			subject = pin.Subject
+		}
+	}
+	if subject == "" {
+		id, _ := model.ReviewSubject(reviewCard)
+		subject = id
+	}
+	if subject == "" || subject == reviewCard.ID {
+		return VerdictStateUnknown
+	}
+	candidateHead := s.candidateHeadForCard(ctx, subject)
+	if candidateHead == "" {
+		return VerdictStateUnknown
+	}
+	parentEvents, err := s.ListEvents(ctx, "card:"+subject)
+	if err != nil {
+		return VerdictStateUnknown
+	}
+	for _, e := range slices.Backward(progressEvents(parentEvents)) {
+		if e.Type != "review_verdict" || e.ReviewCard != reviewCard.ID || e.ReviewAttempt != attempt.ID {
+			continue
+		}
+		return VerdictFreshness(e.boundHead(), candidateHead)
+	}
+	return VerdictStateUnknown
 }
 
 func (s *Store) latestReviewProgressAttempt(ctx context.Context, cardID string) (model.Attempt, error) {

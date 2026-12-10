@@ -21,6 +21,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/route"
+	"github.com/OttoPrua/Cardex/internal/store"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
@@ -2571,10 +2572,7 @@ func (st *step) devCandidateReviewed(parent model.Card, attempt model.Attempt) (
 	if repo == "" || obj == "" || parent.ID == "" {
 		return "", ""
 	}
-	ref := "refs/heads/cardex/" + obj + "/c/" + parent.ID
-	if out, err := git(st.ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
-		candidate = strings.TrimSpace(out)
-	}
+	candidate = store.CandidateHead(st.ctx, repo, obj, parent.ID)
 	if base := strings.TrimSpace(attempt.BaseCommit); base != "" {
 		reviewed = st.resolveRepoCommit(base)
 	}

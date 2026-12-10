@@ -106,9 +106,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if rest[0] == "research" {
 		return cmdResearch(home, rest[1:], stdout, stderr)
 	}
-	// --pending must not create a home. applyCommandProxy resolves the home
+	// Read-only brief modes must not create a home. applyCommandProxy resolves the home
 	// through MkdirAll before the command can refuse a missing database.
-	if pendingObjectiveBrief(rest) {
+	if readOnlyObjectiveBrief(rest) {
 		return cmdObjective(home, asJSON, rest[1:], stdout, stderr)
 	}
 	applyCommandProxy(home, stderr)

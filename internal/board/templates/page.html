@@ -1014,6 +1014,7 @@ a.ic-title:hover{text-decoration:underline}
 {{if .ActualModel}}<span>实际模型 {{.ActualModel}}</span>{{end}}
 {{if .ReviewedBase}}<span>复核提交 <b class="chip" title="{{.ReviewedBase}}">{{short .ReviewedBase}}</b></span>{{end}}
 {{if .Verdict}}<span>记录结论 {{.Verdict}}</span>{{end}}
+{{if eq .VerdictState "stale"}}<span class="pill">已过期{{if .ReviewedHead}} · 审的是 {{short .ReviewedHead}}{{end}}</span>{{else if eq .VerdictState "current"}}<span>结论新鲜度 当前</span>{{else if eq .VerdictState "unknown"}}<span>结论新鲜度 未知</span>{{end}}
 {{if .RouteReason}}<span>路由 {{.RouteReason}}</span>{{end}}
 {{if .RouteHint}}<span>下一步 {{.RouteHint}}</span>{{end}}
 {{end}}

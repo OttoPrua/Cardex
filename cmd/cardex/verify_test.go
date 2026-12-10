@@ -245,6 +245,94 @@ func TestVerifyAcceptsHarvestedCleanReviewAtExactBase(t *testing.T) {
 	}
 }
 
+func TestVerifySeparatesHistoricalAndCurrent(t *testing.T) {
+	ctx, home, repo := t.Context(), t.TempDir(), t.TempDir()
+	initGit(t, repo, "main")
+	base := gitRev(t, repo, "HEAD")
+	gitCmd(t, repo, "checkout", "-b", "cardex/o/c/dev")
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "work.txt")
+	gitCmd(t, repo, "commit", "-m", "v1")
+	head1 := gitRev(t, repo, "HEAD")
+
+	wt := t.TempDir()
+	gitCmd(t, repo, "worktree", "add", "--detach", wt, head1)
+	if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("## 复核结论\npass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	db := openBriefDB(t, home)
+	if err := db.CreateProject(ctx, &model.Project{ID: "p", RepoPath: repo}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &model.Objective{ID: "o", Project: "p", Title: "Verify", Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}); err != nil {
+		t.Fatal(err)
+	}
+	dev := model.Card{ID: "dev", Objective: "o", Kind: model.KindDev, Status: model.CardMergeQueued}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	review := model.Card{ID: "rv-dev", Objective: "o", Kind: model.KindReview, Status: model.CardDone, Deps: []string{"dev"}}
+	if err := db.CreateCard(ctx, &review); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	a := model.Attempt{ID: "review-attempt", Card: review.ID, Worktree: wt, BaseCommit: head1, EndedAt: time.Now(), Exit: &zero, Route: model.Route{Channel: "review-channel", Model: "review-model"}}
+	result, err := harvest.Harvest(ctx, harvest.Input{Home: home, Card: review, Attempt: a})
+	if err != nil || result.EvidenceErr != nil || result.Outcome != model.OutcomePassed {
+		t.Fatalf("harvested review: %+v, %v", result, err)
+	}
+	a.Outcome = result.Outcome
+	if err := db.CreateAttempt(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"review_card_id":    review.ID,
+		"review_attempt_id": a.ID,
+		"verdict":           "pass",
+		"verdict_coordinate": harvest.VerdictCoordinate{
+			Status: harvest.VerdictBound,
+			Base:   base,
+			Head:   head1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{ID: "ev-verdict", Entity: "card:" + dev.ID, Type: "review_verdict", TS: time.Now(), Data: raw}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same head: verified + review_state=current.
+	code, out, diag := runMain(t, "--home", home, "verify", review.ID, "--json")
+	var v verifyView
+	if code != 0 || diag != "" || json.Unmarshal([]byte(out), &v) != nil || v.Result != "verified" || v.ReviewState != "current" {
+		t.Fatalf("expected verified + current: code=%d out=%s diag=%s", code, out, diag)
+	}
+
+	// Advance dev branch: historical review evidence is still verified (exit 0), but review_state=stale.
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "work.txt")
+	gitCmd(t, repo, "commit", "-m", "v2")
+
+	code, out, diag = runMain(t, "--home", home, "verify", review.ID, "--json")
+	v = verifyView{}
+	if code != 0 || diag != "" || json.Unmarshal([]byte(out), &v) != nil || v.Result != "verified" || v.ReviewState != "stale" {
+		t.Fatalf("expected verified + stale (exit 0): code=%d out=%s diag=%s", code, out, diag)
+	}
+	code, text, diag := runMain(t, "--home", home, "verify", review.ID)
+	if code != 0 || diag != "" || !strings.Contains(text, "verified") || !strings.Contains(text, "review_state\tstale") {
+		t.Fatalf("text verify output missing review_state=stale: code=%d out=%q diag=%q", code, text, diag)
+	}
+}
+
 func TestVerifyRejectsUnknownOrPreviouslyDirtyCleanReview(t *testing.T) {
 	for _, tc := range []struct {
 		name, pre, command   string

@@ -326,6 +326,59 @@ func TestCardAddSoftInputs(t *testing.T) {
 	}
 }
 
+func TestObjectiveAddLifecycleOriginDefaults(t *testing.T) {
+	t.Setenv("CARDEX_ORIGIN", "file:env-manager")
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p", "--repo", t.TempDir())
+	for _, tc := range []struct {
+		id         string
+		flags      []string
+		wantEvents string
+		wantPush   bool
+	}{
+		{"explicit-origin", []string{"--origin", "file:manager"}, "on", true},
+		{"env-origin", nil, "", false},
+		{"no-origin", []string{"--origin="}, "", false},
+		{"explicit-off", []string{"--origin=file:manager", "--events=off"}, "off", false},
+		{"explicit-inherit", []string{"--origin=file:manager", "--events=inherit"}, "", false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			mustHome(t, home, append([]string{"objective", "add", "--id", tc.id, "--project", "p", "--title", tc.id}, tc.flags...)...)
+			withDB(t, home, func(db *store.Store) {
+				ctx := t.Context()
+				o, err := db.GetObjective(ctx, tc.id)
+				if err != nil || o.Events != tc.wantEvents {
+					t.Fatalf("objective events %q, want %q: %v", o.Events, tc.wantEvents, err)
+				}
+				c := model.Card{ID: "c-" + tc.id, Objective: tc.id, Kind: model.KindDev, Title: tc.id, Status: model.CardReady}
+				if err := db.CreateCard(ctx, &c); err != nil {
+					t.Fatal(err)
+				}
+				c.Status = model.CardMerged
+				if err := db.UpdateCard(ctx, &c); err != nil {
+					t.Fatal(err)
+				}
+				outbox, err := db.ListLifecycle(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, row := range outbox {
+					if row.Objective == tc.id {
+						found = true
+						if row.Done != store.LifecycleDelivered {
+							t.Fatalf("row not delivered: %+v", row)
+						}
+					}
+				}
+				if found != tc.wantPush {
+					t.Fatalf("lifecycle push %t, want %t", found, tc.wantPush)
+				}
+			})
+		})
+	}
+}
+
 func TestObjectiveAddSoftInputs(t *testing.T) {
 	t.Run("missing project", func(t *testing.T) {
 		home := t.TempDir()

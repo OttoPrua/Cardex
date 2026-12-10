@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -114,12 +115,13 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 		origin = cardOrigin
 	}
 	msg := Message{
-		QuestionID: eventID,
-		Objective:  claim.Objective,
-		Origin:     origin,
-		Text:       claim.Payload,
-		Home:       home,
-		Fallback:   configuredFallback(home),
+		QuestionID:   eventID,
+		Objective:    claim.Objective,
+		Origin:       origin,
+		Text:         claim.Payload,
+		Home:         home,
+		Fallback:     configuredFallback(home),
+		hermesHeader: lifecycleHermesHeader(claim.Payload),
 	}
 	// projects and dir_prefixes receivers are dropped by scopeMatches when these
 	// stay empty. Question delivery fills the same fields in sched.fillDelivery.
@@ -170,6 +172,15 @@ func deliverLifecycleHop(ctx context.Context, svc *Service, msg Message, hop Hop
 		return nil
 	}
 	return err
+}
+
+func lifecycleHermesHeader(payload string) string {
+	var p store.LifecyclePayload
+	if json.Unmarshal([]byte(payload), &p) != nil || p.CardID == "" {
+		return ""
+	}
+	return fmt.Sprintf("card_id=%s attempt_id=%s question_id=%s next_command=%s", url.QueryEscape(p.CardID),
+		url.QueryEscape(p.AttemptID), url.QueryEscape(p.QuestionID), url.QueryEscape(p.NextCommand))
 }
 
 func waitLifecycleAck(ctx context.Context, root, sub, wakeID, digest string) bool {

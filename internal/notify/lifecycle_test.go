@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -291,6 +292,15 @@ func TestLifecyclePersistsAndClaimsAcrossStores(t *testing.T) {
 }
 
 func TestLifecycleUsesCardOriginAndFakeHermesAck(t *testing.T) {
+	testLifecycleHermesPayload(t, false)
+}
+
+func TestLifecyclePayloadWithPendingQuestion(t *testing.T) {
+	testLifecycleHermesPayload(t, true)
+}
+
+func testLifecycleHermesPayload(t *testing.T, pending bool) {
+	t.Helper()
 	ctx := context.Background()
 	home := t.TempDir()
 	db := openLifeDB(t, home)
@@ -310,6 +320,21 @@ func TestLifecycleUsesCardOriginAndFakeHermesAck(t *testing.T) {
 	calls := installExec(t)
 	card := mustLifeCard(t, db)
 	card.Status = model.CardMerged
+	attemptID, questionID := "", ""
+	command := "cardex --json card show --brief -- c1"
+	if pending {
+		attemptID, questionID = "a1", "q1"
+		if err := db.CreateAttempt(ctx, &model.Attempt{ID: attemptID, Card: card.ID}); err != nil {
+			t.Fatal(err)
+		}
+		q := model.Question{ID: questionID, Objective: card.Objective, Scope: card.ID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "check this"}
+		if err := db.CreateQuestion(ctx, &q); err != nil {
+			t.Fatal(err)
+		}
+		card.Status = model.CardNeedsInput
+		card.WaitQuestionID = q.ID
+		command = "cardex --json question show -- q1"
+	}
 	if err := db.UpdateCard(ctx, &card); err != nil {
 		t.Fatal(err)
 	}
@@ -321,13 +346,34 @@ func TestLifecycleUsesCardOriginAndFakeHermesAck(t *testing.T) {
 		t.Fatalf("outbox %+v %v", states, err)
 	}
 	inbox := mustReadLifecycleInbox(t, home)
-	if !strings.Contains(inbox, `"status":"merged"`) || !strings.Contains(inbox, `"id":"c1"`) {
+	if !strings.Contains(inbox, `"status":"`+string(card.Status)+`"`) || !strings.Contains(inbox, `"id":"c1"`) ||
+		!strings.Contains(inbox, `"card_id":"c1"`) || !strings.Contains(inbox, `"attempt_id":"`+attemptID+`"`) ||
+		!strings.Contains(inbox, `"question_id":"`+questionID+`"`) || !strings.Contains(inbox, `"next_command":"`+command+`"`) || strings.Contains(inbox, `"cursor"`) {
 		t.Fatalf("inbox %s", inbox)
 	}
 	entries, err := os.ReadDir(hermesInboxDir(home, "example-manager"))
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("hermes inbox %v %v", entries, err)
 	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".ack.json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(hermesInboxDir(home, "example-manager"), entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wake hermesInboundFile
+		if err := json.Unmarshal(data, &wake); err != nil {
+			t.Fatal(err)
+		}
+		want := "card_id=c1 attempt_id=" + attemptID + " question_id=" + questionID + " next_command=" + url.QueryEscape(command)
+		if !strings.Contains(wake.Message, want) || wake.InboundDigest != inboundDigest(wake.Message) {
+			t.Fatalf("Hermes lifecycle wake: %+v", wake)
+		}
+		return
+	}
+	t.Fatal("Hermes lifecycle wake is missing")
 }
 
 func TestLifecycleHermesWriteSurvivesInboxFailure(t *testing.T) {

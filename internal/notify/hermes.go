@@ -100,13 +100,20 @@ func compactQuestionWake(subscriptionID, questionID, objective string, seq int) 
 	return b.String(), []string{wake}
 }
 
+func addHermesHeader(body, fields string) string {
+	if fields == "" {
+		return body
+	}
+	header, rows, _ := strings.Cut(body, "\n")
+	return header + " " + fields + "\n" + rows
+}
+
 func (msg Message) hermesWake(subscriptionID string, seq int) (string, []string) {
 	body, ids := compactQuestionWake(subscriptionID, msg.QuestionID, msg.Objective, seq)
 	if msg.OwnerOnly {
-		header, rows, _ := strings.Cut(body, "\n")
-		body = header + " owner-only=true\n" + rows
+		body = addHermesHeader(body, "owner-only=true")
 	}
-	return body, ids
+	return addHermesHeader(body, msg.hermesHeader), ids
 }
 
 const (

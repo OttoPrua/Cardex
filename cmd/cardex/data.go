@@ -201,12 +201,14 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	channel := fs.String("channel", "", "explicit channel")
 	modelName := fs.String("model", "", "explicit model")
 	objReview := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
-	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (empty inherits the project; default off)")
+	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (defaults to on with --origin; otherwise inherits the project)")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
-	_ = originFlag
 	origin := resolvedOrigin(args)
+	if origin != "" && strings.TrimSpace(*originFlag) != "" && !flagSeen(fs, "events") {
+		*eventsMode = "on"
+	}
 	if *project == "" {
 		fmt.Fprintln(stderr, "--project is required")
 		return 2

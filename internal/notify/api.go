@@ -29,6 +29,7 @@ type Message struct {
 	Project        string // 所属项目，供 scope.projects 匹配。
 	Dir            string // 目录，供 scope.dir_prefixes 匹配。
 	Receivers      []Receiver
+	StopLongTail   bool // The objective is terminal; retain the regular delivery rounds.
 	// Once retries unfinished hops but does not send reminders after success.
 	Once bool
 	// OnceDestinations pins original destination fingerprints. OnceAllowed

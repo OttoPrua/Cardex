@@ -134,7 +134,7 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 		return errors.Join(diag, s.deliverOneShotLocked(ctx, msg, home, now, state))
 	}
 	s.hops = nil
-	roundDue := state.roundDue(msg.Kind, now)
+	roundDue := state.roundDue(msg, now)
 	next := state
 	completed, opened, attempted, err := s.deliverRound(ctx, msg, now, max(1, state.wakeSeq+1), roundDue, &next)
 	freshWakes := s.hops
@@ -176,11 +176,14 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 	return errors.Join(diag, err)
 }
 
-func (state deliveryState) roundDue(kind string, now time.Time) bool {
+func (state deliveryState) roundDue(msg Message, now time.Time) bool {
 	if state.gap < regularRoundsSpent {
 		return state.gap == 0 || now.Sub(state.at) > state.gap
 	}
-	switch model.QuestionKind(kind) {
+	if msg.StopLongTail {
+		return false
+	}
+	switch model.QuestionKind(msg.Kind) {
 	case model.QuestionFreeze, model.QuestionReopen, model.QuestionBreaker, model.QuestionBudget,
 		model.QuestionManualIntegration, model.QuestionDone:
 		return now.Sub(state.at) >= maxReminderGap

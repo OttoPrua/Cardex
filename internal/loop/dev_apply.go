@@ -2397,7 +2397,11 @@ func (st *step) complete() error {
 	if err := st.saveObjective(); err != nil {
 		return err
 	}
-	_, err = st.openQuestion(model.QuestionDone, obj.ID, "objective", "objective is a done candidate; approve to merge the integration branch locally", true)
+	text := "objective is a done candidate; approve to merge the integration branch locally"
+	if obj.Mode == model.ModeAuto {
+		text += st.doneReport()
+	}
+	_, err = st.openQuestion(model.QuestionDone, obj.ID, "objective", text, true)
 	return err
 }
 

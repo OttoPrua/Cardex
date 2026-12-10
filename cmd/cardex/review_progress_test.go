@@ -608,3 +608,16 @@ func TestReviewProgressSurfacesAgree(t *testing.T) {
 		t.Fatalf("board card HTML missing stale badge with short SHA %s", shortHead)
 	}
 }
+
+func TestCandidateHeadIgnoresAmbientGitDir(t *testing.T) {
+	f := reviewProgressTest(t)
+	repo, _, head1 := f.setupRepoCard("dev")
+	other := t.TempDir()
+	initGit(t, other, "main")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+
+	if got := store.CandidateHead(context.Background(), repo, "o", "dev"); got != head1 {
+		t.Fatalf("CandidateHead with ambient GIT_DIR = %q, want %q", got, head1)
+	}
+}

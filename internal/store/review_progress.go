@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"unicode"
@@ -60,11 +61,22 @@ func CandidateHead(ctx context.Context, repo, objective, cardID string) string {
 		return ""
 	}
 	ref := "refs/heads/cardex/" + objective + "/c/" + cardID
-	out, err := proc.Git(ctx, nil, "-C", repo, "--no-replace-objects", "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+	out, err := proc.Git(ctx, cleanGitEnv(), "-C", repo, "--no-replace-objects", "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func cleanGitEnv() []string {
+	var out []string
+	for _, env := range os.Environ() {
+		if strings.HasPrefix(env, "GIT_DIR=") || strings.HasPrefix(env, "GIT_WORK_TREE=") || strings.HasPrefix(env, "GIT_INDEX_FILE=") {
+			continue
+		}
+		out = append(out, env)
+	}
+	return out
 }
 
 // VerdictFreshness classifies a bound reviewed_head against the current candidate tip.

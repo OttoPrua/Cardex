@@ -48,10 +48,35 @@ func TestRouteShadowReportFixture(t *testing.T) {
 	if before == nil || before.Attempts != 1 || before.QuotaHitRate != 1 ||
 		after == nil || after.Attempts != 2 || after.QuotaHitRate != .5 || after.Redispatches != 1 ||
 		after.Decisions != 2 || after.Diverged != 1 || after.DivergedShare != .5 ||
-		after.SoftSwitches != 1 || after.SoftSwitchHitRate == nil || *after.SoftSwitchHitRate != 0 ||
 		after.BaselineQuotaHit != 1 || after.RedispatchAfterHit != 1 || after.WouldTargetHit != 1 ||
 		after.UnknownShare != .5 || after.Unknown["stale"] != 1 || after.Unknown["unconfirmed"] != 1 ||
 		after.MedianAgeSeconds == nil || *after.MedianAgeSeconds != 180 || after.MedianQueueSeconds != nil {
 		t.Fatalf("unexpected report: %s", raw)
+	}
+	soft := got.Periods[1].Groups["channel:b"]
+	if after.SoftSwitches != 0 || soft == nil || soft.SoftSwitches != 1 || soft.SoftSwitchHitRate == nil || *soft.SoftSwitchHitRate != 0 {
+		t.Fatalf("unexpected soft switch attribution: %s", raw)
+	}
+}
+
+func TestRouteShadowReportAttributesSoftSwitchToBaselineGroup(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	a := model.Attempt{
+		Route: model.Route{Channel: "spare", Model: "m"}, StartedAt: start, Outcome: model.OutcomeQuotaHit,
+		RouteReason: model.RouteReason{
+			Soft: &model.SoftAvoidRecord{Applied: true, Baseline: "trial/m", Chosen: "spare/m"},
+			Subscription: []model.SubscriptionEvidence{
+				{Channel: "trial", Key: "group:trial-at-dispatch"}, {Channel: "spare", Key: "group:receiving"},
+			},
+		},
+	}
+	groups := summarizeShadow([]model.Attempt{a}, []model.Channel{{ID: "trial", SourceGroup: "renamed"}}, start, start.Add(time.Hour)).Groups
+	source, receive := groups["group:trial-at-dispatch"], groups["group:receiving"]
+	if source == nil || source.Attempts != 0 || source.QuotaHits != 0 || source.QuotaHitRate != 0 ||
+		source.SoftSwitches != 1 || source.SoftSwitchQuotaHits != 1 || source.SoftSwitchHitRate == nil || *source.SoftSwitchHitRate != 1 {
+		t.Fatalf("wrong trial counters: %+v", source)
+	}
+	if receive == nil || receive.Attempts != 1 || receive.QuotaHits != 1 || receive.SoftSwitches != 0 {
+		t.Fatalf("wrong receiving counters: %+v", receive)
 	}
 }

@@ -149,6 +149,12 @@ func shadowDate(raw string) time.Time {
 
 func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, to time.Time) shadowPeriod {
 	out := shadowPeriod{from, to, map[string]*shadowGroup{}}
+	group := func(key string) *shadowGroup {
+		if out.Groups[key] == nil {
+			out.Groups[key] = &shadowGroup{Unknown: map[string]int{}}
+		}
+		return out.Groups[key]
+	}
 	keys := map[string]string{}
 	for _, ch := range channels {
 		keys[ch.ID] = quota.SubscriptionKey(ch.SourceGroup, ch.ID)
@@ -166,21 +172,7 @@ func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, t
 		if a.StartedAt.Before(from) || !a.StartedAt.Before(to) || a.Route.Channel == "" || a.Outcome == model.OutcomeLaunchFailed {
 			continue
 		}
-		key := keys[a.Route.Channel]
-		for _, s := range a.RouteReason.Subscription {
-			if s.Channel == a.Route.Channel && s.Key != "" {
-				key = s.Key
-				break
-			}
-		}
-		if key == "" {
-			key = quota.SubscriptionKey("", a.Route.Channel)
-		}
-		m := out.Groups[key]
-		if m == nil {
-			m = &shadowGroup{Unknown: map[string]int{}}
-			out.Groups[key] = m
-		}
+		m := group(shadowGroupKey(a.Route.Channel, a.RouteReason.Subscription, keys))
 		m.Attempts++
 		hit := a.Outcome == model.OutcomeQuotaHit
 		switched := hit && shadowRedispatched(a, byCard[a.Card])
@@ -192,9 +184,11 @@ func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, t
 		}
 		if soft := a.RouteReason.Soft; soft != nil && soft.Applied && soft.Chosen != soft.Baseline &&
 			soft.Chosen == a.Route.Channel+"/"+a.Route.Model {
-			m.SoftSwitches++
+			baselineChannel, _, _ := strings.Cut(soft.Baseline, "/")
+			trial := group(shadowGroupKey(baselineChannel, a.RouteReason.Subscription, keys))
+			trial.SoftSwitches++
 			if hit {
-				m.SoftSwitchQuotaHits++
+				trial.SoftSwitchQuotaHits++
 			}
 		}
 		s := a.RouteReason.Shadow
@@ -234,7 +228,9 @@ func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, t
 		}
 	}
 	for _, m := range out.Groups {
-		m.QuotaHitRate = float64(m.QuotaHits) / float64(m.Attempts)
+		if m.Attempts > 0 {
+			m.QuotaHitRate = float64(m.QuotaHits) / float64(m.Attempts)
+		}
 		if m.SoftSwitches > 0 {
 			rate := float64(m.SoftSwitchQuotaHits) / float64(m.SoftSwitches)
 			m.SoftSwitchHitRate = &rate
@@ -254,6 +250,18 @@ func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, t
 		}
 	}
 	return out
+}
+
+func shadowGroupKey(channel string, evidence []model.SubscriptionEvidence, keys map[string]string) string {
+	for _, s := range evidence {
+		if s.Channel == channel && s.Key != "" {
+			return s.Key
+		}
+	}
+	if key := keys[channel]; key != "" {
+		return key
+	}
+	return quota.SubscriptionKey("", channel)
 }
 
 func shadowRedispatched(a model.Attempt, attempts []model.Attempt) bool {

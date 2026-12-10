@@ -1203,25 +1203,40 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		}
 		return st.event("card:"+card.ID, "review_unparsable", map[string]string{"card": card.ID, "attempt": attempt.ID})
 	}
-	if !standalone && parent.Kind == model.KindDev && reviewNames(card, parent.ID) {
-		reviewed, candidate := st.devCandidateReviewed(parent, attempt)
-		if reviewed == "" || candidate == "" || reviewed != candidate {
-			if err := st.event("card:"+card.ID, "review_candidate_mismatch", map[string]any{
-				"card":      card.ID,
-				"subject":   parent.ID,
-				"reviewed":  reviewed,
-				"candidate": candidate,
-				"requeued":  parent.Status == model.CardReviewing,
-			}); err != nil {
-				return err
+	if !standalone && parent.Kind == model.KindDev {
+		prefixReview := reviewNames(card, parent.ID)
+		autoDepPass := !prefixReview && !foreign && verdict == "pass" && hasDep(card, parent.ID)
+		if prefixReview || autoDepPass {
+			reviewed, candidate := st.devCandidateReviewed(parent, attempt)
+			if autoDepPass && reviewed == "" {
+				if coord := st.boundVerdictCoordinate(parent, attempt); coord.Status == harvest.VerdictBound && coord.Head != "" {
+					reviewed = st.resolveRepoCommit(coord.Head)
+				}
 			}
-			if parent.Status == model.CardReviewing {
-				// The current delivery may have reused this in-flight review.
-				card.Status = model.CardReady
-				card.WaitReason = ""
-				return st.saveCard(card)
+			mismatch := false
+			if prefixReview {
+				mismatch = reviewed == "" || candidate == "" || reviewed != candidate
+			} else if reviewed != "" && candidate != "" && reviewed != candidate {
+				mismatch = true
 			}
-			standalone = true
+			if mismatch {
+				if err := st.event("card:"+card.ID, "review_candidate_mismatch", map[string]any{
+					"card":      card.ID,
+					"subject":   parent.ID,
+					"reviewed":  reviewed,
+					"candidate": candidate,
+					"requeued":  parent.Status == model.CardReviewing,
+				}); err != nil {
+					return err
+				}
+				if parent.Status == model.CardReviewing {
+					// The current delivery may have reused this in-flight review.
+					card.Status = model.CardReady
+					card.WaitReason = ""
+					return st.saveCard(card)
+				}
+				standalone = true
+			}
 		}
 	}
 	if standalone {
@@ -2559,11 +2574,22 @@ func (st *step) devCandidateReviewed(parent model.Card, attempt model.Attempt) (
 	}
 	candidate = store.CandidateHead(st.ctx, repo, obj, parent.ID)
 	if base := strings.TrimSpace(attempt.BaseCommit); base != "" {
-		if out, err := git(st.ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", base+"^{commit}"); err == nil {
-			reviewed = strings.TrimSpace(out)
-		}
+		reviewed = st.resolveRepoCommit(base)
 	}
 	return reviewed, candidate
+}
+
+func (st *step) resolveRepoCommit(rev string) string {
+	repo := strings.TrimSpace(st.snap.project.RepoPath)
+	rev = strings.TrimSpace(rev)
+	if repo == "" || rev == "" {
+		return ""
+	}
+	out, err := git(st.ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
 }
 
 func git(ctx context.Context, repo string, args ...string) (string, error) {

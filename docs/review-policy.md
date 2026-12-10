@@ -80,3 +80,7 @@ review 模式的提示词借用 Codex 本地 review 的结构：只报这次改�
 - `unknown`：旧格式事件缺少 `verdict_coordinate` / `reviewed_head`，或候选分支已不存在，不猜测、不倒推历史。
 
 `cardex verify <card-id> [--json]` 保持核对最新存档证据的原语义和退出码规则，额外输出 `review_state`（`current` / `stale` / `unknown`），将「历史存档证据可验证」与「当前复核结论是否仍有效」分开展示。
+
+### 旧 head 上的 pass 不放行
+
+自动依赖复核在收割 `pass` 时，如果已记录的复核起点（或绑定坐标的 `head`）与当前候选分支不一致，不吸收为 `pass`，写入 `review_candidate_mismatch` 并按既有路径重新排队；`rework`、`blocked`、`escalate` 保持原行为。合并队列对凭绑定 `pass` 入队的卡，在合并前比对分支当前 SHA 与该 `pass` 绑定的 `reviewed_head`：一致则按该固定 SHA 合并，不一致则拒绝合并、写入 `review_stale_at_merge` 并将卡退回 `reviewing` 重新复核。显式免审、修复/变基链与无绑定坐标的历史 `pass` 走原路径。

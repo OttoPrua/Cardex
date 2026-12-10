@@ -110,6 +110,7 @@ func TestManagementSessionOwnerHandoff(t *testing.T) {
 		{name: "frozen-node reopen", phrase: "reopen of an already frozen node", where: "clause"},
 		{name: "positioning proposal approval", phrase: "Approving a positioning proposal uses `positioning approve <id>`", where: "file"},
 		{name: "do not pick those options", phrase: "Do not pick those options in this session", where: "handoff"},
+		{name: "owner-only relay rule", phrase: "If the first line is `owner-only` (or a Hermes wake header contains `owner-only=true`), relay the question to 使用者（owner） at most once, or take no action. Do not investigate or answer it.", where: "handoff"},
 		{name: "fast-mode module freeze stays off the required list", phrase: "fast-mode", where: "clause", forbid: true},
 		{name: "detail-layer freeze stays off the required list", phrase: "detail-layer", where: "clause", forbid: true},
 	}

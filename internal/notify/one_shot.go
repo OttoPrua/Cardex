@@ -212,6 +212,6 @@ func oneShotHermesAck(home string, msg Message, hop Hop, seq int) bool {
 	if root == "" {
 		root = home
 	}
-	body, ids := compactQuestionWake(hop.Sub, msg.QuestionID, msg.Objective, seq)
+	body, ids := msg.hermesWake(hop.Sub, seq)
 	return hermesAckCovers(root, hop.Sub, ids[0], inboundDigest(body))
 }

@@ -260,7 +260,15 @@ func (s *Service) settleHermes(ctx context.Context, home string, msg Message, no
 		}
 		key := transportKey(hop)
 		_, retrying := state.retries[key]
-		attempted, written, err := s.tryHop(ctx, msg, hop, now, max(1, wake.Seq), key, state)
+		seq := max(1, wake.Seq)
+		retryMsg := msg
+		if msg.OwnerOnly {
+			legacyBody, _ := compactQuestionWake(sub, msg.QuestionID, msg.Objective, seq)
+			if wake.Digest == inboundDigest(legacyBody) {
+				retryMsg.OwnerOnly = false
+			}
+		}
+		attempted, written, err := s.tryHop(ctx, retryMsg, hop, now, seq, key, state)
 		if attempted && (!written || retrying) {
 			changed = true
 		}
@@ -406,11 +414,11 @@ func (s *Service) deliverHop(ctx context.Context, msg Message, hop Hop, now time
 func (s *Service) deliverAdapter(ctx context.Context, home, kind, id string, msg Message, now time.Time, seq int) error {
 	switch kind {
 	case "codex":
-		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), codexArgv(id, msg.Text))
+		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), codexArgv(id, msg.withOwnerMarker(msg.Text)))
 	case "hermes":
 		return s.deliverHermes(home, id, msg, now, seq, "hermes")
 	case "lark":
-		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), larkArgv(id, msg.Text))
+		return s.execArgv(runner.WithCompatibleCredentialEnv(ctx, msg.Home), larkArgv(id, msg.withOwnerMarker(msg.Text)))
 	case "file":
 		return writeInbox(home, msg)
 	default:
@@ -456,8 +464,15 @@ func writeInbox(home string, msg Message) error {
 }
 
 func noticeBody(msg Message) string {
-	return fmt.Sprintf("question_id: %s\nobjective: %s\norigin: %s\n\n%s\n",
-		msg.QuestionID, msg.Objective, msg.Origin, msg.Text)
+	return msg.withOwnerMarker(fmt.Sprintf("question_id: %s\nobjective: %s\norigin: %s\n\n%s\n",
+		msg.QuestionID, msg.Objective, msg.Origin, msg.Text))
+}
+
+func (msg Message) withOwnerMarker(body string) string {
+	if msg.OwnerOnly {
+		return "owner-only\n" + body
+	}
+	return body
 }
 
 // writeReceiverFile writes one file-receiver notice to its configured path.

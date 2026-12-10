@@ -231,6 +231,55 @@ func TestQuestionWakeRouteLossDoesNotBlockAuthorizedMembers(t *testing.T) {
 	}
 }
 
+func TestQuestionWakeMalformedRemindersPreservesAuthorizedBatch(t *testing.T) {
+	ctx := t.Context()
+	db, home := stallWakeTestDB(t)
+	q := plantWakeQuestion(t, db, "a", "q-refusal", model.QuestionRefusal, "model refused")
+	now := time.Unix(4000, 0).UTC()
+	calls := 0
+	newRunner := func() *Runner {
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		r.mail = notify.New(func(context.Context, []string) error { calls++; return nil }, r.Now)
+		return r
+	}
+	r := newRunner()
+	if err := r.notify(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	message, err := r.deliveryMessage(ctx, db, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := map[string]notify.Message{q.ID: message}
+	all := map[string]model.Question{q.ID: q}
+	now = now.Add(stallWakeWindow)
+	ledger, err := loadQuestionWakes(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.batch(ctx, db, current, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(ledger.batches) != 1 {
+		t.Fatalf("expected a persisted batch: %+v", ledger.batches)
+	}
+	if err := os.WriteFile(filepath.Join(home, "notify", "reminders.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for id := range ledger.batches {
+		for range 2 {
+			if err := newRunner().deliverQuestionWake(ctx, db, ledger, id, current, all, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		loaded, err := loadQuestionWakes(ctx, db)
+		if err != nil || !loaded.settled[id] || calls != 1 {
+			t.Fatalf("authorized batch should land once and settle across restart: calls=%d, settled=%v, err=%v", calls, loaded.settled, err)
+		}
+	}
+}
+
 func TestQuestionWakeMalformedRemindersPreservesInbox(t *testing.T) {
 	ctx := t.Context()
 	db, home := stallWakeTestDB(t)

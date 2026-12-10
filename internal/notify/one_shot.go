@@ -101,7 +101,11 @@ func (s *Service) OneShotCompleted(home, id string) (bool, error) {
 	err := s.hydrateLocked(home, id)
 	state := s.sent[id]
 	if len(state.completed) == 0 {
-		return false, err
+		var readErr *reminderReadError
+		if errors.As(err, &readErr) {
+			return false, err
+		}
+		return false, nil
 	}
 	if state.receiptDirty {
 		return true, s.persistOneShotReceipt(home, id, state)

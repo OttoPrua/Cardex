@@ -314,7 +314,7 @@ func (r *Runner) deliverQuestionWake(ctx context.Context, db *store.Store, l que
 	mail, checksReceipts := r.mail.(*notify.Service)
 	if checksReceipts {
 		completed, err := mail.OneShotCompleted(anchor.Home, id)
-		if err != nil {
+		if err != nil && (completed || len(held.IDs) != 0) {
 			return r.handoffDelivery(ctx, db, notify.Message{QuestionID: id}, err)
 		}
 		if completed {

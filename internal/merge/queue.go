@@ -105,7 +105,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	}
 	cardBranch := CardBranch(obj.ID, root)
 	mergeTarget := cardBranch
-	boundPass, hasBoundPass, err := q.boundPassForMerge(ctx, card)
+	boundPass, hasBoundPass, err := q.boundPassForMerge(ctx, repo, card)
 	if err != nil {
 		return err
 	}
@@ -198,9 +198,12 @@ type mergeVerdictReceipt struct {
 }
 
 // boundPassForMerge returns the bound reviewed head when card entered the
-// merge queue via a bound pass verdict. Explicit skip-review cards,
-// repair/rebase chains, and legacy unbound passes keep their existing path.
-func (q *Service) boundPassForMerge(ctx context.Context, card *model.Card) (boundReviewPass, bool, error) {
+// merge queue via a bound pass verdict. It prefers the reviewer attempt's
+// recorded checkout commit over author evidence coordinates so re-reviews
+// without fresh evidence stay pinned and stale evidence cannot trap a valid
+// pass. Explicit skip-review cards, repair/rebase chains, and legacy unbound
+// passes keep their existing path.
+func (q *Service) boundPassForMerge(ctx context.Context, repo string, card *model.Card) (boundReviewPass, bool, error) {
 	if card.Kind == model.KindRepair || card.Kind == model.KindRebase {
 		return boundReviewPass{}, false, nil
 	}
@@ -223,20 +226,31 @@ func (q *Service) boundPassForMerge(ctx context.Context, card *model.Card) (boun
 		if json.Unmarshal(e.Data, &r) != nil || strings.TrimSpace(r.Verdict) != "pass" {
 			return boundReviewPass{}, false, nil
 		}
+		reviewAttemptID := strings.TrimSpace(r.ReviewAttemptID)
 		head := ""
-		if r.VerdictCoordinate != nil {
-			if r.VerdictCoordinate.Status == "bound" {
-				head = strings.TrimSpace(r.VerdictCoordinate.Head)
+		if reviewAttemptID != "" {
+			if att, aerr := q.DB.GetAttempt(ctx, reviewAttemptID); aerr == nil {
+				head = strings.TrimSpace(att.BaseCommit)
 			}
-		} else {
-			head = strings.TrimSpace(r.ReviewedHead)
+		}
+		if head == "" {
+			if r.VerdictCoordinate != nil {
+				if r.VerdictCoordinate.Status == "bound" {
+					head = strings.TrimSpace(r.VerdictCoordinate.Head)
+				}
+			} else {
+				head = strings.TrimSpace(r.ReviewedHead)
+			}
 		}
 		if head == "" {
 			return boundReviewPass{}, false, nil
 		}
+		if resolved, rerr := gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", head+"^{commit}"); rerr == nil && resolved != "" {
+			head = resolved
+		}
 		return boundReviewPass{
 			ReviewCardID:    strings.TrimSpace(r.ReviewCardID),
-			ReviewAttemptID: strings.TrimSpace(r.ReviewAttemptID),
+			ReviewAttemptID: reviewAttemptID,
 			ReviewedHead:    head,
 		}, true, nil
 	}

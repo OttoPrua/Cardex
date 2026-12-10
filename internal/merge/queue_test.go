@@ -855,3 +855,436 @@ func TestMergeSkipsOrphanedWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func appendVerdictEvent(t *testing.T, db *store.Store, cardID, raw string) {
+	t.Helper()
+	if err := db.AppendEvent(context.Background(), &model.Event{
+		Entity: "card:" + cardID,
+		Type:   "review_verdict",
+		TS:     time.Now().UTC(),
+		Data:   []byte(raw),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func commitInWorktree(t *testing.T, wt, name, body, msg string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(wt, name), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", name},
+		{"-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", msg},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	sha, err := gitRev(wt, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha
+}
+
+func TestMergeQueueRejectsPassAfterBranchMoved(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	c := commitCard(t, db, repo, obj, "main", "c1", "a.txt", "v1\n")
+	baseSHA, err := gitRev(repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head1, err := gitRev(repo, CardBranch(obj, c.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := model.Card{
+		ID:        "rv-c1",
+		Objective: obj,
+		Kind:      model.KindReview,
+		Title:     "review c1",
+		Tier:      model.TierT2,
+		Status:    model.CardDone,
+		Deps:      []string{c.ID},
+	}
+	if err := db.CreateCard(ctx, &rev); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, c.ID, `{"review_card_id":"rv-c1","review_attempt_id":"a-rv1","verdict":"pass","verdict_coordinate":{"status":"bound","base":"`+baseSHA+`","head":"`+head1+`"}}`)
+
+	q := New(db)
+	if err := q.Enqueue(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Branch advances after enqueue, making the bound pass stale.
+	head2 := commitInWorktree(t, c.Worktree, "a.txt", "v2\n", "author-v2")
+	if head2 == head1 {
+		t.Fatal("expected new commit")
+	}
+
+	if err := q.Step(ctx, obj); err != nil {
+		t.Fatalf("Step returned error: %v", err)
+	}
+	integAfter, err := gitRev(repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if integAfter != baseSHA {
+		t.Fatalf("integration ref moved to %s, want unchanged %s", integAfter, baseSHA)
+	}
+	got, err := db.GetCard(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.CardReviewing {
+		t.Fatalf("card status = %s, want reviewing", got.Status)
+	}
+	gotRev, err := db.GetCard(ctx, rev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRev.Status != model.CardReady {
+		t.Fatalf("review card status = %s, want ready (requeued)", gotRev.Status)
+	}
+	events, err := db.ListEvents(ctx, "card:"+c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range events {
+		if e.Type == "review_stale_at_merge" {
+			found = true
+			if !strings.Contains(string(e.Data), head1) || !strings.Contains(string(e.Data), head2) {
+				t.Fatalf("review_stale_at_merge payload missing heads: %s", e.Data)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing review_stale_at_merge event")
+	}
+}
+
+func TestMergeQueueMergesPinnedSHA(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	c := commitCard(t, db, repo, obj, "main", "c-pin", "a.txt", "v1\n")
+	baseSHA, err := gitRev(repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head1, err := gitRev(repo, CardBranch(obj, c.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, c.ID, `{"review_card_id":"rv-pin","review_attempt_id":"a-rv-pin","verdict":"pass","verdict_coordinate":{"status":"bound","base":"`+baseSHA+`","head":"`+head1+`"}}`)
+
+	q := New(db)
+	var head2 string
+	q.afterReviewCheck = func(cardID, targetSHA string) {
+		if cardID != c.ID || targetSHA != head1 {
+			t.Errorf("afterReviewCheck(%q, %q), want (%q, %q)", cardID, targetSHA, c.ID, head1)
+		}
+		// Advance the mutable branch ref after the SHA check and before git merge runs.
+		head2 = commitInWorktree(t, c.Worktree, "a.txt", "v2-unreviewed\n", "unreviewed-after-check")
+	}
+	if err := q.Enqueue(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Step(ctx, obj); err != nil {
+		t.Fatalf("Step returned error: %v", err)
+	}
+	if head2 == "" || head2 == head1 {
+		t.Fatalf("hook did not advance branch: head1=%s head2=%s", head1, head2)
+	}
+	got, err := db.GetCard(ctx, c.ID)
+	if err != nil || got.Status != model.CardMerged {
+		t.Fatalf("card status = %+v %v, want merged", got, err)
+	}
+	integHead, err := gitRev(repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ancestor(t, repo, head1, integHead) {
+		t.Fatalf("pinned head1 %s is not an ancestor of integration %s", head1, integHead)
+	}
+	if ancestor(t, repo, head2, integHead) {
+		t.Fatalf("unreviewed head2 %s was merged into integration %s", head2, integHead)
+	}
+	body, err := gitCmd(repo, "show", integHead+":a.txt")
+	if err != nil || body != "v1" {
+		t.Fatalf("integration a.txt = %q %v, want v1", body, err)
+	}
+}
+
+func TestMergeQueueUnchangedForSkipReviewAndRepairChain(t *testing.T) {
+	t.Run("skip review", func(t *testing.T) {
+		ctx := context.Background()
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		c := commitCard(t, db, repo, obj, "main", "c-skip", "skip.txt", "v1\n")
+		baseSHA, _ := gitRev(repo, "main")
+		head1, _ := gitRev(repo, CardBranch(obj, c.ID))
+		// Even if an older bound pass existed, a newer review_skipped keeps skip-review path.
+		appendVerdictEvent(t, db, c.ID, `{"review_card_id":"rv-old","verdict":"pass","verdict_coordinate":{"status":"bound","base":"`+baseSHA+`","head":"`+head1+`"}}`)
+		if err := db.AppendEvent(ctx, &model.Event{
+			Entity: "card:" + c.ID,
+			Type:   "review_skipped",
+			TS:     time.Now().UTC().Add(time.Second),
+			Data:   []byte(`{"card":"c-skip","reason":"off"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		commitInWorktree(t, c.Worktree, "skip.txt", "v2\n", "v2")
+		q := New(db)
+		if err := q.Enqueue(ctx, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.GetCard(ctx, c.ID)
+		if err != nil || got.Status != model.CardMerged {
+			t.Fatalf("skip-review card status = %+v %v, want merged", got, err)
+		}
+	})
+
+	t.Run("repair chain", func(t *testing.T) {
+		ctx := context.Background()
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		c := commitCard(t, db, repo, obj, "main", "c-orig", "orig.txt", "v1\n")
+		baseSHA, _ := gitRev(repo, "main")
+		head1, _ := gitRev(repo, CardBranch(obj, c.ID))
+		appendVerdictEvent(t, db, c.ID, `{"review_card_id":"rv-orig","verdict":"pass","verdict_coordinate":{"status":"bound","base":"`+baseSHA+`","head":"`+head1+`"}}`)
+		// Original card moved to done/failed and a repair card continues on its branch.
+		orig, err := db.GetCard(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig.Status = model.CardDone
+		if err := db.UpdateCard(ctx, &orig); err != nil {
+			t.Fatal(err)
+		}
+		commitInWorktree(t, c.Worktree, "orig.txt", "repaired\n", "repair-commit")
+		rp := model.Card{
+			ID:        "rp-c-orig",
+			Objective: obj,
+			Kind:      model.KindRepair,
+			Title:     "repair c-orig",
+			Tier:      model.TierT2,
+			Status:    model.CardMergeQueued,
+			Deps:      []string{c.ID},
+			Base:      CardBranch(obj, c.ID),
+		}
+		if err := db.CreateCard(ctx, &rp); err != nil {
+			t.Fatal(err)
+		}
+		q := New(db)
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.GetCard(ctx, rp.ID)
+		if err != nil || got.Status != model.CardMerged {
+			t.Fatalf("repair card status = %+v %v, want merged", got, err)
+		}
+	})
+}
+
+func TestMergeQueueLegacyPassWithoutBinding(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	c := commitCard(t, db, repo, obj, "main", "c-legacy", "legacy.txt", "v1\n")
+	head1, _ := gitRev(repo, CardBranch(obj, c.ID))
+	rev := model.Card{
+		ID:        "rv-legacy",
+		Objective: obj,
+		Kind:      model.KindReview,
+		Title:     "review",
+		Tier:      model.TierT2,
+		Status:    model.CardDone,
+		Deps:      []string{c.ID},
+	}
+	if err := db.CreateCard(ctx, &rev); err != nil {
+		t.Fatal(err)
+	}
+	att := model.Attempt{
+		ID:         "a-rv-legacy",
+		Card:       rev.ID,
+		Index:      0,
+		BaseCommit: head1,
+		StartedAt:  time.Now().UTC(),
+		EndedAt:    time.Now().UTC(),
+	}
+	if err := db.CreateAttempt(ctx, &att); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, c.ID, `{"review_card_id":"rv-legacy","review_attempt_id":"a-rv-legacy","verdict":"pass"}`)
+	commitInWorktree(t, c.Worktree, "legacy.txt", "v2\n", "v2")
+
+	q := New(db)
+	if err := q.Enqueue(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Step(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetCard(ctx, c.ID)
+	if err != nil || got.Status != model.CardMerged {
+		t.Fatalf("legacy unbound pass card status = %+v %v, want merged", got, err)
+	}
+}
+
+func TestMergeQueueUsesReviewerAttemptCheckoutOnReReview(t *testing.T) {
+	t.Run("missing evidence keeps reviewer checkout pinned", func(t *testing.T) {
+		ctx := context.Background()
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		c := commitCard(t, db, repo, obj, "main", "c-rerev-unpinned", "f.txt", "v1\n")
+		head2 := commitInWorktree(t, c.Worktree, "f.txt", "v2\n", "v2")
+		rev := model.Card{
+			ID:        "rv-rerev-unpinned",
+			Objective: obj,
+			Kind:      model.KindReview,
+			Title:     "review",
+			Tier:      model.TierT2,
+			Status:    model.CardDone,
+			Deps:      []string{c.ID},
+		}
+		if err := db.CreateCard(ctx, &rev); err != nil {
+			t.Fatal(err)
+		}
+		att := model.Attempt{
+			ID:         "a-rv-2",
+			Card:       rev.ID,
+			Index:      1,
+			BaseCommit: head2,
+			StartedAt:  time.Now().UTC(),
+			EndedAt:    time.Now().UTC(),
+		}
+		if err := db.CreateAttempt(ctx, &att); err != nil {
+			t.Fatal(err)
+		}
+		appendVerdictEvent(t, db, c.ID, `{"review_card_id":"`+rev.ID+`","review_attempt_id":"`+att.ID+`","verdict":"pass","verdict_coordinate":{"status":"unknown"}}`)
+		// Unreviewed commit lands after the re-review pass.
+		commitInWorktree(t, c.Worktree, "f.txt", "v3\n", "v3")
+		baseMain, _ := gitRev(repo, "main")
+
+		q := New(db)
+		if err := q.Enqueue(ctx, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+		if gotMain, _ := gitRev(repo, "main"); gotMain != baseMain {
+			t.Fatalf("main moved %s -> %s despite unreviewed commit after re-review", baseMain, gotMain)
+		}
+		got, err := db.GetCard(ctx, c.ID)
+		if err != nil || got.Status != model.CardReviewing {
+			t.Fatalf("card status = %+v %v, want reviewing", got, err)
+		}
+	})
+
+	t.Run("stale evidence coordinate does not trap valid re-review pass", func(t *testing.T) {
+		ctx := context.Background()
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		c := commitCard(t, db, repo, obj, "main", "c-rerev-valid", "f.txt", "v1\n")
+		baseMain, _ := gitRev(repo, "main")
+		head1, _ := gitRev(repo, CardBranch(obj, c.ID))
+		head2 := commitInWorktree(t, c.Worktree, "f.txt", "v2\n", "v2")
+		rev := model.Card{
+			ID:        "rv-rerev-valid",
+			Objective: obj,
+			Kind:      model.KindReview,
+			Title:     "review",
+			Tier:      model.TierT2,
+			Status:    model.CardDone,
+			Deps:      []string{c.ID},
+		}
+		if err := db.CreateCard(ctx, &rev); err != nil {
+			t.Fatal(err)
+		}
+		att := model.Attempt{
+			ID:         "a-rv-valid",
+			Card:       rev.ID,
+			Index:      1,
+			BaseCommit: head2,
+			StartedAt:  time.Now().UTC(),
+			EndedAt:    time.Now().UTC(),
+		}
+		if err := db.CreateAttempt(ctx, &att); err != nil {
+			t.Fatal(err)
+		}
+		appendVerdictEvent(t, db, c.ID, `{"review_card_id":"`+rev.ID+`","review_attempt_id":"`+att.ID+`","verdict":"pass","verdict_coordinate":{"status":"bound","base":"`+baseMain+`","head":"`+head1+`"}}`)
+
+		q := New(db)
+		if err := q.Enqueue(ctx, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.GetCard(ctx, c.ID)
+		if err != nil || got.Status != model.CardMerged {
+			t.Fatalf("card status = %+v %v, want merged", got, err)
+		}
+	})
+}
+
+func TestMergeQueueStalePassWithCanceledReviewNeedsInput(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	c := commitCard(t, db, repo, obj, "main", "c-canceled-rv", "f.txt", "v1\n")
+	baseMain, _ := gitRev(repo, "main")
+	head1, _ := gitRev(repo, CardBranch(obj, c.ID))
+	rev := model.Card{
+		ID:        "rv-canceled",
+		Objective: obj,
+		Kind:      model.KindReview,
+		Title:     "review",
+		Tier:      model.TierT2,
+		Status:    model.CardCanceled,
+		Deps:      []string{c.ID},
+	}
+	if err := db.CreateCard(ctx, &rev); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, c.ID, `{"review_card_id":"`+rev.ID+`","review_attempt_id":"a-rv-canceled","verdict":"pass","verdict_coordinate":{"status":"bound","base":"`+baseMain+`","head":"`+head1+`"}}`)
+	commitInWorktree(t, c.Worktree, "f.txt", "v2\n", "v2")
+
+	q := New(db)
+	if err := q.Enqueue(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Step(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	if gotMain, _ := gitRev(repo, "main"); gotMain != baseMain {
+		t.Fatalf("main moved %s -> %s despite stale pass", baseMain, gotMain)
+	}
+	got, err := db.GetCard(ctx, c.ID)
+	if err != nil || got.Status != model.CardNeedsInput || got.WaitReason != "review_stale_at_merge" {
+		t.Fatalf("card = %+v %v, want needs_input with wait_reason=review_stale_at_merge", got, err)
+	}
+	gotRev, err := db.GetCard(ctx, rev.ID)
+	if err != nil || gotRev.Status != model.CardCanceled {
+		t.Fatalf("review card = %+v %v, want canceled", gotRev, err)
+	}
+}

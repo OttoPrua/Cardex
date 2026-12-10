@@ -473,6 +473,7 @@ func TestExternalTransportRetriesPreserveReminderBudgetAcrossRestart(t *testing.
 				t.Fatal(err)
 			}
 			msg := rootMessage(t.TempDir(), root)
+			msg.Kind = "custom"
 			if adapter == "lark" {
 				msg.Origin, msg.Receivers = "lark:chat", nil
 			}

@@ -30,6 +30,7 @@ type Message struct {
 	Dir            string // 目录，供 scope.dir_prefixes 匹配。
 	Receivers      []Receiver
 	SuppressCodex  bool // This question's Codex routes belong to the batch outbox.
+	StopLongTail   bool // The objective is terminal; retain the regular delivery rounds.
 	// Once retries unfinished hops but does not send reminders after success.
 	Once bool
 	// OnceDestinations pins original destination fingerprints. OnceAllowed

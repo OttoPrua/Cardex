@@ -18,6 +18,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/sched"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -64,17 +65,22 @@ const cardImportExample = `{
 func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("card import",
 		"preview a version 1 JSON manifest of cards. --apply writes that batch in one transaction. body and acceptance are stored as data and are not executed. body and body_file are mutually exclusive; body_file is read relative to the manifest directory. unsupported versions and fields are rejected",
-		"--objective <id> --file <manifest.json> [--apply] [--origin kind:id]\n\n"+cardImportExample,
+		"--objective <id> --file <manifest.json> [--dispatch-preview | --apply] [--origin kind:id]\n\n"+cardImportExample,
 		stdout, stderr)
 	objective := fs.String("objective", "", "objective id that receives every card in the manifest")
 	file := fs.String("file", "", "path of the version 1 JSON manifest")
 	apply := fs.Bool("apply", false, "write the batch; without this flag the command only prints a preview")
+	dispatchPreview := fs.Bool("dispatch-preview", false, "estimate parallel and queued cards from stored scheduler state")
 	fs.String("origin", "", "origin session kind:id; a present flag wins over CARDEX_ORIGIN")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
 	if *objective == "" || *file == "" || fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "card import --objective <id> --file <manifest.json> [--apply]")
+		return 2
+	}
+	if *apply && *dispatchPreview {
+		fmt.Fprintln(stderr, "--dispatch-preview cannot be used with --apply")
 		return 2
 	}
 	// This is the same workflow hint as the managed card-write guard in
@@ -107,6 +113,7 @@ func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Write
 	dbPath := filepath.Join(dir, "cardex.db")
 	mode := "preview"
 	var conflicts []string
+	views := importCardViews(cards)
 	if *apply {
 		err = applyCardBatch(ctx, dbPath, *objective, readOrigin(fs), cards)
 		var conflicted *batchConflicts
@@ -118,15 +125,30 @@ func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Write
 		}
 	} else {
 		err = store.ReadCardImportState(ctx, dbPath, func(ctx context.Context, db *store.Store) error {
-			conflicts, err = validateCardBatch(ctx, db, *objective, cards)
-			return err
+			var validationErr error
+			conflicts, validationErr = validateCardBatch(ctx, db, *objective, cards)
+			if validationErr != nil || len(conflicts) != 0 || !*dispatchPreview {
+				return validationErr
+			}
+			dispatch, err := (&sched.Runner{Home: dir}).PreviewDispatch(ctx, db, *objective, cards)
+			if err != nil {
+				return err
+			}
+			for i := range views {
+				preview := dispatch[views[i].ID]
+				views[i].Dispatch = &preview
+			}
+			return nil
 		})
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	report := cardImportReport{Objective: *objective, Mode: mode, Cards: importCardViews(cards), Conflicts: conflicts}
+	report := cardImportReport{Objective: *objective, Mode: mode, Cards: views, Conflicts: conflicts}
+	if *dispatchPreview {
+		report.DispatchScope = "仅估算本次导入的非复核卡；计入已占用资源，不模拟已有队列、重试或复核调度"
+	}
 	if report.Conflicts == nil {
 		report.Conflicts = []string{}
 	}
@@ -143,19 +165,21 @@ func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Write
 }
 
 type cardImportReport struct {
-	Objective string           `json:"objective"`
-	Mode      string           `json:"mode"`
-	Cards     []cardImportView `json:"cards"`
-	Conflicts []string         `json:"conflicts"`
+	Objective     string           `json:"objective"`
+	Mode          string           `json:"mode"`
+	Cards         []cardImportView `json:"cards"`
+	Conflicts     []string         `json:"conflicts"`
+	DispatchScope string           `json:"dispatch_scope,omitempty"`
 }
 
 type cardImportView struct {
-	ID         string   `json:"id"`
-	Kind       string   `json:"kind"`
-	Title      string   `json:"title"`
-	Deps       []string `json:"deps"`
-	Claims     []string `json:"claims"`
-	Acceptance []string `json:"acceptance"`
+	ID         string                 `json:"id"`
+	Kind       string                 `json:"kind"`
+	Title      string                 `json:"title"`
+	Deps       []string               `json:"deps"`
+	Claims     []string               `json:"claims"`
+	Acceptance []string               `json:"acceptance"`
+	Dispatch   *sched.DispatchPreview `json:"dispatch,omitempty"`
 }
 
 type batchConflicts struct{ list []string }
@@ -635,6 +659,9 @@ func writeImportReport(stdout io.Writer, asJSON bool, report cardImportReport) i
 	}
 	fmt.Fprintf(stdout, "card import %s\n", report.Mode)
 	fmt.Fprintf(stdout, "objective: %s\n", report.Objective)
+	if report.DispatchScope != "" {
+		fmt.Fprintf(stdout, "dispatch scope: %s\n", report.DispatchScope)
+	}
 	fmt.Fprintln(stdout, "cards:")
 	if len(report.Cards) == 0 {
 		fmt.Fprintln(stdout, "- none")
@@ -644,6 +671,15 @@ func writeImportReport(stdout io.Writer, asJSON bool, report cardImportReport) i
 		fmt.Fprintf(stdout, "  deps: %s\n", quoteList(card.Deps))
 		fmt.Fprintf(stdout, "  claims: %s\n", quoteList(card.Claims))
 		fmt.Fprintf(stdout, "  acceptance: %s\n", quoteList(card.Acceptance))
+		if d := card.Dispatch; d != nil {
+			if d.Status == "parallel" {
+				fmt.Fprintf(stdout, "  dispatch: 将并行（预估，渠道 %s）\n", d.Channel)
+			} else if d.Status == "not_estimated" {
+				fmt.Fprintf(stdout, "  dispatch: 不估算（%s: %q）\n", d.Reason, d.Detail)
+			} else {
+				fmt.Fprintf(stdout, "  dispatch: 将排队（预估，%s: %q）\n", d.Reason, d.Detail)
+			}
+		}
 	}
 	fmt.Fprintln(stdout, "conflicts:")
 	if len(report.Conflicts) == 0 {

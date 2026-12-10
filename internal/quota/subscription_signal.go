@@ -2,11 +2,7 @@ package quota
 
 import (
 	"crypto/sha256"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -37,22 +33,29 @@ const (
 
 // SubscriptionSignal is a read-only view of one channel's imported subscription snapshot.
 // Floor is nil when the signal is unknown, including when remaining is merely absent.
+// Cycle* is the longest known window that has a future reset. It stays empty unless
+// the signal is usable and such a window exists.
 type SubscriptionSignal struct {
-	Key         string
-	Provider    string
-	Source      string
-	CapturedAt  time.Time
-	Age         time.Duration
-	State       SignalState
-	UnknownWhy  string
-	Floor       *float64
-	FloorWindow string
-	FloorReset  time.Time
-	Windows     []SubscriptionWindow
+	Key            string
+	Provider       string
+	Source         string
+	CapturedAt     time.Time
+	Age            time.Duration
+	State          SignalState
+	UnknownWhy     string
+	Floor          *float64
+	FloorWindow    string
+	FloorReset     time.Time
+	Windows        []SubscriptionWindow
+	CycleWindow    string
+	CycleRemaining *float64
+	CycleReset     time.Time
+	CycleMinutes   int
 }
 
 // MappingConfirmation is the confirmed-mapping input for Signal.
-// D1 only reads it. Saving, revoking, and the confirm-usage command are out of scope.
+// SaveMappingConfirmation, RevokeMappingConfirmation, and ListMappingConfirmations persist it.
+// The confirm-usage command is a separate card.
 type MappingConfirmation struct {
 	Key         string    `json:"key"`
 	Provider    string    `json:"provider"`
@@ -121,6 +124,13 @@ func Signal(s *Subscription, readErr error, m *MappingConfirmation, ch model.Cha
 	sig.Floor = &floor
 	sig.FloorWindow = best.Name
 	sig.FloorReset = best.ResetAt
+	if cycle, ok := cycleWindow(s.Windows, now); ok {
+		left := *cycle.Remaining
+		sig.CycleWindow = cycle.Name
+		sig.CycleRemaining = &left
+		sig.CycleReset = cycle.ResetAt
+		sig.CycleMinutes = cycle.WindowMinutes
+	}
 	return sig
 }
 
@@ -191,11 +201,9 @@ func mappingDecision(m *MappingConfirmation, key, provider string, ch model.Chan
 	return ""
 }
 
-// mappingFingerprint is the hex sha256 of runner|engine_profile|source_group|provider.
-// Models, concurrency, redline, health, and family are not part of the mapping.
+// mappingFingerprint is MappingFingerprint.
 func mappingFingerprint(ch model.Channel, provider string) string {
-	sum := sha256.Sum256([]byte(string(ch.Runner) + "|" + ch.EngineProfile + "|" + ch.SourceGroup + "|" + provider))
-	return fmt.Sprintf("%x", sum)
+	return MappingFingerprint(ch, provider)
 }
 
 func subscriptionKey(group, channel string) string {
@@ -228,6 +236,44 @@ func floorWindow(windows []SubscriptionWindow, now time.Time) (SubscriptionWindo
 	return best, found
 }
 
+// cycleWindow selects the window reset-soon ordering should watch.
+// A candidate must be known and have a non-zero reset. When any candidate has
+// WindowMinutes > 0, the largest duration wins and equal durations use the later
+// reset. When none do, the later reset wins.
+func cycleWindow(windows []SubscriptionWindow, now time.Time) (SubscriptionWindow, bool) {
+	var best SubscriptionWindow
+	found := false
+	for i := range windows {
+		w := windows[i]
+		if !knownWindow(w, now) || w.ResetAt.IsZero() {
+			continue
+		}
+		if !found || betterCycle(w, best) {
+			best = w
+			found = true
+		}
+	}
+	return best, found
+}
+
+func betterCycle(w, best SubscriptionWindow) bool {
+	wPos := w.WindowMinutes > 0
+	bestPos := best.WindowMinutes > 0
+	switch {
+	case wPos && bestPos:
+		if w.WindowMinutes != best.WindowMinutes {
+			return w.WindowMinutes > best.WindowMinutes
+		}
+		return w.ResetAt.After(best.ResetAt)
+	case wPos:
+		return true
+	case bestPos:
+		return false
+	default:
+		return w.ResetAt.After(best.ResetAt)
+	}
+}
+
 func cloneWindows(in []SubscriptionWindow) []SubscriptionWindow {
 	if in == nil {
 		return nil
@@ -249,21 +295,5 @@ func mappingPath(home, key string) string {
 }
 
 func readMappingConfirmation(home, key string) (*MappingConfirmation, error) {
-	f, err := os.Open(mappingPath(home, key))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, subscriptionMaxBytes+1))
-	if err != nil || len(b) > subscriptionMaxBytes {
-		return nil, errors.New("invalid mapping confirmation")
-	}
-	var m MappingConfirmation
-	if json.Unmarshal(b, &m) != nil {
-		return nil, errors.New("invalid mapping confirmation")
-	}
-	return &m, nil
+	return readConfirmFile(mappingPath(home, key))
 }

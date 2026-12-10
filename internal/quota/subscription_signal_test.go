@@ -119,6 +119,122 @@ func TestSignal(t *testing.T) {
 	}
 }
 
+func TestCycleWindow(t *testing.T) {
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	ch := signalChannel("codex-a", "otto", "opus")
+	match := confirm(ch, "codex", now)
+	five := now.Add(5 * time.Hour)
+	week := now.Add(7 * 24 * time.Hour)
+	soon := now.Add(2 * time.Hour)
+	later := now.Add(10 * 24 * time.Hour)
+	w := func(name string, remaining float64, reset time.Time, minutes int) SubscriptionWindow {
+		return SubscriptionWindow{Name: name, Remaining: ptr(remaining), ResetAt: reset, WindowMinutes: minutes}
+	}
+	cases := []struct {
+		name      string
+		windows   []SubscriptionWindow
+		confirmed bool
+		why       string
+		cycle     string
+		left      float64
+		reset     time.Time
+		minutes   int
+		floor     string
+		floorLeft float64
+		noCycle   bool
+	}{
+		{
+			name: "5h-plus-weekly", confirmed: true,
+			windows: []SubscriptionWindow{w("5h", 0.25, five, 300), w("weekly", 0.8, week, 10080)},
+			cycle:   "weekly", left: 0.8, reset: week, minutes: 10080, floor: "5h", floorLeft: 0.25,
+		},
+		{
+			name: "single-window", confirmed: true,
+			windows: []SubscriptionWindow{w("5h", 0.4, soon, 300)},
+			cycle:   "5h", left: 0.4, reset: soon, minutes: 300, floor: "5h", floorLeft: 0.4,
+		},
+		{
+			name: "no-window-minutes", confirmed: true,
+			windows: []SubscriptionWindow{w("open", 0.1, time.Time{}, 0), w("5h", 0.4, five, 0), w("weekly", 0.7, week, 0)},
+			cycle:   "weekly", left: 0.7, reset: week, minutes: 0, floor: "open", floorLeft: 0.1,
+		},
+		{
+			name: "reset-expired", confirmed: true,
+			windows: []SubscriptionWindow{w("weekly", 0.9, now, 10080), w("5h", 0.4, soon, 300)},
+			cycle:   "5h", left: 0.4, reset: soon, minutes: 300, floor: "5h", floorLeft: 0.4,
+		},
+		{
+			name: "reset-expired-only", confirmed: true, why: ReasonNoKnownWindow,
+			windows: []SubscriptionWindow{w("weekly", 0.9, now.Add(-time.Second), 10080)},
+		},
+		{
+			name: "same-minutes-later-reset", confirmed: true,
+			windows: []SubscriptionWindow{w("early", 0.3, soon, 10080), w("late", 0.6, later, 10080)},
+			cycle:   "late", left: 0.6, reset: later, minutes: 10080, floor: "early", floorLeft: 0.3,
+		},
+		{
+			name: "duration-beats-later-reset", confirmed: true,
+			windows: []SubscriptionWindow{w("mystery", 0.9, later, 0), w("5h", 0.4, soon, 300)},
+			cycle:   "5h", left: 0.4, reset: soon, minutes: 300, floor: "5h", floorLeft: 0.4,
+		},
+		{
+			name: "unconfirmed-skips-cycle", confirmed: false, why: ReasonUnconfirmed,
+			windows: []SubscriptionWindow{w("5h", 0.25, five, 300), w("weekly", 0.8, week, 10080)},
+		},
+		{
+			name: "zero-reset-only", confirmed: true, noCycle: true,
+			windows:   []SubscriptionWindow{w("open", 0.5, time.Time{}, 1440)},
+			floor:     "open",
+			floorLeft: 0.5,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mapping *MappingConfirmation
+			if tc.confirmed {
+				mapping = match
+			}
+			sub := knownSub(now, 99, tc.windows...)
+			got := Signal(sub, nil, mapping, ch, now, SubscriptionMaxAge)
+			if tc.why != "" {
+				if got.State != SignalUnknown || got.UnknownWhy != tc.why || got.CycleWindow != "" || got.CycleRemaining != nil || !got.CycleReset.IsZero() || got.CycleMinutes != 0 {
+					t.Fatalf("%+v", got)
+				}
+				return
+			}
+			if tc.noCycle {
+				if got.State != SignalUsable || got.FloorWindow != tc.floor || got.Floor == nil || *got.Floor != tc.floorLeft || got.CycleWindow != "" || got.CycleRemaining != nil || !got.CycleReset.IsZero() || got.CycleMinutes != 0 {
+					t.Fatalf("open window should stay usable without a cycle: %+v", got)
+				}
+				return
+			}
+			if got.State != SignalUsable || got.CycleWindow != tc.cycle || got.CycleMinutes != tc.minutes || !got.CycleReset.Equal(tc.reset) || got.CycleRemaining == nil || *got.CycleRemaining != tc.left {
+				t.Fatalf("cycle: %+v", got)
+			}
+			if got.FloorWindow != tc.floor || got.Floor == nil || *got.Floor != tc.floorLeft {
+				t.Fatalf("floor: %+v", got)
+			}
+			if got.CycleRemaining == got.Floor {
+				t.Fatal("cycle remaining aliases floor")
+			}
+			for _, window := range got.Windows {
+				if window.Remaining == got.CycleRemaining {
+					t.Fatal("cycle remaining aliases a window")
+				}
+			}
+			for i := range sub.Windows {
+				if sub.Windows[i].Remaining != nil {
+					*sub.Windows[i].Remaining = 0
+				}
+				sub.Windows[i].Name = "mutated"
+			}
+			if got.CycleWindow != tc.cycle || got.CycleRemaining == nil || *got.CycleRemaining != tc.left {
+				t.Fatalf("cycle aliased the snapshot: %+v", got)
+			}
+		})
+	}
+}
+
 func TestSignalMaxAgeDefault(t *testing.T) {
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	ch := signalChannel("codex-a", "otto", "opus")
@@ -444,7 +560,7 @@ func checkSignal(t *testing.T, now time.Time, tc signalCase, got SubscriptionSig
 			t.Fatalf("age/windows: %+v", got)
 		}
 		for i := range tc.sub.Windows {
-			if got.Windows[i].Name != tc.sub.Windows[i].Name || !got.Windows[i].ResetAt.Equal(tc.sub.Windows[i].ResetAt) || !sameFloatPtr(got.Windows[i].Remaining, tc.sub.Windows[i].Remaining) {
+			if got.Windows[i].Name != tc.sub.Windows[i].Name || got.Windows[i].WindowMinutes != tc.sub.Windows[i].WindowMinutes || !got.Windows[i].ResetAt.Equal(tc.sub.Windows[i].ResetAt) || !sameFloatPtr(got.Windows[i].Remaining, tc.sub.Windows[i].Remaining) {
 				t.Fatalf("window %d: %+v", i, got.Windows[i])
 			}
 			if tc.sub.Windows[i].Remaining != nil && got.Windows[i].Remaining == tc.sub.Windows[i].Remaining {
@@ -461,8 +577,8 @@ func checkSignal(t *testing.T, now time.Time, tc signalCase, got SubscriptionSig
 				t.Fatal("floor aliases a window")
 			}
 		}
-	} else if got.Floor != nil || got.FloorWindow != "" || !got.FloorReset.IsZero() {
-		t.Fatalf("unknown signal kept a floor: %+v", got)
+	} else if got.Floor != nil || got.FloorWindow != "" || !got.FloorReset.IsZero() || got.CycleWindow != "" || got.CycleRemaining != nil || !got.CycleReset.IsZero() || got.CycleMinutes != 0 {
+		t.Fatalf("unknown signal kept a floor or cycle: %+v", got)
 	}
 }
 

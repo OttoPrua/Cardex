@@ -28,9 +28,10 @@ type Subscription struct {
 }
 
 type SubscriptionWindow struct {
-	Name      string    `json:"name"`
-	Remaining *float64  `json:"remaining"`
-	ResetAt   time.Time `json:"reset_at"`
+	Name          string    `json:"name"`
+	Remaining     *float64  `json:"remaining"`
+	ResetAt       time.Time `json:"reset_at"`
+	WindowMinutes int       `json:"window_minutes,omitempty"`
 }
 
 type codexBarWindow struct {
@@ -105,7 +106,7 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 				label = "quota"
 			}
 			label = string([]rune(label)[:min(len([]rune(label)), 96)])
-			v := SubscriptionWindow{Name: label, ResetAt: w.ResetAt}
+			v := SubscriptionWindow{Name: label, ResetAt: w.ResetAt, WindowMinutes: w.Minutes}
 			if known && reported && !w.Placeholder && w.UsedPercent != nil && finite(*w.UsedPercent) && *w.UsedPercent >= 0 && *w.UsedPercent <= 100 {
 				left := math.Max(0, 1-*w.UsedPercent/100)
 				v.Remaining = &left

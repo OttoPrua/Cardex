@@ -245,7 +245,7 @@ func latestBriefEvent(events []model.Event) *cardBriefEvent {
 		ID:   best.ID,
 		TS:   formatCLITime(best.TS),
 		Type: best.Type,
-		Data: clipBriefData(best.Data),
+		Data: clipBriefData(best.Type, best.Data),
 	}
 }
 
@@ -279,20 +279,34 @@ func clipBriefText(raw string) string {
 	}, strings.ToValidUTF8(raw, " "))
 }
 
-// clipBriefData keeps a short payload as JSON. A longer payload becomes a
-// JSON string preview. Count formatted bytes because writeJSON indents objects.
-func clipBriefData(data json.RawMessage) json.RawMessage {
+// clipBriefData keeps a short payload as JSON. Review coordinates may be
+// omitted from the brief to keep the verdict and opinion structured.
+func clipBriefData(eventType string, data json.RawMessage) json.RawMessage {
 	if len(data) == 0 {
 		return json.RawMessage(`{}`)
 	}
-	if len(data) <= briefTextLimit {
-		var formatted bytes.Buffer
-		if err := json.Indent(&formatted, data, "    ", "  "); err == nil && formatted.Len() <= briefTextLimit {
-			return data
+	if briefDataFits(data) {
+		return data
+	}
+	if eventType == "review_verdict" {
+		var verdict map[string]json.RawMessage
+		if json.Unmarshal(data, &verdict) == nil && verdict["verdict_coordinate"] != nil {
+			delete(verdict, "verdict_coordinate")
+			if projected, err := json.Marshal(verdict); err == nil && briefDataFits(projected) {
+				return projected
+			}
 		}
 	}
 	encoded, _ := json.Marshal(clipBriefText(string(data)))
 	return encoded
+}
+
+func briefDataFits(data json.RawMessage) bool {
+	if len(data) > briefTextLimit {
+		return false
+	}
+	var formatted bytes.Buffer
+	return json.Indent(&formatted, data, "    ", "  ") == nil && formatted.Len() <= briefTextLimit
 }
 
 func pendingBriefQuestion(ctx context.Context, db *store.Store, cardID string) (*cardBriefQuestion, error) {

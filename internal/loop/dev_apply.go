@@ -705,15 +705,9 @@ func (st *step) nextRoute(card model.Card, failed string, alreadyWaiting bool) (
 	if !errors.Is(err, route.ErrNoCandidate) || (!enforcing && !alreadyWaiting) {
 		return "", "", false, nil
 	}
-	// Occupancy is transient. It must not hide the subscription gate or
-	// turn an existing wait into exhaustion before a slot becomes free.
+	// Probe reachability without either transient gate. A free slot on one
+	// channel or a reset on another can make the next real selection succeed.
 	req.InUse = nil
-	if !alreadyWaiting {
-		available, _, err := route.Select(st.ctx, req)
-		if usableFallback(available, failed, err) {
-			return "", "", false, nil
-		}
-	}
 	if enforcing {
 		probe := *req.SubscriptionPolicy
 		probe.EnforceRedline = false

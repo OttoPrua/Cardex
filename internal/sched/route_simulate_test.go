@@ -45,6 +45,31 @@ func TestRouteSimulationCurrentMatchesTick(t *testing.T) {
 	}
 }
 
+func TestRouteSimulationSkipsLiveAttempt(t *testing.T) {
+	r, db, obj, _ := subscriptionDispatch(t)
+	addPinChannel(t, db, pinChannel{id: "alpha", modelName: "model-a", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "beta", modelName: "model-b", pref: 2})
+	subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
+	if err := r.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	attempt := subscriptionAttempt(t, db, "work")
+	card, err := db.GetCard(t.Context(), "work")
+	if err != nil || card.Status != model.CardRunning || card.Channel != "" || attempt.PID <= 0 {
+		t.Fatalf("expected unpinned running card with a live attempt: %+v, %+v / %v", card, attempt, err)
+	}
+	if err := r.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := subscriptionAttempt(t, db, "work"); got.ID != attempt.ID || got.Route != attempt.Route {
+		t.Fatalf("tick replaced live attempt: %+v", got)
+	}
+	got, err := r.SimulateRoute(t.Context(), db, "work", "full")
+	if err != nil || got.Path != "open_attempt" || got.Current != nil || got.Full != nil {
+		t.Fatalf("expected no new route for live attempt, got path=%s, current=%t, full=%t / %v", got.Path, got.Current != nil, got.Full != nil, err)
+	}
+}
+
 func TestRouteSimulationReportsExplicitPaths(t *testing.T) {
 	r, db, obj, _ := subscriptionDispatch(t)
 	api := model.Channel{ID: "held-api", Runner: model.RunnerClaude, EngineProfile: model.CompatibleEnginePrefix + "test",

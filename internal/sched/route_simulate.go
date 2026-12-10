@@ -147,10 +147,11 @@ func simulationOccupancy(ctx context.Context, db *store.Store, cardID string) (m
 		byID[c.ID] = c
 	}
 	for _, a := range attempts {
-		if host.LiveHost(a) {
+		active := host.LiveHost(a)
+		if active {
 			live[a.Card] = true
 		}
-		if a.Card == cardID && a.PID == 0 && attemptOpen(a) {
+		if a.Card == cardID && (active || (a.PID == 0 && attemptOpen(a))) {
 			return nil, true, nil
 		}
 	}

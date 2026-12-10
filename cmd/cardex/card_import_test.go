@@ -124,6 +124,58 @@ func TestCardImportCleanPreviewLeavesHomeUnchanged(t *testing.T) {
 	assertImportFilesUnchanged(t, home, before)
 }
 
+func TestCardImportDispatchPreview(t *testing.T) {
+	home, _ := seedImportHome(t)
+	mustHome(t, home, "objective", "add", "--id", "o2", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
+	withDB(t, home, func(db *store.Store) {
+		ctx := context.Background()
+		ch, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Concurrency = 1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{
+			map[string]any{"id": "d-channel", "kind": "dev", "title": "channel", "body": ""},
+			map[string]any{"id": "a-first", "kind": "dev", "title": "first", "body": "", "claims": []map[string]string{{"path": "code.go"}}},
+			map[string]any{"id": "b-dep", "kind": "dev", "title": "dep", "body": "", "deps": []string{"a-first"}},
+			map[string]any{"id": "c-claim", "kind": "dev", "title": "claim", "body": "", "claims": []map[string]string{{"path": "code.go"}}},
+		},
+	})
+	before := importFiles(t, home)
+	args := []string{"--home", home, "--json", "card", "import", "--objective", "o2", "--file", file}
+	code, out, errb := callCLI(t, args)
+	if code != 0 || strings.Contains(out, "dispatch\":") {
+		t.Fatalf("default: %d %s %s", code, out, errb)
+	}
+	code, out, errb = callCLI(t, append(args, "--dispatch-preview"))
+	var report cardImportReport
+	if code != 0 || json.Unmarshal([]byte(out), &report) != nil || len(report.Cards) != 4 {
+		t.Fatalf("preview: %d %s %s", code, out, errb)
+	}
+	for i, want := range []struct{ id, status, reason string }{
+		{"d-channel", "queued", "channel"},
+		{"a-first", "parallel", ""},
+		{"b-dep", "queued", "dep"},
+		{"c-claim", "queued", "claim_overlap"},
+	} {
+		got := report.Cards[i]
+		if got.ID != want.id || got.Dispatch == nil || got.Dispatch.Status != want.status || got.Dispatch.Reason != want.reason {
+			t.Fatalf("card %d: %s", i, out)
+		}
+	}
+	code, out, errb = callCLI(t, append(args, "--dispatch-preview", "--apply"))
+	if code != 2 || !strings.Contains(errb, "cannot be used with --apply") {
+		t.Fatalf("incompatible: %d %s %s", code, out, errb)
+	}
+	assertImportFilesUnchanged(t, home, before)
+}
+
 func importFiles(t *testing.T, home string) map[string][]byte {
 	t.Helper()
 	entries, err := os.ReadDir(home)

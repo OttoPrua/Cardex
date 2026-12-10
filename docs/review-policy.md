@@ -72,3 +72,7 @@ review 模式的提示词借用 Codex 本地 review 的结构：只报这次改�
 ### 查看当前复核
 
 `cardex card show <id> --review-progress` 只输出该卡的当前复核记录，可加 `--json`。普通 `card show --json` 和看板卡片也带有同一份投影；既有单行文本、`--brief` 和 `--summary` 不变。投影区分排队、暂停、等待、无路由、已启动和已吸收，并按实际尝试显示模型和复核提交。仅显示能归属于当前尝试的结论；归属冲突或缺少证据时不会猜测已通过。此信息不作为合并许可，也不改变调度或复核资格。
+
+### 旧 head 上的 pass 不放行
+
+自动依赖复核在收割 `pass` 时，如果已记录的复核起点（或绑定坐标的 `head`）与当前候选分支不一致，不吸收为 `pass`，写入 `review_candidate_mismatch` 并按既有路径重新排队；`rework`、`blocked`、`escalate` 保持原行为。合并队列对凭绑定 `pass` 入队的卡，在合并前比对分支当前 SHA 与该 `pass` 绑定的 `reviewed_head`：一致则按该固定 SHA 合并，不一致则拒绝合并、写入 `review_stale_at_merge` 并将卡退回 `reviewing` 重新复核。显式免审、修复/变基链与无绑定坐标的历史 `pass` 走原路径。

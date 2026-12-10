@@ -23,8 +23,9 @@ import (
 
 // Service runs one objective's merge queue. New binds it to an open store.
 type Service struct {
-	DB    *store.Store
-	locks sync.Map // objective id → *sync.Mutex
+	DB               *store.Store
+	locks            sync.Map // objective id → *sync.Mutex
+	afterReviewCheck func(cardID, targetSHA string)
 }
 
 var _ Queue = (*Service)(nil)
@@ -103,6 +104,21 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		return err
 	}
 	cardBranch := CardBranch(obj.ID, root)
+	mergeTarget := cardBranch
+	boundPass, hasBoundPass, err := q.boundPassForMerge(ctx, card)
+	if err != nil {
+		return err
+	}
+	if hasBoundPass {
+		candidateSHA, shaErr := gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+cardBranch+"^{commit}")
+		if shaErr != nil || candidateSHA != boundPass.ReviewedHead {
+			return q.rejectStaleMerge(ctx, card, boundPass, candidateSHA)
+		}
+		mergeTarget = candidateSHA
+		if q.afterReviewCheck != nil {
+			q.afterReviewCheck(card.ID, mergeTarget)
+		}
+	}
 	oldHead, err := gitOut(ctx, repo, "rev-parse", branch)
 	if err != nil {
 		return err
@@ -129,7 +145,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		_, _ = gitOut(context.WithoutCancel(ctx), repo, "worktree", "remove", "--force", wt)
 	}()
 
-	mergeOut, mergeErr := gitCombined(ctx, wt, mergeArgs(cardBranch)...)
+	mergeOut, mergeErr := gitCombined(ctx, wt, mergeArgs(mergeTarget)...)
 	if mergeErr != nil {
 		report, uerr := conflictReport(ctx, wt)
 		if uerr == nil && report != "" {
@@ -161,6 +177,116 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		return err
 	}
 	return q.closePredecessors(ctx, &fresh)
+}
+
+type boundReviewPass struct {
+	ReviewCardID    string
+	ReviewAttemptID string
+	ReviewedHead    string
+}
+
+type mergeVerdictReceipt struct {
+	ReviewCardID      string `json:"review_card_id"`
+	ReviewAttemptID   string `json:"review_attempt_id"`
+	Verdict           string `json:"verdict"`
+	ReviewedHead      string `json:"reviewed_head"`
+	VerdictCoordinate *struct {
+		Status string `json:"status"`
+		Base   string `json:"base"`
+		Head   string `json:"head"`
+	} `json:"verdict_coordinate"`
+}
+
+// boundPassForMerge returns the bound reviewed head when card entered the
+// merge queue via a bound pass verdict. Explicit skip-review cards,
+// repair/rebase chains, and legacy unbound passes keep their existing path.
+func (q *Service) boundPassForMerge(ctx context.Context, card *model.Card) (boundReviewPass, bool, error) {
+	if card.Kind == model.KindRepair || card.Kind == model.KindRebase {
+		return boundReviewPass{}, false, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(card.Review), string(model.ReviewOff)) {
+		return boundReviewPass{}, false, nil
+	}
+	events, err := q.DB.ListEvents(ctx, "card:"+card.ID)
+	if err != nil {
+		return boundReviewPass{}, false, err
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e.Type == "review_skipped" {
+			return boundReviewPass{}, false, nil
+		}
+		if e.Type != "review_verdict" {
+			continue
+		}
+		var r mergeVerdictReceipt
+		if json.Unmarshal(e.Data, &r) != nil || strings.TrimSpace(r.Verdict) != "pass" {
+			return boundReviewPass{}, false, nil
+		}
+		head := ""
+		if r.VerdictCoordinate != nil {
+			if r.VerdictCoordinate.Status == "bound" {
+				head = strings.TrimSpace(r.VerdictCoordinate.Head)
+			}
+		} else {
+			head = strings.TrimSpace(r.ReviewedHead)
+		}
+		if head == "" {
+			return boundReviewPass{}, false, nil
+		}
+		return boundReviewPass{
+			ReviewCardID:    strings.TrimSpace(r.ReviewCardID),
+			ReviewAttemptID: strings.TrimSpace(r.ReviewAttemptID),
+			ReviewedHead:    head,
+		}, true, nil
+	}
+	return boundReviewPass{}, false, nil
+}
+
+func (q *Service) rejectStaleMerge(ctx context.Context, card *model.Card, pass boundReviewPass, candidateSHA string) error {
+	return q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
+		fresh, err := q.DB.GetCard(ctx, card.ID)
+		if err != nil {
+			return err
+		}
+		if fresh.Status != model.CardMergeQueued {
+			return nil
+		}
+		requeued := false
+		if pass.ReviewCardID != "" {
+			if rev, rerr := q.DB.GetCard(ctx, pass.ReviewCardID); rerr == nil &&
+				rev.Kind == model.KindReview && (rev.Status == model.CardDone || rev.Status == model.CardPaused) {
+				rev.Status = model.CardReady
+				rev.WaitReason = ""
+				if err := q.DB.UpdateCard(ctx, &rev); err != nil {
+					return err
+				}
+				requeued = true
+			}
+		}
+		fresh.Status = model.CardReviewing
+		fresh.WaitReason = ""
+		if err := q.DB.UpdateCard(ctx, &fresh); err != nil {
+			return err
+		}
+		payload, err := json.Marshal(map[string]any{
+			"card":              fresh.ID,
+			"review_card_id":    pass.ReviewCardID,
+			"review_attempt_id": pass.ReviewAttemptID,
+			"reviewed_head":     pass.ReviewedHead,
+			"candidate":         candidateSHA,
+			"requeued":          requeued,
+		})
+		if err != nil {
+			return err
+		}
+		return q.DB.AppendEvent(ctx, &model.Event{
+			Entity: "card:" + fresh.ID,
+			Type:   "review_stale_at_merge",
+			TS:     time.Now().UTC(),
+			Data:   payload,
+		})
+	})
 }
 
 // markMerged records one new transition to merged. An already merged card is unchanged.

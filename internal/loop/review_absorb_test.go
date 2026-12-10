@@ -417,3 +417,146 @@ func TestAbsorbPassedRepairsStuckCard(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoDepReviewLatePassOnOldHeadRejected(t *testing.T) {
+	t.Run("late pass on old head is rejected and requeued", func(t *testing.T) {
+		repo := t.TempDir()
+		head1 := reviewCandidate(t, repo)
+		// Author advances candidate branch to head2 before the review pass arrives.
+		gitRun(t, repo, "commit", "--allow-empty", "-m", "author-v2")
+		head2 := gitSHA(t, repo, "HEAD")
+		if head1 == head2 {
+			t.Fatal("expected distinct commits")
+		}
+
+		f := newFx(t, model.ModeManual)
+		proj, err := f.db.GetProject(f.ctx, "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proj.RepoPath = repo
+		if err := f.db.UpdateProject(f.ctx, &proj); err != nil {
+			t.Fatal(err)
+		}
+		mkCard(t, f, model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing})
+		// Auto-dep review created by ensureReview uses an explicit dep, not an rv- prefix.
+		mkCard(t, f, model.Card{ID: "auto-rev-1", Kind: model.KindReview, Tier: model.TierT2, Status: model.CardRunning, Deps: []string{"dev"}})
+
+		exit := 0
+		attempt := model.Attempt{ID: "a-auto-rev-1", Card: "auto-rev-1", Worktree: f.home, BaseCommit: head1, Exit: &exit, EndedAt: time.Now().UTC()}
+		if err := f.db.CreateAttempt(f.ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		pinReviewAttempt(t, f, attempt.ID, "dev", false)
+		text := "## 结论\nok\n\n## 复核结论\npass\n"
+		if err := os.WriteFile(filepath.Join(f.home, ".cardex-result.md"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		card, err := f.db.GetCard(f.ctx, "auto-rev-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithStore(WithAttempt(WithHome(f.ctx, f.home), attempt.ID), f.db)
+		if err := Dispose(ctx, &card, harvest.Result{Outcome: model.OutcomePassed, ResultText: text}); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := rvCardStatus(t, f, "dev"); got != model.CardReviewing {
+			t.Fatalf("dev status = %s, want reviewing (stale pass must not enqueue merge)", got)
+		}
+		if hasCardEvent(t, f, "dev", "review_verdict") {
+			t.Fatal("stale pass recorded review_verdict on dev")
+		}
+		if !hasCardEvent(t, f, "auto-rev-1", "review_candidate_mismatch") {
+			t.Fatal("missing review_candidate_mismatch event on auto-dep review")
+		}
+		if got := rvCardStatus(t, f, "auto-rev-1"); got != model.CardReady {
+			t.Fatalf("auto-rev-1 status = %s, want ready (requeued)", got)
+		}
+	})
+
+	t.Run("matching head pass is absorbed", func(t *testing.T) {
+		repo := t.TempDir()
+		head1 := reviewCandidate(t, repo)
+
+		f := newFx(t, model.ModeManual)
+		proj, err := f.db.GetProject(f.ctx, "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proj.RepoPath = repo
+		if err := f.db.UpdateProject(f.ctx, &proj); err != nil {
+			t.Fatal(err)
+		}
+		mkCard(t, f, model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing})
+		mkCard(t, f, model.Card{ID: "auto-rev-ok", Kind: model.KindReview, Tier: model.TierT2, Status: model.CardRunning, Deps: []string{"dev"}})
+
+		exit := 0
+		attempt := model.Attempt{ID: "a-auto-rev-ok", Card: "auto-rev-ok", Worktree: f.home, BaseCommit: head1, Exit: &exit, EndedAt: time.Now().UTC()}
+		if err := f.db.CreateAttempt(f.ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		pinReviewAttempt(t, f, attempt.ID, "dev", false)
+		text := "## 结论\nok\n\n## 复核结论\npass\n"
+		if err := os.WriteFile(filepath.Join(f.home, ".cardex-result.md"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		card, err := f.db.GetCard(f.ctx, "auto-rev-ok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithStore(WithAttempt(WithHome(f.ctx, f.home), attempt.ID), f.db)
+		if err := Dispose(ctx, &card, harvest.Result{Outcome: model.OutcomePassed, ResultText: text}); err != nil {
+			t.Fatal(err)
+		}
+		if got := rvCardStatus(t, f, "dev"); got != model.CardMergeQueued {
+			t.Fatalf("dev status = %s, want merge_queued", got)
+		}
+		if hasCardEvent(t, f, "auto-rev-ok", "review_candidate_mismatch") {
+			t.Fatal("unexpected mismatch event on matching head")
+		}
+	})
+
+	t.Run("rework on old head keeps existing behavior", func(t *testing.T) {
+		repo := t.TempDir()
+		head1 := reviewCandidate(t, repo)
+		gitRun(t, repo, "commit", "--allow-empty", "-m", "author-v2")
+
+		f := newFx(t, model.ModeManual)
+		proj, err := f.db.GetProject(f.ctx, "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proj.RepoPath = repo
+		if err := f.db.UpdateProject(f.ctx, &proj); err != nil {
+			t.Fatal(err)
+		}
+		mkCard(t, f, model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing})
+		mkCard(t, f, model.Card{ID: "auto-rev-rw", Kind: model.KindReview, Tier: model.TierT2, Status: model.CardRunning, Deps: []string{"dev"}})
+
+		exit := 0
+		attempt := model.Attempt{ID: "a-auto-rev-rw", Card: "auto-rev-rw", Worktree: f.home, BaseCommit: head1, Exit: &exit, EndedAt: time.Now().UTC()}
+		if err := f.db.CreateAttempt(f.ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		pinReviewAttempt(t, f, attempt.ID, "dev", false)
+		text := "## 结论\nneeds fix\n\n## 复核结论\nrework\n"
+		if err := os.WriteFile(filepath.Join(f.home, ".cardex-result.md"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		card, err := f.db.GetCard(f.ctx, "auto-rev-rw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithStore(WithAttempt(WithHome(f.ctx, f.home), attempt.ID), f.db)
+		if err := Dispose(ctx, &card, harvest.Result{Outcome: model.OutcomePassed, ResultText: text}); err != nil {
+			t.Fatal(err)
+		}
+		if hasCardEvent(t, f, "auto-rev-rw", "review_candidate_mismatch") {
+			t.Fatal("rework verdict should not be intercepted as mismatch")
+		}
+		if got := rvCardStatus(t, f, "dev"); got != model.CardReady {
+			t.Fatalf("dev status = %s, want ready after rework", got)
+		}
+	})
+}

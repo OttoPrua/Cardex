@@ -2040,7 +2040,7 @@ func (r *Runner) notify(ctx context.Context, db *store.Store) error {
 }
 
 func (r *Runner) notifyWithStallHistory(ctx context.Context, db *store.Store, questions []model.Question, outbox stallWakeOutbox, historyErr error) error {
-	var immediate, legacy, held []model.Question
+	var immediate, legacy, held, batchable []model.Question
 	for _, q := range questions {
 		if q.Answer != "" {
 			continue
@@ -2048,7 +2048,11 @@ func (r *Runner) notifyWithStallHistory(ctx context.Context, db *store.Store, qu
 		boundApproval := outbox.NeedsIndependentAuthority() && independentlyBoundApproval(ctx, db, q)
 		switch outbox.Classify(q, boundApproval) {
 		case stallwake.Immediate:
-			immediate = append(immediate, q)
+			if historyErr == nil && r.Notify == nil && batchableQuestion(q) {
+				batchable = append(batchable, q)
+			} else {
+				immediate = append(immediate, q)
+			}
 		case stallwake.LegacyStall:
 			legacy = append(legacy, q)
 		case stallwake.ProtectedStall:
@@ -2059,10 +2063,10 @@ func (r *Runner) notifyWithStallHistory(ctx context.Context, db *store.Store, qu
 	}
 	// Incomplete history makes unbound questions ambiguous; it does not consume
 	// the independent typed urgent or card-bound approval delivery path.
-	if err := r.notifyQuestions(ctx, db, immediate); err != nil {
+	if err := r.notifyQuestions(ctx, db, immediate, nil); err != nil {
 		return errors.Join(err, historyErr)
 	}
-	if err := r.notifyQuestions(ctx, db, legacy); err != nil {
+	if err := r.notifyQuestions(ctx, db, legacy, nil); err != nil {
 		return errors.Join(err, historyErr)
 	}
 	if historyErr != nil {
@@ -2073,10 +2077,16 @@ func (r *Runner) notifyWithStallHistory(ctx context.Context, db *store.Store, qu
 			return err
 		}
 	}
-	return r.deliverStallWakes(ctx, db, questions, outbox)
+	if err := r.deliverStallWakes(ctx, db, questions, outbox); err != nil {
+		return err
+	}
+	if r.Notify != nil {
+		return nil
+	}
+	return r.deliverQuestionWakes(ctx, db, batchable, questions)
 }
 
-func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions []model.Question) error {
+func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions []model.Question, suppressCodex map[string]bool) error {
 	for _, q := range questions {
 		if q.Answer != "" || cardFinished(ctx, db, q) {
 			continue
@@ -2089,6 +2099,7 @@ func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions
 		if err != nil {
 			return err
 		}
+		msg.SuppressCodex = suppressCodex[q.ID]
 		if r.Notify != nil {
 			err = r.Notify(ctx, msg)
 		} else {

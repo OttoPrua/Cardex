@@ -29,6 +29,7 @@ type Message struct {
 	Project        string // 所属项目，供 scope.projects 匹配。
 	Dir            string // 目录，供 scope.dir_prefixes 匹配。
 	Receivers      []Receiver
+	SuppressCodex  bool // This question's Codex routes belong to the batch outbox.
 	// Once retries unfinished hops but does not send reminders after success.
 	Once bool
 	// OnceDestinations pins original destination fingerprints. OnceAllowed

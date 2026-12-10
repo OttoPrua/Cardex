@@ -266,7 +266,7 @@ func stallWakeText(b stallWakeBatch) string {
 		if anchor, err := time.Parse(time.RFC3339Nano, item.Anchor); err == nil {
 			fmt.Fprintf(&body, "; %s elapsed", item.At.Sub(anchor).Truncate(time.Second))
 		}
-		fmt.Fprintf(&body, "; %d recorded tokens.\n", item.Spend)
+		fmt.Fprintf(&body, "; %d recorded tokens; cardex --json question show -- %s\n", item.Spend, quoteQuestionArg(item.Question))
 	}
 	return strings.TrimSpace(body.String())
 }

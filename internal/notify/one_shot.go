@@ -143,6 +143,18 @@ func DestinationFingerprints(msg Message) []string {
 	return ids
 }
 
+func CodexDestinationFingerprints(msg Message) map[string]string {
+	hops, _, _ := Resolve(msg)
+	pins := map[string]string{}
+	for _, hop := range hops {
+		if hop.Kind == "codex" {
+			address := fmt.Sprintf("%x", sha256.Sum256([]byte(hop.Address)))
+			pins[address] = oneShotHopKey(homeOf(msg), hop)
+		}
+	}
+	return pins
+}
+
 // MatchingPinnedDestinations intersects existing pins with currently
 // authorized route identities, including an original route shadowed by an
 // address alias. Initial pins still come from the ordinary deduped resolver.

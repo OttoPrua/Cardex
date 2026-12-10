@@ -49,13 +49,16 @@ func TestRouteShadowReportFixture(t *testing.T) {
 		after == nil || after.Attempts != 2 || after.QuotaHitRate != .5 || after.Redispatches != 1 ||
 		after.Decisions != 2 || after.Diverged != 1 || after.DivergedShare != .5 ||
 		after.BaselineQuotaHit != 1 || after.RedispatchAfterHit != 1 || after.WouldTargetHit != 1 ||
-		after.UnknownShare != .5 || after.Unknown["stale"] != 1 || after.Unknown["unconfirmed"] != 1 ||
+		after.Signals != 2 || after.UnknownShare != 0 || len(after.Unknown) != 0 ||
 		after.MedianAgeSeconds == nil || *after.MedianAgeSeconds != 180 || after.MedianQueueSeconds != nil {
 		t.Fatalf("unexpected report: %s", raw)
 	}
 	soft := got.Periods[1].Groups["channel:b"]
 	if after.SoftSwitches != 0 || soft == nil || soft.SoftSwitches != 1 || soft.SoftSwitchHitRate == nil || *soft.SoftSwitchHitRate != 0 {
 		t.Fatalf("unexpected soft switch attribution: %s", raw)
+	}
+	if soft.Signals != 2 || soft.UnknownShare != 1 || soft.Unknown["stale"] != 1 || soft.Unknown["unconfirmed"] != 1 {
+		t.Fatalf("unexpected candidate signal attribution: %s", raw)
 	}
 }
 
@@ -78,5 +81,30 @@ func TestRouteShadowReportAttributesSoftSwitchToBaselineGroup(t *testing.T) {
 	}
 	if receive == nil || receive.Attempts != 1 || receive.QuotaHits != 1 || receive.SoftSwitches != 0 {
 		t.Fatalf("wrong receiving counters: %+v", receive)
+	}
+}
+
+func TestRouteShadowReportGroupsCandidateSignals(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	captured := start.Add(-time.Minute)
+	a := model.Attempt{
+		Route: model.Route{Channel: "actual", Model: "m"}, StartedAt: start,
+		RouteReason: model.RouteReason{
+			Shadow: &model.SoftAvoidRecord{Baseline: "actual/m", Chosen: "candidate/m"},
+			Subscription: []model.SubscriptionEvidence{
+				{Channel: "actual", State: "unknown", UnknownWhy: "unconfirmed"},
+				{Channel: "candidate", Key: "group:old", State: "usable", CapturedAt: &captured},
+			},
+		},
+	}
+	channels := []model.Channel{{ID: "actual", SourceGroup: "actual"}, {ID: "candidate", SourceGroup: "renamed"}}
+	groups := summarizeShadow([]model.Attempt{a}, channels, start, start.Add(time.Hour)).Groups
+	actual, candidate := groups["group:actual"], groups["group:old"]
+	if actual == nil || actual.Signals != 1 || actual.UnknownShare != 1 || actual.MedianAgeSeconds != nil {
+		t.Fatalf("wrong actual group signals: %+v", actual)
+	}
+	if candidate == nil || candidate.Signals != 1 || candidate.Attempts != 0 || candidate.UnknownShare != 0 ||
+		candidate.MedianAgeSeconds == nil || *candidate.MedianAgeSeconds != 60 || groups["group:renamed"] != nil {
+		t.Fatalf("wrong candidate group signals: %+v", candidate)
 	}
 }

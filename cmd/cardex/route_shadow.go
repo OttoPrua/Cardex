@@ -197,17 +197,22 @@ func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, t
 		}
 		m.Decisions++
 		for _, s := range a.RouteReason.Subscription {
-			m.Signals++
+			key := s.Key
+			if key == "" {
+				key = shadowGroupKey(s.Channel, nil, keys)
+			}
+			candidate := group(key)
+			candidate.Signals++
 			if s.State == string(quota.SignalUsable) {
 				if s.CapturedAt != nil {
-					m.ages = append(m.ages, max(0, a.StartedAt.Sub(*s.CapturedAt).Seconds()))
+					candidate.ages = append(candidate.ages, max(0, a.StartedAt.Sub(*s.CapturedAt).Seconds()))
 				}
 			} else {
 				reason := s.UnknownWhy
 				if reason == "" {
 					reason = "unknown"
 				}
-				m.Unknown[reason]++
+				candidate.Unknown[reason]++
 			}
 		}
 		if s.Chosen == "" || s.Chosen == a.Route.Channel+"/"+a.Route.Model {

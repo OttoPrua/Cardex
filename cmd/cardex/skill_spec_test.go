@@ -66,6 +66,48 @@ func TestDispatchSkillModeAndCardBody(t *testing.T) {
 	}
 }
 
+func TestDispatchSkillChecksOnlyWhenNeeded(t *testing.T) {
+	root := moduleRoot(t)
+	skill := string(readRepoFile(t, filepath.Join(root, "skills", "cardex-dispatch", "SKILL.md")))
+	_, check, found := strings.Cut(skill, "- **Check:**")
+	if !found {
+		t.Fatal("skill has no Check bullet")
+	}
+	check, _, _ = strings.Cut(check, "\n- ")
+	guide := string(readRepoFile(t, filepath.Join(root, "docs", "v2", "agent-guide.md")))
+	guide, _, _ = strings.Cut(guide, "\n## ")
+	for _, spec := range []struct {
+		name    string
+		text    string
+		phrases []string
+	}{
+		{"skill", check, []string{
+			"notifications for this objective are verified to reach this thread, do not poll",
+			"Without reliable notifications, only if waiting for a specific condition now",
+			"`cardex wait <id> --until <status> --timeout 5m` once",
+			"On timeout, stop; do not loop",
+			"`cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`",
+			"deduplicate by card ID",
+			"If nothing changed, stop",
+		}},
+		{"guide", guide, []string{
+			"通知能送达当前线程时，不做例行巡检",
+			"没有可靠通知且眼下有明确等待事项时，只执行一次",
+			"`cardex wait <id> --until <status> --timeout 5m`",
+			"超时就停",
+			"`cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`",
+			"按卡 ID 去重",
+			"没有变化就停",
+		}},
+	} {
+		for _, phrase := range spec.phrases {
+			if !strings.Contains(spec.text, phrase) {
+				t.Errorf("%s check instructions lack %q", spec.name, phrase)
+			}
+		}
+	}
+}
+
 func moduleRoot(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()

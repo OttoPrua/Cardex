@@ -1,6 +1,8 @@
 # Cardex 派发指引（给管理 Agent）
 
-这是管理 Agent 的按需参考，不必通读。日常派发和巡检从 [派发 Skill](../../skills/cardex-dispatch/SKILL.md) 进入。
+这是管理 Agent 的按需参考，不必通读。日常派发从 [派发 Skill](../../skills/cardex-dispatch/SKILL.md) 进入。
+
+已验证该目标的通知能送达当前线程时，不做例行巡检，只处理需要行动的通知。没有可靠通知且眼下有明确等待事项时，只执行一次 `cardex wait <id> --until <status> --timeout 5m`，超时就停，不续跑短等待。确实需要查进度时，先用 `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`；与上次查询的时间窗略有重叠，按卡 ID 去重。没有变化就停，确需查看结果才读单卡 `--summary`。
 
 用 `--home <数据目录>` 或 `CARDEX_HOME` 指定数据目录。命令细节见 `cardex <命令> --help`。
 

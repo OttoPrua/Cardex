@@ -8,7 +8,9 @@ description: Manage Cardex objectives and cards from Codex or Hermes.
 Use `--home` or `CARDEX_HOME`. One thread per objective.
 
 - **Resume:** `cardex objective brief <id>`. At ~80k context or phase end, hand off the brief and pending actions to a new thread. [Migrate notifications](../../docs/v2/agent-guide.md#会话轮换); remove only fully replaced subscriptions.
-- **Check:** `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>` (overlap the previous scan); `cardex card show <id> --summary` for results; `cardex wait <id> --until <status> --timeout <duration>` for one condition. Avoid routine `doctor`, `route explain`, and bulk `--json`.
+- **Check:** If notifications for this objective are verified to reach this thread, do not poll. Act on notifications that need attention.
+  - Without reliable notifications, only if waiting for a specific condition now, run `cardex wait <id> --until <status> --timeout 5m` once. On timeout, stop; do not loop or chain shorter waits.
+  - When a check is needed, use `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`. Overlap the last cutoff and deduplicate by card ID. If nothing changed, stop; use `cardex card show <id> --summary` only for results that need reading. Avoid routine `doctor`, `route explain`, and bulk `--json`.
 - If merge cleanup fails after acceptance and the same candidate can run again, pause the affected objective and check for an in-flight process. Use the [v2.4.0 manager prompt](../../docs/v2/agent-guide.md#合并收尾失败后的重复验收).
 - **Investigate:** No source reads (`cat/sed/rg`), Git (`diff/log`), or direct SQLite. Dispatch a `--kind research` card; read only its `card show --summary` and the result's `## 事实` section.
 - **Decide:** [Read options](../../docs/v2/guide.md#回答问题) with `cardex --json question show <id>` before answering. Approving a positioning proposal uses `positioning approve <id>` only with owner approval.

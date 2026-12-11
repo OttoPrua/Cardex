@@ -1,6 +1,6 @@
 #!/bin/sh
-# Run with zsh/sh and pass ONLY identified management rollout files (one per thread).
-# No auto-discovery: filenames cannot distinguish management from development.
+# Use --sessions-dir --classify-only to count candidates; use --manager-thread
+# or explicit rollout paths for token measurement. Interactive is not a role.
 exec python3 -I -B - "$@" 2>/dev/null <<'PY'
 import argparse
 from collections import Counter, defaultdict
@@ -16,10 +16,13 @@ import sys
 UTC = timezone.utc
 KINDS = ("new_thread", "post_compaction", "stable_thread", "unknown_boundary")
 USAGE = ("input_tokens", "cached_input_tokens", "output_tokens")
-ROLLOUT = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-"
-                     r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl\Z")
+THREAD_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+ROLLOUT = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-("
+                     + THREAD_ID + r")\.jsonl\Z")
 DATE_DIR = re.compile(r"\d{4}/\d\d/\d\d\Z")
 FRACTION = re.compile(r"(\.\d{6})\d+(?=Z$|[+-]\d\d:\d\d$)")
+CARD_PROMPT = re.compile(r"你在做一张 (?:backlog|design|dev|normalize|plan|ranking|"
+                         r"rebase|repair|replan|research|review|skeleton|spike) 卡[：。]")
 
 
 def timestamp(s):
@@ -59,15 +62,16 @@ def usage(info, key):
     return None
 
 
-def scan(path):
+def scan(path, measure=True):
     rows, diag = [], Counter()
+    meta, prompt, fallback = {}, None, None
     previous, turn = None, None
     first, fresh, compacted = True, False, False
     before = fingerprint(safe_file(path))
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
         if fingerprint(os.fstat(f.fileno())) != before:
             raise ValueError
-        for line in f:
+        for index, line in enumerate(f):
             try:
                 record = obj(json.loads(line))
             except (ValueError, RecursionError):
@@ -79,8 +83,22 @@ def scan(path):
             typ = record.get("type")
             payload = obj(record.get("payload"))
             event = payload.get("type") if typ == "event_msg" else None
-            if typ == "session_meta" and first:
-                fresh = not payload.get("forked_from_id")
+            if typ == "session_meta" and index == 0:
+                meta = {k: payload.get(k) for k in ("originator", "source", "cwd")}
+                fresh = not (payload.get("forked_from_id") or payload.get("parent_thread_id"))
+            elif event == "user_message" and prompt is None:
+                msg = payload.get("message")
+                if isinstance(msg, str):
+                    prompt = bool(CARD_PROMPT.match(msg[:256].lstrip()))
+            elif typ == "response_item" and fallback is None and payload.get("role") == "user":
+                content = payload.get("content")
+                if isinstance(content, list):
+                    text = next((obj(p)["text"] for p in content
+                                 if obj(p).get("type") == "input_text" and
+                                 isinstance(obj(p).get("text"), str)), "")
+                    prefix = text[:256].lstrip()
+                    if prefix and not prefix.startswith(("<environment_context>", "# AGENTS.md")):
+                        fallback = bool(CARD_PROMPT.match(prefix))
             elif typ == "compacted" or event == "context_compacted":
                 compacted = True
             elif event in ("task_started", "turn_started"):
@@ -92,7 +110,7 @@ def scan(path):
                 turn = dict(at=timestamp(record.get("timestamp")), kind=group,
                             values=[0, 0, 0], seen=False, bad=False)
                 first = compacted = False
-            elif event == "token_count":
+            elif measure and event == "token_count":
                 info = obj(payload.get("info"))
                 if not info:  # Rate-limit-only records repeat no usage.
                     continue
@@ -130,7 +148,7 @@ def scan(path):
             raise ValueError
     if fingerprint(safe_file(path)) != before:
         raise ValueError
-    return rows, diag
+    return rows, diag, meta, prompt if prompt is not None else fallback
 
 
 def clean_snapshot(path):
@@ -205,10 +223,55 @@ def absolute(path):
     return p.absolute()
 
 
+def rollout_paths(root):
+    # Do not recurse into symlinked date directories or non-rollout trees.
+    def dated(directory, depth):
+        for p in sorted(directory.iterdir()):
+            if (depth in (0, 3) and ROLLOUT.fullmatch(p.name)):
+                yield p
+            elif depth < 3 and re.fullmatch(r"\d{4}" if depth == 0 else r"\d\d", p.name):
+                if not p.is_symlink() and p.is_dir():
+                    yield from dated(p, depth + 1)
+
+    if not root.is_dir():
+        raise ValueError
+    yield from dated(root, 0)
+
+
+def known(value, labels):
+    return "missing" if value is None else value if value in labels else "other"
+
+
+def classify(meta, prompt, worktree_roots, selected):
+    origin = known(meta.get("originator"), ("codex_cli_rs", "codex_exec", "codex_tui", "codex_vscode"))
+    source = known(meta.get("source"), ("cli", "exec", "vscode", "mcp", "unknown"))
+    raw = meta.get("cwd")
+    cwd = Path(raw) if isinstance(raw, str) and raw.startswith("/") else None
+    worktree = cwd is not None and ".." not in cwd.parts and (
+        any(p in cwd.parents for p in worktree_roots) or
+        any(p.name == "cardex" and p.parent.name == "worktrees" for p in cwd.parents)
+    )
+    if selected:
+        role = "manager_selection_conflict" if worktree or prompt else "manager_selected"
+    elif worktree or prompt:
+        role = "card_attempt_likely"
+    elif origin == "codex_exec" or source == "exec":
+        role = "exec_unattributed"
+    elif source in ("cli", "vscode") or origin in ("codex_cli_rs", "codex_tui", "codex_vscode"):
+        role = "interactive_unverified"
+    else:
+        role = "unknown"
+    return (origin, source, "yes" if worktree else "no", "yes" if prompt else "no", role)
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or "~/.codex")
     ap.add_argument("--cardex-home", default=os.environ.get("CARDEX_HOME") or "~/.cardex")
+    ap.add_argument("--sessions-dir")
+    ap.add_argument("--classify-only", action="store_true")
+    ap.add_argument("--manager-thread", action="append", default=[])
+    ap.add_argument("--worktree-root", action="append", default=[])
     ap.add_argument("--start", default="2026-12-03T00:00:00Z")
     ap.add_argument("--split", default="2026-12-10T00:00:00Z")
     ap.add_argument("--end", default="2026-12-17T00:00:00Z")
@@ -218,9 +281,20 @@ def main():
     if a is None or b is None or c is None or not a < b < c or any(x.microsecond for x in (a, b, c)):
         raise ValueError
     windows = (("before", a, b), ("after", b, c))
-    root = absolute(args.codex_home) / "sessions"
-    rows, statuses, ids = [], Counter(), set()
-    for raw in args.rollouts:
+    if (args.sessions_dir and args.rollouts or
+            args.manager_thread and not args.sessions_dir or
+            args.sessions_dir and not args.classify_only and not args.manager_thread or
+            any(not re.fullmatch(THREAD_ID, t) for t in args.manager_thread)):
+        raise ValueError
+    selected, matched = set(args.manager_thread), set()
+    # Only an explicitly named sessions root can be resolved through a symlink.
+    root = (absolute(args.sessions_dir).resolve(strict=True) if args.sessions_dir
+            else absolute(args.codex_home) / "sessions")
+    worktree_roots = {absolute(args.cardex_home) / s for s in ("worktrees", "attempts")}
+    worktree_roots.update(absolute(s) for s in args.worktree_root)
+    paths = rollout_paths(root) if args.sessions_dir else args.rollouts
+    rows, statuses, ids, counts = [], Counter(), set(), Counter()
+    for raw in paths:
         try:
             path = absolute(raw)
             rel = path.relative_to(root)
@@ -228,17 +302,52 @@ def main():
             if not match or (rel.parent != Path(".") and not DATE_DIR.fullmatch(rel.parent.as_posix())):
                 raise ValueError
             thread = match[1]
+            if args.sessions_dir and not args.classify_only and thread not in selected:
+                continue
             if thread in ids:
                 statuses["duplicate_threads_skipped"] += 1
                 continue
-            output, diag = scan(path)
+            output, diag, meta, prompt = scan(path, measure=not args.classify_only)
             ids.add(thread)
-            rows.extend((thread, *row) for row in output)
+            features = classify(meta, prompt, worktree_roots, thread in selected)
+            if args.classify_only:
+                for name, lo, hi in windows:
+                    n = sum(at is not None and lo <= at < hi for at, _, _ in output)
+                    if n:
+                        bucket = "1" if n == 1 else "2-5" if n <= 5 else "6+"
+                        counts[(name, *features, bucket)] += 1
+                statuses["turns_without_time"] += sum(at is None for at, _, _ in output)
+            elif features[-1] == "manager_selection_conflict":
+                statuses["manager_selection_conflicts"] += 1
+            else:
+                rows.extend((thread, *row) for row in output)
+                if thread in selected:
+                    matched.add(thread)
             statuses.update(diag)
             statuses["files_read"] += 1
         except (OSError, ValueError):
             statuses["rejected_or_unreadable_files"] += 1
-    statuses["turns_without_time"] = sum(at is None for _, at, _, _ in rows)
+    if args.classify_only:
+        print("window\toriginator\tsource\tcardex_worktree\tcard_prompt\tclassification\tturn_bucket\tfiles")
+        for key, n in sorted(counts.items()):
+            print(*key, n, sep="\t")
+    else:
+        statuses["turns_without_time"] = sum(at is None for _, at, _, _ in rows)
+        report_usage(rows, windows)
+    print("source\tmetric\tcount")
+    for label in ("files_read", "rejected_or_unreadable_files", "duplicate_threads_skipped",
+                  "malformed_lines", "turns_without_time"):
+        print("codex", label, statuses[label], sep="\t")
+    if args.classify_only:
+        return
+    if selected:
+        print("codex", "manager_threads_requested", len(selected), sep="\t")
+        print("codex", "manager_threads_included", len(matched), sep="\t")
+        print("codex", "manager_selection_conflicts", statuses["manager_selection_conflicts"], sep="\t")
+    report_cardex(args.cardex_home, windows)
+
+
+def report_usage(rows, windows):
     print("window\tcohort\tthreads\tobserved_turns\tcovered_turns\tmissing_turns\tcoverage_pct"
           "\tinput\tcached_input\tuncached_input\toutput\tactive_utc_hour_buckets"
           "\tinput_per_active_hour\tcached_per_active_hour\tuncached_per_active_hour\toutput_per_active_hour")
@@ -257,14 +366,13 @@ def main():
                   f"{cache/h:.1f}" if m and h else "NA",
                   f"{uncached/h:.1f}" if m and h else "NA",
                   f"{out/h:.1f}" if m and h else "NA", sep="\t")
-    print("source\tmetric\tcount")
-    for label in ("files_read", "rejected_or_unreadable_files", "duplicate_threads_skipped",
-                  "malformed_lines", "turns_without_time"):
-        print("codex", label, statuses[label], sep="\t")
+
+
+def report_cardex(home, windows):
     print("agy\tno_verified_usage_source\tNA")
     print("window\tmetric\tutc_hour\ttype\tcount")
     try:
-        reports = sqlite_report(absolute(args.cardex_home) / "cardex.db", windows)
+        reports = sqlite_report(absolute(home) / "cardex.db", windows)
         for name, label, values in reports:
             if not values:
                 print(name, label, "-", "-", "0" if values == [] else "NA", sep="\t")

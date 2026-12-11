@@ -1,10 +1,11 @@
 #!/bin/sh
-# Use --sessions-dir --classify-only to count candidates; use --manager-thread
-# or explicit rollout paths for token measurement. Interactive is not a role.
+# Use --sessions-dir with --classify-only or --usage-by-class for aggregate
+# results, or --manager-thread for confirmed management usage.
 exec python3 -I -B - "$@" 2>/dev/null <<'PY'
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,10 @@ DATE_DIR = re.compile(r"\d{4}/\d\d/\d\d\Z")
 FRACTION = re.compile(r"(\.\d{6})\d+(?=Z$|[+-]\d\d:\d\d$)")
 CARD_PROMPT = re.compile(r"你在做一张 (?:backlog|design|dev|normalize|plan|ranking|"
                          r"rebase|repair|replan|research|review|skeleton|spike) 卡[：。]")
+ORIGINATORS = ("codex_cli_rs", "codex_exec", "codex_tui", "codex_vscode")
+SOURCES = ("cli", "exec", "vscode", "mcp", "unknown")
+ORIGINATOR_HINTS = ORIGINATORS + ("codex_sdk_ts", "codex_app", "codex_desktop", "Codex Desktop")
+SOURCE_HINTS = SOURCES + ("codex", "chatgpt", "atlas", "desktop", "app", "app-server")
 
 
 def timestamp(s):
@@ -62,6 +67,15 @@ def usage(info, key):
     return None
 
 
+def prompt_flags(text):
+    prefix = text[:4096].lstrip()
+    card = bool(CARD_PROMPT.match(prefix[:256]))
+    wake = bool(re.match(r"owner-only\r?\n|question_id:|\d+ CardeX (?:nodes:|questions \()", prefix))
+    if re.match(r'\{\s*"id"\s*:', prefix):
+        wake = wake or bool(re.search(r'"next_command"\s*:\s*"cardex --json (?:question|card) show ', prefix))
+    return card, wake
+
+
 def scan(path, measure=True):
     rows, diag = [], Counter()
     meta, prompt, fallback = {}, None, None
@@ -84,12 +98,13 @@ def scan(path, measure=True):
             payload = obj(record.get("payload"))
             event = payload.get("type") if typ == "event_msg" else None
             if typ == "session_meta" and index == 0:
-                meta = {k: payload.get(k) for k in ("originator", "source", "cwd")}
+                meta = {k: payload.get(k) for k in ("originator", "source", "cwd", "cli_version")}
+                meta["has_instructions"] = "instructions" in payload or "base_instructions" in payload
                 fresh = not (payload.get("forked_from_id") or payload.get("parent_thread_id"))
             elif event == "user_message" and prompt is None:
                 msg = payload.get("message")
                 if isinstance(msg, str):
-                    prompt = bool(CARD_PROMPT.match(msg[:256].lstrip()))
+                    prompt = prompt_flags(msg)
             elif typ == "response_item" and fallback is None and payload.get("role") == "user":
                 content = payload.get("content")
                 if isinstance(content, list):
@@ -98,7 +113,7 @@ def scan(path, measure=True):
                                  isinstance(obj(p).get("text"), str)), "")
                     prefix = text[:256].lstrip()
                     if prefix and not prefix.startswith(("<environment_context>", "# AGENTS.md")):
-                        fallback = bool(CARD_PROMPT.match(prefix))
+                        fallback = prompt_flags(text)
             elif typ == "compacted" or event == "context_compacted":
                 compacted = True
             elif event in ("task_started", "turn_started"):
@@ -148,7 +163,7 @@ def scan(path, measure=True):
             raise ValueError
     if fingerprint(safe_file(path)) != before:
         raise ValueError
-    return rows, diag, meta, prompt if prompt is not None else fallback
+    return rows, diag, meta, prompt or fallback or (False, False)
 
 
 def clean_snapshot(path):
@@ -243,8 +258,8 @@ def known(value, labels):
 
 
 def classify(meta, prompt, worktree_roots, selected):
-    origin = known(meta.get("originator"), ("codex_cli_rs", "codex_exec", "codex_tui", "codex_vscode"))
-    source = known(meta.get("source"), ("cli", "exec", "vscode", "mcp", "unknown"))
+    origin = known(meta.get("originator"), ORIGINATORS)
+    source = known(meta.get("source"), SOURCES)
     raw = meta.get("cwd")
     cwd = Path(raw) if isinstance(raw, str) and raw.startswith("/") else None
     worktree = cwd is not None and ".." not in cwd.parts and (
@@ -264,12 +279,61 @@ def classify(meta, prompt, worktree_roots, selected):
     return (origin, source, "yes" if worktree else "no", "yes" if prompt else "no", role)
 
 
+def hint(value, labels):
+    label = known(value, labels)
+    if label != "other":
+        return label
+    if not isinstance(value, str):
+        value = json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    raw = value.encode("utf-8", "surrogatepass")
+    return f"sha256:{hashlib.sha256(raw).hexdigest()[:6]}:len{len(raw)}"
+
+
+def source_hints(meta, wake):
+    version = meta.get("cli_version")
+    version = (version if isinstance(version, str) and
+               re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}(?:-(?:alpha|beta|rc)\.\d{1,4})?", version)
+               else "missing" if version is None else "other")
+    source = meta.get("source")
+    if isinstance(source, dict) and set(source) == {"custom"} and source["custom"] in SOURCE_HINTS:
+        source_label = "custom:" + source["custom"]
+    else:
+        source_label = hint(source, SOURCE_HINTS)
+    return (hint(meta.get("originator"), ORIGINATOR_HINTS), source_label,
+            version, "yes" if meta.get("has_instructions") else "no", "yes" if wake else "no")
+
+
+def usage_stats(group, threads):
+    covered = [v for _, v in group if v is not None]
+    n, m = len(group), len(covered)
+    h = len({at.replace(minute=0, second=0, microsecond=0) for at, _ in group})
+    inp, cache, out = (map(sum, zip(*covered)) if covered else ("NA", "NA", "NA"))
+    uncached = inp - cache if m else "NA"
+    return (threads, n, m, n - m, f"{100*m/n:.1f}" if n else "NA", inp, cache, uncached, out, h,
+            f"{uncached/h:.1f}" if m and h else "NA", f"{uncached/m:.1f}" if m else "NA")
+
+
+def report_class_usage(groups, hints):
+    print("window\tclassification\toriginator\tsource\tturn_bucket\tthreads\tobserved_turns"
+          "\tcovered_turns\tmissing_turns\tcoverage_pct\tinput\tcached_input\tuncached_input"
+          "\toutput\tactive_utc_hour_buckets\tuncached_per_active_hour\tuncached_per_covered_turn")
+    for key, threads in sorted(groups.items()):
+        rows = [row for thread in threads for row in thread]
+        print(*key, *usage_stats(rows, len(threads)), sep="\t")
+    print("window\tclassification\tturn_bucket\toriginator_hint\tsource_hint\tcli_version"
+          "\thas_instructions\tfirst_user_wake_marker\tfiles")
+    for key, n in sorted(hints.items()):
+        print(*key, n, sep="\t")
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or "~/.codex")
     ap.add_argument("--cardex-home", default=os.environ.get("CARDEX_HOME") or "~/.cardex")
     ap.add_argument("--sessions-dir")
-    ap.add_argument("--classify-only", action="store_true")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--classify-only", action="store_true")
+    modes.add_argument("--usage-by-class", action="store_true")
     ap.add_argument("--manager-thread", action="append", default=[])
     ap.add_argument("--worktree-root", action="append", default=[])
     ap.add_argument("--start", default="2026-12-03T00:00:00Z")
@@ -281,9 +345,11 @@ def main():
     if a is None or b is None or c is None or not a < b < c or any(x.microsecond for x in (a, b, c)):
         raise ValueError
     windows = (("before", a, b), ("after", b, c))
+    grouped = args.classify_only or args.usage_by_class
     if (args.sessions_dir and args.rollouts or
+            args.usage_by_class and (not args.sessions_dir or args.manager_thread) or
             args.manager_thread and not args.sessions_dir or
-            args.sessions_dir and not args.classify_only and not args.manager_thread or
+            args.sessions_dir and not grouped and not args.manager_thread or
             any(not re.fullmatch(THREAD_ID, t) for t in args.manager_thread)):
         raise ValueError
     selected, matched = set(args.manager_thread), set()
@@ -294,6 +360,7 @@ def main():
     worktree_roots.update(absolute(s) for s in args.worktree_root)
     paths = rollout_paths(root) if args.sessions_dir else args.rollouts
     rows, statuses, ids, counts = [], Counter(), set(), Counter()
+    usage_groups, hints = defaultdict(list), Counter()
     for raw in paths:
         try:
             path = absolute(raw)
@@ -302,20 +369,28 @@ def main():
             if not match or (rel.parent != Path(".") and not DATE_DIR.fullmatch(rel.parent.as_posix())):
                 raise ValueError
             thread = match[1]
-            if args.sessions_dir and not args.classify_only and thread not in selected:
+            if args.sessions_dir and not grouped and thread not in selected:
                 continue
             if thread in ids:
                 statuses["duplicate_threads_skipped"] += 1
                 continue
             output, diag, meta, prompt = scan(path, measure=not args.classify_only)
             ids.add(thread)
-            features = classify(meta, prompt, worktree_roots, thread in selected)
-            if args.classify_only:
+            card, wake = prompt
+            features = classify(meta, card, worktree_roots, thread in selected)
+            if grouped:
+                origin, source, _, _, role = features
                 for name, lo, hi in windows:
-                    n = sum(at is not None and lo <= at < hi for at, _, _ in output)
+                    group = [(at, v) for at, _, v in output if at is not None and lo <= at < hi]
+                    n = len(group)
                     if n:
                         bucket = "1" if n == 1 else "2-5" if n <= 5 else "6+"
-                        counts[(name, *features, bucket)] += 1
+                        if args.classify_only:
+                            counts[(name, *features, bucket)] += 1
+                        else:
+                            usage_groups[(name, role, origin, source, bucket)].append(group)
+                            if "other" in (origin, source):
+                                hints[(name, role, bucket, *source_hints(meta, wake))] += 1
                 statuses["turns_without_time"] += sum(at is None for at, _, _ in output)
             elif features[-1] == "manager_selection_conflict":
                 statuses["manager_selection_conflicts"] += 1
@@ -331,6 +406,8 @@ def main():
         print("window\toriginator\tsource\tcardex_worktree\tcard_prompt\tclassification\tturn_bucket\tfiles")
         for key, n in sorted(counts.items()):
             print(*key, n, sep="\t")
+    elif args.usage_by_class:
+        report_class_usage(usage_groups, hints)
     else:
         statuses["turns_without_time"] = sum(at is None for _, at, _, _ in rows)
         report_usage(rows, windows)
@@ -338,7 +415,7 @@ def main():
     for label in ("files_read", "rejected_or_unreadable_files", "duplicate_threads_skipped",
                   "malformed_lines", "turns_without_time"):
         print("codex", label, statuses[label], sep="\t")
-    if args.classify_only:
+    if grouped:
         return
     if selected:
         print("codex", "manager_threads_requested", len(selected), sep="\t")

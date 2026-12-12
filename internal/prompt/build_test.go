@@ -283,10 +283,19 @@ func TestPrefacesRender(t *testing.T) {
 		"context.md", "key", "kind", "title", "body", "tier?", "claims?", "deps?", "acceptance?",
 		"骨架卡", "尚不存在的接口", "让这些开发卡依赖它",
 	}
+	scopedAcceptance := []string{
+		"有明确影响范围的实施卡",
+		"实际受影响的调用方",
+		"不要默认写成项目级全量测试",
+		"跨模块检查必须保留",
+		"不要跳过",
+		"不要给每张局部卡重复填写同一条项目级全量命令",
+		"留空不会在收割时改跑项目测试命令",
+	}
 	checks := map[model.CardKind][]string{
 		model.KindDesign:    append([]string{"## 结论", "## 开放问题", "## 设计问题", "## 可冻结"}, shared...),
-		model.KindPlan:      append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), planExtra...),
-		model.KindReplan:    append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), []string{"context.md", "同步维护", "不要只调整卡清单"}...),
+		model.KindPlan:      append(append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), planExtra...), scopedAcceptance...),
+		model.KindReplan:    append(append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), []string{"context.md", "同步维护", "不要只调整卡清单", "验收命令跟着新的影响范围改", "已经写明的检查不要删"}...), scopedAcceptance...),
 		model.KindResearch:  {"## 事实", "### Q<id>", "只回答卡里列出的问题", "不下设计结论", "不改代码", "结论", "证据", "文件:行号", "命令及输出片段", "URL", "把握", "高", "中", "低", "未能核实", "不确定时写明，不要猜"},
 		model.KindReview:    {"## 复核结论", "pass", "rework", "只检查是否达成卡的目标、是否越界", "不得提出新需求"},
 		model.KindSpike:     {"## 结论", "实做验证"},

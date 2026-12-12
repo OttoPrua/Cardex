@@ -22,5 +22,9 @@ func Preface(kind model.CardKind) (string, error) {
 	if err != nil {
 		return "待复核\n", nil
 	}
-	return string(raw), nil
+	text := string(raw)
+	if kind == model.KindReview {
+		text, _ = splitFrozenAcceptanceSpec(text)
+	}
+	return text, nil
 }

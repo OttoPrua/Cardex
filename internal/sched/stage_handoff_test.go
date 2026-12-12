@@ -77,7 +77,7 @@ func TestStageReviewUsesColdFrozenEvidence(t *testing.T) {
 			t.Errorf("no %q in prompt", want)
 		}
 	}
-	for _, unwanted := range []string{"SYNTHETIC-AUTHOR-CONTEXT", "SYNTHETIC-AUTHOR-TASK-BODY", "SYNTHETIC-AUTHOR-DIALOGUE", "SYNTHETIC-AUTHOR-OUTPUT", "SYNTHETIC-PREVIOUS-REVIEW", harvest.StageEvidenceName, `"file":"result.md"`} {
+	for _, unwanted := range []string{"SYNTHETIC-AUTHOR-CONTEXT", "SYNTHETIC-AUTHOR-TASK-BODY", "SYNTHETIC-AUTHOR-DIALOGUE", "SYNTHETIC-AUTHOR-OUTPUT", "SYNTHETIC-PREVIOUS-REVIEW", harvest.StageEvidenceName, `"file":"result.md"`, "冻结的验收说明"} {
 		if strings.Contains(string(data), unwanted) {
 			t.Errorf("prompt copied %q", unwanted)
 		}
@@ -1118,4 +1118,376 @@ func TestWritePromptMetricsColdReviewRegressions(t *testing.T) {
 			t.Fatalf("sha256 blob/base mismatch: got blob=%q base=%q want blob=%q base=%q", m.ContextBlob, m.Base, wantBlob, base)
 		}
 	})
+}
+
+func TestStageAcceptanceSpecReachesReviewWithoutAuthorOrResultText(t *testing.T) {
+	fx := newAcceptanceFixture(t, &model.AcceptanceSpec{
+		Version:      1,
+		Purpose:      "FROZEN-ACCEPTANCE-PURPOSE",
+		Requirements: []string{"FROZEN-REQUIREMENT"},
+		NonGoals:     []string{"FROZEN-NON-GOAL"},
+	})
+	upgrade := model.AcceptanceSpec{Version: 1, Purpose: "PLANNER-UPGRADE-PURPOSE", Requirements: []string{"no"}, NonGoals: []string{"no"}}
+	digest, ok := upgrade.Digest()
+	if !ok {
+		t.Fatal("upgrade digest")
+	}
+	stageEvent(t, fx.db, "card:"+fx.source.ID, model.AcceptanceSpecEvent, model.AcceptanceSpecRecord{
+		SubjectCard: fx.source.ID, TaskVersion: model.AcceptanceTaskVersion(fx.source),
+		SpecDigest: digest, Source: model.AcceptanceSpecSourceCardImport, Spec: upgrade,
+	})
+	stageEvent(t, fx.db, "card:"+fx.source.ID, model.AcceptanceSpecEvent, model.AcceptanceSpecRecord{
+		SubjectCard: fx.source.ID, TaskVersion: model.AcceptanceTaskVersion(fx.source),
+		SpecDigest: digest, Source: "planner", Spec: model.AcceptanceSpec{Version: 1, Purpose: "PLANNER-AUTO-PURPOSE", Requirements: []string{"no"}, NonGoals: []string{"no"}},
+	})
+	prompt := fx.review(t, "review-bound", fx.head)
+	for _, want := range []string{"FROZEN-ACCEPTANCE-PURPOSE", "FROZEN-REQUIREMENT", "FROZEN-NON-GOAL", "逐项对照当前候选、冻结差异和可核验证据", "列为未证实", "既有通过结论", fx.head, "change.txt", "git diff --check"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"SYNTHETIC-AUTHOR-TASK-BODY", "BODY-FAKE-PURPOSE", "SYNTHETIC-PREVIOUS-REVIEW", "UNTRUSTED-RESULT-SPEC", "PLANNER-UPGRADE-PURPOSE", "PLANNER-AUTO-PURPOSE"} {
+		if strings.Contains(prompt, unwanted) {
+			t.Errorf("prompt copied %q", unwanted)
+		}
+	}
+}
+
+func TestStageAcceptanceSpecBindingBreaksWhenCardOrCandidateChanges(t *testing.T) {
+	fx := newAcceptanceFixture(t, &model.AcceptanceSpec{
+		Version: 1, Purpose: "FROZEN-ACCEPTANCE-PURPOSE",
+		Requirements: []string{"FROZEN-REQUIREMENT"}, NonGoals: []string{"FROZEN-NON-GOAL"},
+	})
+	if prompt := fx.review(t, "review-first", fx.head); !strings.Contains(prompt, "FROZEN-ACCEPTANCE-PURPOSE") {
+		t.Fatal("first review did not receive the frozen spec")
+	}
+	current, err := fx.db.GetCard(t.Context(), fx.source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Title = "Renamed synthetic task"
+	if err := fx.db.UpdateCard(t.Context(), &current); err != nil {
+		t.Fatal(err)
+	}
+	renamed := fx.review(t, "review-renamed", fx.head)
+	if strings.Contains(renamed, "FROZEN-ACCEPTANCE-PURPOSE") || strings.Contains(renamed, "冻结的验收说明") {
+		t.Fatal("renamed card kept the frozen spec")
+	}
+	if !strings.Contains(renamed, fx.head) || !strings.Contains(renamed, "change.txt") {
+		t.Fatal("renamed card lost the frozen diff")
+	}
+	current.Title = fx.source.Title
+	if err := fx.db.UpdateCard(t.Context(), &current); err != nil {
+		t.Fatal(err)
+	}
+	if prompt := fx.review(t, "review-restored", fx.head); !strings.Contains(prompt, "FROZEN-ACCEPTANCE-PURPOSE") {
+		t.Fatal("restored task version did not bind the same candidate")
+	}
+	if err := os.WriteFile(filepath.Join(fx.repo, "change2.txt"), []byte("second synthetic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, fx.repo, "add", "change2.txt")
+	git(t, fx.repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "second")
+	head2 := rev(t, fx.repo, "HEAD")
+	stageFixtureAttempt(t, fx.db, fx.home, fx.repo, fx.source, "a-source-2", fx.head, head2, model.OutcomePassed, 1)
+	next := fx.review(t, "review-next", head2)
+	if strings.Contains(next, "FROZEN-ACCEPTANCE-PURPOSE") || strings.Contains(next, "冻结的验收说明") {
+		t.Fatal("new candidate reused the previous binding")
+	}
+	for _, want := range []string{head2, "change2.txt", "只对照当前任务、验收证据和冻结差异"} {
+		if !strings.Contains(next, want) {
+			t.Errorf("new candidate lost %q", want)
+		}
+	}
+	if strings.Contains(next, `"evidence_status"`) {
+		t.Fatal("candidate change fell out of the cold review")
+	}
+}
+
+func TestStageAcceptanceSpecOverBudgetKeepsFrozenEvidence(t *testing.T) {
+	spec := model.AcceptanceSpec{
+		Version: 1, Purpose: "FROZEN-ACCEPTANCE-PURPOSE " + strings.Repeat("p", 1400),
+		Requirements: []string{"keep frozen diff"}, NonGoals: []string{"do not drop short evidence"},
+	}
+	if _, ok := spec.Digest(); !ok {
+		t.Fatal("budget spec is not a legal freeze")
+	}
+	fx := newAcceptanceFixture(t, &spec)
+	var found string
+	var notes []string
+	for pad := 7500; pad <= 11500; pad += 500 {
+		fx.padEvidence(t, pad)
+		prompt := fx.review(t, fmt.Sprintf("review-budget-%d", pad), fx.head)
+		hasPurpose := strings.Contains(prompt, "FROZEN-ACCEPTANCE-PURPOSE")
+		hasCheck := strings.Contains(prompt, "CRITICAL-FROZEN-CHECK")
+		hasPack := strings.Contains(prompt, "author_session")
+		hasHead := strings.Contains(prompt, fx.head)
+		fellBack := strings.Contains(prompt, `"evidence_status"`)
+		notes = append(notes, fmt.Sprintf("pad=%d purpose=%v check=%v pack=%v head=%v fallback=%v bytes=%d", pad, hasPurpose, hasCheck, hasPack, hasHead, fellBack, len(prompt)))
+		if !hasPurpose && hasCheck && hasPack && hasHead && !fellBack {
+			found = prompt
+			break
+		}
+	}
+	if found == "" {
+		t.Fatalf("no budget window kept frozen evidence without the spec:\n%s", strings.Join(notes, "\n"))
+	}
+	if strings.Contains(found, "SYNTHETIC-AUTHOR-TASK-BODY") || strings.Contains(found, "UNTRUSTED-RESULT-SPEC") {
+		t.Fatal("over-budget review copied author or result text")
+	}
+}
+
+func TestStageAcceptanceSpecLegacyAndUntrustedStayCold(t *testing.T) {
+	t.Run("absent", func(t *testing.T) {
+		fx := newAcceptanceFixture(t, nil)
+		prompt := fx.review(t, "review-old", fx.head)
+		if strings.Contains(prompt, "冻结的验收说明") || strings.Contains(prompt, "列为未证实") {
+			t.Fatal("old card gained acceptance-spec instructions")
+		}
+		for _, want := range []string{fx.head, "change.txt", "git diff --check", "只对照当前任务、验收证据和冻结差异"} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("old review missing %q", want)
+			}
+		}
+	})
+	t.Run("corrupt", func(t *testing.T) {
+		fx := newAcceptanceFixture(t, nil)
+		if err := fx.db.AppendEvent(t.Context(), &model.Event{Entity: "card:" + fx.source.ID, Type: model.AcceptanceSpecEvent, Data: []byte("{")}); err != nil {
+			t.Fatal(err)
+		}
+		assertColdWithoutSpec(t, fx, "review-corrupt", "CORRUPT-SPEC")
+	})
+	t.Run("version", func(t *testing.T) {
+		fx := newAcceptanceFixture(t, nil)
+		stageEvent(t, fx.db, "card:"+fx.source.ID, model.AcceptanceSpecEvent, map[string]any{
+			"subject_card": fx.source.ID, "task_version": model.AcceptanceTaskVersion(fx.source),
+			"spec_digest": "sha256:" + strings.Repeat("ab", 32), "source": model.AcceptanceSpecSourceCardImport,
+			"acceptance_spec": map[string]any{"version": 99, "purpose": "VERSION-MISMATCH-PURPOSE", "requirements": []string{}, "non_goals": []string{}},
+		})
+		assertColdWithoutSpec(t, fx, "review-version", "VERSION-MISMATCH-PURPOSE")
+	})
+	t.Run("planner", func(t *testing.T) {
+		fx := newAcceptanceFixture(t, nil)
+		spec := model.AcceptanceSpec{Version: 1, Purpose: "PLANNER-AUTO-PURPOSE", Requirements: []string{"no"}, NonGoals: []string{"no"}}
+		digest, ok := spec.Digest()
+		if !ok {
+			t.Fatal("digest")
+		}
+		stageEvent(t, fx.db, "card:"+fx.source.ID, model.AcceptanceSpecEvent, model.AcceptanceSpecRecord{
+			SubjectCard: fx.source.ID, TaskVersion: model.AcceptanceTaskVersion(fx.source),
+			SpecDigest: digest, Source: "planner", Spec: spec,
+		})
+		assertColdWithoutSpec(t, fx, "review-planner", "PLANNER-AUTO-PURPOSE")
+	})
+}
+
+func TestStageAcceptanceSpecLeavesStrictComparisonInputUnchanged(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	_, objectiveID := seedRepo(t, db, repo, "never execute this generic acceptance")
+	card := model.Card{
+		ID: "compare", Title: "must not send this title", Objective: objectiveID, Kind: model.KindResearch,
+		Body: "Explicitly approved question?", Channel: "fixture-route", Model: "fixture-model",
+		Requires: []string{model.RequireStrictComparison}, Status: model.CardReady,
+	}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveAcceptanceSpec(ctx, card, model.AcceptanceSpec{
+		Version: 1, Purpose: "FROZEN-SPEC-MUST-NOT-ENTER-COMPARISON",
+		Requirements: []string{"not a comparison question"}, NonGoals: []string{"not approved"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(home)
+	r.Prompt = func(context.Context, prompt.Input) (string, error) {
+		t.Fatal("comparison called the ordinary project prompt")
+		return "", nil
+	}
+	approved, digest := card.ComparisonInput()
+	dir := filepath.Join(home, "attempts", "approved")
+	attempt := model.Attempt{ID: "approved", Card: card.ID, PromptPath: filepath.Join(dir, "prompt.txt"),
+		RouteReason: model.RouteReason{Dispatch: &model.RouteDispatch{StrictComparison: true, ComparisonInputDigest: digest}}}
+	obj, err := db.GetObjective(ctx, objectiveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.writePrompt(ctx, db, card, obj, model.Project{RepoPath: repo}, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(attempt.PromptPath)
+	if err != nil || string(data) != approved || strings.Contains(string(data), "FROZEN-SPEC-MUST-NOT-ENTER-COMPARISON") || strings.Contains(string(data), "must not send") {
+		t.Fatalf("strict comparison input changed: %s", data)
+	}
+}
+
+func TestStageHandoffFitDropsSpecBeforeFrozenEvidence(t *testing.T) {
+	base := strings.Repeat("ab", 20)
+	head := strings.Repeat("cd", 20)
+	diff := `{"base":"` + base + `","candidate":"` + head + `","paths":["change.txt"]}`
+	source := `{"attempt":"a-source","card":"source-demo","candidate":"` + head + `","checks":[{"command":"CRITICAL-FROZEN-CHECK","exit":0}]}`
+	pack := `{"version":1,"attempt":"a-source","unverified":[{"item":"author_session","reason":"not_copied"}]}`
+	without := []byte(`{"diff":` + diff + `,"short_evidence":` + pack + `,"source":` + source + `}`)
+	withOK := []byte(`{"acceptance_spec":{"purpose":"FROZEN"},"diff":` + diff + `,"short_evidence":` + pack + `,"source":` + source + `}`)
+	withDrop := []byte(`{"acceptance_spec":{"purpose":"FROZEN"},"diff":` + diff + `,"short_evidence":{"version":1,"unverified":[{"item":"short_evidence","reason":"unbound"}]},"source":` + source + `}`)
+	if !acceptsAcceptanceSpec(without, withOK) {
+		t.Fatal("spec that preserves frozen evidence was rejected")
+	}
+	if acceptsAcceptanceSpec(without, withDrop) {
+		t.Fatal("spec was allowed to replace the short pack")
+	}
+	if acceptsAcceptanceSpec(without, []byte(string(withOK)+strings.Repeat(" ", stagePromptLimit))) {
+		t.Fatal("over-budget spec accepted")
+	}
+
+	body := model.AcceptanceSpec{
+		Version: 1, Purpose: "FROZEN-ACCEPTANCE-PURPOSE " + strings.Repeat("p", 1400),
+		Requirements: []string{"keep evidence"}, NonGoals: []string{"do not drop the pack"},
+	}
+	digest, ok := body.Digest()
+	if !ok {
+		t.Fatal("spec")
+	}
+	card := model.Card{ID: "source-demo", Objective: "o", Kind: model.KindDev, Title: "t"}
+	spec := &model.FrozenAcceptanceSpec{
+		AcceptanceSpec: body, SubjectCard: card.ID, TaskVersion: model.AcceptanceTaskVersion(card),
+		SpecDigest: digest, SourceAttempt: "a-source", Base: base, Candidate: head,
+	}
+	if !spec.Bound() {
+		t.Fatal("fixture binding")
+	}
+	var kept []byte
+	for pad := 7000; pad <= 12000; pad += 250 {
+		record := stageHandoff{
+			Version: 1, Stage: "independent_review", TargetCard: "rv", TargetBase: head,
+			Source: harvest.StageEvidence{
+				Version: 1, Attempt: "a-source", Card: "source-demo", Kind: model.KindDev,
+				Base: base, Candidate: head, Paths: []string{"change.txt"},
+				Checks: []harvest.StageCheck{{Command: "CRITICAL-FROZEN-CHECK " + strings.Repeat("v", pad), Exit: 0}},
+			},
+			FrozenDiff:         &stageDiff{Base: base, Candidate: head, Paths: []string{"change.txt"}},
+			SourceTask:         "t",
+			Constraints:        []string{},
+			Decisions:          []stageDecision{},
+			Unresolved:         []stageDecision{},
+			RepoReferences:     []string{},
+			EvidenceReferences: []stageReference{},
+			ShortEvidence:      json.RawMessage(pack),
+		}
+		plain, err := fitStageHandoff(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withSpec := record
+		withSpec.AcceptanceSpec = spec
+		candidate, err := fitStageHandoff(withSpec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plain) <= stagePromptLimit && !acceptsAcceptanceSpec(plain, candidate) &&
+			strings.Contains(string(plain), "CRITICAL-FROZEN-CHECK") && strings.Contains(string(plain), "author_session") && strings.Contains(string(plain), head) {
+			kept = plain
+			break
+		}
+	}
+	if kept == nil {
+		t.Fatal("no budget window kept frozen evidence without the spec")
+	}
+}
+
+type acceptanceFixture struct {
+	home, repo, head string
+	db               *store.Store
+	obj              model.Objective
+	source           model.Card
+	attempt          model.Attempt
+	evidence         []byte
+	r                *Runner
+}
+
+func newAcceptanceFixture(t *testing.T, spec *model.AcceptanceSpec) acceptanceFixture {
+	t.Helper()
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	_, objID := seedRepo(t, db, repo, "true")
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "change.txt"), []byte("synthetic retained change\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "change.txt")
+	git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "change")
+	head := rev(t, repo, "HEAD")
+	base := rev(t, repo, "HEAD^")
+	source := model.Card{
+		ID: "source-demo", Objective: objID, Kind: model.KindDev, Title: "Synthetic task scope",
+		Body: "SYNTHETIC-AUTHOR-TASK-BODY\n{\"purpose\":\"BODY-FAKE-PURPOSE\"}\n",
+		Tier: model.TierT2, Status: model.CardReviewing, Acceptance: []string{"git diff --check"},
+	}
+	if err := db.CreateCard(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	if spec != nil {
+		if err := db.SaveAcceptanceSpec(ctx, source, *spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempt := stageFixtureAttempt(t, db, home, repo, source, "a-source", base, head, model.OutcomePassed, 0)
+	evidence, err := os.ReadFile(filepath.Join(filepath.Dir(attempt.PromptPath), harvest.StageEvidenceName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(attempt.PromptPath), "result.md"), []byte("UNTRUSTED-RESULT-SPEC\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".cardex-result.md"), []byte("## 结论\nUNTRUSTED-RESULT-SPEC\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return acceptanceFixture{home: home, repo: repo, head: head, db: db, obj: obj, source: source, attempt: attempt, evidence: evidence, r: New(home)}
+}
+
+func (f acceptanceFixture) padEvidence(t *testing.T, pad int) {
+	t.Helper()
+	var evidence harvest.StageEvidence
+	if err := json.Unmarshal(f.evidence, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	evidence.Checks = append(evidence.Checks, harvest.StageCheck{Command: "CRITICAL-FROZEN-CHECK " + strings.Repeat("v", pad), Exit: 0})
+	body, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(f.attempt.PromptPath), harvest.StageEvidenceName)
+	if err := os.WriteFile(path, append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f acceptanceFixture) review(t *testing.T, id, head string) string {
+	t.Helper()
+	stageEvent(t, f.db, "attempt:"+id, model.ReviewSubjectEvent, model.PinnedReviewSubject{Subject: f.source.ID})
+	review := model.Card{
+		ID: "rv-" + id, Objective: f.obj.ID, Kind: model.KindReview, Title: "Review synthetic change",
+		Body: "Perform this review", ReworkNote: "SYNTHETIC-PREVIOUS-REVIEW", Deps: []string{f.source.ID},
+	}
+	_, prompt := writeStageTestPrompt(t, f.r, f.db, review, f.obj, f.repo, head, id, 0)
+	return prompt
+}
+
+func assertColdWithoutSpec(t *testing.T, fx acceptanceFixture, id, marker string) {
+	t.Helper()
+	prompt := fx.review(t, id, fx.head)
+	if strings.Contains(prompt, marker) || strings.Contains(prompt, "冻结的验收说明") {
+		t.Fatalf("unusable spec entered the review: %s", marker)
+	}
+	for _, want := range []string{fx.head, "change.txt", "只对照当前任务、验收证据和冻结差异"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("cold review missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, `"evidence_status"`) {
+		t.Fatal("unusable spec replaced the cold review")
+	}
 }

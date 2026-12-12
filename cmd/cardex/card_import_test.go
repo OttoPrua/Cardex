@@ -1205,7 +1205,7 @@ func TestCardImportRejectsAmbiguousOrOversizedInput(t *testing.T) {
 			if err := os.WriteFile(f, []byte(c.manifest), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := loadCardManifest(f); err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 260 {
+			if _, _, err := loadCardManifest(f); err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 260 {
 				t.Fatal("manifest did not fail with a bounded diagnostic")
 			}
 		})
@@ -1219,7 +1219,7 @@ func TestCardImportRejectsAmbiguousOrOversizedInput(t *testing.T) {
 			"version": 1,
 			"cards":   []any{map[string]any{"id": "c-bodied", "kind": "dev", "title": "File story", "body_file": "body.md"}},
 		})
-		if _, err := loadCardManifest(file); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		if _, _, err := loadCardManifest(file); err == nil || !strings.Contains(err.Error(), "exceeds") {
 			t.Fatalf("oversize body accepted: %v", err)
 		}
 	})
@@ -1394,5 +1394,55 @@ func TestCardImportExistingStrictGraphUsesLogicalDependencies(t *testing.T) {
 	got := mustGetCard(t, db, "downstream")
 	if len(got.Deps) != 2 || got.Deps[0] != "strict-empty" || got.Deps[1] != "strict-bound" || got.StrictDeps {
 		t.Fatalf("changed downstream declared deps: %+v", got)
+	}
+}
+
+func TestCardImportFreezesExplicitAcceptanceSpec(t *testing.T) {
+	dir := t.TempDir()
+	bad := writeManifest(t, dir, map[string]any{
+		"version": 1,
+		"cards": []any{map[string]any{
+			"id": "c-bad", "kind": "dev", "title": "坏", "body": "SYNTHETIC-AUTHOR-TASK-BODY",
+			"acceptance_spec": map[string]any{"version": 2, "purpose": "no", "requirements": []string{}, "non_goals": []string{}},
+		}},
+	})
+	if _, _, err := loadCardManifest(bad); err == nil || !strings.Contains(err.Error(), "version mismatch") {
+		t.Fatalf("illegal spec accepted: %v", err)
+	}
+	home, _ := seedImportHome(t)
+	body := "SYNTHETIC-AUTHOR-TASK-BODY\n{\"purpose\":\"BODY-FAKE-PURPOSE\"}\n"
+	manifest := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{map[string]any{
+			"id": "c-frozen", "kind": "dev", "title": "冻结验收", "body": body,
+			"acceptance": []string{"go test ./internal/model"},
+			"acceptance_spec": map[string]any{
+				"version": 1, "purpose": "FROZEN-ACCEPTANCE-PURPOSE",
+				"requirements": []string{"FROZEN-REQUIREMENT"}, "non_goals": []string{"FROZEN-NON-GOAL"},
+			},
+		}},
+	})
+	args := []string{"--home", home, "--json", "card", "import", "--objective", "o1", "--file", manifest}
+	code, _, errb := callCLI(t, args)
+	if code != 0 {
+		t.Fatalf("preview: %d %s", code, errb)
+	}
+	assertCardMissing(t, home, "c-frozen")
+	code, _, errb = callCLI(t, append(args, "--apply"))
+	if code != 0 {
+		t.Fatalf("apply: %d %s", code, errb)
+	}
+	db := openHome(t, home)
+	defer db.Close()
+	got := mustGetCard(t, db, "c-frozen")
+	if got.Body != body || len(got.Acceptance) != 1 || got.Acceptance[0] != "go test ./internal/model" {
+		t.Fatalf("spec replaced the card: %+v", got)
+	}
+	rec, ok, err := db.LoadAcceptanceSpec(context.Background(), got)
+	if err != nil || !ok || rec.Spec.Purpose != "FROZEN-ACCEPTANCE-PURPOSE" || rec.Source != model.AcceptanceSpecSourceCardImport {
+		t.Fatalf("freeze %+v %v %v", rec, ok, err)
+	}
+	if strings.Contains(rec.Spec.Purpose, "BODY-FAKE") {
+		t.Fatal("author body became the spec")
 	}
 }

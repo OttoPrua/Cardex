@@ -51,6 +51,10 @@ type stageHandoff struct {
 	// It is omitted when attaching it would replace that input with the
 	// cold/fallback path (#98). A missing pack is the unknown document.
 	ShortEvidence json.RawMessage `json:"short_evidence,omitempty"`
+	// AcceptanceSpec is the task-creation freeze for an independent review.
+	// It stays off the handoff when the binding is missing or stale, or when
+	// attaching it would drop frozen diff, source evidence, or a bound short pack.
+	AcceptanceSpec *model.FrozenAcceptanceSpec `json:"acceptance_spec,omitempty"`
 }
 
 type stageDiff struct {
@@ -590,33 +594,61 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	// Attach the short pack onto the stage record. If the pack would push
 	// the handoff over the prompt budget, keep the stage input and drop only
 	// the pack; the cold/fallback path stays reserved for a stage that itself
-	// does not fit.
+	// does not fit. A frozen acceptance spec is added only after that record
+	// already fits, and only when it does not replace any of those bytes.
 	record.ShortEvidence = harvest.ShortEvidenceForHandoff(r.Home, sourceAttempt, evidence.Base, evidence.Candidate)
-	data, err := json.Marshal(record)
+	data, err := fitStageHandoff(record)
 	if err != nil {
 		return nil, false, err
+	}
+	if len(data) > stagePromptLimit {
+		return fallback("stage_evidence_exceeds_prompt_budget")
+	}
+	if link.Mode == "independent_review" {
+		spec, err := frozenAcceptanceForReview(ctx, db, source, sourceAttempt, record.FrozenDiff)
+		if err != nil {
+			return nil, false, err
+		}
+		if spec != nil {
+			withSpec := record
+			withSpec.AcceptanceSpec = spec
+			candidate, err := fitStageHandoff(withSpec)
+			if err != nil {
+				return nil, false, err
+			}
+			if acceptsAcceptanceSpec(data, candidate) {
+				data = candidate
+			}
+		}
+	}
+	if err := harvest.WriteStageJSON(dir, stageHandoffName, append(slices.Clone(data), '\n')); err != nil {
+		return fallback("stage_handoff_write_failed")
+	}
+	return &prompt.StageContext{Data: data, Review: link.Mode == "independent_review", StrictReviewObjects: strictScope, Rework: link.Mode == "review_rework"}, false, nil
+}
+
+// fitStageHandoff applies the existing short-pack ladder. The record is
+// taken by value so a later spec attempt still starts from the full pack.
+func fitStageHandoff(record stageHandoff) ([]byte, error) {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
 	}
 	if len(data) > stagePromptLimit {
 		record.ShortEvidence = harvest.UnknownShortEvidenceJSON()
 		data, err = json.Marshal(record)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 	if len(data) > stagePromptLimit {
 		record.ShortEvidence = nil
 		data, err = json.Marshal(record)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
-	if len(data) > stagePromptLimit {
-		return fallback("stage_evidence_exceeds_prompt_budget")
-	}
-	if err := harvest.WriteStageJSON(dir, stageHandoffName, append(slices.Clone(data), '\n')); err != nil {
-		return fallback("stage_handoff_write_failed")
-	}
-	return &prompt.StageContext{Data: data, Review: link.Mode == "independent_review", StrictReviewObjects: strictScope, Rework: link.Mode == "review_rework"}, false, nil
+	return data, nil
 }
 
 func stageFilePresent(dir, name string) bool {

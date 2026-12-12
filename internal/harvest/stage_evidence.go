@@ -127,10 +127,60 @@ func currentFrozenPaths(ctx context.Context, in Input, dir, frozenCandidate stri
 	return paths, true
 }
 
+// trustedFrozenCheckout is the ownership check for a candidate that
+// stageCandidate already found clean. The worktree must be the attempt's
+// checkout and HEAD must be that commit. A strict review also needs the
+// exact-object scope harvest already applies. A strict writer checkout is
+// not trusted here: its verifier needs the preparation receipt, which
+// harvest does not hold.
+func trustedFrozenCheckout(ctx context.Context, in Input, dir, candidate string) bool {
+	want := strings.TrimSpace(in.Attempt.Worktree)
+	if want == "" || !sameCheckout(want, dir) || !IsCommitID(candidate) {
+		return false
+	}
+	if head := strings.TrimSpace(in.Attempt.HeadCommit); head != "" && head != candidate {
+		return false
+	}
+	top, err := gitOut(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil || !sameCheckout(top, dir) {
+		return false
+	}
+	resolved, err := gitOut(ctx, dir, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil || resolved != candidate {
+		return false
+	}
+	if in.Card.UsesStrictReviewObjects(in.Attempt) {
+		return proc.ExactGitObjects(ctx) && candidate == strings.TrimSpace(in.Attempt.BaseCommit)
+	}
+	if in.Card.StrictDeps {
+		return false
+	}
+	if branch := strings.TrimSpace(in.Attempt.Branch); branch != "" {
+		name, err := gitOut(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil || name != branch {
+			return false
+		}
+	}
+	return true
+}
+
+func sameCheckout(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	left, err1 := filepath.EvalSymlinks(a)
+	right, err2 := filepath.EvalSymlinks(b)
+	return err1 == nil && err2 == nil && filepath.Clean(left) == filepath.Clean(right)
+}
+
+// passedStageOutcome is the only pair published as stage evidence. An
+// acceptance-pending record is a different file and is not one of these.
+func passedStageOutcome(outcome model.Outcome) bool {
+	return outcome == model.OutcomePassed || outcome == model.OutcomeTestsFailed
+}
+
 func saveStageEvidence(in Input, frozenCandidate string, paths []string, outcome model.Outcome, runs []commandRun, sum Summary) error {
-	switch outcome {
-	case model.OutcomePassed, model.OutcomeTestsFailed:
-	default:
+	if !passedStageOutcome(outcome) {
 		return nil
 	}
 	if frozenCandidate == "" || paths == nil || !IsCommitID(in.Attempt.BaseCommit) {

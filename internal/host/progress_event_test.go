@@ -3,13 +3,16 @@ package host
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -667,6 +670,60 @@ func TestProgressNoticeBindsHostIdentity(t *testing.T) {
 	assertCardUntouched(t, db, card)
 }
 
+func TestProgressNoticeSurvivesConcurrentWriter(t *testing.T) {
+	home, db, card, attempt := noticeFixture(t, "", "on")
+	side := openProgressSide(t, home)
+	line := progressLine(t, progressEventBlocked, false, "lock blocker")
+	ready := make(chan struct{})
+	finished := make(chan error, 1)
+	progressReadBarrier = func() {
+		close(ready)
+		var err error
+		select {
+		case err = <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("side write did not finish before the progress insert")
+		}
+		if err == nil {
+			t.Fatal("side connection committed after the progress read and before the write")
+		}
+		if !progressSideBusy(err) {
+			t.Fatalf("side write: %v", err)
+		}
+	}
+	t.Cleanup(func() { progressReadBarrier = nil })
+	go func() {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			finished <- context.DeadlineExceeded
+			return
+		}
+		finished <- insertProgressSideProbe(side)
+	}()
+	if !acceptProgressLine(context.Background(), db, attempt, []byte(line)) {
+		t.Fatal("blocked event was dropped while another connection wrote")
+	}
+	if n := len(progressKinds(t, db, attempt.ID, progressEventBlocked)); n != 1 {
+		t.Fatalf("blocked events %d", n)
+	}
+	states := listNotices(t, db)
+	if len(states) != 1 || mustNotice(t, states[0].Payload).Status != progressEventBlocked {
+		t.Fatalf("notices %+v", states)
+	}
+	if err := insertProgressSideProbe(side); err != nil {
+		t.Fatal(err)
+	}
+	var probes int
+	if err := side.QueryRow(`SELECT COUNT(*) FROM events WHERE id=?`, progressSideProbeID).Scan(&probes); err != nil {
+		t.Fatal(err)
+	}
+	if probes != 1 {
+		t.Fatalf("side writes %d", probes)
+	}
+	assertCardUntouched(t, db, card)
+}
+
 func TestProgressNoticeFollowsLifecycleSwitch(t *testing.T) {
 	line := progressLine(t, progressEventBlocked, false, "gate")
 	cases := []struct {
@@ -692,6 +749,43 @@ func TestProgressNoticeFollowsLifecycleSwitch(t *testing.T) {
 		}
 		assertCardUntouched(t, db, card)
 	}
+}
+
+const progressSideProbeID = "e-progress-side"
+
+func openProgressSide(t *testing.T, home string) *sql.DB {
+	t.Helper()
+	u := url.URL{Path: filepath.ToSlash(filepath.Join(home, "cardex.db"))}
+	side, err := sql.Open("sqlite", "file:"+u.EscapedPath()+"?_pragma=busy_timeout(100)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = side.Close() })
+	side.SetMaxOpenConns(1)
+	var busy int
+	if err := side.QueryRow("PRAGMA busy_timeout").Scan(&busy); err != nil {
+		t.Fatal(err)
+	}
+	if busy > 1000 {
+		t.Fatalf("side busy_timeout %d", busy)
+	}
+	return side
+}
+
+func insertProgressSideProbe(side *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := side.ExecContext(ctx, `INSERT INTO events(id, ts, entity, event_type, data) VALUES (?,?,?,?,?)`,
+		progressSideProbeID, time.Now().UTC().Format(time.RFC3339Nano), "probe:writer", "side_write", "{}")
+	return err
+}
+
+func progressSideBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }
 
 func noticeFixture(t *testing.T, projectEvents, objectiveEvents string) (string, *store.Store, model.Card, model.Attempt) {

@@ -128,6 +128,10 @@ func (t *progressTap) accept(line []byte) {
 	acceptProgressLine(t.ctx, t.db, t.attempt, line)
 }
 
+// progressReadBarrier, when set, runs after the duplicate read and before the
+// event write. Tests overlap another connection's write in that window.
+var progressReadBarrier func()
+
 func acceptProgressLine(ctx context.Context, db *store.Store, attempt model.Attempt, line []byte) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -145,9 +149,16 @@ func acceptProgressLine(ctx context.Context, db *store.Store, attempt model.Atte
 	rec.AttemptID = fresh.ID
 	rec.Candidate = observedCandidate(ctx, fresh)
 	var stored bool
-	err := db.WithTx(ctx, func(ctx context.Context) error {
+	// Reserve the writer before the duplicate read. A deferred transaction
+	// cannot upgrade its snapshot after another WAL connection commits, and
+	// busy_timeout does not recover it: the event and the notice roll back
+	// together and this returns false.
+	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
 		if progressDuplicate(ctx, db, fresh.ID, kind, rec) {
 			return nil
+		}
+		if progressReadBarrier != nil {
+			progressReadBarrier()
 		}
 		if err := insertEvent(ctx, db, fresh.ID, kind, rec); err != nil {
 			return err

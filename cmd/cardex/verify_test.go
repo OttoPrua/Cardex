@@ -463,7 +463,8 @@ func TestInspectRecordedEvidenceUsesNewestAttempt(t *testing.T) {
 		t.Fatalf("running attempt reused historical success: %+v", ev)
 	}
 	code, out, diagnostic := runMain(t, "--home", home, "verify", card.ID, "--json")
-	if code == 0 || diagnostic != "" || !strings.Contains(out, `"result":"incomplete"`) || strings.Contains(out, "head-old") {
+	var running verifyView
+	if code == 0 || diagnostic != "" || json.Unmarshal([]byte(out), &running) != nil || running.Result != "incomplete" || strings.Contains(out, "head-old") {
 		t.Fatalf("verify CLI treated history as current: code=%d out=%s diag=%s", code, out, diagnostic)
 	}
 	assertVerifyJSONKeys(t, out)
@@ -626,7 +627,8 @@ func TestInspectRecordedEvidenceKeepsPendingQuestionOffVerifiedJSON(t *testing.T
 		t.Fatalf("pending question changed the verify judgment: %+v", ev)
 	}
 	code, out, diagnostic := runMain(t, "--home", home, "verify", card.ID, "--json")
-	if code != 0 || diagnostic != "" || !strings.Contains(out, `"result":"verified"`) || strings.Contains(out, "pending_question") {
+	var view verifyView
+	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &view) != nil || view.Result != "verified" || strings.Contains(out, "pending_question") {
 		t.Fatalf("verify JSON changed for a pending question: code=%d out=%s diag=%s", code, out, diagnostic)
 	}
 	assertVerifyJSONKeys(t, out)

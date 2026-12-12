@@ -20,8 +20,12 @@ type fileConfig struct {
 		Channels   map[string]runner.GrokApproval `json:"channels"`
 		Objectives map[string]runner.GrokApproval `json:"objectives"`
 	} `json:"grok_approval"`
-	invalid bool
-	loaded  bool
+	// ProgressEvents lets the host persist structured progress, blocked, and
+	// decision_required lines from executor output. Absent or false keeps the
+	// existing capture path, harvest, and result file behavior.
+	ProgressEvents bool `json:"progress_events"`
+	invalid        bool
+	loaded         bool
 }
 
 func loadConfig(home string) fileConfig {

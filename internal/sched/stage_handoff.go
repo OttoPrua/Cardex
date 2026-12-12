@@ -34,19 +34,23 @@ type stageLink struct {
 }
 
 type stageHandoff struct {
-	Version            int                   `json:"version"`
-	Stage              string                `json:"stage"`
-	TargetCard         string                `json:"target_card"`
-	TargetBase         string                `json:"target_base"`
-	Source             harvest.StageEvidence `json:"source"`
-	FrozenDiff         *stageDiff            `json:"diff,omitempty"`
-	ReworkNote         string                `json:"review_note,omitempty"`
-	SourceTask         string                `json:"source_task"`
-	Constraints        []string              `json:"constraints"`
-	Decisions          []stageDecision       `json:"decisions"`
-	Unresolved         []stageDecision       `json:"unresolved"`
-	RepoReferences     []string              `json:"repo_references"`
-	EvidenceReferences []stageReference      `json:"evidence_references"`
+	Version    int                   `json:"version"`
+	Stage      string                `json:"stage"`
+	TargetCard string                `json:"target_card"`
+	TargetBase string                `json:"target_base"`
+	Source     harvest.StageEvidence `json:"source"`
+	FrozenDiff *stageDiff            `json:"diff,omitempty"`
+	// ReviewScope is the optional range from the previous candidate to this
+	// one. It stays off unless that ancestry is proven, and it never replaces
+	// the cumulative FrozenDiff.
+	ReviewScope        *reviewScope     `json:"review_scope,omitempty"`
+	ReworkNote         string           `json:"review_note,omitempty"`
+	SourceTask         string           `json:"source_task"`
+	Constraints        []string         `json:"constraints"`
+	Decisions          []stageDecision  `json:"decisions"`
+	Unresolved         []stageDecision  `json:"unresolved"`
+	RepoReferences     []string         `json:"repo_references"`
+	EvidenceReferences []stageReference `json:"evidence_references"`
 	// ShortEvidence reuses the harvest pack on the existing stage input.
 	// It is omitted when attaching it would replace that input with the
 	// cold/fallback path (#98). A missing pack is the unknown document.
@@ -617,6 +621,27 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 				return nil, false, err
 			}
 			if acceptsAcceptanceSpec(data, candidate) {
+				data = candidate
+				record.AcceptanceSpec = spec
+			}
+		}
+	}
+	if link.Mode == "independent_review" && incrementalReviewScopeEnabled(r.Home) {
+		// Derive only after the handoff already fits, including a frozen spec
+		// when one was accepted. A missing switch, an unproven ancestor, or a
+		// scope that would crowd out frozen evidence leaves these bytes as they are.
+		scope, err := deriveIncrementalReviewScope(ctx, db, source, sourceAttempt, repo, record.FrozenDiff)
+		if err != nil {
+			return nil, false, err
+		}
+		if scope != nil {
+			withScope := record
+			withScope.ReviewScope = scope
+			candidate, err := fitStageHandoff(withScope)
+			if err != nil {
+				return nil, false, err
+			}
+			if acceptsReviewScope(data, candidate) {
 				data = candidate
 			}
 		}

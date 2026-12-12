@@ -32,6 +32,10 @@ type Config struct {
 	Budgets            map[model.CardKind]model.Budget
 	NotifyFallback     string
 	Warnings           []string
+	// DeduplicateAppendedTest omits one automatically appended project test
+	// at merge time when it repeats the last card acceptance command.
+	// Empty config leaves it false, so merge checks stay as they are.
+	DeduplicateAppendedTest bool
 
 	SubscriptionRouting SubscriptionRoutingConfig
 }
@@ -109,6 +113,7 @@ func LoadConfig(home string) Config {
 	}
 	applyNotify(&cfg, top)
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
+	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
 	raw, ok := top["loop"]
 	if !ok {
 		return cfg
@@ -219,9 +224,25 @@ func applyNotify(cfg *Config, top map[string]json.RawMessage) {
 	cfg.NotifyFallback = strings.TrimSpace(dest)
 }
 
+// applyDeduplicateAppendedTest reads the home-level equivalent of a project
+// opt-in. A projects-table column would be a schema migration for one bool,
+// so the switch lives in the existing config.json loader. Absent, empty, or
+// unparsable values stay off.
+func applyDeduplicateAppendedTest(cfg *Config, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var enabled bool
+	if err := json.Unmarshal(raw, &enabled); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "deduplicate_appended_test unparsable")
+		return
+	}
+	cfg.DeduplicateAppendedTest = enabled
+}
+
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test":
 		return true
 	default:
 		return false

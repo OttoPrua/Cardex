@@ -135,7 +135,7 @@ func TestDispatchSkillBatchReceiptTriage(t *testing.T) {
 			"do not deduplicate it permanently across rounds",
 			"If nothing changed, stop; do not read summary",
 			"`cardex --json card show <ids...> --receipt`",
-			"existing receipt",
+			"enhanced receipt",
 			"does not grant approval",
 			"one-line summary is not acceptance proof",
 			"at most one receipt query",
@@ -166,7 +166,7 @@ func TestDispatchSkillBatchReceiptTriage(t *testing.T) {
 			"不能跨轮次永久去重",
 			"没有变化就停，不读取 summary",
 			"`cardex --json card show <ids...> --receipt`",
-			"现有 receipt",
+			"增强回执",
 			"不授予批准",
 			"一行摘要当成验收证明",
 			"最多一次 receipt 查询",
@@ -275,9 +275,220 @@ func TestDispatchSkillBatchReceiptTriage(t *testing.T) {
 	}
 }
 
+// TestDispatchSkillEnhancedReceiptTriage locks M2.1b: routine verification
+// reads one enhanced receipt, and per-card verify or detail runs only for
+// attention, missing evidence, an expired review, or a status that cannot
+// be confirmed. The receipt states facts; it does not approve or merge.
+func TestDispatchSkillEnhancedReceiptTriage(t *testing.T) {
+	root := moduleRoot(t)
+	skill := string(readRepoFile(t, filepath.Join(root, "skills", "cardex-dispatch", "SKILL.md")))
+	_, check, found := strings.Cut(skill, "- **Check:**")
+	if !found {
+		t.Fatal("skill has no Check bullet")
+	}
+	check, _, _ = strings.Cut(check, "\n- ")
+	guideFull := string(readRepoFile(t, filepath.Join(root, "docs", "v2", "agent-guide.md")))
+	guide, _, _ := strings.Cut(guideFull, "\n## ")
+	for _, spec := range []struct {
+		name    string
+		text    string
+		phrases []string
+	}{
+		{"skill", check, []string{
+			"`cardex --json card show <ids...> --receipt --evidence`",
+			"Routine verification reads this enhanced receipt",
+			"latest attempt",
+			"`attempt_id`",
+			"candidate",
+			"`candidate_head`",
+			"acceptance",
+			"`acceptance_state`",
+			"`verify_result`",
+			"review freshness",
+			"`review_state`",
+			"`attention`",
+			"states verified facts only",
+			"it is not `safe_to_merge`",
+			"do not lower that bar",
+			"do not change the merge gate",
+			"empty `attention`",
+			"evidence present",
+			"review that is not expired",
+			"status that can be confirmed",
+			"no per-card verify",
+			"old eight fields",
+			"do not require that format to change",
+			"`review_state` `unknown` is not an approved skip",
+			"Expand per-card verify or detail only when `attention` is non-empty, evidence is missing, the review is expired, or the status cannot be confirmed",
+			"Evidence missing or a status that cannot be confirmed",
+			"do not deduplicate a later result by card ID alone",
+			"`card_id`, `attempt_id`, or status differs",
+		}},
+		{"guide", guide, []string{
+			"`cardex --json card show <ids...> --receipt --evidence`",
+			"常规核验默认读这份增强回执",
+			"最新 attempt",
+			"`attempt_id`",
+			"候选",
+			"`candidate_head`",
+			"验收状态",
+			"`acceptance_state`",
+			"`verify_result`",
+			"复核新鲜度",
+			"`review_state`",
+			"`attention` 原因",
+			"只陈述已核实事实",
+			"不是 `safe_to_merge`",
+			"不降低 verified",
+			"不改变合并门禁",
+			"`attention` 为空",
+			"证据齐全",
+			"复核未过期",
+			"状态可以确认",
+			"没有逐卡 verify",
+			"旧的八字段",
+			"不要要求改变旧的八字段格式",
+			"不是已批准的跳过",
+			"只有 `attention` 非空、证据缺失、复核过期或状态无法确认时，才逐卡展开 verify 或详情",
+			"证据缺失或状态无法确认",
+			"不能只按 card ID 去重",
+			"`card_id`、`attempt_id` 或状态不同就是新结果",
+		}},
+	} {
+		for _, phrase := range spec.phrases {
+			if !strings.Contains(spec.text, phrase) {
+				t.Errorf("%s enhanced-receipt instructions lack %q", spec.name, phrase)
+			}
+		}
+	}
+	for _, banned := range []string{"safe_to_merge=true", "safe_to_merge` true"} {
+		if strings.Contains(skill, banned) || strings.Contains(guide, banned) {
+			t.Errorf("docs grant merge via %q", banned)
+		}
+	}
+
+	normal := make([]receiptCard, 10)
+	for i := range normal {
+		normal[i] = normalEvidenceCard(fmt.Sprintf("n%d", i))
+	}
+	const baselineVerify = 10 // one verify per normal card before enhanced-receipt triage
+	got := triageReceipts(receiptRound{Actionable: true, Cards: normal})
+	if got.Proactive != 0 || got.Receipt != 1 || got.Summary != 0 || got.Verify != 0 {
+		t.Fatalf("10 normal enhanced cards: %+v", got)
+	}
+	if drop := baselineVerify - got.Verify; drop*100 < baselineVerify*60 {
+		t.Fatalf("normal-card verify drop %d/%d is under 60%%", drop, baselineVerify)
+	}
+	for _, card := range normal {
+		if receiptGrantsMerge(card) {
+			t.Fatalf("normal card %s was treated as safe_to_merge", card.ID)
+		}
+	}
+
+	attentionOnly := normalEvidenceCard("attn")
+	attentionOnly.Attention = []string{"acceptance_failed"}
+	attentionOnly.VerifyResult = "failed"
+	missing := normalEvidenceCard("miss")
+	missing.EvidenceMissing = true
+	missing.VerifyResult = "incomplete"
+	unconfirmed := normalEvidenceCard("soft")
+	unconfirmed.StatusUnconfirmed = true
+	unconfirmed.VerifyResult = "incomplete"
+	unconfirmed.Attention = []string{"snapshot_unavailable"}
+	stale := normalEvidenceCard("stale")
+	stale.ReviewHead = "unknown"
+	stale.Attention = []string{"review_stale"}
+	stale.VerifyResult = "verified"
+	pending := normalEvidenceCard("ask")
+	pending.Status = "needs_input"
+	pending.PendingID = "q1"
+	pending.Attention = []string{"pending_question"}
+	owner := normalEvidenceCard("own")
+	owner.OwnerOnly = true
+
+	mixedCards := append(append([]receiptCard{}, normal...), attentionOnly, missing, unconfirmed, stale, pending, owner)
+	mixed := triageReceipts(receiptRound{Actionable: true, Cards: mixedCards})
+	if mixed.Receipt != 1 || mixed.Proactive != 0 {
+		t.Fatalf("enhanced mixed round queries: %+v", mixed)
+	}
+	if mixed.Summary != 3 || mixed.Verify != 3 || mixed.Question != 1 || mixed.Relay != 1 {
+		t.Fatalf("enhanced expands = %+v, want summary 3 verify 3 question 1 relay 1", mixed)
+	}
+	for _, id := range []string{"n0", "n9"} {
+		if kinds := mixed.Surfaced[id]; len(kinds) != 0 {
+			t.Fatalf("normal enhanced card %s expanded: %v", id, kinds)
+		}
+		if receiptGrantsMerge(normalEvidenceCard(id)) {
+			t.Fatalf("verified card %s granted merge", id)
+		}
+	}
+	wantKinds := map[string][]string{
+		"attn":  {"attention"},
+		"miss":  {"missing-evidence"},
+		"soft":  {"attention", "unconfirmed"},
+		"stale": {"expired", "attention"},
+		"ask":   {"pending", "attention"},
+		"own":   {"owner-only"},
+	}
+	for id, want := range wantKinds {
+		if got := mixed.Surfaced[id]; !sameStrings(got, want) {
+			t.Fatalf("card %s surfaced %v, want %v", id, got, want)
+		}
+	}
+	if receiptGrantsMerge(stale) || receiptGrantsMerge(attentionOnly) {
+		t.Fatal("exception receipt was treated as approval or safe_to_merge")
+	}
+
+	seen := normalEvidenceCard("n0")
+	retried := seen
+	retried.AttemptID = "a-next"
+	if receiptHandledKey(seen) == receiptHandledKey(retried) {
+		t.Fatal("new attempt_id was deduplicated by card ID")
+	}
+	moved := seen
+	moved.Status = "failed"
+	if receiptHandledKey(seen) == receiptHandledKey(moved) {
+		t.Fatal("status change was deduplicated")
+	}
+	reviewed := seen
+	reviewed.ReviewState = "stale"
+	reviewed.Attention = []string{"review_stale"}
+	if receiptHandledKey(seen) == receiptHandledKey(reviewed) {
+		t.Fatal("review_state change was deduplicated")
+	}
+	if receiptHandledKey(seen) != receiptHandledKey(normalEvidenceCard("n0")) {
+		t.Fatal("same card_id, attempt_id, and status was not a stable handled key")
+	}
+}
+
 type receiptCard struct {
 	ID, Status, Outcome, ReviewVerdict, ReviewHead, PendingID string
-	OwnerOnly                                                 bool
+	AttemptID, VerifyResult, ReviewState                      string
+	Attention                                                 []string
+	OwnerOnly, EvidenceMissing, StatusUnconfirmed             bool
+}
+
+func normalEvidenceCard(id string) receiptCard {
+	return receiptCard{
+		ID: id, Status: "merged", Outcome: "passed",
+		ReviewVerdict: "pass", ReviewHead: strings.Repeat("ab", 20),
+		ReviewState: "current", AttemptID: "a-" + id, VerifyResult: "verified",
+	}
+}
+
+// receiptHandledKey is card_id + attempt_id + status, plus the fact fields
+// that make a later enhanced receipt a new result. Card ID alone is not a key.
+func receiptHandledKey(card receiptCard) string {
+	return strings.Join([]string{
+		card.ID, card.AttemptID, card.Status, card.VerifyResult, card.ReviewState,
+		strings.Join(card.Attention, ","),
+	}, "\x00")
+}
+
+// receiptGrantsMerge is always false. An enhanced receipt states verified
+// facts and never carries safe_to_merge or an automatic approval.
+func receiptGrantsMerge(receiptCard) bool {
+	return false
 }
 
 type receiptRound struct {
@@ -306,10 +517,18 @@ func triageReceipts(in receiptRound) receiptTriage {
 			out.Relay++
 			continue
 		}
-		if containsString(kinds, "failure") || containsString(kinds, "expired") {
+		detail := containsString(kinds, "failure") || containsString(kinds, "expired")
+		verify := containsString(kinds, "expired")
+		if containsString(kinds, "missing-evidence") || containsString(kinds, "unconfirmed") {
+			verify = true
+		}
+		if containsString(kinds, "attention") && !detail && !containsString(kinds, "pending") {
+			detail = true
+		}
+		if detail {
 			out.Summary++
 		}
-		if containsString(kinds, "expired") {
+		if verify {
 			out.Verify++
 		}
 		if containsString(kinds, "pending") {
@@ -334,8 +553,17 @@ func receiptExceptionKinds(card receiptCard) []string {
 	if card.PendingID != "" || card.Status == "needs_input" {
 		kinds = append(kinds, "pending")
 	}
-	if verdict != "unknown" && card.ReviewHead == "unknown" {
+	if (verdict != "unknown" && card.ReviewHead == "unknown") || card.ReviewState == "stale" {
 		kinds = append(kinds, "expired")
+	}
+	if len(card.Attention) > 0 {
+		kinds = append(kinds, "attention")
+	}
+	if card.EvidenceMissing {
+		kinds = append(kinds, "missing-evidence")
+	}
+	if card.StatusUnconfirmed {
+		kinds = append(kinds, "unconfirmed")
 	}
 	return kinds
 }

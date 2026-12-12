@@ -10,4 +10,11 @@
 // Token components stay separate. A cumulative thread snapshot is counted
 // once, tool-call counts and tool byte totals are not provider tokens, and
 // strict or synthetic evidence is not added to ordinary totals.
+//
+// Tool attribution reads Attempt.ToolStream only. An empty stream leaves the
+// report unchanged. The stream is scanned as top-level protocol events, so
+// JSON inside model text is not a tool call. Result bytes stay beside token
+// components; input that cannot be assigned to a tool is unattributed.
+// Management fields are reserved with partial coverage and are not filled
+// from CLI call counts.
 package usage

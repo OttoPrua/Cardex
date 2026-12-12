@@ -461,6 +461,93 @@ func TestDispatchSkillEnhancedReceiptTriage(t *testing.T) {
 	}
 }
 
+// TestDispatchSkillExceptionSplit locks SL-M1 through SL-M4: classify a failed
+// dev card, a blocked review, or repeated rework before the next dispatch.
+// Receipt fields, the merge gate, and the Check inspection rules stay put.
+func TestDispatchSkillExceptionSplit(t *testing.T) {
+	root := moduleRoot(t)
+	skill := string(readRepoFile(t, filepath.Join(root, "skills", "cardex-dispatch", "SKILL.md")))
+	section := markdownSection(t, skill, "## Classifying a stuck card")
+	for _, phrase := range []string{
+		"Execution fault（执行故障）",
+		"`retry`, or switch channel",
+		"Implementation defect（实现缺陷）",
+		"Rework the original card, or `repair`",
+		"Missing evidence（证据缺失）",
+		"Restore the evidence, then review again",
+		"Plan problem（方案问题）",
+		"`--kind research`",
+		"read-only `--kind design`",
+		"使用者（owner） must decide（需要使用者（owner）决定）",
+		"Hand it to 使用者（owner）",
+		"temporary fault",
+		"single assertion failure",
+		"one ordinary conflict",
+		"do not open a design card",
+		"two rounds of substantially different fixes",
+		"does not require a design card",
+		"two confirmed constraints",
+		"public interface",
+		"state model",
+		"data ownership",
+		"recovery semantics",
+		"module boundary",
+		"two or more independent dev cards",
+		"lower-cost or lower-risk alternative",
+		"significant resources",
+		"does not change product code",
+		"does not change a frozen direction",
+		"does not lower acceptance",
+		"does not start implementation",
+		"`card add --kind design`",
+		"Do not pass `--node`",
+		"even when the objective already has a design node",
+		"does not occupy a design node",
+		"Do not write `## 子节点`, `## 开放问题`, or `## 可冻结`",
+		"one-word freeze answer",
+		"still `needs_input`",
+		"Do not `--dep`",
+		"Do not add a scheduled inspection",
+		"enhanced receipt",
+		"expand only exceptions",
+		"Do not change receipt fields or the merge gate",
+		"keep the candidate",
+		"resume precondition",
+		"`base_commit`",
+		"`candidate_head`",
+		"does not turn `blocked` into `pass`",
+		"`approve`",
+		"temporary rebase",
+		"partial test",
+		"acceptance timeout that still has its candidate",
+		"missing frozen diff",
+		"`no_output` inventory card left in `needs_input`",
+	} {
+		if !strings.Contains(section, phrase) {
+			t.Errorf("exception split lacks %q", phrase)
+		}
+	}
+	for _, preserved := range []string{
+		"Proactive inspections stay at 0",
+		"do not change the merge gate",
+		"old eight fields",
+		"it is not `safe_to_merge`",
+	} {
+		if !strings.Contains(skill, preserved) {
+			t.Errorf("skill dropped preserved receipt rule %q", preserved)
+		}
+	}
+	for _, banned := range []string{
+		"Otto",
+		"pass that `--node`",
+		"does not reopen, freeze, or replan",
+	} {
+		if strings.Contains(section, banned) {
+			t.Errorf("exception split still says %q", banned)
+		}
+	}
+}
+
 type receiptCard struct {
 	ID, Status, Outcome, ReviewVerdict, ReviewHead, PendingID string
 	AttemptID, VerifyResult, ReviewState                      string

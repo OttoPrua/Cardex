@@ -255,6 +255,7 @@ parameters:
   list    --objective --changed-since <RFC3339> --fields <name> [--origin <kind:id>] --json
   show    <id> --brief --claims --attempts all [--origin <kind:id>] --json --summary
   show    <id>... --receipt --json
+  show    <id>... --receipt --evidence --json
   cancel  <id>
   retry   <id>
   pause   <id>

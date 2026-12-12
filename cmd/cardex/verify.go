@@ -216,6 +216,7 @@ const (
 	attentionAcceptanceFailed    = "acceptance_failed"
 	attentionMissingExit         = "missing_exit_code"
 	attentionCandidateChanged    = "candidate_changed"
+	attentionCandidateUnresolved = "candidate_unresolved"
 	attentionReviewStale         = "review_stale"
 	attentionReviewUnknown       = "review_unknown"
 	attentionPendingQuestion     = "pending_question"
@@ -236,6 +237,7 @@ type RecordedEvidence struct {
 	ReviewState       string
 	ReviewVerdict     string
 	ReviewHead        string
+	ReviewPhase       string
 	PendingQuestionID string
 	Attention         []string
 }
@@ -255,7 +257,7 @@ func inspectRecordedEvidence(ctx context.Context, db *store.Store, home, cardID 
 	}
 	view := verifyAttempt(home, card, attempt)
 
-	var reviewState, reviewVerdict, reviewHead string
+	var reviewState, reviewVerdict, reviewHead, reviewPhase string
 	if card.Kind == model.KindReview {
 		reviewState = db.ReviewCardFreshness(ctx, card, attempt)
 		reviewHead = view.recordedReviewHead
@@ -268,6 +270,11 @@ func inspectRecordedEvidence(ctx context.Context, db *store.Store, home, cardID 
 		reviewHead = progress.ReviewedHead
 		if reviewState == store.VerdictStateCurrent {
 			reviewVerdict = progress.Verdict
+		}
+		// An explicit skip is a policy, not an unknown verdict and not a pass.
+		if progress.Phase == "skipped" {
+			reviewPhase = progress.Phase
+			reviewVerdict = ""
 		}
 	}
 	view.ReviewState = reviewState
@@ -288,6 +295,7 @@ func inspectRecordedEvidence(ctx context.Context, db *store.Store, home, cardID 
 		ReviewState:       reviewState,
 		ReviewVerdict:     reviewVerdict,
 		ReviewHead:        reviewHead,
+		ReviewPhase:       reviewPhase,
 		PendingQuestionID: pending,
 		Attention:         recordedAttention(attempt, view, reviewState, attemptHead, candidateHead, pending),
 	}
@@ -378,6 +386,8 @@ func recordedAttention(attempt model.Attempt, view verifyView, reviewState, atte
 	}
 	if attemptHead != "" && candidateHead != "" && attemptHead != candidateHead {
 		out = append(out, attentionCandidateChanged)
+	} else if attemptHead != "" && candidateHead == "" {
+		out = append(out, attentionCandidateUnresolved)
 	}
 	switch reviewState {
 	case store.VerdictStateStale:

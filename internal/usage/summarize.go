@@ -281,6 +281,7 @@ type resolved struct {
 	LegacyOnly   bool
 	Comparable   bool
 	Overflow     bool
+	Tools        *ToolReport
 }
 
 func resolveAttempt(a Attempt) resolved {
@@ -324,6 +325,13 @@ func resolveAttempt(a Attempt) resolved {
 	}
 	if item.Quality == QualityConflict {
 		item.Cumulative = false
+	}
+	if strings.TrimSpace(a.ToolStream) != "" {
+		var trusted *int64
+		if item.Quality == QualityPartial || item.Quality == QualityTerminal {
+			trusted = cloneIntPtr(item.Input)
+		}
+		item.Tools = parseToolStream(a.ToolStream, trusted)
 	}
 	return item
 }
@@ -382,10 +390,11 @@ func clearTrusted(item *resolved) {
 	item.LegacyOnly = false
 	item.Comparable = false
 	item.Overflow = false
+	item.Tools = nil
 }
 
 func attemptEqual(a, b Attempt) bool {
-	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) {
+	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) {
 		return false
 	}
 	if !legacyEqual(a.Legacy, b.Legacy) {
@@ -852,6 +861,13 @@ func assembleRoot(root Card, cards []Card, attempts []resolved) Root {
 	out.Complete = completeOf(attempts, EvidenceNormal, out.Overflow)
 	out.Strict = evidenceCost(strict)
 	out.Synthetic = evidenceCost(synthetic)
+	out.Tools = rollupTools(ordinary, toolRollup{})
+	if out.Strict != nil {
+		out.Strict.Tools = rollupTools(strict, toolRollup{})
+	}
+	if out.Synthetic != nil {
+		out.Synthetic.Tools = rollupTools(synthetic, toolRollup{})
+	}
 	return out
 }
 
@@ -894,6 +910,13 @@ func assembleShared(objective string, cards []Card, attempts []resolved) Shared 
 	out.Complete = completeOf(attempts, EvidenceNormal, out.Overflow)
 	out.Strict = evidenceCost(strict)
 	out.Synthetic = evidenceCost(synthetic)
+	out.Tools = rollupTools(ordinary, toolRollup{})
+	if out.Strict != nil {
+		out.Strict.Tools = rollupTools(strict, toolRollup{})
+	}
+	if out.Synthetic != nil {
+		out.Synthetic.Tools = rollupTools(synthetic, toolRollup{})
+	}
 	return out
 }
 
@@ -962,6 +985,14 @@ func assembleUnknown(cards []UnattributedCard, attempts []resolved) Unknown {
 	out.Metering = meteringOf(attempts, EvidenceNormal)
 	out.Strict = incompleteEvidence(evidenceCost(strict))
 	out.Synthetic = incompleteEvidence(evidenceCost(synthetic))
+	unknownTools := toolRollup{forcePartial: true, dropFullUnattributed: true}
+	out.Tools = rollupTools(ordinary, unknownTools)
+	if out.Strict != nil {
+		out.Strict.Tools = rollupTools(strict, unknownTools)
+	}
+	if out.Synthetic != nil {
+		out.Synthetic.Tools = rollupTools(synthetic, unknownTools)
+	}
 	return out
 }
 
@@ -1006,7 +1037,7 @@ func assembleStages(attempts []resolved) []Stage {
 		for _, item := range ordinary {
 			fields.add(item)
 		}
-		out = append(out, Stage{
+		stage := Stage{
 			Kind:      kind,
 			Attempts:  len(items),
 			Retries:   retries,
@@ -1014,7 +1045,15 @@ func assembleStages(attempts []resolved) []Stage {
 			Metering:  meteringOf(items, EvidenceNormal),
 			Strict:    evidenceCost(strict),
 			Synthetic: evidenceCost(synthetic),
-		})
+			Tools:     rollupTools(ordinary, toolRollup{}),
+		}
+		if stage.Strict != nil {
+			stage.Strict.Tools = rollupTools(strict, toolRollup{})
+		}
+		if stage.Synthetic != nil {
+			stage.Synthetic.Tools = rollupTools(synthetic, toolRollup{})
+		}
+		out = append(out, stage)
 	}
 	return out
 }
@@ -1056,6 +1095,7 @@ func views(items []resolved) []AttemptView {
 			LegacyTokens:  cloneIntPtr(item.LegacyTokens),
 			ReceiptTotal:  cloneIntPtr(item.ReceiptTotal),
 			LegacyMatch:   item.LegacyMatch,
+			Tools:         item.Tools,
 		}
 		out = append(out, view)
 	}

@@ -11,7 +11,8 @@ import (
 
 // Progress reports from a running executor are ordinary attempt events.
 // The host supplies card, attempt, and candidate. These kinds do not write
-// cards, open a successor, or change scheduler status.
+// cards, open a successor, or change scheduler status. blocked and
+// decision_required also queue one lifecycle notice; progress does not.
 const (
 	progressEventProgress         = "progress"
 	progressEventBlocked          = "blocked"
@@ -19,11 +20,15 @@ const (
 )
 
 func appendEvent(ctx context.Context, db *store.Store, attemptID, kind string, data any) {
+	_ = insertEvent(ctx, db, attemptID, kind, data)
+}
+
+func insertEvent(ctx context.Context, db *store.Store, attemptID, kind string, data any) error {
 	raw, err := json.Marshal(data)
 	if err != nil {
-		return
+		return err
 	}
-	_ = db.AppendEvent(ctx, &model.Event{
+	return db.AppendEvent(ctx, &model.Event{
 		Entity: "attempt:" + attemptID,
 		Type:   kind,
 		Data:   raw,

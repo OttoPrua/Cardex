@@ -144,11 +144,40 @@ func acceptProgressLine(ctx context.Context, db *store.Store, attempt model.Atte
 	rec.CardID = fresh.Card
 	rec.AttemptID = fresh.ID
 	rec.Candidate = observedCandidate(ctx, fresh)
-	if progressDuplicate(ctx, db, fresh.ID, kind, rec) {
-		return false
-	}
-	appendEvent(ctx, db, fresh.ID, kind, rec)
-	return true
+	var stored bool
+	err := db.WithTx(ctx, func(ctx context.Context) error {
+		if progressDuplicate(ctx, db, fresh.ID, kind, rec) {
+			return nil
+		}
+		if err := insertEvent(ctx, db, fresh.ID, kind, rec); err != nil {
+			return err
+		}
+		stored = true
+		if kind != progressEventBlocked && kind != progressEventDecisionRequired {
+			return nil
+		}
+		card, err := db.GetCard(ctx, fresh.Card)
+		if err != nil {
+			return err
+		}
+		noted := fresh
+		if rec.Candidate != "" {
+			noted.HeadCommit = rec.Candidate
+		}
+		dedupe, err := json.Marshal(normalizeProgress(rec))
+		if err != nil {
+			return err
+		}
+		return db.NoteProgressNotice(ctx, card, noted, store.ProgressNotice{
+			Kind:            kind,
+			Category:        rec.Category,
+			Blocker:         rec.Blocker,
+			RequestedAction: rec.RequestedAction,
+			Candidate:       rec.Candidate,
+			Dedupe:          string(dedupe),
+		})
+	})
+	return err == nil && stored
 }
 
 func parseProgressLine(line []byte) (string, progressRecord, bool) {

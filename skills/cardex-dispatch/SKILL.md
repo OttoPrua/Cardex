@@ -35,10 +35,12 @@ One card is one independently acceptable change. `--title` is one sentence. `--b
 | `--objective`, `--title`, `--body` | On every card. `--kind` defaults to `dev`. |
 | `--claim` | `path` or `path=Symbol` for code this card changes. The lock is those symbols. |
 | `--dep` | Only a real predecessor. The card waits until it finishes. |
-| `--acceptance` | Result command. Repeat the flag for several. Empty uses the project `--test-cmd`. |
+| `--acceptance` | Card-level result command. Repeat the flag for several. Harvest runs only these commands. Empty does not run the project `--test-cmd`, and does not mean that test already passed. |
 | `--origin` | This session as `kind:id` (`codex:<thread>` or `hermes:<profile>/<session>`), or `CARDEX_ORIGIN`. Questions and breakers return here. |
 
-Use [batch import](../../docs/v2/guide.md#批量导入卡) when adding more than one card: `card import` previews a manifest, and `--apply` writes it. Each entry needs `id`, `kind`, `title`, and `body` or `body_file`. `claims`, `deps`, and `acceptance` are optional. Applied cards are `ready`, so a running scheduler can dispatch them.
+An implementation card with a clear impact lists acceptance for the modules that changed and the callers they affect, not the project-wide suite by default. Keep a full, integration, or cross-module check when someone explicitly required it; do not drop those. Do not copy the same project-wide command onto every local card unless that card's risk or the required check needs it. Leaving acceptance empty does not make harvest run the project command. Merge still appends the project `--test-cmd` after the card commands.
+
+Use [batch import](../../docs/v2/guide.md#批量导入卡) when adding more than one card: `card import` previews a manifest, and `--apply` writes it. Each entry needs `id`, `kind`, `title`, and `body` or `body_file`. `claims`, `deps`, and `acceptance` are optional. Omitting `acceptance` does not fill in the project command. Applied cards are `ready`, so a running scheduler can dispatch them.
 
 ## Dispatching parallel work
 

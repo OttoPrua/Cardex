@@ -87,8 +87,21 @@ func TestCardShowReceipt(t *testing.T) {
 		return out.String()
 	}
 	t.Run("multi-card ordering and fields", func(t *testing.T) {
+		out := run(0, "waiting", "merged", "--receipt", "--json")
+		if off := run(0, "waiting", "merged", "--receipt", "--evidence=false", "--json"); off != out {
+			t.Fatalf("--evidence=false changed the receipt\nplain %s\noff %s", out, off)
+		}
+		var raw []map[string]json.RawMessage
+		must(json.Unmarshal([]byte(out), &raw))
+		for _, row := range raw {
+			if len(row) != 8 || row["id"] == nil || row["status"] == nil || row["outcome"] == nil ||
+				row["review_verdict"] == nil || row["review_head"] == nil || row["merged"] == nil ||
+				row["summary_first_line"] == nil || row["pending_question_id"] == nil {
+				t.Fatalf("legacy receipt fields changed: %s", out)
+			}
+		}
 		var got []cardReceipt
-		must(json.Unmarshal([]byte(run(0, "waiting", "merged", "--receipt", "--json")), &got))
+		must(json.Unmarshal([]byte(out), &got))
 		want := []cardReceipt{
 			{ID: "waiting", Status: model.CardNeedsInput, ReviewVerdict: "unknown", ReviewHead: "unknown", PendingQuestionID: "pending"},
 			{ID: "merged", Status: model.CardMerged, Outcome: model.OutcomePassed, ReviewVerdict: "pass",
@@ -166,6 +179,290 @@ func TestCardShowReceipt(t *testing.T) {
 			t.Fatalf("receipt touched absent home: %v", err)
 		}
 	})
+}
+
+func TestCardShowEvidenceReceipt(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	dbPath := filepath.Join(home, "cardex.db")
+	marker := filepath.Join(home, "acceptance-ran")
+	command := "touch " + marker
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateProject(ctx, &model.Project{ID: "p", RepoPath: home}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &model.Objective{
+		ID: "o", Project: "p", Title: "Evidence", Status: model.ObjectiveActive,
+		Mode: model.ModeManual, FreezeMode: model.FreezeSafe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dev := model.Card{ID: "dev", Objective: "o", Title: "Dev", Kind: model.KindDev, Status: model.CardReviewing, Acceptance: []string{command}}
+	plain := model.Card{ID: "plain", Objective: "o", Title: "Plain", Kind: model.KindDev, Status: model.CardDone}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &plain); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	old := model.Attempt{
+		ID: "attempt-old", Card: dev.ID, Index: 0,
+		StartedAt: now.Add(-2 * time.Hour), EndedAt: now.Add(-time.Hour), Outcome: model.OutcomePassed,
+	}
+	if err := db.CreateAttempt(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, home, old, matchingSummary(old, []harvest.AcceptanceResult{{Command: command, Exit: 0}}))
+	writeShowFile(t, home, old.ID, "result.md", "## 结论\n旧结果不该当成当前结果\n")
+	running := model.Attempt{ID: "attempt-new", Card: dev.ID, Index: 1, StartedAt: now}
+	if err := db.CreateAttempt(ctx, &running); err != nil {
+		t.Fatal(err)
+	}
+	skip := model.Card{ID: "held", Objective: "o", Title: "Held", Kind: model.KindDev, Status: model.CardDone}
+	if err := db.CreateCard(ctx, &skip); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]string{"card": "held", "reason": "disabled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		ID: "skip-held", Entity: "card:held", Type: "review_skipped", TS: now, Data: raw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	load := func(wantCode int, ids ...string) (string, []evidenceReceipt) {
+		t.Helper()
+		args := append([]string{"--home", home, "--json", "card", "show"}, ids...)
+		args = append(args, "--receipt", "--evidence")
+		code, out, errb := runMain(t, args...)
+		if code != wantCode {
+			t.Fatalf("code %d want %d; stdout %q stderr %q", code, wantCode, out, errb)
+		}
+		if wantCode != 0 {
+			return out, nil
+		}
+		var got []evidenceReceipt
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatal(err)
+		}
+		return out, got
+	}
+	out, got := load(0, "plain", "dev")
+	if len(got) != 2 || got[0].ID != "plain" || got[1].ID != "dev" {
+		t.Fatalf("order %+v", got)
+	}
+	var rawRows []map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &rawRows); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		"version", "id", "status", "attempt_id", "attempt_index", "attempt_state", "outcome",
+		"base_commit", "attempt_head", "candidate_head", "acceptance_state", "acceptance_total",
+		"acceptance_failed", "acceptance_missing", "verify_result", "review_verdict", "review_head",
+		"review_state", "merged", "pending_question_id", "attention", "summary_first_line",
+	} {
+		if _, ok := rawRows[1][key]; !ok {
+			t.Fatalf("evidence receipt missing %s in %s", key, out)
+		}
+	}
+	runningRow := got[1]
+	if runningRow.AttemptID != running.ID || runningRow.AttemptState != "unsettled" || runningRow.Outcome != "" ||
+		runningRow.VerifyResult == "verified" || runningRow.VerifyResult != "incomplete" ||
+		runningRow.SummaryFirstLine != "" || runningRow.AcceptanceState != acceptancePending ||
+		!receiptHas(runningRow, attentionLatestUnsettled) {
+		t.Fatalf("running attempt reused historical success: %+v", runningRow)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("evidence receipt executed acceptance: %v", err)
+	}
+	_, held := load(0, "held")
+	if len(held) != 1 || held[0].ReviewPhase != "skipped" || held[0].ReviewRequired == nil || *held[0].ReviewRequired ||
+		held[0].ReviewVerdict != "" || held[0].ReviewState == "unknown" || held[0].VerifyResult == "verified" {
+		t.Fatalf("skip was published as a review conclusion: %+v", held)
+	}
+
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load(0, "dev", "--origin", "file:evidence")
+	after, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("evidence receipt modified the database")
+	}
+	if partial, _ := load(1, "dev", "missing"); partial != "" {
+		t.Fatalf("partial evidence receipt %q", partial)
+	}
+	if code, out, _ := runMain(t, "--home", home, "card", "show", "dev", "--evidence"); code != 2 || out != "" {
+		t.Fatalf("evidence without receipt: code=%d out=%q", code, out)
+	}
+	if code, out, _ := runMain(t, "--home", home, "card", "show", "dev", "--receipt", "--evidence"); code != 2 || out != "" {
+		t.Fatalf("evidence without json: code=%d out=%q", code, out)
+	}
+	absent := filepath.Join(home, "absent")
+	if code, out, _ := runMain(t, "--home", absent, "--json", "card", "show", "dev", "--receipt", "--evidence"); code != 1 || out != "" {
+		t.Fatalf("absent home code=%d out=%q", code, out)
+	}
+	if _, err := os.Stat(absent); !os.IsNotExist(err) {
+		t.Fatalf("evidence receipt touched absent home: %v", err)
+	}
+}
+
+func TestCardShowEvidenceReceiptCandidate(t *testing.T) {
+	ctx := context.Background()
+	home, repo := t.TempDir(), t.TempDir()
+	initGit(t, repo, "main")
+	base := gitRev(t, repo, "HEAD")
+	gitCmd(t, repo, "checkout", "-b", "cardex/o/c/dev")
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "work.txt")
+	gitCmd(t, repo, "commit", "-m", "v1")
+	head1 := gitRev(t, repo, "HEAD")
+
+	db := openBriefDB(t, home)
+	if err := db.CreateProject(ctx, &model.Project{ID: "p", RepoPath: repo}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &model.Objective{
+		ID: "o", Project: "p", Title: "Candidate", Status: model.ObjectiveActive,
+		Mode: model.ModeManual, FreezeMode: model.FreezeSafe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dev := model.Card{ID: "dev", Objective: "o", Kind: model.KindDev, Status: model.CardMergeQueued, Acceptance: []string{"recorded only"}}
+	review := model.Card{ID: "rv", Objective: "o", Kind: model.KindReview, Status: model.CardDone, Deps: []string{"dev"}}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &review); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	author := model.Attempt{
+		ID: "author-1", Card: dev.ID, Index: 0, BaseCommit: base, HeadCommit: head1,
+		StartedAt: baseTime.Add(-5 * time.Second), EndedAt: baseTime.Add(-4 * time.Second), Outcome: model.OutcomePassed,
+	}
+	if err := db.CreateAttempt(ctx, &author); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, home, author, matchingSummary(author, []harvest.AcceptanceResult{{Command: "recorded only", Exit: 0}}))
+	reviewAttempt := model.Attempt{
+		ID: "rev-1", Card: review.ID, Index: 0, BaseCommit: head1, Outcome: model.OutcomePassed,
+		StartedAt: baseTime.Add(time.Second), EndedAt: baseTime.Add(2 * time.Second),
+	}
+	if err := db.CreateAttempt(ctx, &reviewAttempt); err != nil {
+		t.Fatal(err)
+	}
+	appendReceiptEvent := func(id, entity, kind string, ts time.Time, data any) {
+		t.Helper()
+		raw, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{ID: id, Entity: entity, Type: kind, TS: ts, Data: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendReceiptEvent("plan-rv", "card:dev", "review_planned", baseTime, map[string]string{
+		"card": "dev", "review": "rv", "mode": "review", "tier": "T3", "reason": "synthetic risk",
+	})
+	appendReceiptEvent("pin-rev-1", "attempt:rev-1", model.ReviewSubjectEvent, baseTime.Add(time.Second), model.PinnedReviewSubject{Subject: "dev"})
+	appendReceiptEvent("v1", "card:dev", "review_verdict", baseTime.Add(4*time.Second), map[string]any{
+		"review_card_id": "rv", "review_attempt_id": "rev-1", "verdict": "pass",
+		"verdict_coordinate": harvest.VerdictCoordinate{Status: harvest.VerdictBound, Base: base, Head: head1},
+	})
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	load := func() evidenceReceipt {
+		t.Helper()
+		code, out, errb := runMain(t, "--home", home, "--json", "card", "show", "dev", "--receipt", "--evidence")
+		if code != 0 || errb != "" {
+			t.Fatalf("receipt code=%d out=%s err=%s", code, out, errb)
+		}
+		var got []evidenceReceipt
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("rows %+v", got)
+		}
+		return got[0]
+	}
+	current := load()
+	if current.VerifyResult != "verified" || current.ReviewVerdict != "pass" || current.ReviewState != store.VerdictStateCurrent ||
+		current.AttemptHead != head1 || current.CandidateHead != head1 || current.Outcome != model.OutcomePassed {
+		t.Fatalf("current candidate was not verified: %+v", current)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "work.txt")
+	gitCmd(t, repo, "commit", "-m", "v2")
+	head2 := gitRev(t, repo, "HEAD")
+	moved := load()
+	if moved.VerifyResult != "verified" || moved.ReviewVerdict != "" || moved.ReviewState != store.VerdictStateStale ||
+		moved.AttemptHead != head1 || moved.CandidateHead != head2 ||
+		!receiptHas(moved, attentionCandidateChanged) || !receiptHas(moved, attentionReviewStale) {
+		t.Fatalf("moved candidate reused the old review: %+v", moved)
+	}
+
+	db = openBriefDB(t, home)
+	stored, err := db.GetCard(ctx, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "checkout", "main")
+	gitCmd(t, repo, "branch", "-D", "cardex/o/c/dev")
+	gone := load()
+	if gone.Merged != true || gone.VerifyResult != "verified" || gone.AttemptHead != head1 || gone.CandidateHead != "" ||
+		gone.ReviewVerdict != "" || gone.ReviewState == store.VerdictStateCurrent ||
+		!receiptHas(gone, attentionCandidateUnresolved) {
+		t.Fatalf("deleted branch reused a candidate or a review conclusion: %+v", gone)
+	}
+
+	db = openBriefDB(t, home)
+	appendReceiptEvent("skip-dev", "card:dev", "review_skipped", baseTime.Add(10*time.Second), map[string]string{"card": "dev", "reason": "disabled"})
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	skipped := load()
+	if skipped.ReviewPhase != "skipped" || skipped.ReviewRequired == nil || *skipped.ReviewRequired ||
+		skipped.ReviewVerdict != "" || skipped.VerifyResult != "verified" {
+		t.Fatalf("explicit skip reused the old pass: %+v", skipped)
+	}
+}
+
+func receiptHas(row evidenceReceipt, code string) bool {
+	for _, item := range row.Attention {
+		if item == code {
+			return true
+		}
+	}
+	return false
 }
 
 func TestCardShowReceiptTemplateSummary(t *testing.T) {

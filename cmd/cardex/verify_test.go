@@ -200,9 +200,10 @@ func TestVerifyAcceptsHarvestedCleanReviewAtExactBase(t *testing.T) {
 		t.Fatalf("clean review was not verified at its exact base: %d %s %s", code, out, diagnostic)
 	}
 	ev := inspectEvidence(t, home, card.ID)
-	if ev.Verify.Result != "verified" || ev.Verify.Head != base || ev.AttemptHead != base {
+	if ev.Verify.Result != "verified" || ev.Verify.Head != base || ev.AttemptHead != base || ev.CandidateHead != "" {
 		t.Fatalf("clean review projection: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 	if ev.ReviewState != store.VerdictStateCurrent && ev.ReviewVerdict != "" {
 		t.Fatalf("unconfirmed review verdict published: %+v", ev)
 	}
@@ -327,6 +328,7 @@ func TestVerifySeparatesHistoricalAndCurrent(t *testing.T) {
 		current.AttemptHead == "" || current.AttemptHead != current.CandidateHead {
 		t.Fatalf("current evidence projection: %+v", current)
 	}
+	assertEvidenceReceipt(t, home, review.ID, current)
 
 	// Advance dev branch: historical review evidence is still verified (exit 0), but review_state=stale.
 	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v2\n"), 0o600); err != nil {
@@ -350,10 +352,12 @@ func TestVerifySeparatesHistoricalAndCurrent(t *testing.T) {
 		!attentionHas(stale, attentionReviewStale) || !attentionHas(stale, attentionCandidateChanged) {
 		t.Fatalf("stale evidence projection: %+v", stale)
 	}
+	assertEvidenceReceipt(t, home, review.ID, stale)
 	devEvidence := inspectEvidence(t, home, dev.ID)
 	if devEvidence.ReviewState != store.VerdictStateCurrent && devEvidence.ReviewVerdict != "" {
 		t.Fatalf("dev card reused a review verdict: %+v", devEvidence)
 	}
+	assertEvidenceReceipt(t, home, dev.ID, devEvidence)
 }
 
 func TestVerifyRejectsUnknownOrPreviouslyDirtyCleanReview(t *testing.T) {
@@ -462,6 +466,7 @@ func TestInspectRecordedEvidenceUsesNewestAttempt(t *testing.T) {
 		ev.AttemptHead != "" || ev.AcceptanceState != acceptancePending || !attentionHas(ev, attentionLatestUnsettled) {
 		t.Fatalf("running attempt reused historical success: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 	code, out, diagnostic := runMain(t, "--home", home, "verify", card.ID, "--json")
 	var running verifyView
 	if code == 0 || diagnostic != "" || json.Unmarshal([]byte(out), &running) != nil || running.Result != "incomplete" || strings.Contains(out, "head-old") {
@@ -483,6 +488,7 @@ func TestInspectRecordedEvidenceUsesNewestAttempt(t *testing.T) {
 		ev.Verify.Attempt != newer.ID || ev.AcceptanceState != acceptanceFailed {
 		t.Fatalf("latest failure was not the judgment: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
 		t.Fatalf("failure inspection executed acceptance: %v", err)
 	}
@@ -499,6 +505,7 @@ func TestInspectRecordedEvidenceUsesNewestAttempt(t *testing.T) {
 	if ev.Verify.Result == "verified" || ev.Verify.Result != "failed" || ev.AcceptanceState != acceptanceTimeout || ev.Latest.ID != newer.ID {
 		t.Fatalf("timeout was certified from history: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 }
 
 func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
@@ -528,6 +535,7 @@ func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
 	if ev.Verify.Result == "verified" || ev.AcceptanceState != acceptanceUnknown || !attentionHas(ev, attentionMissingSummary) {
 		t.Fatalf("missing summary verified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 	if err := os.WriteFile(summaryPath, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -535,12 +543,14 @@ func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
 	if ev.Verify.Result == "verified" || !attentionHas(ev, attentionMissingSummary) {
 		t.Fatalf("corrupt summary verified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 
 	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "one", Exit: 0}}))
 	ev = inspectEvidence(t, home, card.ID)
 	if ev.Verify.Result != "incomplete" || ev.AcceptanceState != acceptanceIncomplete || !attentionHas(ev, attentionMissingExit) {
 		t.Fatalf("missing command certified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 
 	raw, err := json.Marshal(matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "one", Exit: 0}, {Command: "two", Exit: 0}}))
 	if err != nil {
@@ -553,12 +563,14 @@ func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
 	if ev.Verify.Result != "incomplete" || ev.AcceptanceState != acceptanceIncomplete || !attentionHas(ev, attentionMissingExit) {
 		t.Fatalf("missing exit certified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 
 	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "two", Exit: 0}, {Command: "one", Exit: 0}}))
 	ev = inspectEvidence(t, home, card.ID)
 	if ev.Verify.Result != "failed" || ev.AcceptanceState != acceptanceFailed || !attentionHas(ev, attentionAcceptanceChanged) {
 		t.Fatalf("reordered acceptance certified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 
 	passed := matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "one", Exit: 0}, {Command: "two", Exit: 0}})
 	passed.Acceptance[0].Baseline = &harvest.TestBaseline{New: []harvest.TestFailure{{Name: "TestBroken"}}}
@@ -567,6 +579,7 @@ func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
 	if ev.Verify.Result != "failed" || ev.AcceptanceState != acceptanceFailed || !attentionHas(ev, attentionAcceptanceFailed) {
 		t.Fatalf("new baseline failure certified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 
 	db = openBriefDB(t, home)
 	card.Acceptance = []string{"changed"}
@@ -581,6 +594,7 @@ func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
 	if ev.Verify.Result != "failed" || !attentionHas(ev, attentionAcceptanceChanged) {
 		t.Fatalf("changed acceptance reused the old result: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 
 	bare := t.TempDir()
 	db = openBriefDB(t, bare)
@@ -600,6 +614,7 @@ func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
 	if ev.Verify.Result == "verified" || ev.Verify.Result != "incomplete" || ev.AcceptanceState != acceptanceNotDeclared {
 		t.Fatalf("undeclared acceptance verified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, bare, plain.ID, ev)
 }
 
 func TestInspectRecordedEvidenceKeepsPendingQuestionOffVerifiedJSON(t *testing.T) {
@@ -626,6 +641,7 @@ func TestInspectRecordedEvidenceKeepsPendingQuestionOffVerifiedJSON(t *testing.T
 	if ev.Verify.Result != "verified" || ev.PendingQuestionID != question.ID || !attentionHas(ev, attentionPendingQuestion) {
 		t.Fatalf("pending question changed the verify judgment: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 	code, out, diagnostic := runMain(t, "--home", home, "verify", card.ID, "--json")
 	var view verifyView
 	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &view) != nil || view.Result != "verified" || strings.Contains(out, "pending_question") {
@@ -662,6 +678,10 @@ func TestInspectRecordedEvidenceBlocksLiveSnapshot(t *testing.T) {
 	if live.Verify.Result == "verified" || live.AcceptanceState == acceptancePassed || !attentionHas(live, attentionSnapshotUnavailable) {
 		t.Fatalf("live snapshot certified: %+v", live)
 	}
+	code, out, errText := runMain(t, "--home", home, "--json", "card", "show", card.ID, "--receipt", "--evidence")
+	if code != 0 || strings.Contains(out, `"verify_result": "verified"`) || !strings.Contains(out, attentionSnapshotUnavailable) {
+		t.Fatalf("live receipt certified: code=%d out=%s err=%s", code, out, errText)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -669,6 +689,7 @@ func TestInspectRecordedEvidenceBlocksLiveSnapshot(t *testing.T) {
 	if ev.Verify.Result != "verified" || ev.AcceptanceState != acceptancePassed {
 		t.Fatalf("checkpointed evidence was not verified: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, card.ID, ev)
 }
 
 func TestInspectRecordedEvidenceResolvesRepairCandidate(t *testing.T) {
@@ -713,6 +734,7 @@ func TestInspectRecordedEvidenceResolvesRepairCandidate(t *testing.T) {
 	if ev.Verify.Result != "verified" || ev.AttemptHead != tip1 || ev.CandidateHead != tip1 {
 		t.Fatalf("repair candidate did not follow the root tip: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, fix.ID, ev)
 
 	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v2\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -733,6 +755,7 @@ func TestInspectRecordedEvidenceResolvesRepairCandidate(t *testing.T) {
 		!attentionHas(ev, attentionCandidateChanged) {
 		t.Fatalf("moved candidate was folded into the attempt: %+v", ev)
 	}
+	assertEvidenceReceipt(t, home, fix.ID, ev)
 	assertVerifyJSONKeys(t, out)
 }
 
@@ -774,6 +797,48 @@ func writeAttemptSummary(t *testing.T, home string, attempt model.Attempt, summa
 	}
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func assertEvidenceReceipt(t *testing.T, home, id string, ev RecordedEvidence) {
+	t.Helper()
+	args := []string{"--home", home, "--json", "card", "show", id, "--receipt", "--evidence"}
+	code, out, diag := runMain(t, args...)
+	if code != 0 || diag != "" {
+		t.Fatalf("evidence receipt %s: code=%d out=%s diag=%s", id, code, out, diag)
+	}
+	var got []evidenceReceipt
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("evidence receipt rows: %+v", got)
+	}
+	row := got[0]
+	if row.Version != evidenceReceiptVersion || row.ID != id || row.VerifyResult != ev.Verify.Result ||
+		row.AcceptanceState != ev.AcceptanceState || row.AcceptanceTotal != ev.Verify.AcceptanceCount ||
+		row.AcceptanceFailed != ev.Verify.AcceptanceFailed || row.AcceptanceMissing != ev.Verify.AcceptanceMissing ||
+		row.AttemptID != ev.Latest.ID || row.AttemptIndex != ev.Latest.Index || row.AttemptState != evidenceAttemptState(ev.Latest) || row.Outcome != ev.Latest.Outcome ||
+		row.BaseCommit != ev.Latest.BaseCommit || row.AttemptHead != ev.AttemptHead || row.CandidateHead != ev.CandidateHead ||
+		row.ReviewVerdict != ev.ReviewVerdict || row.ReviewState != ev.ReviewState || row.ReviewHead != ev.ReviewHead ||
+		row.PendingQuestionID != ev.PendingQuestionID || row.Merged != (ev.Card.Status == model.CardMerged) ||
+		row.VerifyResult == "verified" && ev.Verify.Result != "verified" {
+		t.Fatalf("receipt %+v does not match evidence %+v", row, ev)
+	}
+	if !sameStrings(row.Attention, ev.Attention) {
+		t.Fatalf("receipt attention %v, evidence %v", row.Attention, ev.Attention)
+	}
+	if ev.ReviewPhase == "skipped" {
+		if row.ReviewPhase != "skipped" || row.ReviewRequired == nil || *row.ReviewRequired || row.ReviewVerdict != "" {
+			t.Fatalf("skipped review was published as a verdict: %+v", row)
+		}
+	} else if row.ReviewPhase != "" || row.ReviewRequired != nil {
+		t.Fatalf("review policy fields appeared without a skip: %+v", row)
+	}
+	_, vout, vdiag := runMain(t, "--home", home, "verify", id, "--json")
+	var view verifyView
+	if vdiag != "" || json.Unmarshal([]byte(vout), &view) != nil || view.Result != row.VerifyResult {
+		t.Fatalf("verify and receipt diverged for %s: receipt %q verify %s diag %s", id, row.VerifyResult, vout, vdiag)
 	}
 }
 

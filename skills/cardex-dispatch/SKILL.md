@@ -51,3 +51,42 @@ Add every card of the batch in one go ([batch import](../../docs/v2/guide.md#批
 Handing a decision to 使用者（owner） is required for a direction freeze, a safe-mode module freeze, a reopen of an already frozen node, a budget exhaustion, a breaker, and an objective-done question. Do not pick those options in this session. A fast-mode module freeze and a detail-layer freeze stay automatic.
 
 If the first line is `owner-only` (or a Hermes wake header contains `owner-only=true`), relay the question to 使用者（owner） at most once, or take no action. Do not investigate or answer it.
+
+## Classifying a stuck card
+
+When a dev card fails, a review is `blocked`, or the same work is reworked again, classify the cause before the next dispatch. Record four facts and stop: what already landed, where it is stuck, who does what next, and whether Otto must decide. Do not write a separate report for the exception. An owner-only wake is relayed and is not classified in this session.
+
+Do not satisfy the classification by reading the repo. Use the expanded receipt, summary, or question that **Check** already allows. A missing fact goes out as `--kind research`. Read that card the way **Investigate** says.
+
+| Class | Next step |
+| --- | --- |
+| Execution fault（执行故障）. Channel drop, timeout, `no_output`, or an interrupt. | `retry`, or switch channel, on the path that already exists. |
+| Implementation defect（实现缺陷）. A reproducible code or test failure, including one failed assertion, or a review that asks for a concrete fix. | Rework the original card, or `repair`. |
+| Missing evidence（证据缺失）. A review is `blocked`, or a frozen diff, acceptance proof, or candidate binding cannot be checked. | Restore the evidence, then review again. |
+| Plan problem（方案问题）. The approach itself cannot meet a confirmed constraint. A missing fact is not yet a plan problem. | `--kind research` when a fact is missing. A separate read-only `--kind design` evaluation when the plan itself is in question. |
+| Otto must decide（需要 Otto 决定）. Direction or scope, a direction freeze, a safe-mode module freeze, reopening a frozen node, budget exhaustion, a breaker, objective done, a lower acceptance bar, or new spend or permission. | Hand it to Otto. This session does not pick the option. |
+
+A temporary fault, a single assertion failure, and one ordinary conflict do not open a design card. One ordinary conflict stays on the existing rebase path. The same problem still open after two rounds of substantially different fixes forces another judgment. Two repeats of the same retry are not those two rounds. The new judgment does not require a design card.
+
+Enter that judgment when any of the following is true. Entering it still does not open a design card unless the plan itself is in question:
+
+1. The current plan cannot satisfy two confirmed constraints at once.
+2. The fix would change a public interface, a state model, data ownership, recovery semantics, or a module boundary.
+3. The same root cause already affects two or more independent dev cards.
+4. The same problem is still unsolved after two rounds of substantially different fixes. This item is the forced judgment above.
+5. The agent provides verifiable evidence of a clearly lower-cost or lower-risk alternative.
+6. Continuing the current plan would spend significant resources, and an alternative needs a comparison first.
+
+`replan` does not replace that comparison. A design conclusion does not authorize implementation.
+
+The design evaluation only compares. It does not change product code, it does not change a frozen direction, it does not lower acceptance, and it does not start implementation. Add it with `card add --kind design`. The body names the objective, the original card, the attempt, the candidate, and the evidence already checked, then compares continuing, the smallest fix, and any real alternative. If the objective already has a design node, pass that `--node`. A missing node does not block the card: the result is still only a comparison, and the card does not reopen, freeze, or replan. Do not `--dep` it on an original card that is still `needs_input`. Put that card's id in the body. `--dep` only a predecessor that must finish first. Leave the original card and its candidate in place while the evaluation runs.
+
+Until the evaluation is confirmed, leave the frozen direction as it is and do not start implementation. After confirmation, continue the original card when the plan still holds. Use `repair` or a new dev card for a local fix. A change to a frozen direction waits for Otto.
+
+Notifications that already reach this thread stay the only wake-up. Do not add a scheduled inspection. Normal results stay on the one enhanced receipt in **Check**; expand only exceptions. Do not change receipt fields or the merge gate.
+
+When the original card is suspended and a candidate still exists, keep the candidate. Write the resume precondition beside the card: the attempt, `base_commit`, `candidate_head`, and the evidence or acceptance that must be restored before resume. Do not clear the card and do not drop the candidate. Do not reuse an approval or an acceptance proof that no longer matches this candidate.
+
+A blocked review stays blocked. `approve` records the answer and does not turn `blocked` into `pass`. A temporary rebase that applies cleanly does not turn it into `pass`. A partial test pass does not turn it into `pass`. The next review has to check the restored evidence against the current candidate.
+
+Apply the split to the situation, not to a fresh design card. An acceptance timeout that still has its candidate, including two timeouts of the same command, is an execution fault: keep the candidate and `retry` on it, with no design card. A rebase review `blocked` on a missing frozen diff is missing evidence: restore the evidence and review again; `approve`, a clean temporary rebase, and partial tests leave it `blocked`. A `no_output` inventory card left in `needs_input` is an execution fault: `retry`, or switch channel, and do not `--dep` a design card on it.

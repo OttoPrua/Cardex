@@ -2,7 +2,9 @@
 
 这是管理 Agent 的按需参考，不必通读。日常派发从 [派发 Skill](../../skills/cardex-dispatch/SKILL.md) 进入。
 
-已验证该目标的通知能送达当前线程时，不做例行巡检，只处理需要行动的通知。没有可靠通知且眼下有明确等待事项时，只执行一次 `cardex wait <id> --until <status> --timeout 5m`，超时就停，不续跑短等待。确实需要查进度时，先用 `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`；与上次查询的时间窗略有重叠，按卡 ID 去重。没有变化就停，确需查看结果才读单卡 `--summary`。
+已验证该目标的通知能送达当前线程时，不做例行巡检，只处理需要行动的通知。主动巡检次数为 0。不要新增定时巡检。没有可靠通知且眼下有明确等待事项时，只执行一次 `cardex wait <id> --until <status> --timeout 5m`，超时就停，不续跑短等待。确实需要查进度时，先用 `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`；与上次查询的时间窗略有重叠，按卡 ID 去重，且只在这个重叠窗口内去重。同一 card ID 重派后的下一轮仍在范围内，不能跨轮次永久去重。没有变化就停，不读取 summary。
+
+本轮收到卡结果时，收集这些 card ID，执行一次 `cardex --json card show <ids...> --receipt`。第一阶段使用现有 receipt。receipt 只是状态投影，不授予批准。不要把 receipt 的一行摘要当成验收证明。正常结果记录并结束，不读逐卡 `--summary`。10 张已有结果的正常卡，结果分流最多一次 receipt 查询。正常卡的逐卡 summary 查询从每张一次降到零，下降至少 70%。只展开异常，漏报数为 0：owner-only、失败、待决问题、复核过期。owner-only（首行是 `owner-only`，或 Hermes 唤醒头包含 `owner-only=true`）转交 使用者（owner），不调查；转交时带上已经拿到的 receipt，不另开 summary。失败（状态 `failed`、非空 outcome 不是 `passed`，或复核结论不是 `pass` 也不是 `unknown`；空的复核结论视为 `unknown`）用 `cardex card show <id> --summary` 展开。待决问题（`pending_question_id` 非空，或状态 `needs_input`）用 `cardex --json question show <id>` 展开，这不代替 使用者（owner） 拍板。复核过期（复核结论不是 `unknown` 且 `review_head` 为 `unknown`，或 `verify` 的 `review_state` 为 `stale`）用 `cardex card show <id> --summary` 和 `cardex verify <id>` 展开。正式验收判断仍保留必要的 `cardex verify <id>`。例行 receipt 分流不代替调查：为回答事实而派出的 research 卡，仍只读它的 `card show --summary` 和结果里的 `## 事实`。
 
 用 `--home <数据目录>` 或 `CARDEX_HOME` 指定数据目录。命令细节见 `cardex <命令> --help`。
 

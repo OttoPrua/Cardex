@@ -478,8 +478,8 @@ func TestDispatchSkillExceptionSplit(t *testing.T) {
 		"Plan problem（方案问题）",
 		"`--kind research`",
 		"read-only `--kind design`",
-		"Otto must decide（需要 Otto 决定）",
-		"Hand it to Otto",
+		"使用者（owner） must decide（需要使用者（owner）决定）",
+		"Hand it to 使用者（owner）",
 		"temporary fault",
 		"single assertion failure",
 		"one ordinary conflict",
@@ -500,6 +500,11 @@ func TestDispatchSkillExceptionSplit(t *testing.T) {
 		"does not lower acceptance",
 		"does not start implementation",
 		"`card add --kind design`",
+		"Do not pass `--node`",
+		"even when the objective already has a design node",
+		"does not occupy a design node",
+		"Do not write `## 子节点`, `## 开放问题`, or `## 可冻结`",
+		"one-word freeze answer",
 		"still `needs_input`",
 		"Do not `--dep`",
 		"Do not add a scheduled inspection",
@@ -532,66 +537,14 @@ func TestDispatchSkillExceptionSplit(t *testing.T) {
 			t.Errorf("skill dropped preserved receipt rule %q", preserved)
 		}
 	}
-
-	// tk05: the same acceptance command timed out twice, and the candidate was still present.
-	tk05 := classifyStuck(stuckInput{
-		Class: "execution fault", CandidatePresent: true, Temporary: true,
-		SameRetryRepeats: 2,
-	})
-	if tk05.Class != "execution fault" || tk05.Next != "retry, or switch channel" || tk05.OpenDesign || !tk05.KeepCandidate || tk05.Rejudge {
-		t.Fatalf("tk05 split = %+v", tk05)
-	}
-	// tk04: rebase review blocked on a missing frozen diff. approve, a clean rebase, and partial tests stay blocked.
-	tk04 := classifyStuck(stuckInput{
-		Class: "missing evidence", CandidatePresent: true, ReviewBlocked: true,
-		Approved: true, TemporaryRebaseClean: true, PartialTestsPass: true,
-	})
-	if tk04.Class != "missing evidence" || tk04.Next != "restore the evidence, then review again" || tk04.OpenDesign || !tk04.KeepCandidate || !tk04.BlockedStaysBlocked {
-		t.Fatalf("tk04 split = %+v", tk04)
-	}
-	if blockedCountsAsPass(true, true, true) {
-		t.Fatal("approve, a clean temporary rebase, or partial tests turned blocked into pass")
-	}
-	// Inventory research no_output, left in needs_input. Do not depend a design card on it.
-	inventory := classifyStuck(stuckInput{Class: "execution fault"})
-	if inventory.Class != "execution fault" || inventory.Next != "retry, or switch channel" || inventory.OpenDesign || inventory.KeepCandidate || designDepAllowed("needs_input", false) {
-		t.Fatalf("inventory split = %+v", inventory)
-	}
-
-	assertion := classifyStuck(stuckInput{Class: "implementation defect", SingleAssertion: true})
-	if assertion.Next != "rework the original card, or repair" || assertion.OpenDesign {
-		t.Fatalf("single assertion = %+v", assertion)
-	}
-	conflict := classifyStuck(stuckInput{OrdinaryConflict: true})
-	if conflict.Class != "ordinary conflict" || conflict.Next != "rebase" || conflict.OpenDesign {
-		t.Fatalf("ordinary conflict = %+v", conflict)
-	}
-	again := classifyStuck(stuckInput{
-		Class: "implementation defect", DifferentFixRounds: 2,
-	})
-	if !again.Rejudge || again.OpenDesign {
-		t.Fatalf("two different fixes = %+v", again)
-	}
-	fact := classifyStuck(stuckInput{Class: "plan problem", FactMissing: true, PlanInQuestion: true})
-	if fact.Next != "research" || fact.OpenDesign {
-		t.Fatalf("missing fact = %+v", fact)
-	}
-	plan := classifyStuck(stuckInput{Class: "plan problem", PlanInQuestion: true})
-	if plan.Next != "read-only design" || !plan.OpenDesign || !designEvalCompareOnly() {
-		t.Fatalf("plan evaluation = %+v", plan)
-	}
-	if designEvalAllows("product code") || designEvalAllows("frozen direction") || designEvalAllows("lower acceptance") || designEvalAllows("start implementation") {
-		t.Fatal("design evaluation was allowed to change code, direction, acceptance, or to start work")
-	}
-	if !designDepAllowed("done", true) || designDepAllowed("needs_input", true) || designDepAllowed("done", false) {
-		t.Fatal("design dep rule drifted")
-	}
-	owner := classifyStuck(stuckInput{Class: "otto"})
-	if owner.Next != "hand to Otto" || owner.OpenDesign {
-		t.Fatalf("otto = %+v", owner)
-	}
-	if !keepSuspendedCandidate(true, true) || keepSuspendedCandidate(true, false) {
-		t.Fatal("suspended candidate retention drifted")
+	for _, banned := range []string{
+		"Otto",
+		"pass that `--node`",
+		"does not reopen, freeze, or replan",
+	} {
+		if strings.Contains(section, banned) {
+			t.Errorf("exception split still says %q", banned)
+		}
 	}
 }
 
@@ -721,112 +674,6 @@ func sameStrings(got, want []string) bool {
 		}
 	}
 	return true
-}
-
-// stuckInput is one failed dev card, blocked review, or repeated rework.
-// SameRetryRepeats counts repeats of one retry. DifferentFixRounds counts
-// fixes that actually changed the approach. Only the second forces a new judgment.
-type stuckInput struct {
-	Class                string
-	CandidatePresent     bool
-	FactMissing          bool
-	PlanInQuestion       bool
-	Temporary            bool
-	SingleAssertion      bool
-	OrdinaryConflict     bool
-	DifferentFixRounds   int
-	SameRetryRepeats     int
-	ReviewBlocked        bool
-	Approved             bool
-	TemporaryRebaseClean bool
-	PartialTestsPass     bool
-}
-
-type stuckSplit struct {
-	Class               string
-	Next                string
-	OpenDesign          bool
-	KeepCandidate       bool
-	Rejudge             bool
-	BlockedStaysBlocked bool
-}
-
-// classifyStuck is the management split in "Classifying a stuck card".
-// A design card is opened only when the plan itself is in question.
-func classifyStuck(in stuckInput) stuckSplit {
-	out := stuckSplit{Class: in.Class, BlockedStaysBlocked: true}
-	switch in.Class {
-	case "execution fault":
-		out.Next = "retry, or switch channel"
-		out.KeepCandidate = in.CandidatePresent
-	case "implementation defect":
-		out.Next = "rework the original card, or repair"
-	case "missing evidence":
-		out.Next = "restore the evidence, then review again"
-		out.KeepCandidate = in.CandidatePresent
-	case "plan problem":
-		if in.FactMissing || !in.PlanInQuestion {
-			out.Next = "research"
-		} else {
-			out.Next = "read-only design"
-			out.OpenDesign = true
-		}
-	case "otto":
-		out.Next = "hand to Otto"
-	default:
-		if in.OrdinaryConflict {
-			out.Class = "ordinary conflict"
-			out.Next = "rebase"
-		}
-	}
-	if in.Temporary || in.SingleAssertion || in.OrdinaryConflict {
-		out.OpenDesign = false
-	}
-	if in.SameRetryRepeats >= 2 && in.DifferentFixRounds < 2 {
-		out.Rejudge = false
-	}
-	if in.DifferentFixRounds >= 2 {
-		out.Rejudge = true
-		if !in.PlanInQuestion {
-			out.OpenDesign = false
-		}
-	}
-	if in.ReviewBlocked && (in.Approved || in.TemporaryRebaseClean || in.PartialTestsPass) {
-		out.BlockedStaysBlocked = true
-	}
-	return out
-}
-
-// blockedCountsAsPass is always false. approve, a clean temporary rebase,
-// and a partial test pass leave a blocked review blocked.
-func blockedCountsAsPass(bool, bool, bool) bool {
-	return false
-}
-
-// designDepAllowed is true only for a real predecessor that has finished.
-// A design card never depends on an original card still in needs_input.
-func designDepAllowed(status string, realPredecessor bool) bool {
-	if status == "needs_input" || !realPredecessor {
-		return false
-	}
-	return status == "done" || status == "merged"
-}
-
-func designEvalCompareOnly() bool {
-	return true
-}
-
-func designEvalAllows(change string) bool {
-	switch change {
-	case "compare":
-		return true
-	default:
-		return false
-	}
-}
-
-func keepSuspendedCandidate(cardSuspended, candidatePresent bool) bool {
-	return cardSuspended && candidatePresent
 }
 
 func moduleRoot(t *testing.T) string {

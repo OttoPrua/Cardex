@@ -445,6 +445,9 @@ func renderCard(in Input) string {
 			local += "\n" + note
 		}
 		body = failureSummary(local, in.RepairHint)
+		if section := failureLocatorSection(in.FailureLocators, in.FailureBound); section != "" {
+			body += "\n" + section
+		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "标题：%s\n正文：\n%s\n", in.Card.Title, body)

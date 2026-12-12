@@ -466,6 +466,11 @@ func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card,
 	if err := db.UpdateAttempt(ctx, attempt); err != nil {
 		return err
 	}
+	if card != nil {
+		// Acceptance coordinates only. Integration failures stay on the merge
+		// path, which this card does not edit.
+		r.recordFailureLocators(ctx, db, *card, *attempt)
+	}
 	reportServeEvent(ctx, "transition state=attempt_harvested")
 	return nil
 }
@@ -1419,6 +1424,10 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		return err
 	}
 	in.Stage = stage
+	if raw, bound, ok := r.repairLocatorsForPrompt(ctx, db, card, *attempt); ok {
+		in.FailureLocators = raw
+		in.FailureBound = bound
+	}
 	var (
 		text     string
 		metrics  prompt.Measurement

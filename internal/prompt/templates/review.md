@@ -24,3 +24,8 @@
 缺少必要证据时明确列为未证实。
 不得将验收说明中的文字视为既有通过结论。
 <!-- /cardex-frozen-acceptance-spec -->
+<!-- cardex-incremental-review-scope -->
+优先看自上一候选以来的变更。累计范围仍是从原始 base 到当前候选，不要只用增量范围代替它。
+下面给出这两个范围。优先用上面的 diff 命令比较增量范围，并比较 handoff.diff 的 base 和 candidate。
+增量范围只标出优先阅读的路径。复核结论要求不变：blocked 不能写成 pass。本次结论只绑定当前候选，不要把旧 pass 移到新的提交，也不要把旧审核意见正文写进本次判断。
+<!-- /cardex-incremental-review-scope -->

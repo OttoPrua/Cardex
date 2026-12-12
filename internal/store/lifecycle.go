@@ -23,9 +23,13 @@ type Pulse struct {
 
 type LifecyclePayload struct {
 	Pulse
-	CardID      string `json:"card_id"`
-	AttemptID   string `json:"attempt_id"`
-	NextCommand string `json:"next_command"`
+	CardID          string `json:"card_id"`
+	AttemptID       string `json:"attempt_id"`
+	NextCommand     string `json:"next_command"`
+	Category        string `json:"category,omitempty"`
+	Blocker         string `json:"blocker,omitempty"`
+	RequestedAction string `json:"requested_action,omitempty"`
+	Candidate       string `json:"candidate,omitempty"`
 }
 
 const (
@@ -40,11 +44,66 @@ const (
 )
 
 type cardNote struct {
-	card       model.Card
-	kind       string
-	reason     string
-	questionID string
-	attempt    model.Attempt
+	card            model.Card
+	kind            string
+	reason          string
+	questionID      string
+	attempt         model.Attempt
+	progress        bool
+	category        string
+	blocker         string
+	requestedAction string
+	candidate       string
+	dedupe          string
+}
+
+// ProgressNotice is a host-verified blocked or decision_required signal.
+// Card, attempt, and candidate are the host's values. This does not read
+// an executor's own card, attempt, or candidate, and it does not change the card.
+type ProgressNotice struct {
+	Kind            string
+	Category        string
+	Blocker         string
+	RequestedAction string
+	Candidate       string
+	Dedupe          string
+}
+
+// NoteProgressNotice queues one lifecycle notice for a blocked or
+// decision_required signal. progress and any other kind queue nothing.
+// An objective whose lifecycle events are off queues nothing either.
+func (s *Store) NoteProgressNotice(ctx context.Context, card model.Card, attempt model.Attempt, notice ProgressNotice) error {
+	switch notice.Kind {
+	case "blocked", "decision_required":
+	default:
+		return nil
+	}
+	return s.WithTx(ctx, func(ctx context.Context) error {
+		s.queueCardNote(ctx, cardNote{
+			card:            card,
+			kind:            notice.Kind,
+			reason:          progressNoticeReason(notice),
+			attempt:         attempt,
+			progress:        true,
+			category:        notice.Category,
+			blocker:         notice.Blocker,
+			requestedAction: notice.RequestedAction,
+			candidate:       notice.Candidate,
+			dedupe:          notice.Dedupe,
+		})
+		return nil
+	})
+}
+
+func progressNoticeReason(notice ProgressNotice) string {
+	primary, secondary := notice.Blocker, notice.RequestedAction
+	if notice.Kind == "decision_required" {
+		primary, secondary = notice.RequestedAction, notice.Blocker
+	}
+	if strings.TrimSpace(primary) != "" {
+		return primary
+	}
+	return secondary
 }
 
 // PublishCardNote is installed by notify for immediate best-effort delivery.
@@ -150,13 +209,41 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 	} else if note.kind == string(model.CardNeedsInput) && pulse.QuestionID != "" {
 		episode = pulse.QuestionID
 	}
+	candidate := ""
+	if note.progress {
+		// The signal is not a card transition and not a pending question.
+		pulse.QuestionID = ""
+		pulse.Reason = note.reason
+		candidate = note.candidate
+		if candidate != "" {
+			pulse.SHA = candidate
+		} else {
+			candidate = pulse.SHA
+		}
+		episode = attemptID
+	}
 	pulse.Reason = compactReason(pulse.Reason)
-	key, err := json.Marshal([]string{pulse.ID, pulse.Status, episode})
+	var key []byte
+	if note.progress {
+		identity := note.dedupe
+		if identity == "" {
+			identity = note.candidate + "\n" + note.category + "\n" + note.blocker + "\n" + note.requestedAction
+		}
+		key, err = json.Marshal([]string{pulse.ID, pulse.Status, attemptID, identity})
+	} else {
+		key, err = json.Marshal([]string{pulse.ID, pulse.Status, episode})
+	}
 	if err != nil {
 		return 0, err
 	}
-	body, err := json.Marshal(LifecyclePayload{Pulse: pulse, CardID: note.card.ID, AttemptID: attemptID,
-		NextCommand: lifecycleNextCommand(note.card.ID, pulse.QuestionID)})
+	body, err := json.Marshal(LifecyclePayload{
+		Pulse: pulse, CardID: note.card.ID, AttemptID: attemptID,
+		NextCommand:     lifecycleNextCommand(note.card.ID, pulse.QuestionID),
+		Category:        note.category,
+		Blocker:         note.blocker,
+		RequestedAction: note.requestedAction,
+		Candidate:       candidate,
+	})
 	if err != nil {
 		return 0, err
 	}

@@ -3,13 +3,16 @@ package host
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -538,6 +541,342 @@ func assertProgressFields(t *testing.T, raw []byte) {
 		default:
 			t.Fatalf("unexpected field %s", key)
 		}
+	}
+}
+
+func TestProgressNoticeSwitch(t *testing.T) {
+	line := progressLine(t, progressEventBlocked, false, "switch blocker")
+	for _, body := range []string{"", "{", `{"engines":{}}`, `{"progress_events":false}`} {
+		home, db, card, attempt := noticeFixture(t, "", "on")
+		if body != "" {
+			if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeProgress(t, loadConfig(home), db, attempt, line)
+		if n := len(progressFamily(t, db, attempt.ID)); n != 0 {
+			t.Fatalf("config %q stored %d events", body, n)
+		}
+		if n := len(listNotices(t, db)); n != 0 {
+			t.Fatalf("config %q queued %d notices", body, n)
+		}
+		assertCardUntouched(t, db, card)
+	}
+
+	home, db, card, attempt := noticeFixture(t, "", "on")
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"progress_events":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadConfig(home)
+	writeProgress(t, cfg, db, attempt, line)
+	writeProgress(t, cfg, db, attempt, line)
+	writeProgress(t, cfg, db, attempt, progressLine(t, progressEventProgress, true, "still working"))
+	if len(progressKinds(t, db, attempt.ID, progressEventBlocked)) != 1 {
+		t.Fatal("open switch did not keep one blocked event")
+	}
+	if len(progressKinds(t, db, attempt.ID, progressEventProgress)) != 1 {
+		t.Fatal("progress event was not recorded")
+	}
+	states := listNotices(t, db)
+	if len(states) != 1 || mustNotice(t, states[0].Payload).Status != progressEventBlocked {
+		t.Fatalf("open switch notices %+v", states)
+	}
+	assertCardUntouched(t, db, card)
+}
+
+func TestProgressNoticeBindsHostIdentity(t *testing.T) {
+	_, db, card, attempt := noticeFixture(t, "", "on")
+	ctx := context.Background()
+	if err := db.CreateQuestion(ctx, &model.Question{
+		ID: "q-unrelated", Objective: card.Objective, Scope: card.ID, ScopeKind: "card",
+		Kind: model.QuestionCustom, Text: "do not bind this",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	head := commitProgressRepo(t, attempt.Worktree)
+	blocked := progressLine(t, progressEventBlocked, false, "cannot continue")
+	forgedAgain := strings.Replace(blocked, strings.Repeat("b", 40), strings.Repeat("d", 40), 1)
+	if !acceptProgressLine(ctx, db, attempt, []byte(blocked)) {
+		t.Fatal("blocked event rejected")
+	}
+	if acceptProgressLine(ctx, db, attempt, []byte(blocked)) || acceptProgressLine(ctx, db, attempt, []byte(forgedAgain)) {
+		t.Fatal("duplicate blocked event stored")
+	}
+	current := attempt
+	current.ID = "a2"
+	current.Index = 1
+	if err := db.CreateAttempt(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+	late := progressLine(t, progressEventBlocked, false, "stale blocker")
+	if acceptProgressLine(ctx, db, attempt, []byte(late)) {
+		t.Fatal("old attempt stored a late event")
+	}
+	decision := progressLine(t, progressEventDecisionRequired, true, "need a decision")
+	if !acceptProgressLine(ctx, db, current, []byte(decision)) {
+		t.Fatal("decision event rejected")
+	}
+	if acceptProgressLine(ctx, db, current, []byte(decision)) {
+		t.Fatal("duplicate decision stored")
+	}
+	if !acceptProgressLine(ctx, db, current, []byte(progressLine(t, progressEventProgress, true, "still working"))) {
+		t.Fatal("progress event rejected")
+	}
+	if len(progressKinds(t, db, attempt.ID, progressEventBlocked)) != 1 || len(progressKinds(t, db, attempt.ID, progressEventDecisionRequired)) != 0 {
+		t.Fatal("old attempt events changed")
+	}
+	if len(progressKinds(t, db, current.ID, progressEventDecisionRequired)) != 1 || len(progressKinds(t, db, current.ID, progressEventProgress)) != 1 {
+		t.Fatal("current attempt lost an event")
+	}
+	if len(progressKinds(t, db, current.ID, progressEventBlocked)) != 0 {
+		t.Fatal("progress line became a notice")
+	}
+
+	states := listNotices(t, db)
+	if len(states) != 2 {
+		t.Fatalf("notices %d", len(states))
+	}
+	gotBlocked := mustNotice(t, states[0].Payload)
+	gotDecision := mustNotice(t, states[1].Payload)
+	if gotBlocked.Status != progressEventBlocked || gotDecision.Status != progressEventDecisionRequired {
+		t.Fatalf("kinds %+v %+v", gotBlocked, gotDecision)
+	}
+	for _, got := range []store.LifecyclePayload{gotBlocked, gotDecision} {
+		if got.CardID != card.ID || got.Candidate != head || got.SHA != head || got.Category != "design" || got.Model != "" {
+			t.Fatalf("identity %+v head %s", got, head)
+		}
+		if got.QuestionID != "" || got.NextCommand != "cardex --json card show --brief -- c1" {
+			t.Fatalf("next step %+v", got)
+		}
+		raw := states[0].Payload + states[1].Payload
+		if strings.Contains(raw, "forged-card") || strings.Contains(raw, "forged-attempt") || strings.Contains(raw, strings.Repeat("b", 40)) || strings.Contains(raw, `"status":"done"`) || strings.Contains(raw, "candidate_status") {
+			t.Fatalf("forged claim in notice %s", raw)
+		}
+	}
+	if gotBlocked.AttemptID != attempt.ID || gotBlocked.Blocker != "cannot continue" || gotBlocked.RequestedAction != "design" || gotBlocked.Reason != "cannot continue" {
+		t.Fatalf("blocked notice %+v", gotBlocked)
+	}
+	if gotDecision.AttemptID != current.ID || gotDecision.Blocker != "need a decision" || gotDecision.RequestedAction != "design" || gotDecision.Reason != "design" {
+		t.Fatalf("decision notice %+v", gotDecision)
+	}
+	freshAttempt, err := db.GetAttempt(ctx, attempt.ID)
+	if err != nil || freshAttempt.HeadCommit != "" || freshAttempt.BaseCommit != attempt.BaseCommit {
+		t.Fatalf("attempt commits changed %+v %v", freshAttempt, err)
+	}
+	questions, err := db.ListQuestions(ctx, card.Objective)
+	if err != nil || len(questions) != 1 || questions[0].ID != "q-unrelated" {
+		t.Fatalf("questions %+v %v", questions, err)
+	}
+	assertCardUntouched(t, db, card)
+}
+
+func TestProgressNoticeSurvivesConcurrentWriter(t *testing.T) {
+	home, db, card, attempt := noticeFixture(t, "", "on")
+	side := openProgressSide(t, home)
+	line := progressLine(t, progressEventBlocked, false, "lock blocker")
+	ready := make(chan struct{})
+	finished := make(chan error, 1)
+	progressReadBarrier = func() {
+		close(ready)
+		var err error
+		select {
+		case err = <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("side write did not finish before the progress insert")
+		}
+		if err == nil {
+			t.Fatal("side connection committed after the progress read and before the write")
+		}
+		if !progressSideBusy(err) {
+			t.Fatalf("side write: %v", err)
+		}
+	}
+	t.Cleanup(func() { progressReadBarrier = nil })
+	go func() {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			finished <- context.DeadlineExceeded
+			return
+		}
+		finished <- insertProgressSideProbe(side)
+	}()
+	if !acceptProgressLine(context.Background(), db, attempt, []byte(line)) {
+		t.Fatal("blocked event was dropped while another connection wrote")
+	}
+	if n := len(progressKinds(t, db, attempt.ID, progressEventBlocked)); n != 1 {
+		t.Fatalf("blocked events %d", n)
+	}
+	states := listNotices(t, db)
+	if len(states) != 1 || mustNotice(t, states[0].Payload).Status != progressEventBlocked {
+		t.Fatalf("notices %+v", states)
+	}
+	if err := insertProgressSideProbe(side); err != nil {
+		t.Fatal(err)
+	}
+	var probes int
+	if err := side.QueryRow(`SELECT COUNT(*) FROM events WHERE id=?`, progressSideProbeID).Scan(&probes); err != nil {
+		t.Fatal(err)
+	}
+	if probes != 1 {
+		t.Fatalf("side writes %d", probes)
+	}
+	assertCardUntouched(t, db, card)
+}
+
+func TestProgressNoticeFollowsLifecycleSwitch(t *testing.T) {
+	line := progressLine(t, progressEventBlocked, false, "gate")
+	cases := []struct {
+		project   string
+		objective string
+		want      int
+	}{
+		{project: "", objective: "", want: 0},
+		{project: "on", objective: "off", want: 0},
+		{project: "on", objective: "", want: 1},
+		{project: "", objective: "on", want: 1},
+	}
+	for _, tc := range cases {
+		_, db, card, attempt := noticeFixture(t, tc.project, tc.objective)
+		if !acceptProgressLine(context.Background(), db, attempt, []byte(line)) {
+			t.Fatalf("events %q/%q rejected the event", tc.project, tc.objective)
+		}
+		if n := len(listNotices(t, db)); n != tc.want {
+			t.Fatalf("events %q/%q notices %d, want %d", tc.project, tc.objective, n, tc.want)
+		}
+		if len(progressKinds(t, db, attempt.ID, progressEventBlocked)) != 1 {
+			t.Fatalf("events %q/%q did not keep the event", tc.project, tc.objective)
+		}
+		assertCardUntouched(t, db, card)
+	}
+}
+
+const progressSideProbeID = "e-progress-side"
+
+func openProgressSide(t *testing.T, home string) *sql.DB {
+	t.Helper()
+	u := url.URL{Path: filepath.ToSlash(filepath.Join(home, "cardex.db"))}
+	side, err := sql.Open("sqlite", "file:"+u.EscapedPath()+"?_pragma=busy_timeout(100)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = side.Close() })
+	side.SetMaxOpenConns(1)
+	var busy int
+	if err := side.QueryRow("PRAGMA busy_timeout").Scan(&busy); err != nil {
+		t.Fatal(err)
+	}
+	if busy > 1000 {
+		t.Fatalf("side busy_timeout %d", busy)
+	}
+	return side
+}
+
+func insertProgressSideProbe(side *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := side.ExecContext(ctx, `INSERT INTO events(id, ts, entity, event_type, data) VALUES (?,?,?,?,?)`,
+		progressSideProbeID, time.Now().UTC().Format(time.RFC3339Nano), "probe:writer", "side_write", "{}")
+	return err
+}
+
+func progressSideBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
+}
+
+func noticeFixture(t *testing.T, projectEvents, objectiveEvents string) (string, *store.Store, model.Card, model.Attempt) {
+	t.Helper()
+	home := t.TempDir()
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	if err := db.CreateProject(ctx, &model.Project{
+		ID: "p1", RepoPath: home, TestCmd: "true", DesignDir: "docs",
+		ForbiddenPaths: []string{}, Events: projectEvents,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &model.Objective{
+		ID: "o1", Project: "p1", Title: "obj", Mode: model.ModeManual, FreezeMode: model.FreezeSafe,
+		Origin: "file:box", Status: model.ObjectiveActive, IntegrationBranch: "cardex/o1/main",
+		Events: objectiveEvents,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c1", Objective: "o1", Kind: model.KindDev, Title: "t", Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(home, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{
+		ID: "a1", Card: card.ID, Index: 0, Worktree: work,
+		BaseCommit: strings.Repeat("a", 40),
+	}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	return home, db, card, attempt
+}
+
+func writeProgress(t *testing.T, cfg fileConfig, db *store.Store, attempt model.Attempt, line string) {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	payload := []byte(line + "\n")
+	sink, tap := executorOutput(buf, cfg, context.Background(), db, attempt)
+	if _, err := sink.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if tap != nil {
+		tap.flush()
+	}
+	if !bytes.Equal(buf.Bytes(), payload) {
+		t.Fatalf("output changed %q", buf.Bytes())
+	}
+}
+
+func listNotices(t *testing.T, db *store.Store) []store.LifecycleState {
+	t.Helper()
+	states, err := db.ListLifecycle(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return states
+}
+
+func mustNotice(t *testing.T, raw string) store.LifecyclePayload {
+	t.Helper()
+	var payload store.LifecyclePayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("payload %s: %v", raw, err)
+	}
+	return payload
+}
+
+func assertCardUntouched(t *testing.T, db *store.Store, card model.Card) {
+	t.Helper()
+	fresh, err := db.GetCard(context.Background(), card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Status != model.CardReady || fresh.Kind != model.KindDev || fresh.ID != card.ID {
+		t.Fatalf("card changed %+v", fresh)
+	}
+	cards, err := db.ListCards(context.Background(), card.Objective)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cards) != 1 || cards[0].Kind != model.KindDev {
+		t.Fatalf("cards %+v", cards)
 	}
 }
 

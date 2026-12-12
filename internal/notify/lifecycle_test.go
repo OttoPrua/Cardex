@@ -93,6 +93,113 @@ func TestLifecycleIdempotentAndDefaultOff(t *testing.T) {
 	}
 }
 
+func TestProgressNoticeDeliversWithoutBackfill(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "on", "off")
+	obj, err := db.GetObjective(ctx, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Origin = "file:box"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{
+		ID: "a1", Card: "c1",
+		BaseCommit: strings.Repeat("a", 40),
+		HeadCommit: strings.Repeat("c", 40),
+	}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	card := mustLifeCard(t, db)
+	blocked := store.ProgressNotice{
+		Kind: "blocked", Category: "schema", Blocker: "cannot continue",
+		RequestedAction: "choose a schema", Candidate: attempt.HeadCommit, Dedupe: "blocked-1",
+	}
+	if err := db.NoteProgressNotice(ctx, card, attempt, blocked); err != nil {
+		t.Fatal(err)
+	}
+	if states, err := db.ListLifecycle(ctx); err != nil || len(states) != 0 {
+		t.Fatalf("objective off queued %+v %v", states, err)
+	}
+	events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("notice wrote an attempt event %+v %v", events, err)
+	}
+	setEvents(t, db, "on", "on")
+	if states, err := db.ListLifecycle(ctx); err != nil || len(states) != 0 {
+		t.Fatalf("opening events backfilled %+v %v", states, err)
+	}
+	progress := blocked
+	progress.Kind = "progress"
+	progress.Dedupe = "progress-1"
+	if err := db.NoteProgressNotice(ctx, card, attempt, progress); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NoteProgressNotice(ctx, card, attempt, blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NoteProgressNotice(ctx, card, attempt, blocked); err != nil {
+		t.Fatal(err)
+	}
+	decision := blocked
+	decision.Kind = "decision_required"
+	decision.Dedupe = "decision-1"
+	decision.Blocker = "needs a call"
+	if err := db.NoteProgressNotice(ctx, card, attempt, decision); err != nil {
+		t.Fatal(err)
+	}
+	states := waitNotices(t, db, 2)
+	inbox := readInboxes(t, home)
+	for _, state := range states {
+		payload := mustLifecyclePayload(t, state.Payload)
+		header := lifecycleHermesHeader(state.Payload)
+		if payload.CardID != card.ID || payload.AttemptID != attempt.ID || payload.Candidate != attempt.HeadCommit || payload.SHA != attempt.HeadCommit || payload.Model != "" {
+			t.Fatalf("payload %+v", payload)
+		}
+		if payload.QuestionID != "" || payload.NextCommand != "cardex --json card show --brief -- c1" {
+			t.Fatalf("next step %+v", payload)
+		}
+		if !strings.Contains(inbox, state.Payload) {
+			t.Fatalf("inbox missing %s\n%s", state.Payload, inbox)
+		}
+		if !strings.Contains(header, "card_id=c1") || !strings.Contains(header, "attempt_id=a1") || !strings.Contains(header, "candidate="+url.QueryEscape(attempt.HeadCommit)) {
+			t.Fatalf("header %s", header)
+		}
+	}
+	blockedPayload := mustLifecyclePayload(t, states[0].Payload)
+	decisionPayload := mustLifecyclePayload(t, states[1].Payload)
+	if blockedPayload.Status != "blocked" || blockedPayload.Category != "schema" || blockedPayload.Blocker != "cannot continue" || blockedPayload.RequestedAction != "choose a schema" || blockedPayload.Reason != "cannot continue" {
+		t.Fatalf("blocked payload %+v", blockedPayload)
+	}
+	if decisionPayload.Status != "decision_required" || decisionPayload.Blocker != "needs a call" || decisionPayload.RequestedAction != "choose a schema" || decisionPayload.Reason != "choose a schema" {
+		t.Fatalf("decision payload %+v", decisionPayload)
+	}
+	if strings.Contains(inbox, strings.Repeat("b", 40)) || strings.Contains(inbox, "forged") {
+		t.Fatalf("forged claim delivered %s", inbox)
+	}
+	if err := db.NoteProgressNotice(ctx, card, attempt, blocked); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := db.ListLifecycle(ctx); err != nil || len(again) != 2 {
+		t.Fatalf("duplicate delivered again %+v %v", again, err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(home, "inbox", "*.txt")); err != nil || len(matches) != 2 {
+		t.Fatalf("inbox files %v %v", matches, err)
+	}
+	fresh := mustLifeCard(t, db)
+	if fresh.Status != model.CardReady {
+		t.Fatalf("card status %s", fresh.Status)
+	}
+	cards, err := db.ListCards(ctx, card.Objective)
+	if err != nil || len(cards) != 1 || cards[0].Kind != model.KindDev {
+		t.Fatalf("cards %+v %v", cards, err)
+	}
+}
+
 func TestLifecycleRetriesThenStops(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
@@ -859,6 +966,61 @@ func ackNewHermes(root, sub string) {
 		}
 		_ = os.WriteFile(hermesAckPath(root, sub, wakeID), append(body, '\n'), 0o644)
 	}
+}
+
+func waitNotices(t *testing.T, db *store.Store, n int) []store.LifecycleState {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var states []store.LifecycleState
+	for {
+		var err error
+		states, err = db.ListLifecycle(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(states) == n {
+			ready := true
+			for _, state := range states {
+				if state.Done != store.LifecycleDelivered {
+					ready = false
+				}
+			}
+			if ready {
+				return states
+			}
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("notices %+v", states)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func mustLifecyclePayload(t *testing.T, raw string) store.LifecyclePayload {
+	t.Helper()
+	var payload store.LifecyclePayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("payload %s: %v", raw, err)
+	}
+	return payload
+}
+
+func readInboxes(t *testing.T, home string) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(home, "inbox", "*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, match := range matches {
+		body, err := os.ReadFile(match)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(body)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func mustReadLifecycleInbox(t *testing.T, home string) string {

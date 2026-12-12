@@ -385,24 +385,44 @@ func (s *Store) runTx(ctx context.Context, conn execer, fn func(context.Context)
 	if err := fn(ctx); err != nil {
 		return err
 	}
-	var deliveries []int64
+	var immediate, later []int64
 	for _, note := range notes.pending {
 		id, noteErr := s.persistLifecycle(ctx, note)
 		if noteErr != nil {
 			return noteErr
 		}
-		if id != 0 {
-			deliveries = append(deliveries, id)
+		if id == 0 {
+			continue
 		}
+		// Progress notices publish after commit, off the caller. A slow
+		// adapter must not block the executor output copy. The row stays
+		// in the outbox for the scheduler if this process exits first.
+		if note.progress {
+			later = append(later, id)
+			continue
+		}
+		immediate = append(immediate, id)
 	}
 	if err := commit(); err != nil {
 		return err
 	}
-	if PublishCardNote != nil {
-		for _, id := range deliveries {
-			PublishCardNote(callerCtx, s, id)
-		}
+	publish := PublishCardNote
+	if publish == nil {
+		return nil
 	}
+	for _, id := range immediate {
+		publish(callerCtx, s, id)
+	}
+	if len(later) == 0 {
+		return nil
+	}
+	ids := append([]int64(nil), later...)
+	detached := context.WithoutCancel(callerCtx)
+	go func() {
+		for _, id := range ids {
+			publish(detached, s, id)
+		}
+	}()
 	return nil
 }
 

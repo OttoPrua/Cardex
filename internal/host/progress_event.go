@@ -128,6 +128,10 @@ func (t *progressTap) accept(line []byte) {
 	acceptProgressLine(t.ctx, t.db, t.attempt, line)
 }
 
+// progressReadBarrier, when set, runs after the duplicate read and before the
+// event write. Tests overlap another connection's write in that window.
+var progressReadBarrier func()
+
 func acceptProgressLine(ctx context.Context, db *store.Store, attempt model.Attempt, line []byte) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -144,11 +148,47 @@ func acceptProgressLine(ctx context.Context, db *store.Store, attempt model.Atte
 	rec.CardID = fresh.Card
 	rec.AttemptID = fresh.ID
 	rec.Candidate = observedCandidate(ctx, fresh)
-	if progressDuplicate(ctx, db, fresh.ID, kind, rec) {
-		return false
-	}
-	appendEvent(ctx, db, fresh.ID, kind, rec)
-	return true
+	var stored bool
+	// Reserve the writer before the duplicate read. A deferred transaction
+	// cannot upgrade its snapshot after another WAL connection commits, and
+	// busy_timeout does not recover it: the event and the notice roll back
+	// together and this returns false.
+	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
+		if progressDuplicate(ctx, db, fresh.ID, kind, rec) {
+			return nil
+		}
+		if progressReadBarrier != nil {
+			progressReadBarrier()
+		}
+		if err := insertEvent(ctx, db, fresh.ID, kind, rec); err != nil {
+			return err
+		}
+		stored = true
+		if kind != progressEventBlocked && kind != progressEventDecisionRequired {
+			return nil
+		}
+		card, err := db.GetCard(ctx, fresh.Card)
+		if err != nil {
+			return err
+		}
+		noted := fresh
+		if rec.Candidate != "" {
+			noted.HeadCommit = rec.Candidate
+		}
+		dedupe, err := json.Marshal(normalizeProgress(rec))
+		if err != nil {
+			return err
+		}
+		return db.NoteProgressNotice(ctx, card, noted, store.ProgressNotice{
+			Kind:            kind,
+			Category:        rec.Category,
+			Blocker:         rec.Blocker,
+			RequestedAction: rec.RequestedAction,
+			Candidate:       rec.Candidate,
+			Dedupe:          string(dedupe),
+		})
+	})
+	return err == nil && stored
 }
 
 func parseProgressLine(line []byte) (string, progressRecord, bool) {

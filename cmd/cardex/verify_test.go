@@ -12,6 +12,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func TestVerifyCLIUsesNewestRecordedEvidenceOnly(t *testing.T) {
@@ -198,6 +199,13 @@ func TestVerifyAcceptsHarvestedCleanReviewAtExactBase(t *testing.T) {
 	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &v) != nil || v.Result != "verified" || v.Head != base {
 		t.Fatalf("clean review was not verified at its exact base: %d %s %s", code, out, diagnostic)
 	}
+	ev := inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "verified" || ev.Verify.Head != base || ev.AttemptHead != base {
+		t.Fatalf("clean review projection: %+v", ev)
+	}
+	if ev.ReviewState != store.VerdictStateCurrent && ev.ReviewVerdict != "" {
+		t.Fatalf("unconfirmed review verdict published: %+v", ev)
+	}
 	path := harvest.SummaryPath(home, a)
 	sum, err := harvest.LoadSummary(path)
 	if err != nil {
@@ -314,6 +322,11 @@ func TestVerifySeparatesHistoricalAndCurrent(t *testing.T) {
 	if code != 0 || diag != "" || json.Unmarshal([]byte(out), &v) != nil || v.Result != "verified" || v.ReviewState != "current" {
 		t.Fatalf("expected verified + current: code=%d out=%s diag=%s", code, out, diag)
 	}
+	current := inspectEvidence(t, home, review.ID)
+	if current.Verify.Result != "verified" || current.ReviewState != "current" || current.ReviewVerdict != "pass" ||
+		current.AttemptHead == "" || current.AttemptHead != current.CandidateHead {
+		t.Fatalf("current evidence projection: %+v", current)
+	}
 
 	// Advance dev branch: historical review evidence is still verified (exit 0), but review_state=stale.
 	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v2\n"), 0o600); err != nil {
@@ -330,6 +343,16 @@ func TestVerifySeparatesHistoricalAndCurrent(t *testing.T) {
 	code, text, diag := runMain(t, "--home", home, "verify", review.ID)
 	if code != 0 || diag != "" || !strings.Contains(text, "verified") || !strings.Contains(text, "review_state\tstale") {
 		t.Fatalf("text verify output missing review_state=stale: code=%d out=%q diag=%q", code, text, diag)
+	}
+	stale := inspectEvidence(t, home, review.ID)
+	if stale.Verify.Result != "verified" || stale.ReviewState != "stale" || stale.ReviewVerdict != "" ||
+		stale.AttemptHead == "" || stale.CandidateHead == "" || stale.AttemptHead == stale.CandidateHead ||
+		!attentionHas(stale, attentionReviewStale) || !attentionHas(stale, attentionCandidateChanged) {
+		t.Fatalf("stale evidence projection: %+v", stale)
+	}
+	devEvidence := inspectEvidence(t, home, dev.ID)
+	if devEvidence.ReviewState != store.VerdictStateCurrent && devEvidence.ReviewVerdict != "" {
+		t.Fatalf("dev card reused a review verdict: %+v", devEvidence)
 	}
 }
 
@@ -384,5 +407,399 @@ func TestVerifyRejectsUnknownOrPreviouslyDirtyCleanReview(t *testing.T) {
 				t.Fatalf("uncertified checkout verified: %+v", got)
 			}
 		})
+	}
+}
+
+func TestInspectRecordedEvidenceUsesNewestAttempt(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	marker := filepath.Join(home, "acceptance-ran")
+	command := "touch " + marker
+	db := openBriefDB(t, home)
+	card := model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardRunning, Acceptance: []string{command}}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	old := model.Attempt{
+		ID: "attempt-old", Card: card.ID, Index: 1,
+		StartedAt: time.Now().Add(-time.Hour), EndedAt: time.Now().Add(-time.Minute),
+		Outcome: model.OutcomePassed, HeadCommit: "head-old",
+	}
+	if err := db.CreateAttempt(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, home, old, matchingSummary(old, []harvest.AcceptanceResult{{Command: command, Exit: 0}}))
+	newer := model.Attempt{ID: "attempt-new", Card: card.ID, Index: 2, StartedAt: time.Now()}
+	if err := db.CreateAttempt(ctx, &newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(home, "cardex.db")
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := inspectEvidence(t, home, card.ID)
+	after, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("evidence inspection wrote the database")
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("inspection executed acceptance: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(dbPath + suffix); !os.IsNotExist(err) {
+			t.Fatalf("inspection left %s: %v", suffix, err)
+		}
+	}
+	if ev.Latest.ID != newer.ID || ev.Verify.Result == "verified" || ev.Verify.Result != "incomplete" ||
+		ev.AttemptHead != "" || ev.AcceptanceState != acceptancePending || !attentionHas(ev, attentionLatestUnsettled) {
+		t.Fatalf("running attempt reused historical success: %+v", ev)
+	}
+	code, out, diagnostic := runMain(t, "--home", home, "verify", card.ID, "--json")
+	var running verifyView
+	if code == 0 || diagnostic != "" || json.Unmarshal([]byte(out), &running) != nil || running.Result != "incomplete" || strings.Contains(out, "head-old") {
+		t.Fatalf("verify CLI treated history as current: code=%d out=%s diag=%s", code, out, diagnostic)
+	}
+	assertVerifyJSONKeys(t, out)
+
+	db = openBriefDB(t, home)
+	newer.EndedAt = time.Now()
+	newer.Outcome = model.OutcomeTestsFailed
+	if err := db.UpdateAttempt(ctx, &newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Latest.ID != newer.ID || ev.Latest.Outcome != model.OutcomeTestsFailed || ev.Verify.Result != "failed" ||
+		ev.Verify.Attempt != newer.ID || ev.AcceptanceState != acceptanceFailed {
+		t.Fatalf("latest failure was not the judgment: %+v", ev)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("failure inspection executed acceptance: %v", err)
+	}
+
+	db = openBriefDB(t, home)
+	newer.Outcome = model.OutcomeTimeout
+	if err := db.UpdateAttempt(ctx, &newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result == "verified" || ev.Verify.Result != "failed" || ev.AcceptanceState != acceptanceTimeout || ev.Latest.ID != newer.ID {
+		t.Fatalf("timeout was certified from history: %+v", ev)
+	}
+}
+
+func TestInspectRecordedEvidenceRejectsUnusableEvidence(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openBriefDB(t, home)
+	card := model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing, Acceptance: []string{"one", "two"}}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{
+		ID: "attempt-1", Card: card.ID, Index: 1,
+		StartedAt: time.Now().Add(-time.Minute), EndedAt: time.Now(), Outcome: model.OutcomePassed,
+	}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	summaryPath := harvest.SummaryPath(home, attempt)
+	if err := os.MkdirAll(filepath.Dir(summaryPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ev := inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result == "verified" || ev.AcceptanceState != acceptanceUnknown || !attentionHas(ev, attentionMissingSummary) {
+		t.Fatalf("missing summary verified: %+v", ev)
+	}
+	if err := os.WriteFile(summaryPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result == "verified" || !attentionHas(ev, attentionMissingSummary) {
+		t.Fatalf("corrupt summary verified: %+v", ev)
+	}
+
+	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "one", Exit: 0}}))
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "incomplete" || ev.AcceptanceState != acceptanceIncomplete || !attentionHas(ev, attentionMissingExit) {
+		t.Fatalf("missing command certified: %+v", ev)
+	}
+
+	raw, err := json.Marshal(matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "one", Exit: 0}, {Command: "two", Exit: 0}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(summaryPath, bytes.Replace(raw, []byte(`,"exit":0`), nil, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "incomplete" || ev.AcceptanceState != acceptanceIncomplete || !attentionHas(ev, attentionMissingExit) {
+		t.Fatalf("missing exit certified: %+v", ev)
+	}
+
+	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "two", Exit: 0}, {Command: "one", Exit: 0}}))
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "failed" || ev.AcceptanceState != acceptanceFailed || !attentionHas(ev, attentionAcceptanceChanged) {
+		t.Fatalf("reordered acceptance certified: %+v", ev)
+	}
+
+	passed := matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "one", Exit: 0}, {Command: "two", Exit: 0}})
+	passed.Acceptance[0].Baseline = &harvest.TestBaseline{New: []harvest.TestFailure{{Name: "TestBroken"}}}
+	writeAttemptSummary(t, home, attempt, passed)
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "failed" || ev.AcceptanceState != acceptanceFailed || !attentionHas(ev, attentionAcceptanceFailed) {
+		t.Fatalf("new baseline failure certified: %+v", ev)
+	}
+
+	db = openBriefDB(t, home)
+	card.Acceptance = []string{"changed"}
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "one", Exit: 0}}))
+	ev = inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "failed" || !attentionHas(ev, attentionAcceptanceChanged) {
+		t.Fatalf("changed acceptance reused the old result: %+v", ev)
+	}
+
+	bare := t.TempDir()
+	db = openBriefDB(t, bare)
+	plain := model.Card{ID: "plain", Kind: model.KindDev, Status: model.CardDone}
+	if err := db.CreateCard(ctx, &plain); err != nil {
+		t.Fatal(err)
+	}
+	settled := model.Attempt{ID: "plain-attempt", Card: plain.ID, EndedAt: time.Now(), Outcome: model.OutcomePassed}
+	if err := db.CreateAttempt(ctx, &settled); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, bare, settled, matchingSummary(settled, nil))
+	ev = inspectEvidence(t, bare, plain.ID)
+	if ev.Verify.Result == "verified" || ev.Verify.Result != "incomplete" || ev.AcceptanceState != acceptanceNotDeclared {
+		t.Fatalf("undeclared acceptance verified: %+v", ev)
+	}
+}
+
+func TestInspectRecordedEvidenceKeepsPendingQuestionOffVerifiedJSON(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openBriefDB(t, home)
+	card := model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing, Acceptance: []string{"go test ./pkg"}}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{ID: "attempt-1", Card: card.ID, EndedAt: time.Now(), Outcome: model.OutcomePassed}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "go test ./pkg", Exit: 0}}))
+	question := model.Question{ID: "q-dev", Objective: "o", Scope: card.ID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "which path"}
+	if err := db.CreateQuestion(ctx, &question); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ev := inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "verified" || ev.PendingQuestionID != question.ID || !attentionHas(ev, attentionPendingQuestion) {
+		t.Fatalf("pending question changed the verify judgment: %+v", ev)
+	}
+	code, out, diagnostic := runMain(t, "--home", home, "verify", card.ID, "--json")
+	var view verifyView
+	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &view) != nil || view.Result != "verified" || strings.Contains(out, "pending_question") {
+		t.Fatalf("verify JSON changed for a pending question: code=%d out=%s diag=%s", code, out, diagnostic)
+	}
+	assertVerifyJSONKeys(t, out)
+}
+
+func TestInspectRecordedEvidenceBlocksLiveSnapshot(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	db := openBriefDB(t, home)
+	card := model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing, Acceptance: []string{"recorded only"}}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{ID: "attempt-1", Card: card.ID, EndedAt: time.Now(), Outcome: model.OutcomePassed}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "recorded only", Exit: 0}}))
+	if _, err := os.Stat(filepath.Join(home, "cardex.db-wal")); err != nil {
+		t.Fatalf("live WAL missing: %v", err)
+	}
+	var live RecordedEvidence
+	err := db.WithTx(ctx, func(ctx context.Context) error {
+		var readErr error
+		live, readErr = inspectRecordedEvidence(ctx, db, home, card.ID)
+		return readErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Verify.Result == "verified" || live.AcceptanceState == acceptancePassed || !attentionHas(live, attentionSnapshotUnavailable) {
+		t.Fatalf("live snapshot certified: %+v", live)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ev := inspectEvidence(t, home, card.ID)
+	if ev.Verify.Result != "verified" || ev.AcceptanceState != acceptancePassed {
+		t.Fatalf("checkpointed evidence was not verified: %+v", ev)
+	}
+}
+
+func TestInspectRecordedEvidenceResolvesRepairCandidate(t *testing.T) {
+	ctx := context.Background()
+	home, repo := t.TempDir(), t.TempDir()
+	initGit(t, repo, "main")
+	gitCmd(t, repo, "checkout", "-b", "cardex/o/c/root")
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "work.txt")
+	gitCmd(t, repo, "commit", "-m", "v1")
+	tip1 := gitRev(t, repo, "HEAD")
+	gitCmd(t, repo, "checkout", "-b", "cardex/o/c/fix", tip1)
+	gitCmd(t, repo, "checkout", "cardex/o/c/root")
+
+	db := openBriefDB(t, home)
+	if err := db.CreateProject(ctx, &model.Project{ID: "p", RepoPath: repo}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &model.Objective{ID: "o", Project: "p", Title: "Repair", Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}); err != nil {
+		t.Fatal(err)
+	}
+	root := model.Card{ID: "root", Objective: "o", Kind: model.KindDev, Status: model.CardDone}
+	if err := db.CreateCard(ctx, &root); err != nil {
+		t.Fatal(err)
+	}
+	fix := model.Card{ID: "fix", Objective: "o", Kind: model.KindRepair, Status: model.CardReviewing, Deps: []string{"root"}, Acceptance: []string{"recorded only"}}
+	if err := db.CreateCard(ctx, &fix); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{ID: "fix-attempt", Card: fix.ID, HeadCommit: tip1, EndedAt: time.Now(), Outcome: model.OutcomePassed}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	writeAttemptSummary(t, home, attempt, matchingSummary(attempt, []harvest.AcceptanceResult{{Command: "recorded only", Exit: 0}}))
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ev := inspectEvidence(t, home, fix.ID)
+	if ev.Verify.Result != "verified" || ev.AttemptHead != tip1 || ev.CandidateHead != tip1 {
+		t.Fatalf("repair candidate did not follow the root tip: %+v", ev)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, "work.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "work.txt")
+	gitCmd(t, repo, "commit", "-m", "v2")
+	tip2 := gitRev(t, repo, "HEAD")
+	if tip2 == tip1 {
+		t.Fatal("root branch did not advance")
+	}
+	ev = inspectEvidence(t, home, fix.ID)
+	code, out, diagnostic := runMain(t, "--home", home, "verify", fix.ID, "--json")
+	var view verifyView
+	if code != 0 || diagnostic != "" || json.Unmarshal([]byte(out), &view) != nil || view.Result != "verified" || view.Head != tip1 {
+		t.Fatalf("verify changed after the candidate moved: code=%d out=%s diag=%s", code, out, diagnostic)
+	}
+	if ev.Verify.Result != "verified" || ev.AttemptHead != tip1 || ev.CandidateHead != tip2 || ev.ReviewVerdict != "" ||
+		!attentionHas(ev, attentionCandidateChanged) {
+		t.Fatalf("moved candidate was folded into the attempt: %+v", ev)
+	}
+	assertVerifyJSONKeys(t, out)
+}
+
+func inspectEvidence(t *testing.T, home, id string) RecordedEvidence {
+	t.Helper()
+	var got RecordedEvidence
+	var readErr error
+	err := store.InspectClean(filepath.Join(home, "cardex.db"), func(db *store.Store) {
+		readErr = db.WithTx(context.Background(), func(ctx context.Context) error {
+			var err error
+			got, err = inspectRecordedEvidence(ctx, db, home, id)
+			return err
+		})
+	})
+	if err != nil || readErr != nil {
+		t.Fatalf("inspect %s: %v %v", id, err, readErr)
+	}
+	return got
+}
+
+func matchingSummary(attempt model.Attempt, acceptance []harvest.AcceptanceResult) harvest.Summary {
+	return harvest.Summary{
+		AttemptID: attempt.ID, Match: true,
+		BaseCommit: attempt.BaseCommit, HeadCommit: attempt.HeadCommit,
+		Channel: attempt.Route.Channel, Model: attempt.Route.Model,
+		Acceptance: acceptance,
+	}
+}
+
+func writeAttemptSummary(t *testing.T, home string, attempt model.Attempt, summary harvest.Summary) {
+	t.Helper()
+	path := harvest.SummaryPath(home, attempt)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func attentionHas(ev RecordedEvidence, code string) bool {
+	for _, item := range ev.Attention {
+		if item == code {
+			return true
+		}
+	}
+	return false
+}
+
+func assertVerifyJSONKeys(t *testing.T, out string) {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{
+		"card": true, "status": true, "attempt": true, "outcome": true, "head": true,
+		"result": true, "reason": true, "review_state": true,
+		"acceptance_count": true, "acceptance_missing": true, "acceptance_failed": true,
+	}
+	for key := range raw {
+		if !allowed[key] {
+			t.Fatalf("verify JSON gained %s in %s", key, out)
+		}
 	}
 }

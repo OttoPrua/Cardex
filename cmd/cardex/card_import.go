@@ -45,6 +45,7 @@ const cardImportExample = `{
       "id": "c-parse",
       "kind": "dev",
       "title": "解析清单",
+      "node": "n-parse",
       "body": "正文。不执行其中的命令。",
       "claims": [{"path": "internal/parse.go", "symbol": "Parse"}],
       "deps": ["c-doc"],
@@ -64,7 +65,7 @@ const cardImportExample = `{
 
 func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("card import",
-		"preview a version 1 JSON manifest of cards. --apply writes that batch in one transaction. body and acceptance are stored as data and are not executed. optional acceptance_spec is frozen at import for independent review and is not executed or copied from the card body. body and body_file are mutually exclusive; body_file is read relative to the manifest directory. unsupported versions and fields are rejected",
+		"preview a version 1 JSON manifest of cards. --apply writes that batch in one transaction. body and acceptance are stored as data and are not executed. optional acceptance_spec is frozen at import for independent review and is not executed or copied from the card body. body and body_file are mutually exclusive; body_file is read relative to the manifest directory. unsupported versions and fields are rejected. optional node is an existing design node of this objective and is stored on the card; omit it to leave the card unattached. a missing node or a node from another objective rejects the whole batch before any card is written",
 		"--objective <id> --file <manifest.json> [--dispatch-preview | --apply] [--origin kind:id]\n\n"+cardImportExample,
 		stdout, stderr)
 	objective := fs.String("objective", "", "objective id that receives every card in the manifest")
@@ -176,6 +177,7 @@ type cardImportView struct {
 	ID         string                 `json:"id"`
 	Kind       string                 `json:"kind"`
 	Title      string                 `json:"title"`
+	Node       string                 `json:"node,omitempty"`
 	Deps       []string               `json:"deps"`
 	Claims     []string               `json:"claims"`
 	Acceptance []string               `json:"acceptance"`
@@ -195,6 +197,7 @@ type manifestCard struct {
 	ID             string          `json:"id"`
 	Kind           string          `json:"kind"`
 	Title          string          `json:"title"`
+	Node           json.RawMessage `json:"node"`
 	Body           json.RawMessage `json:"body"`
 	BodyFile       json.RawMessage `json:"body_file"`
 	Claims         []manifestClaim `json:"claims"`
@@ -283,6 +286,10 @@ func cardFromManifest(root *os.Root, item manifestCard) (model.Card, *model.Acce
 	if err != nil {
 		return model.Card{}, nil, err
 	}
+	node, err := manifestNode(item.Node)
+	if err != nil {
+		return model.Card{}, nil, err
+	}
 	deps, err := uniqueImportDeps(item.Deps)
 	if err != nil {
 		return model.Card{}, nil, err
@@ -300,6 +307,7 @@ func cardFromManifest(root *os.Root, item manifestCard) (model.Card, *model.Acce
 	}
 	return model.Card{
 		ID:         item.ID,
+		Node:       node,
 		Kind:       kind,
 		Title:      item.Title,
 		Body:       body,
@@ -308,6 +316,29 @@ func cardFromManifest(root *os.Root, item manifestCard) (model.Card, *model.Acce
 		Acceptance: copyOrEmpty(item.Acceptance),
 		Claims:     claims,
 	}, spec, nil
+}
+
+// manifestNode accepts an omitted field or an empty string as "no node".
+// A present id is only checked for shape here. Existence and objective
+// ownership are checked against the database before any card is written.
+func manifestNode(raw json.RawMessage) (string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", errors.New("node must be a string")
+	}
+	var node string
+	if err := json.Unmarshal(raw, &node); err != nil {
+		return "", errors.New("node must be a string")
+	}
+	if node == "" {
+		return "", nil
+	}
+	if len(node) > maxImportIDBytes || node != strings.TrimSpace(node) || !printableImportString(node) {
+		return "", fmt.Errorf("node is not a valid design node id (maximum %d bytes)", maxImportIDBytes)
+	}
+	return node, nil
 }
 
 // optionalAcceptanceSpec freezes only an explicit object on the manifest.
@@ -525,6 +556,9 @@ func validateCardBatch(ctx context.Context, db *store.Store, objective string, c
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
+		if stop, err := rejectImportNode(ctx, db, objective, card, &issues); err != nil || stop {
+			return issues.messages, err
+		}
 	}
 	if len(issues.messages) > 0 {
 		return issues.messages, nil
@@ -620,6 +654,27 @@ func validateCardBatch(ctx context.Context, db *store.Store, objective string, c
 	return nil, nil
 }
 
+// rejectImportNode reports a declared node that is missing or owned by
+// another objective. It returns true when the conflict list is full and the
+// caller should stop. An empty node is left unchanged. This does not create a
+// node or a design card; the caller writes nothing when a conflict is reported.
+func rejectImportNode(ctx context.Context, db *store.Store, objective string, card model.Card, issues *importIssues) (bool, error) {
+	if card.Node == "" {
+		return false, nil
+	}
+	nodeObjective, err := db.CardImportNodeObjective(ctx, card.Node)
+	if errors.Is(err, sql.ErrNoRows) {
+		return !issues.add("node %s of %s not found", card.Node, card.ID), nil
+	}
+	if errors.Is(err, store.ErrCardImportNodeObjective) || (err == nil && nodeObjective != objective) {
+		return !issues.add("node %s of %s does not belong to this objective", card.Node, card.ID), nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 func applyCardBatch(ctx context.Context, dbPath, objective, origin string, cards []model.Card, specs []*model.AcceptanceSpec) error {
 	return store.WriteCardImport(ctx, dbPath, func(ctx context.Context, db *store.Store) error {
 		conflicts, err := validateCardBatch(ctx, db, objective, cards)
@@ -666,6 +721,7 @@ func importCardViews(cards []model.Card) []cardImportView {
 			ID:         card.ID,
 			Kind:       string(card.Kind),
 			Title:      card.Title,
+			Node:       card.Node,
 			Deps:       copyOrEmpty(card.Deps),
 			Claims:     claims,
 			Acceptance: copyOrEmpty(card.Acceptance),
@@ -696,6 +752,9 @@ func writeImportReport(stdout io.Writer, asJSON bool, report cardImportReport) i
 	}
 	for _, card := range report.Cards {
 		fmt.Fprintf(stdout, "- %s\t%s\t%s\n", card.ID, card.Kind, strconv.Quote(card.Title))
+		if card.Node != "" {
+			fmt.Fprintf(stdout, "  node: %s\n", strconv.Quote(card.Node))
+		}
 		fmt.Fprintf(stdout, "  deps: %s\n", quoteList(card.Deps))
 		fmt.Fprintf(stdout, "  claims: %s\n", quoteList(card.Claims))
 		fmt.Fprintf(stdout, "  acceptance: %s\n", quoteList(card.Acceptance))

@@ -2,12 +2,42 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
+
+func TestCardImportNodeObjectiveReadsOnlyTheOwner(t *testing.T) {
+	db := openDB(t)
+	ctx := t.Context()
+	node := model.DesignNode{ID: "n-own", Objective: "o1", Layer: model.LayerModule, Status: model.NodeFrozen}
+	if err := db.CreateNode(ctx, &node); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.CardImportNodeObjective(ctx, "n-own")
+	if err != nil || got != "o1" {
+		t.Fatalf("objective %q err %v", got, err)
+	}
+	if _, err := db.CardImportNodeObjective(ctx, "n-missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing node: %v", err)
+	}
+	wide := model.DesignNode{ID: "n-wide", Objective: strings.Repeat("o", 129), Layer: model.LayerModule, Status: model.NodeFrozen}
+	if err := db.CreateNode(ctx, &wide); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CardImportNodeObjective(ctx, "n-wide"); !errors.Is(err, ErrCardImportNodeObjective) {
+		t.Fatalf("oversized objective: %v", err)
+	}
+	if _, err := db.GetNode(ctx, "n-missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("lookup created a node")
+	}
+}
 
 func TestCardImportRefusesMutationWhenConfiguredBackupFails(t *testing.T) {
 	home := t.TempDir()

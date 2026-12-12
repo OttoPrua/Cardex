@@ -168,6 +168,9 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 			}
 		}
 	}
+	if werr := recordAcceptancePending(ctx, in, dir, frozenCandidate, runs, res, acc); werr != nil {
+		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+	}
 	return res, nil
 }
 

@@ -1,0 +1,135 @@
+{
+  "cards": [
+    {"id": "dev-1", "objective_id": "obj", "kind": "dev", "status": "merged"},
+    {"id": "repair-1", "objective_id": "obj", "kind": "repair", "status": "merged", "deps": ["dev-1"]},
+    {"id": "repair-2", "objective_id": "obj", "kind": "repair", "status": "merged", "deps": ["repair-1"]},
+    {"id": "review-1", "objective_id": "obj", "kind": "review", "status": "merged", "deps": ["repair-2"]},
+    {"id": "design-1", "objective_id": "obj", "kind": "design", "status": "merged"},
+    {"id": "dev-2", "objective_id": "obj", "kind": "dev", "status": "merged"}
+  ],
+  "review_binds": [
+    {"review_card_id": "review-1", "subject_card_id": "repair-2"}
+  ],
+  "attempts": [
+    {
+      "id": "a-dev-fail",
+      "card_id": "dev-1",
+      "index": 0,
+      "outcome": "tests_failed",
+      "receipt": {
+        "version": 1,
+        "source": "left",
+        "scope": "single_turn",
+        "input_semantics": "disjoint_from_cache",
+        "coverage": "complete",
+        "total": 11,
+        "input": 10,
+        "output": 1,
+        "terminal": true
+      }
+    },
+    {
+      "id": "a-dev-ok",
+      "card_id": "dev-1",
+      "index": 1,
+      "outcome": "passed",
+      "legacy": {"tokens": 14, "source": "left", "confidence": 1},
+      "receipt": {
+        "version": 1,
+        "source": "right",
+        "scope": "single_turn",
+        "input_semantics": "disjoint_from_cache",
+        "coverage": "complete",
+        "total": 14,
+        "input": 12,
+        "output": 2,
+        "terminal": true
+      }
+    },
+    {
+      "id": "a-r1",
+      "card_id": "repair-1",
+      "index": 0,
+      "outcome": "passed",
+      "receipt": {
+        "version": 1,
+        "source": "left",
+        "scope": "single_turn",
+        "input_semantics": "disjoint_from_cache",
+        "coverage": "complete",
+        "total": 8,
+        "input": 7,
+        "output": 1,
+        "terminal": true
+      }
+    },
+    {
+      "id": "a-r2",
+      "card_id": "repair-2",
+      "index": 0,
+      "outcome": "passed",
+      "receipt": {
+        "version": 1,
+        "source": "right",
+        "scope": "single_turn",
+        "input_semantics": "disjoint_from_cache",
+        "coverage": "complete",
+        "total": 6,
+        "input": 5,
+        "output": 1,
+        "terminal": true
+      }
+    },
+    {
+      "id": "a-rv",
+      "card_id": "review-1",
+      "index": 0,
+      "outcome": "passed",
+      "receipt": {
+        "version": 1,
+        "source": "left",
+        "scope": "single_turn",
+        "input_semantics": "disjoint_from_cache",
+        "coverage": "complete",
+        "total": 12,
+        "input": 9,
+        "output": 3,
+        "terminal": true
+      }
+    },
+    {
+      "id": "a-design",
+      "card_id": "design-1",
+      "index": 0,
+      "outcome": "passed",
+      "receipt": {
+        "version": 1,
+        "source": "left",
+        "scope": "single_turn",
+        "input_semantics": "disjoint_from_cache",
+        "coverage": "complete",
+        "total": 1010,
+        "input": 1000,
+        "output": 10,
+        "terminal": true
+      }
+    },
+    {
+      "id": "a-dev2",
+      "card_id": "dev-2",
+      "index": 0,
+      "outcome": "no_output",
+      "receipt": {
+        "version": 1,
+        "source": "right",
+        "scope": "single_turn",
+        "input_semantics": "disjoint_from_cache",
+        "coverage": "complete",
+        "total": 5,
+        "input": 4,
+        "output": 1,
+        "terminal": true
+      }
+    }
+  ]
+}

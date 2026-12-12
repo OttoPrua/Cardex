@@ -28,9 +28,13 @@ type FileChange struct {
 
 // AcceptanceResult is one acceptance command and, for go test, the baseline comparison.
 type AcceptanceResult struct {
-	Command      string        `json:"command"`
-	Exit         int           `json:"exit"`
-	DurationMS   int64         `json:"duration_ms"`
+	Command    string `json:"command"`
+	Exit       int    `json:"exit"`
+	DurationMS int64  `json:"duration_ms"`
+	// Stop is acceptance_deadline when the host acceptance context ended the
+	// command. A process that exits by itself, including a Go test timeout,
+	// leaves Stop empty.
+	Stop         string        `json:"stop,omitempty"`
 	Baseline     *TestBaseline `json:"baseline,omitempty"`
 	exitReported bool
 }
@@ -79,7 +83,11 @@ type Summary struct {
 	HeadCommit     string             `json:"head_commit"`
 	Files          []FileChange       `json:"files"`
 	Acceptance     []AcceptanceResult `json:"acceptance"`
-	Review         *ReviewSummary     `json:"review,omitempty"`
+	// TimeoutSource is empty when harvest recorded no executor timeout and no
+	// host acceptance deadline. Older summary files omit it; readers keep the
+	// current retry decision.
+	TimeoutSource string         `json:"timeout_source,omitempty"`
+	Review        *ReviewSummary `json:"review,omitempty"`
 	// CleanReviewCheckout is positive evidence only when both trusted Git
 	// inspections succeeded; absent means either unmeasured or unknown.
 	CleanReviewCheckout *bool `json:"clean_review_checkout,omitempty"`
@@ -90,6 +98,7 @@ type commandRun struct {
 	Exit     int
 	Duration time.Duration
 	Output   []byte
+	Stop     string
 }
 
 // SummaryPath keeps the summary alongside the attempt's other evidence.
@@ -131,6 +140,9 @@ func FormatSummary(sum Summary) string {
 	}
 	fmt.Fprintf(&b, "expected channel %s model %s tier %s\n", sum.Expected.Channel, sum.Expected.Model, sum.Expected.Tier)
 	fmt.Fprintf(&b, "match %t\n", sum.Match)
+	if sum.TimeoutSource != "" {
+		fmt.Fprintf(&b, "timeout_source %s\n", sum.TimeoutSource)
+	}
 	fmt.Fprintf(&b, "base %s\n", sum.BaseCommit)
 	fmt.Fprintf(&b, "head %s\n", sum.HeadCommit)
 	b.WriteString("files\n")
@@ -140,6 +152,9 @@ func FormatSummary(sum Summary) string {
 	b.WriteString("acceptance\n")
 	for _, cmd := range sum.Acceptance {
 		fmt.Fprintf(&b, "  %s exit=%d duration_ms=%d\n", cmd.Command, cmd.Exit, cmd.DurationMS)
+		if cmd.Stop != "" {
+			fmt.Fprintf(&b, "  stop %s\n", cmd.Stop)
+		}
 		if cmd.Baseline == nil {
 			continue
 		}
@@ -264,6 +279,7 @@ func acceptanceResults(ctx context.Context, home, dir, base string, runs []comma
 			Command:    run.Command,
 			Exit:       run.Exit,
 			DurationMS: run.Duration.Milliseconds(),
+			Stop:       run.Stop,
 		}
 		if isGoTest(run.Command) {
 			item.Baseline = compareBaseline(ctx, home, dir, base, run, env, scratchRoot)

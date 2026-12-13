@@ -350,6 +350,61 @@ func TestLifecycleDigestKeepsCardOriginsSeparateAndHonorsEventsOff(t *testing.T)
 	t.Log("events off sent 0; re-enable reached 2 card-specific origins, 1 authorized card each")
 }
 
+func TestLifecycleDigestUnsupportedOriginKeepsValidRoutes(t *testing.T) {
+	ctx := t.Context()
+	db := openLifeDB(t, t.TempDir())
+	seedLife(t, db, "", "on")
+	if err := db.CreateObjective(ctx, &model.Objective{
+		ID: "o2", Project: "p1", Title: "other", Mode: model.ModeManual, FreezeMode: model.FreezeSafe,
+		Origin: "codex:other-thread", Status: model.ObjectiveActive, IntegrationBranch: "cardex/o2/main", Events: "on",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, objective := range []string{"o1", "o2"} {
+		if err := db.SetLifecycleDigest(ctx, objective, "30m"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := AddReceiver(db.Home(), Receiver{ID: "valid", Adapter: "codex", Target: "valid-thread",
+		Enabled: true, Scope: Scope{Objectives: []string{"o1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	calls := collectLifecycleDigest(t)
+	bad := lifeDigestCard(t, db, "bad-origin", model.CardReady, "", model.ErrorNone)
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + bad.ID, Type: "origin",
+		Data: json.RawMessage(`{"origin":"unsupported:thread"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	other := model.Card{ID: "other", Objective: "o2", Kind: model.KindDev, Title: "other", Status: model.CardReady}
+	if err := db.CreateCard(ctx, &other); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []model.Card{bad, other} {
+		c.Status = model.CardMerged
+		if err := db.UpdateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sources, err := db.LifecycleDigestSources(ctx, "")
+	if err != nil || len(sources) != 2 {
+		t.Fatalf("sources=%+v err=%v", sources, err)
+	}
+	if err := flushLifecycle(ctx, db, sources[1].Payload.Digest.At.Add(lifecycleMergeWindow)); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, call := range *calls {
+		body := digestBody(t, call)
+		if body.Count != 1 || len(body.Events) != 1 {
+			t.Fatalf("mixed objective digest: %+v", body)
+		}
+		got[body.Events[0].CardID]++
+	}
+	if len(*calls) != 2 || got[bad.ID] != 1 || got[other.ID] != 1 {
+		t.Fatalf("valid routes should receive both independent digests: %v", got)
+	}
+}
+
 type lifecycleDigestBody struct {
 	Status string
 	Count  int

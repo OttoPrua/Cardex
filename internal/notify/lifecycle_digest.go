@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -151,7 +152,7 @@ func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string
 			fillLifecycleScope(tx, db, &msg)
 			hops, _, problems := Resolve(msg)
 			if len(problems) != 0 {
-				return errors.Join(problems...)
+				fmt.Fprintf(os.Stderr, "lifecycle_digest: outbox=%d objective=%s: %v\n", source.ID, source.Objective, errors.Join(problems...))
 			}
 			pending := false
 			for _, hop := range hops {

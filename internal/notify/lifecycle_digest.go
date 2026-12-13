@@ -155,8 +155,13 @@ func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string
 				fmt.Fprintf(os.Stderr, "lifecycle_digest: outbox=%d objective=%s: %v\n", source.ID, source.Objective, errors.Join(problems...))
 			}
 			pending := false
+			seenPins := map[string]bool{}
 			for _, hop := range hops {
 				pin := oneShotHopKey(msg.Home, hop)
+				if seenPins[pin] {
+					continue
+				}
+				seenPins[pin] = true
 				key := lifecycleDigestKey{source.Objective, group, pin}
 				delivered := sent[receiptKey{source.ID, pin}]
 				if (merged || !source.Mode) && delivered || resolved && (delivered || !last[key].IsZero()) {

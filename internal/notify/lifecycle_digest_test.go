@@ -405,6 +405,52 @@ func TestLifecycleDigestUnsupportedOriginKeepsValidRoutes(t *testing.T) {
 	}
 }
 
+func TestLifecycleDigestFileRoutesDoNotDuplicateInboxMembers(t *testing.T) {
+	for _, route := range []string{"origin", "fallback"} {
+		t.Run(route, func(t *testing.T) {
+			ctx := t.Context()
+			home := t.TempDir()
+			db := openLifeDB(t, home)
+			seedLife(t, db, "", "on")
+			collectLifecycleDigest(t)
+			if err := db.SetLifecycleDigest(ctx, "o1", "30m"); err != nil {
+				t.Fatal(err)
+			}
+			c := lifeDigestCard(t, db, "file-route", model.CardReady, "", model.ErrorNone)
+			switch route {
+			case "origin":
+				if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + c.ID, Type: "origin",
+					Data: json.RawMessage(`{"origin":"file:local"}`)}); err != nil {
+					t.Fatal(err)
+				}
+			case "fallback":
+				if err := writeConfigDoc(home, map[string]json.RawMessage{
+					"notify": json.RawMessage(`{"fallback":"file:local"}`),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.Status = model.CardMerged
+			if err := db.UpdateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			lifeDigestCard(t, db, "second-merge", model.CardMerged, "", model.ErrorNone)
+			sources, err := db.LifecycleDigestSources(ctx, "o1")
+			if err != nil || len(sources) != 2 {
+				t.Fatalf("sources=%+v err=%v", sources, err)
+			}
+			if err := flushLifecycle(ctx, db, sources[0].Payload.Digest.At.Add(lifecycleMergeWindow)); err != nil {
+				t.Fatal(err)
+			}
+			_, payload, _ := strings.Cut(mustReadLifecycleInbox(t, home), "\n\n")
+			body := digestBody(t, payload)
+			if body.Count != 2 || len(body.Events) != 2 || body.Events[0].CardID != c.ID || body.Events[1].CardID != "second-merge" {
+				t.Fatalf("inbox should contain both cards exactly once: %+v", body)
+			}
+		})
+	}
+}
+
 type lifecycleDigestBody struct {
 	Status string
 	Count  int

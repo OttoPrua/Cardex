@@ -32,16 +32,30 @@ var lifecycleFailGate func()
 
 func init() {
 	store.PublishCardNote = func(ctx context.Context, db *store.Store, id int64) {
-		deliverLifecycle(ctx, db, id, time.Now())
+		now := lifecycleNow()
+		objective, status, err := db.LifecycleDigestObjective(ctx, id)
+		if err != nil {
+			return
+		}
+		if objective == "" {
+			deliverLifecycle(ctx, db, id, now)
+		} else if status != string(model.CardMerged) {
+			if err := flushLifecycleDigests(ctx, db, objective, lifecycleNow); err != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "lifecycle_digest: %v\n", err)
+			}
+		}
 	}
 }
 
+var lifecycleNow = time.Now
+
 // FlushLifecycle delivers pending events after a failed attempt or process exit.
 func FlushLifecycle(ctx context.Context, db *store.Store) error {
-	return flushLifecycle(ctx, db, time.Now())
+	return flushLifecycleClock(ctx, db, lifecycleNow)
 }
 
-func flushLifecycle(ctx context.Context, db *store.Store, now time.Time) error {
+func flushLifecycleClock(ctx context.Context, db *store.Store, clock func() time.Time) error {
+	now := clock()
 	ids, err := db.DueLifecycle(ctx, now)
 	if err != nil {
 		return err
@@ -52,7 +66,7 @@ func flushLifecycle(ctx context.Context, db *store.Store, now time.Time) error {
 	if err := observeStuckLifecycle(ctx, db); err != nil {
 		return err
 	}
-	return ctx.Err()
+	return flushLifecycleDigests(ctx, db, "", clock)
 }
 
 func deliverLifecycle(ctx context.Context, db *store.Store, id int64, now time.Time) {
@@ -237,6 +251,10 @@ func configuredFallback(home string) string {
 	if err != nil {
 		return ""
 	}
+	return lifecycleFallback(doc)
+}
+
+func lifecycleFallback(doc map[string]json.RawMessage) string {
 	raw, ok := doc["notify"]
 	if !ok {
 		return ""
@@ -263,9 +281,14 @@ func lifecycleCardOrigin(ctx context.Context, db *store.Store, payload string) (
 	if db == nil || cardID == "" {
 		return cardID, ""
 	}
+	origin, _ = cardLifecycleOrigin(ctx, db, cardID)
+	return cardID, origin
+}
+
+func cardLifecycleOrigin(ctx context.Context, db *store.Store, cardID string) (origin string, err error) {
 	events, err := db.ListEvents(ctx, "card:"+cardID)
 	if err != nil {
-		return cardID, ""
+		return "", err
 	}
 	for _, ev := range events {
 		if ev.Type != "origin" {
@@ -278,7 +301,7 @@ func lifecycleCardOrigin(ctx context.Context, db *store.Store, payload string) (
 			origin = strings.TrimSpace(body.Origin)
 		}
 	}
-	return cardID, origin
+	return origin, nil
 }
 
 func noteLifecycleSkip(ctx context.Context, db *store.Store, id int64, claim store.LifecycleDelivery, skips []string) {

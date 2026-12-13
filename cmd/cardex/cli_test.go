@@ -379,6 +379,35 @@ func TestObjectiveAddLifecycleOriginDefaults(t *testing.T) {
 	}
 }
 
+func TestObjectiveLifecycleDigestFlag(t *testing.T) {
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o", "--project", "p", "--title", "test", "--origin", "file:manager")
+	var errb bytes.Buffer
+	if code := Main([]string{"--home", home, "objective", "set", "--id", "o", "--lifecycle-digest", "10m"}, io.Discard, &errb); code != 2 ||
+		!strings.Contains(errb.String(), "lifecycle-digest must be 30m or off") {
+		t.Fatalf("unsupported interval: exit=%d stderr=%s", code, &errb)
+	}
+	for i, mode := range []string{"30m", "off"} {
+		mustHome(t, home, "objective", "set", "--id", "o", "--lifecycle-digest", mode)
+		withDB(t, home, func(db *store.Store) {
+			ctx := t.Context()
+			c := model.Card{ID: "card-" + mode, Objective: "o", Kind: model.KindDev, Title: "card", Status: model.CardReady}
+			if err := db.CreateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			c.Status = model.CardMerged
+			if err := db.UpdateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := db.ListLifecycle(ctx)
+			if err != nil || len(rows) != i+1 || (rows[i].Done == 0) != (mode == "30m") {
+				t.Fatalf("mode=%s rows=%+v err=%v", mode, rows, err)
+			}
+		})
+	}
+}
+
 func TestObjectiveAddSoftInputs(t *testing.T) {
 	t.Run("missing project", func(t *testing.T) {
 		home := t.TempDir()

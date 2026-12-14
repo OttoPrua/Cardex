@@ -10,7 +10,51 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/sched"
 )
+
+func TestRouteExplainAndSimulateSubscriptionRules(t *testing.T) {
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "objective")
+	mustHome(t, home, "card", "add", "--id", "work", "--objective", "o1", "--title", "work")
+	db := openBriefDB(t, home)
+	ch := model.Channel{ID: "agy", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"gemini-4-neon-xhigh"}}
+	if err := db.CreateChannel(t.Context(), &ch); err != nil {
+		t.Fatal(err)
+	}
+	row := model.Positioning{ID: "pos-agy", Model: ch.Models[0], Tiers: []model.Tier{model.TierT1, model.TierT2, model.TierT3}}
+	if err := db.CreatePositioning(t.Context(), &row); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	remaining := .04
+	s := quota.Subscription{Provider: "antigravity", Source: "cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{
+		{ID: "gemini-week", Period: "weekly", Remaining: &remaining, ResetAt: now.Add(time.Hour)},
+	}}
+	if err := quota.SaveSubscription(home, "", ch.ID, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(home, ch, s.Provider, now); err != nil {
+		t.Fatal(err)
+	}
+	config := `{"schedules":[],"subscription_routing":{"rules":[{"id":"agy-week","mode":"shadow","match":{"channel":"agy","models":["gemini-*"],"provider":"antigravity","window":{"id":"gemini-week"}},"exclude_below":0.05}]}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var explain routeExplanation
+	raw := mustHome(t, home, "route", "explain", "work", "--json")
+	if err := json.Unmarshal([]byte(raw), &explain); err != nil || len(explain.CurrentRuleHits) != 1 ||
+		explain.CurrentRuleHits[0].Action != "exclude" || explain.CurrentRuleHits[0].Mode != "shadow" {
+		t.Fatalf("wrong explain: %s (%v)", raw, err)
+	}
+	var sim sched.RouteSimulation
+	raw = mustHome(t, home, "route", "simulate", "work", "--policy", "full", "--json")
+	if err := json.Unmarshal([]byte(raw), &sim); err != nil || sim.Current == nil || sim.Full == nil || !sim.Diverged ||
+		sim.Current.Route.Channel != ch.ID || sim.Full.Route.Channel != "" || len(sim.Full.Reason.SubscriptionRules) != 1 {
+		t.Fatalf("wrong simulation: %s (%v)", raw, err)
+	}
+}
 
 func TestRouteCommandsDoNotAlterDatabaseOrWAL(t *testing.T) {
 	home := t.TempDir()

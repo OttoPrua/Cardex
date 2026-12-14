@@ -156,15 +156,30 @@ type RouteScore struct {
 
 // RouteReason is the structured explanation stored on an attempt.
 type RouteReason struct {
-	Candidates    []RouteCandidate       `json:"candidates"` // 候选列表。
-	Filtered      []FilteredCandidate    `json:"filtered"`   // 被过滤的候选和原因。
-	Scores        []RouteScore           `json:"scores"`     // 最终分数。
-	Dispatch      *RouteDispatch         `json:"dispatch,omitempty"`
-	ProviderModel *ProviderModelEvidence `json:"provider_model,omitempty"`
-	Subscription  []SubscriptionEvidence `json:"subscription,omitempty"`
-	Soft          *SoftAvoidRecord       `json:"soft,omitempty"`
-	Shadow        *SoftAvoidRecord       `json:"shadow,omitempty"`
-	ResetBoost    *ResetBoostRecord      `json:"reset_boost,omitempty"`
+	Candidates        []RouteCandidate       `json:"candidates"` // 候选列表。
+	Filtered          []FilteredCandidate    `json:"filtered"`   // 被过滤的候选和原因。
+	Scores            []RouteScore           `json:"scores"`     // 最终分数。
+	Dispatch          *RouteDispatch         `json:"dispatch,omitempty"`
+	ProviderModel     *ProviderModelEvidence `json:"provider_model,omitempty"`
+	Subscription      []SubscriptionEvidence `json:"subscription,omitempty"`
+	Soft              *SoftAvoidRecord       `json:"soft,omitempty"`
+	Shadow            *SoftAvoidRecord       `json:"shadow,omitempty"`
+	ResetBoost        *ResetBoostRecord      `json:"reset_boost,omitempty"`
+	SubscriptionRules []SubscriptionRuleHit  `json:"subscription_rules,omitempty"`
+}
+
+type SubscriptionRuleHit struct {
+	Rule      string     `json:"rule"`
+	Mode      string     `json:"mode"`
+	Channel   string     `json:"channel"`
+	Key       string     `json:"key"`
+	Model     string     `json:"model"`
+	Window    string     `json:"window"`
+	Period    string     `json:"period,omitempty"`
+	Remaining float64    `json:"remaining"`
+	ResetAt   *time.Time `json:"reset_at,omitempty"`
+	Action    string     `json:"action"`
+	Latched   bool       `json:"latched,omitempty"`
 }
 
 type SubscriptionEvidence struct {

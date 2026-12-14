@@ -393,7 +393,7 @@ func keptPin(events []model.Event, card model.Card, after time.Time) string {
 
 // modelChannelSep aliases a model name that several channels offer, so one
 // channel's tier cannot qualify another channel.
-const modelChannelSep = "\x1f"
+const modelChannelSep = route.ChannelModelSeparator
 
 // candidatesFromChannels builds selector rows from each channel's own tier
 // and models. Shared model names are aliased per channel. Nothing is stored.

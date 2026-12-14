@@ -17,24 +17,25 @@ import (
 )
 
 type shadowGroup struct {
-	Attempts            int            `json:"attempts"`
-	QuotaHits           int            `json:"quota_hits"`
-	QuotaHitRate        float64        `json:"quota_hit_rate"`
-	Redispatches        int            `json:"redispatches"`
-	SoftSwitches        int            `json:"soft_switches"`
-	SoftSwitchQuotaHits int            `json:"soft_switch_quota_hits"`
-	SoftSwitchHitRate   *float64       `json:"soft_switch_hit_rate"`
-	Decisions           int            `json:"decisions"`
-	Diverged            int            `json:"diverged"`
-	DivergedShare       float64        `json:"diverged_share"`
-	BaselineQuotaHit    int            `json:"baseline_quota_hit"`
-	RedispatchAfterHit  int            `json:"redispatch_after_hit"`
-	WouldTargetHit      int            `json:"would_target_hit"`
-	Signals             int            `json:"signals"`
-	Unknown             map[string]int `json:"unknown_by_reason"`
-	UnknownShare        float64        `json:"unknown_share"`
-	MedianAgeSeconds    *float64       `json:"median_signal_age_seconds"`
-	MedianQueueSeconds  *float64       `json:"median_queue_wait_seconds"`
+	Attempts            int                       `json:"attempts"`
+	QuotaHits           int                       `json:"quota_hits"`
+	QuotaHitRate        float64                   `json:"quota_hit_rate"`
+	Redispatches        int                       `json:"redispatches"`
+	SoftSwitches        int                       `json:"soft_switches"`
+	SoftSwitchQuotaHits int                       `json:"soft_switch_quota_hits"`
+	SoftSwitchHitRate   *float64                  `json:"soft_switch_hit_rate"`
+	Decisions           int                       `json:"decisions"`
+	Diverged            int                       `json:"diverged"`
+	DivergedShare       float64                   `json:"diverged_share"`
+	BaselineQuotaHit    int                       `json:"baseline_quota_hit"`
+	RedispatchAfterHit  int                       `json:"redispatch_after_hit"`
+	WouldTargetHit      int                       `json:"would_target_hit"`
+	Signals             int                       `json:"signals"`
+	Unknown             map[string]int            `json:"unknown_by_reason"`
+	UnknownShare        float64                   `json:"unknown_share"`
+	MedianAgeSeconds    *float64                  `json:"median_signal_age_seconds"`
+	MedianQueueSeconds  *float64                  `json:"median_queue_wait_seconds"`
+	RuleHits            map[string]map[string]int `json:"rule_hits,omitempty"`
 	ages                []float64
 }
 
@@ -109,6 +110,16 @@ func routeShadowReport(home string, asJSON bool, args []string, stdout, stderr i
 	if err := table.Flush(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	for _, period := range out.Periods {
+		for _, key := range slices.Sorted(maps.Keys(period.Groups)) {
+			for _, rule := range slices.Sorted(maps.Keys(period.Groups[key].RuleHits)) {
+				counts := period.Groups[key].RuleHits[rule]
+				for _, action := range slices.Sorted(maps.Keys(counts)) {
+					fmt.Fprintf(stdout, "%s..%s %s %s %s %d\n", period.From.Format(time.RFC3339), period.To.Format(time.RFC3339), key, rule, action, counts[action])
+				}
+			}
+		}
 	}
 	fmt.Fprintln(stdout, out.Note)
 	return 0
@@ -190,6 +201,16 @@ func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, t
 			if hit {
 				trial.SoftSwitchQuotaHits++
 			}
+		}
+		for _, rule := range a.RouteReason.SubscriptionRules {
+			g := group(rule.Key)
+			if g.RuleHits == nil {
+				g.RuleHits = make(map[string]map[string]int)
+			}
+			if g.RuleHits[rule.Rule] == nil {
+				g.RuleHits[rule.Rule] = make(map[string]int)
+			}
+			g.RuleHits[rule.Rule][rule.Mode+":"+rule.Action]++
 		}
 		s := a.RouteReason.Shadow
 		if s == nil {

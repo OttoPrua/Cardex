@@ -136,7 +136,21 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 			h = "channel " + f.Channel + " is out of quota for now; it is retried after the reset, or add another channel"
 		case route.ReasonSubscriptionRedline:
 			h = "channel " + f.Channel + " reached its subscription redline"
+			ruleHit := false
+			for _, rule := range why.SubscriptionRules {
+				if rule.Channel == f.Channel && rule.Model == f.Model && rule.Mode == "on" && rule.Action == route.RuleExclude {
+					ruleHit = true
+					h = f.Channel + "/" + f.Model + " reached subscription rule " + rule.Rule
+					if rule.ResetAt != nil {
+						h += "; estimated reset_at " + rule.ResetAt.UTC().Format(time.RFC3339)
+					}
+					break
+				}
+			}
 			for _, e := range why.Subscription {
+				if ruleHit {
+					break
+				}
 				if e.Channel == f.Channel && e.RedlineUntil != nil {
 					h += "; estimated reset_at " + e.RedlineUntil.UTC().Format(time.RFC3339)
 					break

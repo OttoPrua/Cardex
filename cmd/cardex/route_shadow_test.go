@@ -62,6 +62,23 @@ func TestRouteShadowReportFixture(t *testing.T) {
 	}
 }
 
+func TestRouteShadowReportSubscriptionRules(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	a := model.Attempt{
+		Route: model.Route{Channel: "codex", Model: "gpt-6.2-sol"}, StartedAt: start,
+		RouteReason: model.RouteReason{SubscriptionRules: []model.SubscriptionRuleHit{
+			{Rule: "agy-week", Channel: "agy", Key: "group:agy", Model: "gemini-4-neon-xhigh", Mode: "shadow", Action: "exclude"},
+			{Rule: "cursor-month", Channel: "cursor", Key: "channel:cursor", Model: "grok-4.7-high", Mode: "on", Action: "boost"},
+		}},
+	}
+	groups := summarizeShadow([]model.Attempt{a}, nil, start, start.Add(time.Hour)).Groups
+	if groups["group:agy"].RuleHits["agy-week"]["shadow:exclude"] != 1 ||
+		groups["channel:cursor"].RuleHits["cursor-month"]["on:boost"] != 1 ||
+		len(groups["channel:codex"].RuleHits) != 0 {
+		t.Fatalf("unexpected rule attribution: %+v", groups)
+	}
+}
+
 func TestRouteShadowReportAttributesSoftSwitchToBaselineGroup(t *testing.T) {
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	a := model.Attempt{

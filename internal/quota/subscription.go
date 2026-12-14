@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -135,6 +136,9 @@ func subscriptionWindowID(id string) string {
 		return ""
 	}
 	for _, c := range id {
+		if c == ' ' && strings.HasPrefix(id, "antigravity-quota-summary-") {
+			continue
+		}
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
 			return ""
 		}

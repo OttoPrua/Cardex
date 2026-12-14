@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -39,7 +40,13 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		defer f.Close()
 		r = f
 	}
-	s, err := quota.ParseCodexBar(r, *provider, time.Now())
+	dir, err := resolveHome(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	maxAge := loop.LoadConfig(dir).SubscriptionRouting.MaxAge
+	s, err := quota.ParseCodexBarWithAge(r, *provider, time.Now(), maxAge)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -55,10 +62,17 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		fmt.Fprintln(stderr, "target channel not found")
 		return 1
 	}
-	dir, err := resolveHome(home)
-	if err == nil {
-		err = quota.SaveSubscription(dir, ch.SourceGroup, ch.ID, s)
-	}
+	err = db.WithWriteTx(context.Background(), func(context.Context) error {
+		now := time.Now()
+		if _, err := quota.SaveCollectedSubscription(dir, ch.SourceGroup, ch.ID, s, now, maxAge); err != nil {
+			return err
+		}
+		stored, err := quota.ReadSubscriptionWithAge(dir, ch.SourceGroup, ch.ID, now, maxAge)
+		if stored != nil {
+			s = *stored
+		}
+		return err
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "cannot save subscription usage")
 		return 1

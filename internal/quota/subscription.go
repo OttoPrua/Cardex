@@ -47,6 +47,10 @@ type codexBarWindow struct {
 // ParseCodexBar accepts exactly one explicitly selected provider/account. Identity,
 // diagnostics, cost estimates and unrecognized fields are never retained.
 func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, error) {
+	return ParseCodexBarWithAge(r, provider, now, SubscriptionMaxAge)
+}
+
+func ParseCodexBarWithAge(r io.Reader, provider string, now time.Time, maxAge time.Duration) (Subscription, error) {
 	var rows []struct {
 		Provider string          `json:"provider"`
 		Source   string          `json:"source"`
@@ -128,7 +132,7 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 	if c := row.Credits; provider == "codex" && c != nil && (c.Succeeded == nil || *c.Succeeded) && c.Remaining != nil && finite(*c.Remaining) && *c.Remaining >= 0 {
 		s.Credits, s.CreditsAt = c.Remaining, c.UpdatedAt
 	}
-	return s.current(now), nil
+	return s.currentWithAge(now, maxAge), nil
 }
 
 func subscriptionWindowID(id string) string {
@@ -194,27 +198,32 @@ func subscriptionSource(provider, source string) bool {
 
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
-func subscriptionFresh(at, now time.Time) bool {
-	return !at.IsZero() && !at.After(now.Add(time.Minute)) && now.Sub(at) <= SubscriptionMaxAge
+func subscriptionFresh(at, now time.Time, maxAge time.Duration) bool {
+	return !at.IsZero() && !at.After(now.Add(time.Minute)) && now.Sub(at) <= maxAge
 }
 
 func (s Subscription) current(now time.Time) Subscription {
+	return s.currentWithAge(now, SubscriptionMaxAge)
+}
+
+func (s Subscription) currentWithAge(now time.Time, maxAge time.Duration) Subscription {
 	if !subscriptionSource(s.Provider, s.Source) || s.State == "unsupported_source" {
 		return Subscription{Provider: s.Provider, State: "unsupported_source"}
 	}
 	s.State = "unavailable"
-	if !s.CapturedAt.IsZero() && !subscriptionFresh(s.CapturedAt, now) {
+	fresh := subscriptionFresh(s.CapturedAt, now, maxAge)
+	if !s.CapturedAt.IsZero() && !fresh {
 		s.State = "stale"
 	}
 	for i := range s.Windows {
 		w := &s.Windows[i]
-		if !subscriptionFresh(s.CapturedAt, now) || w.Remaining == nil || !finite(*w.Remaining) || *w.Remaining < 0 || *w.Remaining > 1 || (!w.ResetAt.IsZero() && !w.ResetAt.After(now)) {
+		if !fresh || w.Remaining == nil || !finite(*w.Remaining) || *w.Remaining < 0 || *w.Remaining > 1 || (!w.ResetAt.IsZero() && !w.ResetAt.After(now)) {
 			w.Remaining = nil
 		} else {
 			s.State = "known"
 		}
 	}
-	if s.Credits != nil && (s.Provider != "codex" || !finite(*s.Credits) || *s.Credits < 0 || !subscriptionFresh(s.CreditsAt, now)) {
+	if s.Credits != nil && (s.Provider != "codex" || !finite(*s.Credits) || *s.Credits < 0 || !subscriptionFresh(s.CreditsAt, now, maxAge)) {
 		s.Credits = nil
 	}
 	return s
@@ -246,6 +255,60 @@ func SaveSubscription(home, group, channel string, s Subscription) error {
 }
 
 func ReadSubscription(home, group, channel string, now time.Time) (*Subscription, error) {
+	return ReadSubscriptionWithAge(home, group, channel, now, SubscriptionMaxAge)
+}
+
+func ReadSubscriptionWithAge(home, group, channel string, now time.Time, maxAge time.Duration) (*Subscription, error) {
+	s, err := readStoredSubscription(home, group, channel)
+	if s != nil {
+		*s = s.currentWithAge(now, maxAge)
+	}
+	return s, err
+}
+
+func SaveCollectedSubscription(home, group, channel string, s Subscription, now time.Time, maxAge time.Duration) (bool, error) {
+	old, err := readStoredSubscription(home, group, channel)
+	if err != nil {
+		return false, err
+	}
+	s = s.currentWithAge(now, maxAge)
+	if old != nil && old.Provider == s.Provider && old.Source == s.Source && (!s.CapturedAt.IsZero() || s.Credits != nil) {
+		*old = old.currentWithAge(now, maxAge)
+		keepWindows := olderSubscriptionWindows(s, *old) || (s.CapturedAt.IsZero() && s.Credits != nil)
+		newCredits := s.Credits != nil && (old.Credits == nil || !s.CreditsAt.Before(old.CreditsAt))
+		if keepWindows && !newCredits {
+			return false, nil
+		}
+		if keepWindows {
+			s.CapturedAt, s.Windows = old.CapturedAt, old.Windows
+		}
+		if !newCredits {
+			s.Credits, s.CreditsAt = old.Credits, old.CreditsAt
+		}
+		s = s.currentWithAge(now, maxAge)
+	}
+	err = SaveSubscription(home, group, channel, s)
+	return err == nil, err
+}
+
+func olderSubscriptionWindows(incoming, stored Subscription) bool {
+	if incoming.CapturedAt.IsZero() || !incoming.CapturedAt.Before(stored.CapturedAt) {
+		return false
+	}
+	for _, previous := range stored.Windows {
+		if previous.ID == "" || previous.Remaining == nil {
+			continue
+		}
+		for _, next := range incoming.Windows {
+			if next.ID == previous.ID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func readStoredSubscription(home, group, channel string) (*Subscription, error) {
 	f, err := os.Open(subscriptionPath(home, group, channel))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -259,6 +322,5 @@ func ReadSubscription(home, group, channel string, now time.Time) (*Subscription
 	if err != nil || len(b) > subscriptionMaxBytes || json.Unmarshal(b, &s) != nil {
 		return nil, errors.New("invalid subscription snapshot")
 	}
-	s = s.current(now)
 	return &s, nil
 }

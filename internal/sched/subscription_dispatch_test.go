@@ -297,6 +297,17 @@ func TestSubscriptionRuleAppliesToAutomaticFallbackDefault(t *testing.T) {
 	if rt.Model != ch.Models[1] || len(why.SubscriptionRules) != 1 || why.SubscriptionRules[0].Action != route.RuleExclude {
 		t.Fatalf("fallback launched excluded default: %+v %+v", rt, why)
 	}
+	other := model.Channel{ID: "other", Models: []string{"eligible"}, Health: model.HealthOK}
+	failed := model.Channel{ID: "failed", Models: []string{"already-failed"}, Health: model.HealthOK}
+	rows = []model.Positioning{
+		{Model: ch.Models[0], Tiers: []model.Tier{model.TierT1}},
+		{Model: failed.Models[0], Tiers: []model.Tier{model.TierT1}, Preference: 1},
+		{Model: other.Models[0], Tiers: []model.Tier{model.TierT1}, Preference: 2},
+	}
+	rt, _, _, _, err = r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch, failed, other}, rows, nil, nil, model.TierT1)
+	if err != nil || rt.Channel != other.ID {
+		t.Fatalf("fallback should move outside the failed chain: %+v %v", rt, err)
+	}
 }
 
 func TestSubscriptionRuleAppliesToUnpinnedHeldReview(t *testing.T) {

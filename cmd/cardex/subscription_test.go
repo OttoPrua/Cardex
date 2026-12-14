@@ -56,6 +56,26 @@ func TestChannelClearRedlineHold(t *testing.T) {
 	}
 }
 
+func TestChannelClearGrokExhaustionHold(t *testing.T) {
+	home := t.TempDir()
+	ch := model.Channel{ID: "grok", Runner: model.RunnerGrok, Health: model.HealthOK}
+	withDB(t, home, func(db *store.Store) {
+		if err := db.CreateChannel(t.Context(), &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := quota.SaveGrokExhaustion(home, ch, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := quota.GrokExhaustion(home, ch, quota.SubscriptionSignal{}); !active {
+		t.Fatal("missing exhaustion hold")
+	}
+	mustHome(t, home, "channel", "clear-redline-hold", "--id", ch.ID)
+	if active, _ := quota.GrokExhaustion(home, ch, quota.SubscriptionSignal{}); active {
+		t.Fatal("manual clear left the exhaustion hold")
+	}
+}
+
 func TestChannelImportUsage(t *testing.T) {
 	home := t.TempDir()
 	mustHome(t, home, "channel", "set", "--id", "sub", "--runner", "codex")

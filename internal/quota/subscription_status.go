@@ -10,6 +10,7 @@ type SubscriptionStatus struct {
 	model.SubscriptionEvidence
 	Mapping          string     `json:"mapping"`
 	HoldUntil        *time.Time `json:"hold_until,omitempty"`
+	HoldReason       string     `json:"hold_reason,omitempty"`
 	HasMappingOrHold bool       `json:"-"`
 }
 
@@ -37,12 +38,17 @@ func SubscriptionStatuses(home string, channels []model.Channel, now time.Time, 
 		}
 		e := EvaluateRedline(s, holds[s.Key], m, ch, redline, now)
 		h := EvaluateRedline(SubscriptionSignal{}, holds[s.Key], m, ch, redline, now)
+		var holdReason string
+		if active, _ := GrokExhaustion(home, ch, s); active {
+			e = RedlineEval{Active: true, Source: GrokBalanceExhausted}
+			holdReason = GrokBalanceExhausted
+		}
 		status = append(status, SubscriptionStatus{
 			SubscriptionEvidence: model.SubscriptionEvidence{Channel: ch.ID, Key: s.Key, Provider: provider,
 				State: string(s.State), UnknownWhy: s.UnknownWhy, Floor: s.Floor, FloorWindow: s.FloorWindow,
 				CapturedAt: statusTime(s.CapturedAt), FloorReset: statusTime(s.FloorReset),
 				RedlineHeld: e.Active, RedlineSource: e.Source, RedlineUntil: statusTime(e.Until)},
-			Mapping: mapping, HoldUntil: statusTime(h.Until), HasMappingOrHold: m != nil || holds[s.Key] != nil,
+			Mapping: mapping, HoldUntil: statusTime(h.Until), HoldReason: holdReason, HasMappingOrHold: m != nil || holds[s.Key] != nil,
 		})
 	}
 	return status

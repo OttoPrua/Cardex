@@ -12,6 +12,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/positioning"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
@@ -149,6 +150,10 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 			}
 			for _, e := range why.Subscription {
 				if ruleHit {
+					break
+				}
+				if e.Channel == f.Channel && e.RedlineSource == quota.GrokBalanceExhausted {
+					h = "channel " + f.Channel + " exhausted its Grok Build balance (402); refresh subscription usage or clear the hold"
 					break
 				}
 				if e.Channel == f.Channel && e.RedlineUntil != nil {

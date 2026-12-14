@@ -28,6 +28,11 @@ func (r *Runner) prepareRouteInputs(ctx context.Context, db *store.Store, channe
 	if p == nil {
 		return
 	}
+	for _, channel := range p.RecoveredExhaustion {
+		if err := quota.ClearGrokExhaustion(r.Home, channel); err != nil {
+			r.noteTickError(ctx, db, "subscription_routing", channel, "", err)
+		}
+	}
 	for key, hold := range p.RuleHoldChanges {
 		if err := quota.WriteSubscriptionRuleHold(r.Home, key, hold); err != nil {
 			r.noteTickError(ctx, db, "subscription_routing", "", "", err)

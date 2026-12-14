@@ -78,6 +78,8 @@ cardex channel show cursor --json
 4. 经确认后可按 `groups`（如 `["group:my-codex"]`）启用 `mode: "soft"`，仅做同档降位；单独用 `redline_mode: "enforce"` 启用红线、`reset_boost_mode: "on"` 启用重置优先。用 `cardex channel set --id <channel> --redline 0.1` 设置渠道红线。显式 pin 等不走订阅自动选路；红线不改本地额度和渠道健康。
 5. 三种模式默认都是 `off`，全部设回 `off` 下一 tick 恢复旧行为。`cardex channel clear-redline-hold --id <channel>` 只清锁存，不删除确认或快照；新鲜快照仍触线时，实时红线仍然生效。
 
+明确的 Grok Build 余额耗尽（402）会记录为独立的渠道订阅锁存，未报告重置时间时不猜测。锁存在红线 `shadow` 中只记录，在 `enforce` 和命中 `groups` 时才从自动候选移除；不会改渠道健康或本地额度。更新且已确认的 Grok 快照报告正余量即可恢复，或运行 `cardex channel clear-redline-hold --id <channel>` 手动清除。已有的 degraded 状态不随之重置。
+
 ### 按模型和额度窗口试行
 
 把下面的 `rules` 合并到 `config.json` 的 `subscription_routing` 中；无需开启旧的渠道级模式。示例先只观察：确认导入的窗口和模型匹配后，再单独把试行规则的 `mode` 改为 `on`。

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -245,6 +246,168 @@ func TestSubscriptionRuleDispatchHoldLifecycle(t *testing.T) {
 				t.Fatalf("rule remained active after release: %+v", a)
 			}
 		})
+	}
+}
+
+func TestSubscriptionGrokExhaustionWaitsForFreshBalance(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+	addPinChannel(t, db, pinChannel{id: "grok", modelName: "grok-4.7", pref: 1})
+	ch, err := db.GetChannel(ctx, "grok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Runner = model.RunnerGrok
+	if err := db.UpdateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a := subscriptionAttempt(t, db, "work")
+	code := 1
+	a.PID, a.Exit, a.EndedAt = 0, &code, *now
+	a.ErrorClass = model.ErrorSubscriptionExhausted
+	a.ErrorExcerpt = "API error (status 402 Payment Required): Grok Build usage balance exhausted"
+	if err := db.UpdateAttempt(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, "work")
+	if err != nil || card.Status != model.CardWaiting {
+		t.Fatalf("work should wait for subscription recovery: %+v %v", card, err)
+	}
+	stored, err := db.GetChannel(ctx, ch.ID)
+	if err != nil || stored.Health != ch.Health || stored.LastError != ch.LastError {
+		t.Fatalf("channel changed health: %+v %v", stored, err)
+	}
+	events, err := db.ListEvents(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Type == "quota_block" || e.Type == "unavailable_strike" {
+			t.Fatalf("unexpected %s", e.Type)
+		}
+	}
+	subscriptionCard(t, db, obj, "next", model.TierT1, model.KindDev, "")
+	sim, err := r.SimulateRoute(ctx, db, "next", "current")
+	if err != nil || sim.Current == nil || sim.Current.Route.Channel != "" || len(sim.Current.Reason.Subscription) != 1 ||
+		sim.Current.Reason.Subscription[0].RedlineSource != quota.GrokBalanceExhausted {
+		t.Fatalf("wrong exhaustion preview %+v (%v)", sim.Current, err)
+	}
+	*now = now.Add(time.Hour)
+	remaining := .4
+	s := quota.Subscription{Provider: "grok", Source: "grok-cli", CapturedAt: *now, Windows: []quota.SubscriptionWindow{
+		{ID: "primary", Remaining: &remaining},
+	}}
+	if _, err := quota.SaveMappingConfirmation(r.Home, ch, s.Provider, *now); err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.SaveSubscription(r.Home, ch.SourceGroup, ch.ID, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "work")
+	if err != nil || len(attempts) != 2 {
+		t.Fatalf("expected a retry after replenishment: %+v %v", attempts, err)
+	}
+	files, err := filepath.Glob(filepath.Join(r.Home, "subscription-usage", "exhaustion-*.json"))
+	if err != nil || len(files) != 0 {
+		t.Fatalf("recovery did not remove the hold: %v %v", files, err)
+	}
+}
+
+func TestSubscriptionGrokHoldsRefreshWithinTick(t *testing.T) {
+	r, db, _, now := subscriptionDispatch(t)
+	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	channels := []model.Channel{
+		{ID: "first", Runner: model.RunnerGrok, Models: []string{"grok-4.7"}, Health: model.HealthOK},
+		{ID: "second", Runner: model.RunnerGrok, Models: []string{"grok-4.7"}, Health: model.HealthOK},
+	}
+	for i := range channels {
+		ch := &channels[i]
+		if err := db.CreateChannel(ctx, ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := quota.SaveGrokExhaustion(r.Home, *ch, *now); err != nil {
+			t.Fatal(err)
+		}
+		loop.InvalidateSubscriptionTick(ctx)
+		p := loop.LoadSubscriptionPolicy(ctx, channels, *now)
+		for _, held := range channels[:i+1] {
+			if !p.Exhausted[held.ID] {
+				t.Fatalf("hold missing in same tick: %s", held.ID)
+			}
+		}
+	}
+}
+
+func TestSubscriptionGrokEarlierCarrierRecoversAfterSecondExhaustion(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+	for i, id := range []string{"first", "second"} {
+		addPinChannel(t, db, pinChannel{id: id, modelName: "grok-" + id, pref: i + 1})
+		ch, err := db.GetChannel(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Runner = model.RunnerGrok
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"first", "second"} {
+		attempts, err := db.ListAttempts(ctx, "work")
+		slices.SortFunc(attempts, func(a, b model.Attempt) int { return a.Index - b.Index })
+		if err != nil || len(attempts) != i+1 || attempts[i].Route.Channel != id {
+			t.Fatalf("attempts %+v: %v", attempts, err)
+		}
+		a := attempts[i]
+		code := 1
+		*now = now.Add(time.Second)
+		a.PID, a.Exit, a.EndedAt = 0, &code, *now
+		a.ErrorClass = model.ErrorSubscriptionExhausted
+		if err := db.UpdateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	*now = now.Add(time.Second)
+	ch, err := db.GetChannel(ctx, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(r.Home, ch, "grok", *now); err != nil {
+		t.Fatal(err)
+	}
+	remaining := .4
+	if err := quota.SaveSubscription(r.Home, ch.SourceGroup, ch.ID, quota.Subscription{
+		Provider: "grok", Source: "grok-cli", CapturedAt: *now, Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "work")
+	slices.SortFunc(attempts, func(a, b model.Attempt) int { return a.Index - b.Index })
+	if err != nil || len(attempts) != 3 || attempts[2].Route.Channel != "first" {
+		t.Fatalf("the cleared first carrier must be retried, got %+v: %v", attempts, err)
 	}
 }
 

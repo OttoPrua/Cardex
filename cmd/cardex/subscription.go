@@ -112,6 +112,10 @@ func channelClearRedlineHold(home string, asJSON bool, args []string, stdout, st
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	if err := quota.ClearGrokExhaustion(dir, ch.ID); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	return emit(stdout, asJSON, map[string]string{"key": key, "status": "cleared"}, key+"\tcleared")
 }
 

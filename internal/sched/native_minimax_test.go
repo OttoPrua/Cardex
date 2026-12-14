@@ -114,6 +114,31 @@ func TestNativeMiniMaxKeySources(t *testing.T) {
 	}
 }
 
+func TestNativeMiniMaxServiceWindows(t *testing.T) {
+	now := time.Date(2026, 3, 25, 3, 0, 0, 0, time.UTC)
+	raw := `{"data":{"services":[
+		{"service_type":"Image","window_type":"Today","time_range":"2026/03/25 00:00 - 2026/03/26 00:00","usage":"5","limit":"50","percent":"10"},
+		{"service_type":"Text Generation","window_type":"5 hours","time_range":"10:00-15:00(UTC+8)","usage":2,"limit":10}
+	]}}`
+	got, status := parseMiniMaxUsage(strings.NewReader(raw), now, quota.SubscriptionMaxAge)
+	if status != "known" || got == nil || len(got.Windows) != 2 {
+		t.Fatalf("services missing: %+v %s", got, status)
+	}
+	for i, want := range []struct {
+		id, period string
+		left       float64
+		reset      time.Time
+	}{
+		{"primary", "5h", .8, now.Add(4 * time.Hour)},
+		{"secondary", "daily", .9, now.Add(13 * time.Hour)},
+	} {
+		w := got.Windows[i]
+		if w.ID != want.id || w.Period != want.period || w.Remaining == nil || *w.Remaining != want.left || !w.ResetAt.Equal(want.reset) {
+			t.Fatalf("unexpected service window %d: %+v", i, w)
+		}
+	}
+}
+
 func TestNativeMiniMaxMissingKeyFallsBackToCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("portable shell fixture")

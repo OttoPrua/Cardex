@@ -177,14 +177,76 @@ type miniMaxResponse struct {
 	Base *struct {
 		Code miniMaxNumber `json:"status_code"`
 	} `json:"base_resp"`
-	Rows []miniMaxRow     `json:"model_remains"`
-	Data *miniMaxResponse `json:"data"`
+	Rows     []miniMaxRow     `json:"model_remains"`
+	Services []miniMaxService `json:"services"`
+	Data     *miniMaxResponse `json:"data"`
+}
+
+type miniMaxService struct {
+	Type    string        `json:"service_type"`
+	Window  string        `json:"window_type"`
+	Range   string        `json:"time_range"`
+	Usage   miniMaxNumber `json:"usage"`
+	Limit   miniMaxNumber `json:"limit"`
+	Percent miniMaxNumber `json:"percent"`
 }
 
 type miniMaxRateWindow struct {
 	UsedPercent float64    `json:"usedPercent"`
 	Minutes     int        `json:"windowMinutes,omitempty"`
 	ResetAt     *time.Time `json:"resetsAt,omitempty"`
+}
+
+func (s miniMaxService) rate(now time.Time) *miniMaxRateWindow {
+	used, limit := s.Usage.number(), s.Limit.number()
+	if s.Type == "" || s.Window == "" || !(limit > 0 && used >= 0) {
+		return nil
+	}
+	pct := s.Percent.number()
+	if math.IsNaN(pct) {
+		pct = used / limit * 100
+	}
+	out := &miniMaxRateWindow{UsedPercent: math.Min(100, math.Max(0, pct))}
+	window := strings.ToLower(strings.TrimSpace(s.Window))
+	zone := time.FixedZone("UTC+8", 8*60*60)
+	_, end, _ := strings.Cut(s.Range, "-")
+	end, _, _ = strings.Cut(end, "(")
+	end = strings.TrimSpace(end)
+	switch window {
+	case "today":
+		out.Minutes = 24 * 60
+		if reset, err := time.ParseInLocation("2006/01/02 15:04", end, zone); err == nil {
+			out.ResetAt = &reset
+		}
+	case "weekly":
+		out.Minutes = 7 * 24 * 60
+	default:
+		fields := strings.Fields(window)
+		if len(fields) < 2 {
+			break
+		}
+		n, err := strconv.Atoi(fields[0])
+		if err != nil || n <= 0 || n > 31*24*60 {
+			break
+		}
+		switch fields[1] {
+		case "hour", "hours", "h", "hr", "hrs":
+			out.Minutes = n * 60
+			if clock, err := time.Parse("15:04", end); err == nil {
+				local := now.In(zone)
+				reset := time.Date(local.Year(), local.Month(), local.Day(), clock.Hour(), clock.Minute(), 0, 0, zone)
+				if reset.Before(now) {
+					reset = reset.AddDate(0, 0, 1)
+				}
+				out.ResetAt = &reset
+			}
+		case "minute", "minutes", "min", "mins", "m":
+			out.Minutes = n
+		case "day", "days", "d":
+			out.Minutes = n * 24 * 60
+		}
+	}
+	return out
 }
 
 func (w miniMaxWindow) rate(now time.Time, text, weekly bool) *miniMaxRateWindow {
@@ -267,25 +329,40 @@ func parseMiniMaxUsage(r io.Reader, now time.Time, maxAge time.Duration) (*quota
 		rate *miniMaxRateWindow
 	}
 	var windows []rankedWindow
-	for _, row := range payload.Rows {
-		name := strings.ToLower(strings.TrimSpace(row.Model))
-		if name == "" && len(payload.Rows) != 1 {
-			continue
-		}
-		text := name == "general" || strings.Contains(name, "minimax-m") || strings.HasPrefix(name, "m2.")
-		rank := 2
-		if text {
-			rank = 0
-		}
-		interval := miniMaxWindow{row.Total, row.Remaining, row.RemainingPercent, row.UsedPercent, row.TotalPercent, row.Start, row.End, row.ResetIn, row.Status}
-		if rate := interval.rate(now, text, false); rate != nil {
+	for _, service := range payload.Services {
+		if rate := service.rate(now); rate != nil {
+			rank := 2
+			kind := strings.ToLower(strings.TrimSpace(service.Type))
+			if kind == "general" || strings.Contains(kind, "text") && strings.Contains(kind, "generation") {
+				rank = 0
+			}
+			if strings.EqualFold(strings.TrimSpace(service.Window), "weekly") {
+				rank++
+			}
 			windows = append(windows, rankedWindow{rank, rate})
 		}
-		if text {
-			weekly := miniMaxWindow{row.WeeklyTotal, row.WeeklyRemaining, row.WeeklyRemainingPercent, row.WeeklyUsedPercent, row.WeeklyTotalPercent,
-				row.WeeklyStart, row.WeeklyEnd, row.WeeklyResetIn, row.WeeklyStatus}
-			if rate := weekly.rate(now, true, true); rate != nil {
-				windows = append(windows, rankedWindow{1, rate})
+	}
+	if len(windows) == 0 {
+		for _, row := range payload.Rows {
+			name := strings.ToLower(strings.TrimSpace(row.Model))
+			if name == "" && len(payload.Rows) != 1 {
+				continue
+			}
+			text := name == "general" || strings.Contains(name, "minimax-m") || strings.HasPrefix(name, "m2.")
+			rank := 2
+			if text {
+				rank = 0
+			}
+			interval := miniMaxWindow{row.Total, row.Remaining, row.RemainingPercent, row.UsedPercent, row.TotalPercent, row.Start, row.End, row.ResetIn, row.Status}
+			if rate := interval.rate(now, text, false); rate != nil {
+				windows = append(windows, rankedWindow{rank, rate})
+			}
+			if text {
+				weekly := miniMaxWindow{row.WeeklyTotal, row.WeeklyRemaining, row.WeeklyRemainingPercent, row.WeeklyUsedPercent, row.WeeklyTotalPercent,
+					row.WeeklyStart, row.WeeklyEnd, row.WeeklyResetIn, row.WeeklyStatus}
+				if rate := weekly.rate(now, true, true); rate != nil {
+					windows = append(windows, rankedWindow{1, rate})
+				}
 			}
 		}
 	}

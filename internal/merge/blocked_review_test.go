@@ -257,6 +257,128 @@ func TestRebaseReviewMatchingScopeStillMerges(t *testing.T) {
 	}
 }
 
+func TestBlockedReviewSecondRoundOpensReadyReview(t *testing.T) {
+	ctx := context.Background()
+	db, _, obj, card, base, head := blockedCandidate(t, "c-round")
+	setRecoverySwitch(t, db, true)
+	if err := setAttemptCoordinate(ctx, db, "a-"+card.ID, base, head); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, card.ID, `{"review_card_id":"rv-old","verdict":"blocked"}`)
+	question := openBlockedQuestion(t, db, obj, card.ID)
+	fresh, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.Status = model.CardNeedsInput
+	fresh.WaitQuestionID = question.ID
+	if err := db.UpdateCard(ctx, &fresh); err != nil {
+		t.Fatal(err)
+	}
+	q := New(db)
+	first, err := q.RecoverBlockedReview(ctx, card.ID, BlockedRecoveryRequest{Base: base, Head: head})
+	if err != nil || first.ReviewID == "" {
+		t.Fatalf("first recovery %+v %v", first, err)
+	}
+	finished, err := db.GetCard(ctx, first.ReviewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished.Status = model.CardDone
+	if err := db.UpdateCard(ctx, &finished); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Status = model.CardNeedsInput
+	parent.WaitQuestionID = question.ID
+	parent.WaitReason = "review blocked"
+	if err := db.UpdateCard(ctx, &parent); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, card.ID, `{"review_card_id":"`+first.ReviewID+`","verdict":"blocked"}`)
+	second, err := q.RecoverBlockedReview(ctx, card.ID, BlockedRecoveryRequest{Base: base, Head: head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ReviewID == "" || second.ReviewID == first.ReviewID {
+		t.Fatalf("second round did not open a new review: %+v", second)
+	}
+	again, err := q.RecoverBlockedReview(ctx, card.ID, BlockedRecoveryRequest{Base: base, Head: head})
+	if err != nil || again.ReviewID != second.ReviewID {
+		t.Fatalf("open review was not reused: %+v %v", again, err)
+	}
+	parent, err = db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := db.GetCard(ctx, second.ReviewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Kind != model.KindReview || next.Status != model.CardReady {
+		t.Fatalf("second review %+v", next)
+	}
+	if parent.Status != model.CardReviewing {
+		t.Fatalf("parent was not handed to the new review: %+v", parent)
+	}
+	ready := 0
+	for _, review := range cardsOfKind(t, db, obj, model.KindReview) {
+		if review.Status == model.CardReady {
+			ready++
+			if review.ID != second.ReviewID {
+				t.Fatalf("ready review %s is not the new round", review.ID)
+			}
+		}
+	}
+	if ready != 1 {
+		t.Fatalf("ready reviews %d", ready)
+	}
+	if verdicts := verdictList(t, db, card.ID); len(verdicts) != 2 || verdicts[0] != "blocked" || verdicts[1] != "blocked" {
+		t.Fatalf("verdicts %v", verdicts)
+	}
+	saved, err := db.GetQuestion(ctx, question.ID)
+	if err != nil || saved.Answer != "" {
+		t.Fatalf("unanswered question changed: %+v %v", saved, err)
+	}
+}
+
+func TestRebaseReviewUnknownCoordinateStillMerges(t *testing.T) {
+	ctx := context.Background()
+	db, repo, obj, dev, base, head := blockedCandidate(t, "c-unknown")
+	setRecoverySwitch(t, db, true)
+	rebase := model.Card{
+		ID: "rb-unknown", Objective: obj, Kind: model.KindRebase, Title: "rebase",
+		Tier: model.TierT2, Status: model.CardMergeQueued, Deps: []string{dev.ID},
+	}
+	if err := db.CreateCard(ctx, &rebase); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "a-rb-unknown", Card: rebase.ID, BaseCommit: base, HeadCommit: head,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, rebase.ID, `{"review_card_id":"rv-unknown","verdict":"pass","verdict_coordinate":{"status":"unknown"}}`)
+	before, err := gitRev(repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := New(db).Step(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	after, err := gitRev(repo, "main")
+	if err != nil || after == before {
+		t.Fatalf("unknown coordinate held the merge %s -> %s (%v)", before, after, err)
+	}
+	got, err := db.GetCard(ctx, rebase.ID)
+	if err != nil || got.Status != model.CardMerged {
+		t.Fatalf("unknown coordinate rebase %+v %v", got, err)
+	}
+}
+
 func TestRebaseReviewSwitchOffKeepsExistingMerge(t *testing.T) {
 	ctx := context.Background()
 	db, repo, obj, dev, base, head := blockedCandidate(t, "c-legacy")

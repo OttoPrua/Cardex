@@ -27,6 +27,11 @@ const stageHandoffName = "stage-handoff.v1.json"
 const stageHandoffFallback = "stage_handoff_fallback"
 const stagePromptLimit = 12 << 10
 
+// verifyStageObjectScope is the exact-object check for a review handoff.
+// Production uses the workspace check. A test may replace it to fail only
+// after a Git range has already been recovered.
+var verifyStageObjectScope = workspace.VerifyReviewObjectScope
+
 type stageLink struct {
 	Card    string `json:"card"`
 	Attempt string `json:"attempt"`
@@ -502,19 +507,30 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			// event still makes it explicit that it was not used.
 			reason += ":artifact_cleanup_failed"
 		}
+		// The event keeps the reason that entered this fallback. A later
+		// object-scope failure may replace only the prompt reason. missing
+		// stays empty unless recovery is on, so an empty config records the
+		// same stage/reason pair as before.
+		eventReason, eventMissing := reason, missing
+		if link.Mode != "independent_review" {
+			if err := noteStageFallback(ctx, db, dest.ID, link.Mode, eventReason, eventMissing); err != nil {
+				return nil, false, err
+			}
+			return nil, true, nil
+		}
 		// A cold review is an information boundary even when evidence
 		// cannot be loaded or recorded. Do not reopen the legacy context.
 		var diff *stageDiff
-		if link.Mode == "independent_review" && (!strictScope || !strings.HasPrefix(reason, unsafeObjects)) {
+		if !strictScope || !strings.HasPrefix(reason, unsafeObjects) {
 			var err error
 			diff, err = pinnedStageReviewRange(ctx, db, link.Card, card, obj, repo, dest)
 			if err != nil {
-				if noteErr := noteStageFallback(ctx, db, dest.ID, link.Mode, reason, missing); noteErr != nil {
+				if noteErr := noteStageFallback(ctx, db, dest.ID, link.Mode, eventReason, eventMissing); noteErr != nil {
 					return nil, false, noteErr
 				}
 				return nil, false, err
 			}
-			if strictScope && diff != nil && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
+			if strictScope && diff != nil && !verifyStageObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 				diff, reason = nil, unsafeObjects
 			}
 		}
@@ -524,15 +540,13 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			// A recovered Git range is not a frozen-diff gap. Leave that
 			// document exactly as it was before recovery was added.
 			missing = ""
+			eventMissing = ""
 		}
 		if strings.HasPrefix(reason, unsafeObjects) {
 			missing = ""
 		}
-		if err := noteStageFallback(ctx, db, dest.ID, link.Mode, reason, missing); err != nil {
+		if err := noteStageFallback(ctx, db, dest.ID, link.Mode, eventReason, eventMissing); err != nil {
 			return nil, false, err
-		}
-		if link.Mode != "independent_review" {
-			return nil, true, nil
 		}
 		body, err := json.Marshal(struct {
 			Version int        `json:"version"`
@@ -550,7 +564,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	fallback := func(reason string) (*prompt.StageContext, bool, error) {
 		return emit(reason, "")
 	}
-	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
+	if strictScope && !verifyStageObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
 	}
 	sourceAttempt, err := stageSourceAttempt(ctx, db, link, dest)
@@ -646,7 +660,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			return nil, false, err
 		}
 	}
-	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
+	if strictScope && !verifyStageObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
 	}
 	// Attach the short pack onto the stage record. If the pack would push

@@ -18,6 +18,12 @@ const (
 	evReviewPass = "loop.review_pass"
 	evReviewBind = "loop.review_bind"
 	evReopenUsed = "loop.reopen_used"
+	// designIssueHarvestedEvent marks one current attempt's design issue as recorded.
+	// A second harvest of that attempt must not create another question or signal.
+	designIssueHarvestedEvent = "design_issue_harvested"
+	// designIssueUnscopedEvent is the management signal when the card has no node.
+	// The issue is kept, not dropped, and it does not reopen or merge anything.
+	designIssueUnscopedEvent = "design_issue_unscoped"
 )
 
 type freezeKind int

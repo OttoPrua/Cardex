@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,10 +17,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
-const (
-	miniMaxKeyEnv      = "CARDEX_API_MINIMAX_USAGE_KEY"
-	miniMaxKeyMaxBytes = 4096
-)
+const miniMaxKeyEnv = "CARDEX_API_MINIMAX_USAGE_KEY"
 
 func collectMiniMax(ctx context.Context, cfg loop.MiniMaxCollectorConfig, maxAge time.Duration) (*quota.Subscription, string) {
 	key, status := miniMaxAPIKey(cfg.APIKeyFile)
@@ -36,34 +32,7 @@ func collectMiniMax(ctx context.Context, cfg loop.MiniMaxCollectorConfig, maxAge
 }
 
 func miniMaxAPIKey(path string) (string, string) {
-	key := os.Getenv(miniMaxKeyEnv)
-	if path != "" {
-		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return "", "collector_missing"
-		}
-		if err != nil || !info.Mode().IsRegular() || info.Size() > miniMaxKeyMaxBytes {
-			return "", "collector_failed"
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return "", "collector_failed"
-		}
-		defer f.Close()
-		b, err := io.ReadAll(io.LimitReader(f, miniMaxKeyMaxBytes+1))
-		if err != nil || len(b) > miniMaxKeyMaxBytes {
-			return "", "collector_failed"
-		}
-		key = string(b)
-	}
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return "", "collector_missing"
-	}
-	if len(key) > miniMaxKeyMaxBytes || strings.ContainsAny(key, "\r\n") {
-		return "", "collector_failed"
-	}
-	return key, ""
+	return nativeAPIKey(miniMaxKeyEnv, path)
 }
 
 func fetchMiniMaxUsage(ctx context.Context, host, key string, maxAge time.Duration) (*quota.Subscription, string) {

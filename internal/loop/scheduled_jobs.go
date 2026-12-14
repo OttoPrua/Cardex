@@ -21,6 +21,18 @@ type ScheduledJobsConfig struct {
 	CollectorCommand        []string
 	CollectorFile           string
 	NativeMiniMax           MiniMaxCollectorConfig
+	NativeKimi              KimiCollectorConfig
+}
+
+type KimiCollectorConfig struct {
+	Enabled    bool   `json:"enabled"`
+	Region     string `json:"region"`
+	APIKeyFile string `json:"api_key_file"`
+}
+
+func (c KimiCollectorConfig) valid() bool {
+	return (c.Region == "" || c.Region == "cn" || c.Region == "global") &&
+		(c.APIKeyFile == "" || filepath.IsAbs(c.APIKeyFile))
 }
 
 type MiniMaxCollectorConfig struct {
@@ -68,6 +80,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 			File          string            `json:"file"`
 			Native        struct {
 				MiniMax MiniMaxCollectorConfig `json:"minimax"`
+				Kimi    KimiCollectorConfig    `json:"kimi"`
 			} `json:"native"`
 		}
 		every := time.Duration(0)
@@ -80,7 +93,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 		body.Every = every.String()
 		err := json.Unmarshal(value, &body)
 		interval, parseErr := time.ParseDuration(body.Every)
-		if err != nil || parseErr != nil || interval < time.Minute || every == 0 || !body.Native.MiniMax.valid() ||
+		if err != nil || parseErr != nil || interval < time.Minute || every == 0 || !body.Native.MiniMax.valid() || !body.Native.Kimi.valid() ||
 			len(body.Command) > 0 && body.File != "" ||
 			body.Command != nil && (len(body.Command) == 0 || strings.TrimSpace(body.Command[0]) == "") {
 			cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs."+name)
@@ -100,6 +113,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 		}
 		cfg.ScheduledJobs.CollectorFile = body.File
 		cfg.ScheduledJobs.NativeMiniMax = body.Native.MiniMax
+		cfg.ScheduledJobs.NativeKimi = body.Native.Kimi
 		cfg.ScheduledJobs.ProviderEvery = make(map[string]time.Duration)
 		for provider, raw := range body.ProviderEvery {
 			d, err := time.ParseDuration(raw)

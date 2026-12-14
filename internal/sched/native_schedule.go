@@ -263,13 +263,16 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 }
 
 func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string, string) {
-	fallback := ""
-	if provider == "minimax" && cfg.ScheduledJobs.NativeMiniMax.Enabled {
-		snapshot, status := collectMiniMax(ctx, cfg.ScheduledJobs.NativeMiniMax, cfg.SubscriptionRouting.MaxAge)
-		if status != "collector_missing" {
-			return snapshot, status, ""
-		}
-		fallback = status
+	var native *quota.Subscription
+	var fallback string
+	switch {
+	case provider == "minimax" && cfg.ScheduledJobs.NativeMiniMax.Enabled:
+		native, fallback = collectMiniMax(ctx, cfg.ScheduledJobs.NativeMiniMax, cfg.SubscriptionRouting.MaxAge)
+	case provider == "kimi" && cfg.ScheduledJobs.NativeKimi.Enabled:
+		native, fallback = collectKimi(ctx, cfg.ScheduledJobs.NativeKimi, cfg.SubscriptionRouting.MaxAge)
+	}
+	if fallback != "" && fallback != "collector_missing" {
+		return native, fallback, ""
 	}
 	snapshot, status := collectExternalUsage(ctx, cfg, provider)
 	return snapshot, status, fallback

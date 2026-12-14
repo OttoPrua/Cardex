@@ -217,6 +217,10 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 			results = append(results, last[provider]...)
 			continue
 		}
+		if len(targets[provider]) != 1 {
+			results = append(results, JobResult{Provider: provider, Status: "ambiguous_subscription_mapping", At: now})
+			continue
+		}
 		snapshot, status := collectUsage(ctx, cfg, provider)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -229,7 +233,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 				}
 				for _, target := range targets[provider] {
 					state := status
-					if !slices.ContainsFunc(current[provider], func(t usageTarget) bool { return t.mapping == target.mapping }) {
+					if len(current[provider]) != 1 || current[provider][0].mapping != target.mapping {
 						state = "mapping_changed"
 					} else if snapshot != nil && quota.SaveSubscription(home, target.channel.SourceGroup, target.channel.ID, *snapshot) != nil {
 						state = "save_failed"

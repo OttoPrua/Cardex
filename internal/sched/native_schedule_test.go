@@ -162,3 +162,20 @@ func TestNativeManualUsageRejectsInvalidCollectorConfig(t *testing.T) {
 		t.Fatalf("invalid config reached scheduler: %v", err)
 	}
 }
+
+func TestNativeUsageDoesNotCopyAcrossAccounts(t *testing.T) {
+	home, db, _ := newHome(t)
+	for _, id := range []string{"first", "second"} {
+		ch := model.Channel{ID: id, Runner: model.RunnerCodex, Health: model.HealthOK}
+		if err := db.CreateChannel(t.Context(), &ch); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := quota.SaveMappingConfirmation(home, ch, "codex", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := RunNativeSchedule(t.Context(), home, UsageImportJob)
+	if err != nil || len(report.Results) != 1 || report.Results[0].Status != "ambiguous_subscription_mapping" {
+		t.Fatalf("ambiguous collector scope: %+v %v", report, err)
+	}
+}

@@ -1,14 +1,20 @@
 package loop
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -296,4 +302,585 @@ func upTier(t model.Tier) (model.Tier, bool) {
 	default:
 		return t, false
 	}
+}
+
+// incrementalReviewAdmissionKey is the config.json switch for a targeted
+// recheck after a fix. Only the exact string "on" enables it. A missing
+// file, empty file, absent key, or any other value leaves review admission
+// on today's path.
+const incrementalReviewAdmissionKey = "incremental_review_admission"
+
+const (
+	reviewAdmissionCurrent     = ""
+	reviewAdmissionIncremental = "incremental"
+	reviewAdmissionFull        = "full"
+
+	admissionReasonTask            = "different task"
+	admissionReasonCoordinates     = "coordinates unreliable"
+	admissionReasonFork            = "history fork"
+	admissionReasonRebase          = "rebase"
+	admissionReasonAncestry        = "ancestry unknown"
+	admissionReasonInterface       = "public interface changed"
+	admissionReasonScope           = "scope not limited"
+	admissionReasonContract        = "acceptance contract changed"
+	admissionReasonContractMissing = "acceptance contract unverified"
+	admissionReasonDescription     = "acceptance description changed"
+	admissionReasonStrong          = "strong review"
+	admissionReasonEscalation      = "high risk escalation"
+	admissionReasonBlocked         = "blocked is not pass"
+	admissionReasonPrior           = "prior conclusion unverified"
+	admissionReasonIncremental     = "targeted review"
+)
+
+// reviewAdmissionFacts is the evidence for one post-fix review. It carries
+// coordinates and verdict labels only. Review prose is not an input.
+type reviewAdmissionFacts struct {
+	Enabled                bool
+	SameTask               bool
+	CoordinatesReliable    bool
+	Ancestry               string
+	LimitedScope           bool
+	PublicInterfaceChanged bool
+	ContractKnown          bool
+	ContractUnchanged      bool
+	DescriptionChanged     bool
+	StrongReview           bool
+	HighRiskEscalation     bool
+	PriorVerified          bool
+	PriorVerdict           string
+	Previous               string
+	Current                string
+	Paths                  []string
+}
+
+// reviewAdmission is the loop decision. Note is empty unless the recheck is
+// targeted, and it never contains an old verdict or an old opinion.
+type reviewAdmission struct {
+	Mode   string
+	Reason string
+	Note   string
+}
+
+func incrementalReviewAdmissionEnabled(home string) bool {
+	if strings.TrimSpace(home) == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(data, &top) != nil {
+		return false
+	}
+	raw, ok := top[incrementalReviewAdmissionKey]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return false
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return false
+	}
+	return value == "on"
+}
+
+// decideReviewAdmission allows a targeted recheck only when every condition
+// holds. Anything else is a full review. A disabled switch returns the
+// current admission and does not describe a new mode. The result is not a
+// verdict: an old pass is not moved onto the new commit, and blocked is not
+// turned into pass.
+func decideReviewAdmission(f reviewAdmissionFacts) reviewAdmission {
+	if !f.Enabled {
+		return reviewAdmission{Mode: reviewAdmissionCurrent}
+	}
+	full := func(reason string) reviewAdmission {
+		return reviewAdmission{Mode: reviewAdmissionFull, Reason: reason}
+	}
+	if !f.SameTask {
+		return full(admissionReasonTask)
+	}
+	if !f.CoordinatesReliable {
+		return full(admissionReasonCoordinates)
+	}
+	switch f.Ancestry {
+	case "ancestor":
+	case "fork":
+		return full(admissionReasonFork)
+	case "rebase":
+		return full(admissionReasonRebase)
+	default:
+		return full(admissionReasonAncestry)
+	}
+	if f.PublicInterfaceChanged {
+		return full(admissionReasonInterface)
+	}
+	if !f.LimitedScope {
+		return full(admissionReasonScope)
+	}
+	if !f.ContractKnown {
+		return full(admissionReasonContractMissing)
+	}
+	if !f.ContractUnchanged {
+		return full(admissionReasonContract)
+	}
+	if f.DescriptionChanged {
+		return full(admissionReasonDescription)
+	}
+	if f.StrongReview {
+		return full(admissionReasonStrong)
+	}
+	if f.HighRiskEscalation || f.PriorVerdict == verdictEscalate {
+		return full(admissionReasonEscalation)
+	}
+	if f.PriorVerdict == verdictBlocked {
+		return full(admissionReasonBlocked)
+	}
+	switch f.PriorVerdict {
+	case "pass", "rework", "missing":
+		if !f.PriorVerified {
+			return full(admissionReasonPrior)
+		}
+	default:
+		return full(admissionReasonPrior)
+	}
+	note := formatIncrementalAdmission(f.Previous, f.Current, f.Paths)
+	if note == "" {
+		return full(admissionReasonScope)
+	}
+	return reviewAdmission{Mode: reviewAdmissionIncremental, Reason: admissionReasonIncremental, Note: note}
+}
+
+func formatIncrementalAdmission(previous, current string, paths []string) string {
+	if !harvest.IsCommitID(previous) || !harvest.IsCommitID(current) || previous == current || len(paths) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<!-- cardex-review-admission -->\n")
+	b.WriteString("复核范围：定向\n")
+	fmt.Fprintf(&b, "增量范围 %s %s\n", previous, current)
+	b.WriteString("自上一候选变更的路径：\n")
+	for _, p := range paths {
+		if !safeAdmissionPath(p) {
+			return ""
+		}
+		fmt.Fprintf(&b, "- %s\n", p)
+	}
+	b.WriteString("复核结论要求不变：blocked 不能写成 pass。本次结论只绑定当前候选，不要把旧 pass 移到新的提交，也不要把旧审核意见正文写进本次判断。\n")
+	b.WriteString("<!-- /cardex-review-admission -->\n")
+	return b.String()
+}
+
+func safeAdmissionPath(p string) bool {
+	return p != "" && p != "." && p != ".." && !strings.ContainsAny(p, "\r\n") && !strings.Contains(p, "<!--") && !strings.HasPrefix(p, "/") && !strings.Contains(p, `\`)
+}
+
+func strongReviewTriggered(plan reviewPlan) bool {
+	if plan.Mode != model.ReviewFull {
+		return false
+	}
+	why := plan.Why
+	if rest, ok := strings.CutPrefix(why, "rework keeps "); ok {
+		if _, after, found := strings.Cut(rest, "; "); found {
+			why = after
+		}
+	}
+	return strings.HasPrefix(why, "risky path ") || strings.HasPrefix(why, "large diff ") || why == "diff unavailable"
+}
+
+// postFixReviewAdmission decides whether the review about to open can be a
+// targeted recheck of the fix. The switch off, and any mode other than
+// review, return a zero decision so the caller keeps today's card and event.
+func (st *step) postFixReviewAdmission(card model.Card, attempt model.Attempt, plan reviewPlan) (reviewAdmission, error) {
+	if err := st.ctx.Err(); err != nil {
+		return reviewAdmission{}, err
+	}
+	if !incrementalReviewAdmissionEnabled(st.home) || plan.Mode != model.ReviewFull {
+		return reviewAdmission{}, nil
+	}
+	facts, err := st.reviewAdmissionFacts(card, attempt, plan)
+	if err != nil {
+		return reviewAdmission{}, err
+	}
+	return decideReviewAdmission(facts), nil
+}
+
+func (st *step) reviewAdmissionFacts(card model.Card, attempt model.Attempt, plan reviewPlan) (reviewAdmissionFacts, error) {
+	facts := reviewAdmissionFacts{
+		Enabled:      true,
+		SameTask:     card.ID != "" && attempt.Card == card.ID && card.Kind != model.KindRepair && card.Kind != model.KindRebase,
+		StrongReview: strongReviewTriggered(plan),
+	}
+	if !facts.SameTask {
+		return facts, nil
+	}
+	prior, verdict, coord, ok := st.reviewedPredecessor(card, attempt)
+	facts.PriorVerdict = verdict
+	facts.Previous = strings.TrimSpace(attempt.BaseCommit)
+	facts.Current = strings.TrimSpace(attempt.HeadCommit)
+	if ok {
+		facts.Previous = prior.HeadCommit
+		facts.PriorVerified = coord.Status == harvest.VerdictBound && coord.Head == prior.HeadCommit && harvest.IsCommitID(coord.Base) && harvest.IsCommitID(coord.Head)
+	}
+	known, unchanged := st.acceptanceContract(card, prior)
+	facts.ContractKnown = known
+	facts.ContractUnchanged = unchanged
+	changed, err := st.acceptanceDescriptionChanged(card)
+	if err != nil {
+		return facts, err
+	}
+	facts.DescriptionChanged = changed
+	repo := admissionRepo(st.ctx, admissionDirs(st.snap.project, attempt), facts.Previous, facts.Current)
+	if err := st.ctx.Err(); err != nil {
+		return facts, err
+	}
+	if repo == "" {
+		return facts, nil
+	}
+	observed, err := observeAdmissionRange(st.ctx, repo, facts.Previous, facts.Current, strings.TrimSpace(attempt.BaseCommit))
+	if err != nil {
+		return facts, err
+	}
+	facts.CoordinatesReliable = observed.reliable
+	facts.Ancestry = observed.ancestry
+	facts.LimitedScope = observed.limited
+	facts.Paths = observed.paths
+	facts.PublicInterfaceChanged = observed.iface
+	for _, p := range observed.paths {
+		if riskyPath.MatchString(p) || forbiddenHit(p, st.snap.project.ForbiddenPaths) {
+			facts.HighRiskEscalation = true
+			break
+		}
+	}
+	return facts, nil
+}
+
+func (st *step) reviewedPredecessor(card model.Card, current model.Attempt) (model.Attempt, string, harvest.VerdictCoordinate, bool) {
+	var found model.Attempt
+	var verdict string
+	var coord harvest.VerdictCoordinate
+	ok := false
+	base := strings.TrimSpace(current.BaseCommit)
+	for _, earlier := range st.snap.attempts[card.ID] {
+		if earlier.ID == "" || earlier.ID == current.ID || earlier.Outcome == "" || !harvest.IsCommitID(earlier.HeadCommit) {
+			continue
+		}
+		if earlier.Branch != "" && current.Branch != "" && earlier.Branch != current.Branch {
+			continue
+		}
+		if earlier.Index > current.Index || (earlier.Index == current.Index && earlier.ID >= current.ID) {
+			continue
+		}
+		if earlier.HeadCommit != base {
+			continue
+		}
+		v, c, bound := st.boundVerdict(card.ID, earlier.HeadCommit)
+		if !bound {
+			continue
+		}
+		if !ok || earlier.Index > found.Index || (earlier.Index == found.Index && earlier.ID > found.ID) {
+			found = earlier
+			verdict = v
+			coord = c
+			ok = true
+		}
+	}
+	return found, verdict, coord, ok
+}
+
+func (st *step) boundVerdict(cardID, head string) (string, harvest.VerdictCoordinate, bool) {
+	var verdict string
+	var coord harvest.VerdictCoordinate
+	found := false
+	for _, e := range st.snap.events {
+		if e.Entity != "card:"+cardID || e.Type != "review_verdict" {
+			continue
+		}
+		var payload struct {
+			Verdict    string                    `json:"verdict"`
+			Opinion    string                    `json:"opinion"`
+			Coordinate harvest.VerdictCoordinate `json:"verdict_coordinate"`
+		}
+		if json.Unmarshal(e.Data, &payload) != nil {
+			continue
+		}
+		payload.Opinion = ""
+		if payload.Coordinate.Status != harvest.VerdictBound || payload.Coordinate.Head != head {
+			continue
+		}
+		if !harvest.IsCommitID(payload.Coordinate.Base) || !harvest.IsCommitID(payload.Coordinate.Head) {
+			continue
+		}
+		verdict = payload.Verdict
+		coord = payload.Coordinate
+		found = true
+	}
+	return verdict, coord, found
+}
+
+func (st *step) acceptanceContract(card model.Card, previous model.Attempt) (known, unchanged bool) {
+	if previous.ID == "" {
+		return false, false
+	}
+	pack, err := harvest.LoadShortEvidence(st.home, previous)
+	if err != nil || pack.Card != card.ID || pack.Head != previous.HeadCommit || pack.Base != previous.BaseCommit {
+		return false, false
+	}
+	cmds := make([]string, len(pack.Checks))
+	for i, check := range pack.Checks {
+		cmds[i] = check.Command
+	}
+	return true, model.AcceptanceContractDigest(cmds) == model.AcceptanceContractDigest(card.Acceptance)
+}
+
+func (st *step) acceptanceDescriptionChanged(card model.Card) (bool, error) {
+	if err := st.ctx.Err(); err != nil {
+		return false, err
+	}
+	want := model.AcceptanceTaskVersion(card)
+	var digests []string
+	for _, e := range st.snap.events {
+		if e.Entity != "card:"+card.ID || e.Type != model.AcceptanceSpecEvent {
+			continue
+		}
+		rec, ok := model.ParseAcceptanceSpecRecord(e.Data)
+		if !ok || rec.SubjectCard != card.ID || rec.TaskVersion != want {
+			return true, nil
+		}
+		digests = append(digests, rec.SpecDigest)
+	}
+	if len(digests) == 0 {
+		return false, nil
+	}
+	for _, digest := range digests[1:] {
+		if digest != digests[0] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func admissionDirs(project model.Project, attempt model.Attempt) []string {
+	var dirs []string
+	for _, dir := range []string{attempt.Worktree, project.RepoPath} {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || slices.Contains(dirs, dir) {
+			continue
+		}
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
+func admissionRepo(ctx context.Context, dirs []string, previous, current string) string {
+	if !harvest.IsCommitID(previous) || !harvest.IsCommitID(current) {
+		return ""
+	}
+	for _, dir := range dirs {
+		if reviewCommitExists(ctx, dir, previous) && reviewCommitExists(ctx, dir, current) {
+			return dir
+		}
+		if ctx.Err() != nil {
+			return ""
+		}
+	}
+	return ""
+}
+
+type observedAdmissionRange struct {
+	reliable bool
+	ancestry string
+	limited  bool
+	paths    []string
+	iface    bool
+}
+
+func observeAdmissionRange(ctx context.Context, repo, previous, current, recordedBase string) (observedAdmissionRange, error) {
+	var out observedAdmissionRange
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	if !harvest.IsCommitID(previous) || !harvest.IsCommitID(current) || previous == current {
+		out.ancestry = "unknown"
+		return out, nil
+	}
+	if !reviewCommitExists(ctx, repo, previous) || !reviewCommitExists(ctx, repo, current) {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		out.ancestry = "unknown"
+		return out, nil
+	}
+	ancestry, err := classifyReviewAncestry(ctx, repo, previous, current, recordedBase)
+	if err != nil {
+		return out, err
+	}
+	out.reliable = true
+	out.ancestry = ancestry
+	numstat, err := reviewGitOutput(ctx, repo, "diff", "--numstat", "--no-renames", previous, current)
+	if err != nil {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		return out, nil
+	}
+	stat := parseNumstat(string(numstat))
+	out.paths = append([]string(nil), stat.Paths...)
+	out.limited = stat.Files > 0 && stat.Files <= smallDiffFiles && stat.Lines > 0 && stat.Lines <= smallDiffLines
+	for _, p := range out.paths {
+		if !safeAdmissionPath(p) {
+			out.limited = false
+		}
+		if publicAPIPath(p) {
+			out.iface = true
+		}
+	}
+	diff, err := reviewGitOutput(ctx, repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", previous, current)
+	if err != nil {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		out.iface = true
+		return out, nil
+	}
+	if len(diff) > 1<<20 {
+		out.iface = true
+		out.limited = false
+		return out, nil
+	}
+	if diffChangesPublicInterface(string(diff)) {
+		out.iface = true
+	}
+	return out, nil
+}
+
+func classifyReviewAncestry(ctx context.Context, repo, previous, current, recordedBase string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	parents, err := reviewParentCount(ctx, repo, current)
+	if err != nil {
+		return "", err
+	}
+	if parents != 1 {
+		return "unknown", nil
+	}
+	prevAnc, err := reviewIsAncestor(ctx, repo, previous, current)
+	if err != nil {
+		return "", err
+	}
+	baseKnown := harvest.IsCommitID(recordedBase)
+	baseExists := false
+	baseAnc := false
+	if baseKnown {
+		baseExists = reviewCommitExists(ctx, repo, recordedBase)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if baseExists {
+			baseAnc, err = reviewIsAncestor(ctx, repo, recordedBase, current)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	if prevAnc && recordedBase == previous {
+		return "ancestor", nil
+	}
+	if !prevAnc && (!baseKnown || !baseExists || !baseAnc) {
+		return "rebase", nil
+	}
+	if !prevAnc {
+		return "fork", nil
+	}
+	return "unknown", nil
+}
+
+func reviewParentCount(ctx context.Context, repo, sha string) (int, error) {
+	out, err := reviewGitOutput(ctx, repo, "rev-list", "--parents", "-n", "1", sha)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, nil
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return 0, nil
+	}
+	return len(fields) - 1, nil
+}
+
+func reviewIsAncestor(ctx context.Context, repo, old, next string) (bool, error) {
+	if !harvest.IsCommitID(old) || !harvest.IsCommitID(next) {
+		return false, nil
+	}
+	_, err := reviewGitOutput(ctx, repo, "merge-base", "--is-ancestor", old, next)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return err == nil, nil
+}
+
+func reviewCommitExists(ctx context.Context, repo, sha string) bool {
+	if !harvest.IsCommitID(sha) {
+		return false
+	}
+	_, err := reviewGitOutput(ctx, repo, "cat-file", "-e", sha+"^{commit}")
+	return err == nil && ctx.Err() == nil
+}
+
+func reviewGitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := proc.Git(cctx, nil, append([]string{"-C", dir}, args...)...).Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return out, err
+}
+
+var exportedAPIChange = regexp.MustCompile(`(?m)^[+-](?:func(?:\s+\([^)\n]*\))?\s+[A-Z]|type\s+[A-Z]|var\s+[A-Z]|const\s+[A-Z])`)
+
+func diffChangesPublicInterface(diff string) bool {
+	file := ""
+	for _, line := range strings.Split(diff, "\n") {
+		if rest, ok := strings.CutPrefix(line, "diff --git "); ok {
+			file = gitDiffBPath(rest)
+			if publicAPIPath(file) {
+				return true
+			}
+			continue
+		}
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		if exportedAPIChange.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitDiffBPath(rest string) string {
+	i := strings.LastIndex(rest, " b/")
+	if i < 0 {
+		return ""
+	}
+	return rest[i+len(" b/"):]
+}
+
+func publicAPIPath(p string) bool {
+	if p == "" || strings.HasSuffix(p, "_test.go") {
+		return false
+	}
+	base := strings.ToLower(path.Base(p))
+	switch base {
+	case "api.go", "openapi.yaml", "openapi.yml", "openapi.json":
+		return true
+	}
+	lower := strings.ToLower(p)
+	return strings.HasSuffix(lower, ".proto") || strings.Contains(lower, "/api/") || strings.HasPrefix(lower, "api/")
 }

@@ -15,8 +15,10 @@ const (
 	// RetryHandoffVersion is the summary document version.
 	RetryHandoffVersion = 1
 	// RetryHandoffMaxBytes is the initial cap. Lower-priority fields are
-	// dropped in a fixed order until the document fits. The core coordinates
-	// are kept only when they themselves fit; otherwise nothing is returned.
+	// dropped in a fixed order until the document fits. Paths, locators, and
+	// check indexes go before warning tokens. A document that dropped a field
+	// keeps a truncated marker. The core coordinates are kept only when they
+	// themselves fit; otherwise nothing is returned.
 	RetryHandoffMaxBytes = 2 << 10
 
 	retryShortEvidenceMax = 16 << 10
@@ -52,6 +54,8 @@ const (
 // RetryHandoff is a bounded machine summary of one re-dispatch.
 // It carries commit coordinates, check indexes, and closed tokens only.
 // Transcripts, prompts, logs, error paragraphs, and author prose are not fields.
+// Truncated is set only after a field is dropped to fit, and is omitted when
+// every fact fits so an untrimmed summary stays byte-identical.
 type RetryHandoff struct {
 	Version       int            `json:"version"`
 	SourceAttempt string         `json:"source_attempt"`
@@ -59,6 +63,7 @@ type RetryHandoff struct {
 	RetryReason   string         `json:"retry_reason"`
 	Base          string         `json:"base"`
 	Candidate     string         `json:"candidate"`
+	Truncated     bool           `json:"truncated,omitempty"`
 	VerifiedPaths []string       `json:"verified_paths,omitempty"`
 	Checks        []RetryCheck   `json:"checks,omitempty"`
 	Locators      []RetryLocator `json:"locators,omitempty"`
@@ -326,6 +331,12 @@ func projectShortEvidence(raw []byte, base, head string, in RetryHandoffInput) p
 	if len(raw) > retryShortEvidenceMax {
 		return projectedEvidence{status: evidenceDamaged}
 	}
+	// The harvest unknown document means the pack is missing. It has no
+	// candidate and an unknown verdict, so it must not reject a summary that
+	// stage evidence can still support. Any other failure stays damaged.
+	if canonicalUnknownShortEvidence(raw) {
+		return projectedEvidence{status: evidenceAbsent}
+	}
 	var peek struct {
 		Base string `json:"base"`
 		Head string `json:"head"`
@@ -351,6 +362,58 @@ func projectShortEvidence(raw []byte, base, head string, in RetryHandoffInput) p
 		}
 	}
 	return projectedEvidence{status: evidenceOK, commands: commands, paths: append([]string(nil), pack.Paths...), unverified: items}
+}
+
+// canonicalUnknownShortEvidence reports harvest.UnknownShortEvidenceJSON.
+// Key order and empty base or head fields still count. Extra fields, a
+// candidate SHA, or a different unverified list do not.
+func canonicalUnknownShortEvidence(raw []byte) bool {
+	got, ok := compactUnknownShort(raw)
+	if !ok {
+		return false
+	}
+	want, ok := compactUnknownShort(harvest.UnknownShortEvidenceJSON())
+	return ok && bytes.Equal(got, want)
+}
+
+type retryUnknownShort struct {
+	Version    int                 `json:"version"`
+	Base       string              `json:"base,omitempty"`
+	Head       string              `json:"head,omitempty"`
+	Unverified []retryUnknownItem  `json:"unverified"`
+	Verdict    retryUnknownVerdict `json:"verdict"`
+}
+
+type retryUnknownItem struct {
+	Item   string `json:"item"`
+	Reason string `json:"reason"`
+}
+
+type retryUnknownVerdict struct {
+	Status string `json:"status"`
+	Base   string `json:"base,omitempty"`
+	Head   string `json:"head,omitempty"`
+}
+
+func compactUnknownShort(raw []byte) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var doc retryUnknownShort
+	if err := dec.Decode(&doc); err != nil {
+		return nil, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, false
+	}
+	if doc.Base != "" || doc.Head != "" || doc.Verdict.Base != "" || doc.Verdict.Head != "" || doc.Verdict.Status != harvest.VerdictUnknown {
+		return nil, false
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 func projectStageEvidence(raw []byte, in RetryHandoffInput) projectedEvidence {
@@ -628,27 +691,37 @@ func retryToken(s string) bool {
 	return true
 }
 
-// fitRetryHandoff drops the lowest-priority material first: unverified
-// tokens, then remaining problem types, then locator coordinates, then
-// paths, then check indexes. Task and candidate coordinates stay until the
-// core itself cannot fit, in which case no summary is produced.
+// fitRetryHandoff drops the lowest-priority material first: verified paths,
+// then locator coordinates, then check indexes, then unverified tokens, then
+// remaining problem types. Warning tokens stay while any path, locator, or
+// check is still present. A trimmed summary sets Truncated and keeps that
+// marker with the core coordinates. Those coordinates stay until the core
+// itself cannot fit, in which case no summary is produced.
 func fitRetryHandoff(h RetryHandoff) (RetryHandoff, []byte, bool) {
+	raw, err := json.Marshal(h)
+	if err != nil {
+		return RetryHandoff{}, nil, false
+	}
+	if len(raw) <= RetryHandoffMaxBytes {
+		return h, raw, true
+	}
+	h.Truncated = true
 	for {
-		raw, err := json.Marshal(h)
+		switch {
+		case shrinkStrings(&h.VerifiedPaths):
+		case shrinkLocators(&h.Locators):
+		case shrinkChecks(&h.Checks):
+		case shrinkStrings(&h.Unverified):
+		case shrinkStrings(&h.Remaining):
+		default:
+			return RetryHandoff{}, nil, false
+		}
+		raw, err = json.Marshal(h)
 		if err != nil {
 			return RetryHandoff{}, nil, false
 		}
 		if len(raw) <= RetryHandoffMaxBytes {
 			return h, raw, true
-		}
-		switch {
-		case shrinkStrings(&h.Unverified):
-		case shrinkStrings(&h.Remaining):
-		case shrinkLocators(&h.Locators):
-		case shrinkStrings(&h.VerifiedPaths):
-		case shrinkChecks(&h.Checks):
-		default:
-			return RetryHandoff{}, nil, false
 		}
 	}
 }

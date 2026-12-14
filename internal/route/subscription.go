@@ -52,6 +52,7 @@ const (
 	RuleExclude           = "exclude"
 	RuleDemote            = "demote"
 	RuleBoost             = "boost"
+	RuleReleased          = "released"
 	ChannelModelSeparator = "\x1f"
 )
 

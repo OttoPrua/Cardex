@@ -112,6 +112,17 @@ func TestSubscriptionMappingAndHoldOnBoard(t *testing.T) {
 	assertContains(t, do(t, http.MethodGet, "/api/channels?tab=quota").Body.String(), `"subscription_mapping":"confirmed"`, `"subscription_held_until":"`+reset.Format(time.RFC3339)+`"`)
 }
 
+func TestSubscriptionGrokExhaustionOnBoard(t *testing.T) {
+	db, home := seedCurrent(t)
+	ch, err := db.GetChannel(t.Context(), "ch-main")
+	must(t, err)
+	ch.Runner = model.RunnerGrok
+	must(t, db.UpdateChannel(t.Context(), &ch))
+	must(t, quota.SaveGrokExhaustion(home, ch, time.Now()))
+	assertContains(t, do(t, http.MethodGet, "/channels?tab=quota").Body.String(), "Grok Build 余额耗尽（402）")
+	assertContains(t, do(t, http.MethodGet, "/api/channels?tab=quota").Body.String(), `"subscription_hold_reason":"grok_build_balance_exhausted"`)
+}
+
 func TestModelActivityGroupsActualRoutes(t *testing.T) {
 	channels := []model.Channel{
 		{ID: "sub-b", Models: []string{"grok-code", "gpt-review"}},

@@ -150,7 +150,7 @@ func AutomaticFallbackExclusions(ctx context.Context, db *store.Store, card mode
 			continue
 		}
 		switch a.Outcome {
-		case model.OutcomeNoOutput, model.OutcomeQuotaHit, model.OutcomeAuthFailed, model.OutcomeUnavailable,
+		case model.OutcomeNoOutput, model.OutcomeQuotaHit, model.OutcomeSubscriptionExhausted, model.OutcomeAuthFailed, model.OutcomeUnavailable,
 			model.OutcomeTransport, model.OutcomeTimeout:
 			excluded := autoExcludedSince(events, card.ID, after)
 			excluded[card.Channel] = true

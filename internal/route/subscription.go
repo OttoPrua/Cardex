@@ -10,6 +10,8 @@ import (
 )
 
 type SubscriptionPolicy struct {
+	Exhausted                         map[string]bool
+	RecoveredExhaustion               []string
 	RuleHits                          map[string]map[string][]model.SubscriptionRuleHit
 	RuleHoldChanges                   map[string]*quota.SubscriptionRuleHold
 	IgnoreRuleExclusions              bool
@@ -145,6 +147,9 @@ func (s *subscriptionSelection) evaluate(ch model.Channel, now time.Time) (r sub
 	var eval quota.RedlineEval
 	if inGroup && (p.EnforceRedline || p.ShadowRedline) {
 		eval = quota.EvaluateRedline(sig, p.Holds[key], p.Confirmations[key], ch, redline, now)
+		if p.Exhausted[ch.ID] {
+			eval = quota.RedlineEval{Active: true, Source: quota.GrokBalanceExhausted}
+		}
 		r.blocked = p.EnforceRedline && eval.Active
 	}
 	if p.RecordSignals || (inGroup && (p.EnforceRedline || p.ShadowRedline)) {

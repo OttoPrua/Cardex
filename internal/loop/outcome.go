@@ -100,6 +100,8 @@ func Decide(card model.Card, outcome model.Outcome, excerpt string, reworkLimit,
 		return Decision{Action: ActionNormalize}
 	case model.OutcomeQuotaHit:
 		return Decision{Action: ActionQuotaMove, BlockQuota: true, OtherChannel: true, UseBranch: true}
+	case model.OutcomeSubscriptionExhausted:
+		return Decision{Action: ActionReschedule, OtherChannel: true, UseBranch: true}
 	case model.OutcomeAuthFailed:
 		return Decision{Action: ActionAuthMove, Notify: true, OtherChannel: true, UseBranch: true}
 	case model.OutcomeUnavailable:

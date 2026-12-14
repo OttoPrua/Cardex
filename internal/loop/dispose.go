@@ -332,6 +332,8 @@ func rankingFailureResult(res harvest.Result) harvest.Result {
 		res.Outcome = model.OutcomeNoOutput
 	case model.ErrorQuotaHit:
 		res.Outcome = model.OutcomeQuotaHit
+	case model.ErrorSubscriptionExhausted:
+		res.Outcome = model.OutcomeSubscriptionExhausted
 	case model.ErrorAuthFailed:
 		res.Outcome = model.OutcomeAuthFailed
 	case model.ErrorUnavailable:
@@ -410,7 +412,7 @@ func disposeDesign(ctx context.Context, db *store.Store, home string, card *mode
 // designFailureOutcome is a design-family harvest §5 must dispose before consume.
 func designFailureOutcome(outcome model.Outcome) bool {
 	switch outcome {
-	case model.OutcomeTestsFailed, model.OutcomeNoOutput, model.OutcomeQuotaHit,
+	case model.OutcomeTestsFailed, model.OutcomeNoOutput, model.OutcomeQuotaHit, model.OutcomeSubscriptionExhausted,
 		model.OutcomeAuthFailed, model.OutcomeTransport, model.OutcomeTimeout,
 		model.OutcomePermissionDenied, model.OutcomeRefusal, model.OutcomeBudgetLimited,
 		model.OutcomeViolation, model.OutcomeUnavailable:

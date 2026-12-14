@@ -51,6 +51,8 @@ const (
 	OutcomeUnavailable      Outcome = "unavailable"       // 渠道不可用：型号不存在/已下线，或所在地区不被支持。
 )
 
+const OutcomeSubscriptionExhausted Outcome = "subscription_exhausted"
+
 // ErrorClass is the runner classification. Values are the design §5 table.
 type ErrorClass string
 
@@ -71,6 +73,8 @@ const (
 	ErrorLaunchFailed     ErrorClass = "launch_failed"     // 启动失败，与 OutcomeLaunchFailed 同一取值。
 	ErrorUnavailable      ErrorClass = "unavailable"       // 型号不被识别或地区不被支持；重试无用，需要改配置。
 )
+
+const ErrorSubscriptionExhausted ErrorClass = "subscription_exhausted"
 
 // FreezeMode decides who confirms a freeze. Design §6.2.
 type FreezeMode string
@@ -241,7 +245,7 @@ func AllOutcomes() []Outcome {
 		OutcomePassed, OutcomeTestsFailed, OutcomeNoOutput, OutcomeResultUnparsable,
 		OutcomeQuotaHit, OutcomeAuthFailed, OutcomeTransport, OutcomeTimeout,
 		OutcomePermissionDenied, OutcomeRefusal, OutcomeBudgetLimited, OutcomeViolation,
-		OutcomeLaunchFailed, OutcomeUnavailable,
+		OutcomeLaunchFailed, OutcomeUnavailable, OutcomeSubscriptionExhausted,
 	}
 }
 
@@ -251,7 +255,7 @@ func AllErrorClasses() []ErrorClass {
 		ErrorPassed, ErrorTestsFailed, ErrorNoOutput, ErrorResultUnparsable,
 		ErrorQuotaHit, ErrorAuthFailed, ErrorTransport, ErrorTimeout,
 		ErrorPermissionDenied, ErrorRefusal, ErrorBudgetLimited, ErrorViolation,
-		ErrorLaunchFailed, ErrorUnavailable,
+		ErrorLaunchFailed, ErrorUnavailable, ErrorSubscriptionExhausted,
 	}
 }
 

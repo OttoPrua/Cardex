@@ -244,6 +244,81 @@ func TestSubscriptionRuleDispatchHoldLifecycle(t *testing.T) {
 	}
 }
 
+func TestSubscriptionGrokExhaustionWaitsForFreshBalance(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+	addPinChannel(t, db, pinChannel{id: "grok", modelName: "grok-4.7", pref: 1})
+	ch, err := db.GetChannel(ctx, "grok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Runner = model.RunnerGrok
+	if err := db.UpdateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a := subscriptionAttempt(t, db, "work")
+	code := 1
+	a.PID, a.Exit, a.EndedAt = 0, &code, *now
+	a.ErrorClass = model.ErrorSubscriptionExhausted
+	a.ErrorExcerpt = "API error (status 402 Payment Required): Grok Build usage balance exhausted"
+	if err := db.UpdateAttempt(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, "work")
+	if err != nil || card.Status != model.CardWaiting {
+		t.Fatalf("work should wait for subscription recovery: %+v %v", card, err)
+	}
+	stored, err := db.GetChannel(ctx, ch.ID)
+	if err != nil || stored.Health != ch.Health || stored.LastError != ch.LastError {
+		t.Fatalf("channel changed health: %+v %v", stored, err)
+	}
+	events, err := db.ListEvents(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Type == "quota_block" || e.Type == "unavailable_strike" {
+			t.Fatalf("unexpected %s", e.Type)
+		}
+	}
+	subscriptionCard(t, db, obj, "next", model.TierT1, model.KindDev, "")
+	sim, err := r.SimulateRoute(ctx, db, "next", "current")
+	if err != nil || sim.Current == nil || sim.Current.Route.Channel != "" || len(sim.Current.Reason.Subscription) != 1 ||
+		sim.Current.Reason.Subscription[0].RedlineSource != quota.GrokBalanceExhausted {
+		t.Fatalf("wrong exhaustion preview %+v (%v)", sim.Current, err)
+	}
+	*now = now.Add(time.Hour)
+	remaining := .4
+	s := quota.Subscription{Provider: "grok", Source: "grok-cli", CapturedAt: *now, Windows: []quota.SubscriptionWindow{
+		{ID: "primary", Remaining: &remaining},
+	}}
+	if _, err := quota.SaveMappingConfirmation(r.Home, ch, s.Provider, *now); err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.SaveSubscription(r.Home, ch.SourceGroup, ch.ID, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "work")
+	if err != nil || len(attempts) != 2 {
+		t.Fatalf("expected a retry after replenishment: %+v %v", attempts, err)
+	}
+	files, err := filepath.Glob(filepath.Join(r.Home, "subscription-usage", "exhaustion-*.json"))
+	if err != nil || len(files) != 0 {
+		t.Fatalf("recovery did not remove the hold: %v %v", files, err)
+	}
+}
+
 func TestSubscriptionFillDeduplicatesAcrossHeldChannels(t *testing.T) {
 	r, db, obj, now := subscriptionDispatch(t)
 	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce","default_redline":0.1}`)

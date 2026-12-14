@@ -29,9 +29,7 @@ func nativeRPCBinary(ctx context.Context, name string) (string, []string, string
 	return binary, env, ""
 }
 
-func readNativeRPC(ctx context.Context, binary string, args, env []string, timeout time.Duration, initialize, request string) (json.RawMessage, string) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+func nativeCollectorCommand(ctx context.Context, binary string, args, env []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env = env
 	proc.NewGroup(cmd)
@@ -42,6 +40,13 @@ func readNativeRPC(ctx context.Context, binary string, args, env []string, timeo
 		}
 		return nil
 	})
+	return cmd
+}
+
+func readNativeRPC(ctx context.Context, binary string, args, env []string, timeout time.Duration, initialize, request string) (json.RawMessage, string) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := nativeCollectorCommand(ctx, binary, args, env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, "collector_failed"

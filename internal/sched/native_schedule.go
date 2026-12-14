@@ -285,8 +285,10 @@ func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota
 		native, fallback = collectCodex(ctx, cfg.SubscriptionRouting.MaxAge)
 	case provider == "grok" && cfg.ScheduledJobs.NativeGrok.Enabled:
 		native, fallback = collectGrok(ctx, cfg.SubscriptionRouting.MaxAge)
+	case provider == "antigravity" && cfg.ScheduledJobs.NativeAntigravity.Enabled:
+		native, fallback = collectAntigravity(ctx, cfg.SubscriptionRouting.MaxAge)
 	}
-	if fallback != "" && fallback != "collector_missing" {
+	if fallback != "" && fallback != "collector_missing" && fallback != unsupportedAGYVersion {
 		return native, fallback, ""
 	}
 	snapshot, status := collectExternalUsage(ctx, cfg, provider)
@@ -317,7 +319,8 @@ func collectExternalUsage(ctx context.Context, cfg loop.Config, provider string)
 		for i, arg := range spec.CollectorCommand {
 			argv[i] = expand(arg)
 		}
-		if provider == "grok" && spec.NativeGrok.Enabled &&
+		if ((provider == "grok" && spec.NativeGrok.Enabled) ||
+			(provider == "antigravity" && spec.NativeAntigravity.Enabled)) &&
 			slices.Equal(spec.CollectorCommand, loop.DefaultConfig().ScheduledJobs.CollectorCommand) {
 			argv = append(argv, "--source", "cli")
 		}

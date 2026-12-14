@@ -223,6 +223,18 @@ CardeX 启动 `grok agent stdio`，只调用初始化和 `_x.ai/billing`，由 C
 
 使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。找不到 `grok` 时报告 `fallback_reason: collector_missing`，使用已配置的外部采集器；默认 CodexBar 命令限定 `--source cli`，不启用网页回退。自定义外部采集器也应配置为不读 Cookie。未登录、协议异常或超时不回退。
 
+##### Antigravity CLI 原生额度采集（默认关闭）
+
+需要已确认的 Antigravity 订阅映射，以及 CardeX 进程的 PATH 中有已登录对应账号的 `agy`。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"antigravity":{"enabled":true}}}
+```
+
+CardeX 先运行 `agy --version`；只有能确认版本达到 `1.1.11` 才调用结构化 `/usage`。旧版或无法识别的版本不调用 `/usage`，记录 `fallback_reason: unsupported_cli_version`，与缺少 CLI（`collector_missing`）一样回退至外部采集器。默认 CodexBar 回退限定 `--source cli`；自定义采集器也应避免读 Cookie 和 OAuth 文件。CLI 未登录、异常输出和超时不回退。
+
+CardeX 复用 agy 自己的登录状态，不读 Cookie 或 OAuth 文件，不发推理请求。Gemini 和 Claude/GPT 各额度池分别记录，保留 CodexBar 的 `antigravity-quota-summary-<bucketId>`（包括 ID 内的空格）；周期来自报告的窗口元数据，不从距重置的剩余时间推算。手动验证用 `cardex schedule run usage_import --json`；周期导入另需开启 `usage_import.enabled`。
+
 原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 
 | 供应商 | 已有可靠采集路径 / 本次接受的 JSON `source` | 用户决定授权后如何取得 | 不混淆的边界 |

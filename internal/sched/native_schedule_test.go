@@ -193,7 +193,7 @@ func TestNativeUsageKeepsNewerManualSnapshot(t *testing.T) {
 	}
 	remaining := .8
 	if err := quota.SaveSubscription(home, "", ch.ID, quota.Subscription{
-		Provider: "codex", Source: "codex-cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{{Remaining: &remaining}},
+		Provider: "codex", Source: "codex-cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining}},
 	}); err != nil {
 		t.Fatal(err)
 	}

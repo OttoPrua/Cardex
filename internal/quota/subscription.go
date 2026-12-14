@@ -266,16 +266,36 @@ func ReadSubscriptionWithAge(home, group, channel string, now time.Time, maxAge 
 	return s, err
 }
 
-func SaveSubscriptionIfNewer(home, group, channel string, s Subscription) (bool, error) {
+func SaveCollectedSubscription(home, group, channel string, s Subscription, now time.Time, maxAge time.Duration) (bool, error) {
 	old, err := readStoredSubscription(home, group, channel)
 	if err != nil {
 		return false, err
 	}
-	if old != nil && !old.CapturedAt.IsZero() && !s.CapturedAt.After(old.CapturedAt) {
+	if old != nil && subscriptionFresh(old.CapturedAt, now, maxAge) &&
+		(s.CapturedAt.IsZero() || olderSubscriptionWindows(s, *old, now)) {
 		return false, nil
 	}
 	err = SaveSubscription(home, group, channel, s)
 	return err == nil, err
+}
+
+func olderSubscriptionWindows(incoming, stored Subscription, now time.Time) bool {
+	if incoming.Provider != stored.Provider || incoming.Source != stored.Source ||
+		!incoming.CapturedAt.Before(stored.CapturedAt) {
+		return false
+	}
+	for _, previous := range stored.Windows {
+		if previous.ID == "" || previous.Remaining == nil || (!previous.ResetAt.IsZero() && !previous.ResetAt.After(now)) {
+			continue
+		}
+		for _, next := range incoming.Windows {
+			if next.ID == previous.ID && next.WindowMinutes == previous.WindowMinutes &&
+				(next.ResetAt.IsZero() || previous.ResetAt.IsZero() || next.ResetAt.Equal(previous.ResetAt)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func readStoredSubscription(home, group, channel string) (*Subscription, error) {

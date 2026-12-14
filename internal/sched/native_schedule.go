@@ -239,7 +239,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 						saved := false
 						err := db.WithWriteTx(ctx, func(context.Context) error {
 							var saveErr error
-							saved, saveErr = quota.SaveSubscriptionIfNewer(home, target.channel.SourceGroup, target.channel.ID, *snapshot)
+							saved, saveErr = quota.SaveCollectedSubscription(home, target.channel.SourceGroup, target.channel.ID, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge)
 							return saveErr
 						})
 						if err != nil {

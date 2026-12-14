@@ -11,6 +11,38 @@ import (
 	"time"
 )
 
+func TestCollectedSubscriptionWindowOrder(t *testing.T) {
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name            string
+		storedAt, newAt time.Time
+		window          string
+		saved           bool
+	}{
+		{"same window older", now, now.Add(-time.Second), "primary", false},
+		{"same window equal", now, now, "primary", true},
+		{"different window older", now, now.Add(-time.Second), "secondary", true},
+		{"stored clock skew within tolerance", now.Add(time.Minute), now, "primary", false},
+		{"stored timestamp too far in future", now.Add(time.Minute + time.Second), now, "primary", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			oldLeft, newLeft := .8, .1
+			old := Subscription{Provider: "codex", Source: "codex-cli", CapturedAt: tc.storedAt,
+				Windows: []SubscriptionWindow{{ID: "primary", Remaining: &oldLeft}}}
+			if err := SaveSubscription(home, "", "codex", old); err != nil {
+				t.Fatal(err)
+			}
+			incoming := Subscription{Provider: "codex", Source: "codex-cli", CapturedAt: tc.newAt,
+				Windows: []SubscriptionWindow{{ID: tc.window, Remaining: &newLeft}}}
+			saved, err := SaveCollectedSubscription(home, "", "codex", incoming, now, SubscriptionMaxAge)
+			if err != nil || saved != tc.saved {
+				t.Fatalf("saved=%v, want %v: %v", saved, tc.saved, err)
+			}
+		})
+	}
+}
+
 func TestCodexBarSubscriptionProviders(t *testing.T) {
 	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct{ provider, source string }{

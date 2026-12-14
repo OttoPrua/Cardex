@@ -45,7 +45,8 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	s, err := quota.ParseCodexBarWithAge(r, *provider, time.Now(), loop.LoadConfig(dir).SubscriptionRouting.MaxAge)
+	maxAge := loop.LoadConfig(dir).SubscriptionRouting.MaxAge
+	s, err := quota.ParseCodexBarWithAge(r, *provider, time.Now(), maxAge)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -62,7 +63,15 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		return 1
 	}
 	err = db.WithWriteTx(context.Background(), func(context.Context) error {
-		return quota.SaveSubscription(dir, ch.SourceGroup, ch.ID, s)
+		now := time.Now()
+		if _, err := quota.SaveCollectedSubscription(dir, ch.SourceGroup, ch.ID, s, now, maxAge); err != nil {
+			return err
+		}
+		stored, err := quota.ReadSubscriptionWithAge(dir, ch.SourceGroup, ch.ID, now, maxAge)
+		if stored != nil {
+			s = *stored
+		}
+		return err
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "cannot save subscription usage")

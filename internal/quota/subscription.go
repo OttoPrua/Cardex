@@ -271,28 +271,32 @@ func SaveCollectedSubscription(home, group, channel string, s Subscription, now 
 	if err != nil {
 		return false, err
 	}
-	if old != nil && old.Provider == s.Provider && old.Source == s.Source {
-		olderWindows := subscriptionFresh(old.CapturedAt, now, maxAge) && olderSubscriptionWindows(s, *old, now)
-		creditsOnly := s.Credits != nil && s.CapturedAt.IsZero() && len(s.Windows) == 0
-		if olderWindows || creditsOnly {
-			if s.Credits == nil || !subscriptionFresh(s.CreditsAt, now, maxAge) ||
-				(old.Credits != nil && subscriptionFresh(old.CreditsAt, now, maxAge) && s.CreditsAt.Before(old.CreditsAt)) {
-				return false, nil
-			}
-			s.CapturedAt, s.Windows = old.CapturedAt, old.Windows
-			s = s.currentWithAge(now, maxAge)
+	s = s.currentWithAge(now, maxAge)
+	if old != nil && old.Provider == s.Provider && old.Source == s.Source && (!s.CapturedAt.IsZero() || s.Credits != nil) {
+		*old = old.currentWithAge(now, maxAge)
+		keepWindows := olderSubscriptionWindows(s, *old) || (s.CapturedAt.IsZero() && s.Credits != nil)
+		newCredits := s.Credits != nil && (old.Credits == nil || !s.CreditsAt.Before(old.CreditsAt))
+		if keepWindows && !newCredits {
+			return false, nil
 		}
+		if keepWindows {
+			s.CapturedAt, s.Windows = old.CapturedAt, old.Windows
+		}
+		if !newCredits {
+			s.Credits, s.CreditsAt = old.Credits, old.CreditsAt
+		}
+		s = s.currentWithAge(now, maxAge)
 	}
 	err = SaveSubscription(home, group, channel, s)
 	return err == nil, err
 }
 
-func olderSubscriptionWindows(incoming, stored Subscription, now time.Time) bool {
+func olderSubscriptionWindows(incoming, stored Subscription) bool {
 	if incoming.CapturedAt.IsZero() || !incoming.CapturedAt.Before(stored.CapturedAt) {
 		return false
 	}
 	for _, previous := range stored.Windows {
-		if previous.ID == "" || previous.Remaining == nil || (!previous.ResetAt.IsZero() && !previous.ResetAt.After(now)) {
+		if previous.ID == "" || previous.Remaining == nil {
 			continue
 		}
 		for _, next := range incoming.Windows {

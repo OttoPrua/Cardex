@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -336,6 +337,23 @@ func TestSubscriptionRuleAppliesToUnpinnedHeldReview(t *testing.T) {
 	rt, why, _, asked, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, rows, nil, nil, model.TierT1)
 	if err != nil || asked || rt.Channel != "second" || len(why.SubscriptionRules) != 1 {
 		t.Fatalf("unpinned held review used excluded channel: %+v %+v asked=%v err=%v", rt, why, asked, err)
+	}
+	card.Tier = model.TierT3
+	card.Body = loop.AppendReviewHold("", model.TierT3, "", "")
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rows = []model.Positioning{{Model: "one", Tiers: []model.Tier{model.TierT3}}}
+	_, _, _, asked, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{first}, rows, nil, nil, model.TierT3)
+	var refusal subscriptionNoCandidate
+	if asked || !errors.As(err, &refusal) {
+		t.Fatalf("empty T1 fallback swallowed the T3 quota refusal: asked=%v err=%v", asked, err)
+	}
+	ctx = loop.WithSubscriptionTick(t.Context(), r.Home)
+	loop.LoadSubscriptionPolicy(ctx, []model.Channel{first}, now.Add(time.Hour))
+	rt, _, _, asked, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{first}, rows, nil, nil, model.TierT3)
+	if err != nil || asked || rt.Channel != first.ID {
+		t.Fatalf("review did not recover on quota reset: %+v asked=%v err=%v", rt, asked, err)
 	}
 }
 

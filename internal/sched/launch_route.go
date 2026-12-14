@@ -369,7 +369,10 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 	if errors.Is(err, route.ErrNoCandidate) && card.Tier == model.TierT3 {
 		// The ordinary selector borrows one tier. A held review can also use T1.
 		req.Card.Tier = model.TierT1
-		rt, reason, err = chooseRoute(ctx, req)
+		next, nextReason, nextErr := chooseRoute(ctx, req)
+		if !errors.Is(nextErr, route.ErrNoCandidate) || subscriptionRefusal(reason, card, req.Classified) == nil {
+			rt, reason, err = next, nextReason, nextErr
+		}
 	}
 	if err == nil && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
 		(card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||

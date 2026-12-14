@@ -369,7 +369,10 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 	if errors.Is(err, route.ErrNoCandidate) && card.Tier == model.TierT3 {
 		// The ordinary selector borrows one tier. A held review can also use T1.
 		req.Card.Tier = model.TierT1
-		rt, reason, err = chooseRoute(ctx, req)
+		next, nextReason, nextErr := chooseRoute(ctx, req)
+		if !errors.Is(nextErr, route.ErrNoCandidate) || subscriptionRefusal(reason, card, req.Classified) == nil {
+			rt, reason, err = next, nextReason, nextErr
+		}
 	}
 	if err == nil && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
 		(card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||
@@ -408,21 +411,24 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	rt, reason, err := chooseRoute(ctx, req)
-	if err == nil && !rel.released && rt.Channel == card.Channel && card.Model == "" && req.SubscriptionPolicy != nil &&
-		slices.ContainsFunc(req.SubscriptionPolicy.RuleHits[rt.Channel][route.SubscriptionModelName(rt.Model, rt.Channel)], func(h model.SubscriptionRuleHit) bool {
-			return h.Mode == "on" && h.Action == route.RuleExclude
-		}) {
-		if _, automatic, lookupErr := loop.AutomaticFallbackExclusions(ctx, db, card); lookupErr != nil {
-			return model.Route{}, model.RouteReason{}, pinRelease{}, false, lookupErr
-		} else if automatic != "" {
-			ch, _ := channelByID(routed, rt.Channel)
-			req.Channels = []model.Channel{ch}
-			req.Card.Channel, req.Card.Model = "", ""
-			req.Objective.Channel, req.Objective.Model = "", ""
-			rt, reason, err = chooseRoute(ctx, req)
+	if !rel.released && card.Channel != "" && card.Model == "" && req.SubscriptionPolicy != nil {
+		if ch, found := channelByID(routed, card.Channel); found && len(ch.Models) > 0 &&
+			slices.ContainsFunc(req.SubscriptionPolicy.RuleHits[ch.ID][route.SubscriptionModelName(ch.Models[0], ch.ID)], func(h model.SubscriptionRuleHit) bool {
+				return h.Mode == "on" && h.Action == route.RuleExclude
+			}) {
+			avoid, automatic, err := loop.AutomaticFallbackExclusions(ctx, db, card)
+			if err != nil {
+				return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+			}
+			if automatic != "" {
+				delete(avoid, ch.ID)
+				req.AvoidChannels = avoid
+				req.Card.Channel, req.Card.Model = "", ""
+				req.Objective.Channel, req.Objective.Model = "", ""
+			}
 		}
 	}
+	rt, reason, err := chooseRoute(ctx, req)
 	if err == nil {
 		return rt, reason, rel, false, nil
 	}

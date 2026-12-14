@@ -224,14 +224,18 @@ func (r SubscriptionRuleConfig) eval(home string, ch model.Channel, name string,
 		(s.Source == "" || s.Source == old.Source)
 
 	if known && (!valid || !s.CapturedAt.Before(old.CapturedAt)) {
+		if valid && w.ID == old.Window && w.ResetAt.IsZero() &&
+			len(hits) > 0 && hits[0].Action == route.RuleExclude {
+			w.ResetAt = old.ResetAt
+			return r.hits(ch, name, w, now)
+		}
 		if len(hits) > 0 && hits[0].Action == route.RuleExclude && w.ID != "" && w.ResetAt.After(now) {
 			next := quota.SubscriptionRuleHold{Key: key, Fingerprint: fingerprint, Source: s.Source, Window: w.ID, Period: w.Period,
 				Remaining: *w.Remaining, CapturedAt: s.CapturedAt, ResetAt: w.ResetAt}
 			if old == nil || next != *old {
 				p.RuleHoldChanges[key] = &next
 			}
-		} else if old != nil && !(valid && len(hits) > 0 && hits[0].Action == route.RuleExclude &&
-			w.ID == old.Window && w.ResetAt.IsZero()) {
+		} else if old != nil {
 			p.RuleHoldChanges[key] = nil
 		}
 		return hits

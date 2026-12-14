@@ -127,6 +127,9 @@ func TestSubscriptionRuleReleaseWindow(t *testing.T) {
 	}
 	check(now.Add(20*time.Minute), route.RuleExclude, true)
 	check(now.Add(time.Hour), route.RuleReleased, true)
+	s.CapturedAt = now.Add(time.Hour)
+	save()
+	check(s.CapturedAt, route.RuleReleased, false)
 	s.Windows[0].ResetAt = reset
 	s.CapturedAt = now.Add(time.Hour)
 	save()
@@ -137,6 +140,12 @@ func TestSubscriptionRuleReleaseWindow(t *testing.T) {
 	remaining = .40
 	save()
 	check(s.CapturedAt, route.RuleBoost, false)
+	p = subscriptionFixturePolicy(t, home, definition, channels, s.CapturedAt)
+	for key, hold := range p.RuleHoldChanges {
+		if err := quota.WriteSubscriptionRuleHold(home, key, hold); err != nil {
+			t.Fatal(err)
+		}
+	}
 	remaining = .04
 	s.Windows[0].ResetAt = time.Time{}
 	save()

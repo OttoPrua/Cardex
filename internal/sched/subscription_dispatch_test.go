@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -459,6 +460,17 @@ func TestSubscriptionRuleAppliesToAutomaticFallbackDefault(t *testing.T) {
 	if rt.Model != ch.Models[1] || len(why.SubscriptionRules) != 1 || why.SubscriptionRules[0].Action != route.RuleExclude {
 		t.Fatalf("fallback launched excluded default: %+v %+v", rt, why)
 	}
+	other := model.Channel{ID: "other", Models: []string{"eligible"}, Health: model.HealthOK}
+	failed := model.Channel{ID: "failed", Models: []string{"already-failed"}, Health: model.HealthOK}
+	rows = []model.Positioning{
+		{Model: ch.Models[0], Tiers: []model.Tier{model.TierT1}},
+		{Model: failed.Models[0], Tiers: []model.Tier{model.TierT1}, Preference: 1},
+		{Model: other.Models[0], Tiers: []model.Tier{model.TierT1}, Preference: 2},
+	}
+	rt, _, _, _, err = r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch, failed, other}, rows, nil, nil, model.TierT1)
+	if err != nil || rt.Channel != other.ID {
+		t.Fatalf("fallback should move outside the failed chain: %+v %v", rt, err)
+	}
 }
 
 func TestSubscriptionRuleAppliesToUnpinnedHeldReview(t *testing.T) {
@@ -499,6 +511,23 @@ func TestSubscriptionRuleAppliesToUnpinnedHeldReview(t *testing.T) {
 	rt, why, _, asked, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, rows, nil, nil, model.TierT1)
 	if err != nil || asked || rt.Channel != "second" || len(why.SubscriptionRules) != 1 {
 		t.Fatalf("unpinned held review used excluded channel: %+v %+v asked=%v err=%v", rt, why, asked, err)
+	}
+	card.Tier = model.TierT3
+	card.Body = loop.AppendReviewHold("", model.TierT3, "", "")
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rows = []model.Positioning{{Model: "one", Tiers: []model.Tier{model.TierT3}}}
+	_, _, _, asked, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{first}, rows, nil, nil, model.TierT3)
+	var refusal subscriptionNoCandidate
+	if asked || !errors.As(err, &refusal) {
+		t.Fatalf("empty T1 fallback swallowed the T3 quota refusal: asked=%v err=%v", asked, err)
+	}
+	ctx = loop.WithSubscriptionTick(t.Context(), r.Home)
+	loop.LoadSubscriptionPolicy(ctx, []model.Channel{first}, now.Add(time.Hour))
+	rt, _, _, asked, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{first}, rows, nil, nil, model.TierT3)
+	if err != nil || asked || rt.Channel != first.ID {
+		t.Fatalf("review did not recover on quota reset: %+v asked=%v err=%v", rt, asked, err)
 	}
 }
 

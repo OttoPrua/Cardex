@@ -124,7 +124,7 @@ export CARDEX_HOME="$HOME/.cardex-demo"
 - **模型运行**：按实际选路汇总每个模型的并行路数、渠道和正在处理的卡；已配置但空闲的模型也保留。
 - **渠道与额度**：显示执行器、订阅组、本地并发占用、原始渠道等级和本地额度窗口。并发上限为 0 表示不设本地上限，不是没有容量。
 
-额度展示参考 [CodexBar](https://github.com/steipete/CodexBar/blob/main/docs/providers.md) 的渠道隔离、窗口/重置时间和未知值处理。CardeX 可以显式导入其供应商用量 JSON，但不启动 CodexBar、不读取供应商凭据，也不自动采集。未导入时显示 **unknown**；本地额度窗口单独标记，未配置上限、置信度不大于 0、无效比例或已过重置时间时也显示 unknown，不把耗时估算冒充订阅余额。同订阅组的数据不累加为总余额。
+额度展示参考 [CodexBar](https://github.com/steipete/CodexBar/blob/main/docs/providers.md) 的渠道隔离、窗口/重置时间和未知值处理。CardeX 可以显式导入其供应商用量 JSON；自动采集和原生凭据读取均须显式开启。未导入时显示 **unknown**；本地额度窗口单独标记，未配置上限、置信度不大于 0、无效比例或已过重置时间时也显示 unknown，不把耗时估算冒充订阅余额。同订阅组的数据不累加为总余额。
 
 #### 导入供应商订阅用量（默认不采集）
 
@@ -141,7 +141,7 @@ cardex channel import-usage --id my-codex-channel --provider codex --input /path
 codexbar usage --provider codex --source cli --format json | cardex channel import-usage --id my-codex-channel --provider codex --input -
 ```
 
-授权在 CodexBar/对应 CLI 中完成，**不应把 token、Cookie 或 API key 传给 CardeX**。多账号时先在 CodexBar 侧选择对应账号，避免 `--all-accounts`。原始输出可能包含身份和诊断，勿打印、提交或留在共享目录；CardeX 只落盘白名单字段到 `$CARDEX_HOME/subscription-usage/`（默认 `~/.cardex/subscription-usage/`），文件权限为 0600。
+手动导入的授权在 CodexBar/对应 CLI 中完成；不要把 token、Cookie 或 API key 放进导入 JSON。多账号时先在 CodexBar 侧选择对应账号，避免 `--all-accounts`。原始输出可能包含身份和诊断，勿打印、提交或留在共享目录；CardeX 只落盘白名单字段到 `$CARDEX_HOME/subscription-usage/`（默认 `~/.cardex/subscription-usage/`），文件权限为 0600。
 
 订阅选路默认关闭。导入并确认映射后，可用 `cardex route explain <card>` 查看上次派发的订阅依据和当前锁存，或用 `cardex route simulate <card>` 只读对比当前配置与完整订阅策略。试行和回滚步骤见[渠道设置](docs/v2/channel-setup.md#订阅选路)。
 
@@ -172,6 +172,18 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 - **模型核对**默认每 168 小时一次；开启或手动运行会向定位表中的已登记模型发送极短探测，**可能消耗额度**。仅写报告，不修改渠道模型、定位、健康或红线。已知列表命令支持 Grok、OpenCode；其余 runner 仍可在 macOS 对普通 CLI 渠道探测。绑定了 engine profile、不支持的 runner 或无沙箱的平台会在报告中标明跳过。报告保存在数据目录 `schedule-reports/`。
 - `cardex schedule list` 显示已开启任务；`cardex schedule run usage_import` 手动执行一次；`cardex schedule report usage_import --json`、`cardex schedule report model_check --json` 只读最后一份报告。
 - **迁移 LaunchAgent**：先备份配置并开启内置导入，验证 `serve` 生成报告且快照时间推进后，再在 Mac 上手动停用原 `local.cardex.subscription-shadow`（`launchctl bootout "gui/$UID/local.cardex.subscription-shadow"`）。CardeX 不会替你停用或删除该任务。不要长期并行运行两个采集器。
+
+##### MiniMax 原生额度采集（默认关闭）
+
+需要一个已确认的 MiniMax 订阅映射和对应的 Token Plan / Coding Plan API key。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"minimax":{"enabled":true,"region":"global","api_key_file":"/absolute/private/minimax.key"}}}
+```
+
+使用仅当前用户可读的 key 文件（例如权限 `0600`）；也可省略 `api_key_file`，通过 CardeX 进程的 `CARDEX_API_MINIMAX_USAGE_KEY` 环境变量提供。该变量不传给执行器或项目验收测试，与执行器使用的 `MINIMAX_API_KEY` 分开。不要把 key 写入 `config.json`、命令行参数或共享日志。默认使用 `global`；中国大陆账号显式设置 `"region":"cn"`。原生采集只查询用量，不发模型请求，不读取 Cookie，不在快照或报告中保留 key、账号信息或原始响应。
+
+可先用 `cardex schedule run usage_import --json` 验证，不需要启用周期任务；若要周期运行，再打开 `usage_import.enabled`。原生 key 缺失时，JSON 报告记录 `fallback_reason: collector_missing`，并使用原有的命令采集器（默认 CodexBar，若已配置 JSON 文件则用该文件）；401/403、429 和异常响应只报告状态，不触发外部回退。
 
 原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 

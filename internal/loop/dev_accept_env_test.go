@@ -21,8 +21,11 @@ func TestAcceptanceDropsServeEnv(t *testing.T) {
 	execPath := t.TempDir()
 	template := t.TempDir()
 	polluteAcceptanceEnv(t, execPath, template)
+	t.Setenv("CARDEX_API_MINIMAX_USAGE_KEY", "synthetic-usage-key")
 
-	ok, err := acceptancePasses(context.Background(), repo, "integration", []string{acceptanceEnvProbe}, "")
+	ok, err := acceptancePasses(context.Background(), repo, "integration", []string{
+		acceptanceEnvProbe, `test -z "${CARDEX_API_MINIMAX_USAGE_KEY+x}"`,
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

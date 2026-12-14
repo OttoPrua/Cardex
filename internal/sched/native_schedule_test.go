@@ -129,13 +129,13 @@ func TestNativeUsageMissingAndOversizedCollector(t *testing.T) {
 	home := t.TempDir()
 	cfg := loop.LoadConfig(home)
 	cfg.ScheduledJobs.CollectorFile = filepath.Join(home, "{provider}.json")
-	if got, status := collectUsage(t.Context(), cfg, "codex"); got != nil || status != "collector_missing" {
+	if got, status, _ := collectUsage(t.Context(), cfg, "codex"); got != nil || status != "collector_missing" {
 		t.Fatalf("missing collector: %+v %s", got, status)
 	}
 	if err := os.WriteFile(filepath.Join(home, "codex.json"), []byte(strings.Repeat("x", collectorMaxOutput+1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, status := collectUsage(t.Context(), cfg, "codex"); got != nil || status == "known" {
+	if got, status, _ := collectUsage(t.Context(), cfg, "codex"); got != nil || status == "known" {
 		t.Fatalf("oversized collector: %+v %s", got, status)
 	}
 }

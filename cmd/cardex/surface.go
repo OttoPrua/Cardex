@@ -980,11 +980,12 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 
 type routeExplanation struct {
 	model.RouteReason
-	Comparison  *model.ComparisonResult    `json:"comparison_result,omitempty"`
-	Metering    *apiusage.View             `json:"api_metering,omitempty"`
-	Current     []quota.SubscriptionStatus `json:"current_subscription,omitempty"`
-	RedlineMode string                     `json:"subscription_redline_mode,omitempty"`
-	note        string
+	Comparison      *model.ComparisonResult     `json:"comparison_result,omitempty"`
+	Metering        *apiusage.View              `json:"api_metering,omitempty"`
+	Current         []quota.SubscriptionStatus  `json:"current_subscription,omitempty"`
+	RedlineMode     string                      `json:"subscription_redline_mode,omitempty"`
+	CurrentRuleHits []model.SubscriptionRuleHit `json:"current_subscription_rule_hits,omitempty"`
+	note            string
 }
 
 func explainRoute(home string, db *store.Store, cardID string, text bool) (routeExplanation, error) {
@@ -1026,6 +1027,12 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 	}
 	cfg := loop.LoadConfig(home).SubscriptionRouting
 	out.Current = quota.SubscriptionStatuses(home, channels, time.Now(), cfg.MaxAge, cfg.DefaultRedline)
+	if len(cfg.Rules) > 0 {
+		simulation, err := (&sched.Runner{Home: home}).SimulateRoute(ctx, db, cardID, "current")
+		if err == nil && simulation.Current != nil {
+			out.CurrentRuleHits = simulation.Current.Reason.SubscriptionRules
+		}
+	}
 	if len(out.Current) > 0 {
 		out.RedlineMode = cfg.RedlineMode
 	}

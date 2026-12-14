@@ -127,6 +127,12 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		out.Diverged = out.Current.Route != out.Soft.Route
 	} else {
 		cfg.RedlineMode, cfg.ResetBoostMode = "enforce", "on"
+		cfg.Rules = append([]loop.SubscriptionRuleConfig(nil), cfg.Rules...)
+		for i := range cfg.Rules {
+			if cfg.Rules[i].Mode == "shadow" {
+				cfg.Rules[i].Mode = "on"
+			}
+		}
 		out.Full, err = run(cfg)
 		out.Diverged = out.Current.Route != out.Full.Route
 	}

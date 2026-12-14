@@ -695,7 +695,7 @@ func (st *step) nextRoute(card model.Card, failed string, alreadyWaiting bool) (
 	if usableFallback(picked, failed, err) {
 		return picked.Channel, surfaceModel(picked.Model), false, nil
 	}
-	enforcing := req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline
+	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions())
 	if !errors.Is(err, route.ErrNoCandidate) || (!enforcing && !alreadyWaiting) {
 		return "", "", false, nil
 	}
@@ -705,6 +705,7 @@ func (st *step) nextRoute(card model.Card, failed string, alreadyWaiting bool) (
 	if enforcing {
 		probe := *req.SubscriptionPolicy
 		probe.EnforceRedline = false
+		probe.IgnoreRuleExclusions = true
 		req.SubscriptionPolicy = &probe
 	}
 	otherwise, _, probeErr := route.Select(st.ctx, req)

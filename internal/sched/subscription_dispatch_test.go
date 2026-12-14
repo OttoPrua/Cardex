@@ -161,6 +161,89 @@ func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRuleDispatchHoldLifecycle(t *testing.T) {
+	for _, release := range []string{"expiry", "off", "mapping_changed", "fresh_recovery"} {
+		t.Run(release, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			const active = `{"rules":[{"id":"agy-week","mode":"on","match":{"channel":"agy","models":["gemini-*"],"provider":"antigravity","source":"cli","window":{"id":"gemini-weekly","period":"weekly"}},"exclude_below":0.05}]}`
+			subscriptionConfig(t, r.Home, active)
+			addPinChannel(t, db, pinChannel{id: "agy", modelName: "gemini-4-neon-xhigh", pref: 1})
+			ch, err := db.GetChannel(ctx, "agy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			const provider = "antigravity"
+			if _, err := quota.SaveMappingConfirmation(r.Home, ch, provider, *now); err != nil {
+				t.Fatal(err)
+			}
+			reset := now.Add(time.Hour)
+			write := func(remaining float64) {
+				t.Helper()
+				s := quota.Subscription{Provider: provider, Source: "cli", CapturedAt: *now, Windows: []quota.SubscriptionWindow{
+					{ID: "gemini-weekly", Period: "weekly", Remaining: &remaining, ResetAt: reset},
+				}}
+				if err := quota.SaveSubscription(r.Home, ch.SourceGroup, ch.ID, s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(.04)
+			subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
+			sim, err := r.SimulateRoute(ctx, db, "work", "current")
+			if err != nil || sim.Current == nil || sim.Current.Route.Channel != "" ||
+				len(sim.Current.Reason.SubscriptionRules) != 1 || sim.Current.Reason.SubscriptionRules[0].Latched {
+				t.Fatalf("wrong initial preview: %+v %v", sim.Current, err)
+			}
+			holds := func() []string {
+				t.Helper()
+				files, err := filepath.Glob(filepath.Join(r.Home, "subscription-usage", "rule-hold-*.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return files
+			}
+			if len(holds()) != 0 {
+				t.Fatal("simulation wrote a hold")
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			files := holds()
+			if len(files) != 1 {
+				t.Fatalf("expected one model-window hold: %v", files)
+			}
+			if info, err := os.Stat(files[0]); err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("hold permissions: %v %v", info, err)
+			}
+			*now = now.Add(20 * time.Minute)
+			sim, err = r.SimulateRoute(ctx, db, "work", "current")
+			if err != nil || sim.Current == nil || sim.Current.Route.Channel != "" ||
+				len(sim.Current.Reason.SubscriptionRules) != 1 || !sim.Current.Reason.SubscriptionRules[0].Latched {
+				t.Fatalf("stale snapshot lost hold: %+v %v", sim.Current, err)
+			}
+			switch release {
+			case "expiry":
+				*now = reset
+			case "off":
+				subscriptionConfig(t, r.Home, strings.Replace(active, `"mode":"on"`, `"mode":"off"`, 1))
+			case "mapping_changed":
+				if err := quota.RevokeMappingConfirmation(r.Home, ch); err != nil {
+					t.Fatal(err)
+				}
+			case "fresh_recovery":
+				write(.30)
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			a := subscriptionAttempt(t, db, "work")
+			if a.Route.Channel != ch.ID || len(a.RouteReason.SubscriptionRules) != 0 {
+				t.Fatalf("rule remained active after release: %+v", a)
+			}
+		})
+	}
+}
+
 func TestSubscriptionFillDeduplicatesAcrossHeldChannels(t *testing.T) {
 	r, db, obj, now := subscriptionDispatch(t)
 	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce","default_redline":0.1}`)

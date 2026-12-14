@@ -25,7 +25,15 @@ func BuildRouteRequest(view RouteInputs, card model.Card, now time.Time) route.R
 func (r *Runner) prepareRouteInputs(ctx context.Context, db *store.Store, channels []model.Channel) {
 	now := r.now()
 	p := loop.LoadSubscriptionPolicy(ctx, channels, now)
-	if p == nil || !p.EnforceRedline {
+	if p == nil {
+		return
+	}
+	for key, hold := range p.RuleHoldChanges {
+		if err := quota.WriteSubscriptionRuleHold(r.Home, key, hold); err != nil {
+			r.noteTickError(ctx, db, "subscription_routing", "", "", err)
+		}
+	}
+	if !p.EnforceRedline {
 		return
 	}
 	type holdChange struct {

@@ -99,6 +99,16 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
 		return fmt.Errorf("merge: objective %s has no repo or integration branch", obj.ID)
 	}
+	cfg := loop.LoadConfig(q.DB.Home())
+	if cfg.BlockedReviewRecovery {
+		held, err := q.holdBlockedReview(ctx, card)
+		if err != nil {
+			return err
+		}
+		if held {
+			return nil
+		}
+	}
 	root, err := q.rootID(ctx, card)
 	if err != nil {
 		return err
@@ -156,7 +166,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	}
 	// deduplicate_appended_test is off unless config.json sets it. An old or
 	// empty config keeps the appended project test.
-	dedup := loop.LoadConfig(q.DB.Home()).DeduplicateAppendedTest
+	dedup := cfg.DeduplicateAppendedTest
 	if out, failed := runMergeChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch, dedup); failed {
 		return q.failCard(ctx, card, model.KindRepair, "rp-", out)
 	}

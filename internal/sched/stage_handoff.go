@@ -241,13 +241,21 @@ func stageAncestor(ctx context.Context, repo, old, next string) bool {
 // A review after rework still reviews the full candidate, not just the patch
 // from the last attempt. Tests retain their latest-attempt range in Source.
 func stageReviewDiff(ctx context.Context, db *store.Store, source model.Card, attempt model.Attempt, repo string) (*stageDiff, error) {
+	diff, _, err := explainStageReviewDiff(ctx, db, source, attempt, repo)
+	return diff, err
+}
+
+// explainStageReviewDiff returns the frozen range, or a gap name when the
+// range cannot be built. The gap is empty when the failure is not a specific
+// missing fact. Callers that have not enabled recovery ignore the gap.
+func explainStageReviewDiff(ctx context.Context, db *store.Store, source model.Card, attempt model.Attempt, repo string) (*stageDiff, string, error) {
 	id, err := rootCardID(ctx, db, source)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	history, err := db.ListAttempts(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	best := attempt
 	if id != source.ID {
@@ -275,13 +283,40 @@ func stageReviewDiff(ctx context.Context, db *store.Store, source model.Card, at
 		break
 	}
 	if !stageAncestor(ctx, repo, best.BaseCommit, attempt.HeadCommit) {
-		return nil, nil
+		return nil, classifyFrozenDiffGap(ctx, repo, best.BaseCommit, attempt.HeadCommit), nil
 	}
 	paths, err := harvest.FrozenStagePaths(ctx, repo, best.BaseCommit, attempt.HeadCommit)
 	if err != nil {
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	}
-	return &stageDiff{best.BaseCommit, attempt.HeadCommit, paths}, nil
+	return &stageDiff{best.BaseCommit, attempt.HeadCommit, paths}, "", nil
+}
+
+// classifyFrozenDiffGap names the missing fact behind a frozen diff.
+// An empty result means the gap is not one of the recorded facts.
+func classifyFrozenDiffGap(ctx context.Context, repo, base, head string) string {
+	if strings.TrimSpace(head) == "" {
+		return loop.FrozenDiffCandidateHeadEmpty
+	}
+	if !harvest.IsCommitID(head) {
+		return loop.FrozenDiffCandidateHeadInvalid
+	}
+	if strings.TrimSpace(base) == "" {
+		return loop.FrozenDiffRecordedBaseEmpty
+	}
+	if !harvest.IsCommitID(base) {
+		return loop.FrozenDiffRecordedBaseInvalid
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	if stageAncestor(ctx, repo, base, head) {
+		return ""
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	return loop.FrozenDiffRecordedBaseNotAncestor
 }
 
 // pinnedStageReviewRange recovers Git coordinates only, not acceptance, for
@@ -459,7 +494,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 		ctx = proc.WithExactGitObjects(ctx)
 	}
 	const unsafeObjects = "strict_review_git_object_scope_unverified"
-	fallback := func(reason string) (*prompt.StageContext, bool, error) {
+	emit := func(reason, missing string) (*prompt.StageContext, bool, error) {
 		// An unstarted attempt may resume after a previous prompt write.
 		// Do not leave a versioned artifact claiming that prompt used evidence.
 		if err := os.Remove(filepath.Join(dir, stageHandoffName)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -467,19 +502,16 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			// event still makes it explicit that it was not used.
 			reason += ":artifact_cleanup_failed"
 		}
-		if err := noteStageFallback(ctx, db, dest.ID, link.Mode, reason); err != nil {
-			return nil, false, err
-		}
-		if link.Mode != "independent_review" {
-			return nil, true, nil
-		}
 		// A cold review is an information boundary even when evidence
 		// cannot be loaded or recorded. Do not reopen the legacy context.
 		var diff *stageDiff
-		if !strictScope || !strings.HasPrefix(reason, unsafeObjects) {
+		if link.Mode == "independent_review" && (!strictScope || !strings.HasPrefix(reason, unsafeObjects)) {
 			var err error
 			diff, err = pinnedStageReviewRange(ctx, db, link.Card, card, obj, repo, dest)
 			if err != nil {
+				if noteErr := noteStageFallback(ctx, db, dest.ID, link.Mode, reason, missing); noteErr != nil {
+					return nil, false, noteErr
+				}
 				return nil, false, err
 			}
 			if strictScope && diff != nil && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
@@ -489,18 +521,34 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 		status := "unavailable"
 		if diff != nil {
 			status = "acceptance_unavailable"
+			// A recovered Git range is not a frozen-diff gap. Leave that
+			// document exactly as it was before recovery was added.
+			missing = ""
+		}
+		if strings.HasPrefix(reason, unsafeObjects) {
+			missing = ""
+		}
+		if err := noteStageFallback(ctx, db, dest.ID, link.Mode, reason, missing); err != nil {
+			return nil, false, err
+		}
+		if link.Mode != "independent_review" {
+			return nil, true, nil
 		}
 		body, err := json.Marshal(struct {
 			Version int        `json:"version"`
 			Stage   string     `json:"stage"`
 			Status  string     `json:"evidence_status"`
 			Reason  string     `json:"reason"`
+			Missing string     `json:"missing,omitempty"`
 			Diff    *stageDiff `json:"diff,omitempty"`
-		}{1, link.Mode, status, reason, diff})
+		}{1, link.Mode, status, reason, missing, diff})
 		if err != nil {
 			return nil, false, err
 		}
 		return &prompt.StageContext{Data: body, Review: true, ReviewUnavailable: diff == nil, ReviewAcceptanceUnavailable: diff != nil, StrictReviewObjects: strictScope}, true, nil
+	}
+	fallback := func(reason string) (*prompt.StageContext, bool, error) {
+		return emit(reason, "")
 	}
 	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
@@ -562,12 +610,18 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 				return fallback("strict_review_source_paths_unverified")
 			}
 		}
-		record.FrozenDiff, err = stageReviewDiff(ctx, db, source, sourceAttempt, repo)
+		var frozenMissing string
+		record.FrozenDiff, frozenMissing, err = explainStageReviewDiff(ctx, db, source, sourceAttempt, repo)
 		if err != nil {
 			return nil, false, err
 		}
 		if record.FrozenDiff == nil {
-			return fallback("frozen_diff_unavailable")
+			// An empty config, or any value other than the exact switch "on",
+			// keeps the historical fallback with no extra field.
+			if !loop.LoadConfig(r.Home).BlockedReviewRecovery {
+				frozenMissing = ""
+			}
+			return emit("frozen_diff_unavailable", frozenMissing)
 		}
 	} else {
 		record.EvidenceReferences = append(record.EvidenceReferences, stageReference{sourceAttempt.ID, harvest.StageEvidenceName})
@@ -758,7 +812,7 @@ func stageGitCommand(ctx context.Context, repo string, args ...string) *exec.Cmd
 	return proc.Git(ctx, env, append(base, args...)...)
 }
 
-func noteStageFallback(ctx context.Context, db *store.Store, attempt, mode, reason string) error {
+func noteStageFallback(ctx context.Context, db *store.Store, attempt, mode, reason, missing string) error {
 	entity := "attempt:" + attempt
 	existing, err := db.ListEvents(ctx, entity)
 	if err != nil {
@@ -769,7 +823,11 @@ func noteStageFallback(ctx context.Context, db *store.Store, attempt, mode, reas
 			return nil
 		}
 	}
-	body, err := json.Marshal(map[string]string{"stage": mode, "reason": reason})
+	payload := map[string]string{"stage": mode, "reason": reason}
+	if missing != "" {
+		payload["missing"] = missing
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path"
 	"slices"
 	"strings"
@@ -139,9 +140,9 @@ func (r SubscriptionRuleConfig) hits(ch model.Channel, name string, w quota.Subs
 		h.ResetAt = &w.ResetAt
 	}
 	switch {
-	case r.ExcludeBelow != nil && h.Remaining < *r.ExcludeBelow:
+	case r.ExcludeBelow != nil && remainingBelow(h.Remaining, *r.ExcludeBelow):
 		h.Action = route.RuleExclude
-	case r.DemoteBelow != nil && h.Remaining < *r.DemoteBelow:
+	case r.DemoteBelow != nil && remainingBelow(h.Remaining, *r.DemoteBelow):
 		h.Action = route.RuleDemote
 	}
 	if h.Action != "" && r.releases(w.ResetAt, now) {
@@ -153,7 +154,7 @@ func (r SubscriptionRuleConfig) hits(ch model.Channel, name string, w quota.Subs
 	}
 	if ttl := w.ResetAt.Sub(now); ttl > 0 && (h.Action == "" || h.Action == route.RuleReleased) {
 		for _, b := range r.Boost {
-			if ttl <= b.within && h.Remaining >= *b.RemainingAtLeast {
+			if ttl <= b.within && !remainingBelow(h.Remaining, *b.RemainingAtLeast) {
 				h.Action = route.RuleBoost
 				hits = append(hits, h)
 				break
@@ -161,6 +162,10 @@ func (r SubscriptionRuleConfig) hits(ch model.Channel, name string, w quota.Subs
 		}
 	}
 	return hits
+}
+
+func remainingBelow(remaining, threshold float64) bool {
+	return remaining < threshold && (remaining == 0 || threshold-remaining > math.Nextafter(1, 2)-1)
 }
 
 func (r SubscriptionRuleConfig) releases(reset, now time.Time) bool {
@@ -225,7 +230,8 @@ func (r SubscriptionRuleConfig) eval(home string, ch model.Channel, name string,
 			if old == nil || next != *old {
 				p.RuleHoldChanges[key] = &next
 			}
-		} else if old != nil {
+		} else if old != nil && !(valid && len(hits) > 0 && hits[0].Action == route.RuleExclude &&
+			w.ID == old.Window && w.ResetAt.IsZero()) {
 			p.RuleHoldChanges[key] = nil
 		}
 		return hits

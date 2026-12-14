@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -327,12 +328,16 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 
 	req := launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now())
 	req.Objective.Channel, req.Objective.Model = "", ""
+	req.SubscriptionPolicy = loop.TickSubscriptionPolicy(ctx)
 	rt, reason, err := selectHeldReviewRoute(ctx, req)
 	if err == nil {
 		return rt, reason, pinRelease{}, false, nil
 	}
 	if !errors.Is(err, route.ErrNoCandidate) && !errors.Is(err, route.ErrPinnedUnavailable) {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	if blocked := subscriptionRefusal(reason, probe, classified); errors.Is(err, route.ErrNoCandidate) && blocked != nil {
+		return model.Route{}, reason, pinRelease{}, false, blocked
 	}
 	if len(inUse) > 0 {
 		req.InUse = nil
@@ -404,6 +409,20 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)
+	if err == nil && !rel.released && rt.Channel == card.Channel && card.Model == "" && req.SubscriptionPolicy != nil &&
+		slices.ContainsFunc(req.SubscriptionPolicy.RuleHits[rt.Channel][route.SubscriptionModelName(rt.Model, rt.Channel)], func(h model.SubscriptionRuleHit) bool {
+			return h.Mode == "on" && h.Action == route.RuleExclude
+		}) {
+		if _, automatic, lookupErr := loop.AutomaticFallbackExclusions(ctx, db, card); lookupErr != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, lookupErr
+		} else if automatic != "" {
+			ch, _ := channelByID(routed, rt.Channel)
+			req.Channels = []model.Channel{ch}
+			req.Card.Channel, req.Card.Model = "", ""
+			req.Objective.Channel, req.Objective.Model = "", ""
+			rt, reason, err = chooseRoute(ctx, req)
+		}
+	}
 	if err == nil {
 		return rt, reason, rel, false, nil
 	}

@@ -33,6 +33,60 @@ func TestCodexBarSubscriptionProviders(t *testing.T) {
 	}
 }
 
+func TestCodexBar086SubscriptionWindowIdentity(t *testing.T) {
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		provider, source, windows string
+		want                      []string
+	}{
+		{"antigravity", "cli", `"primary":{"usedPercent":80,"windowMinutes":10080},"secondary":{"usedPercent":4,"windowMinutes":300},"extraRateWindows":[{"id":"antigravity-quota-summary-gemini-weekly","title":"Gemini Models Weekly Limit","usageKnown":true,"window":{"usedPercent":80,"windowMinutes":10080}},{"id":"antigravity-quota-summary-gemini-5h limit","title":"Gemini Models Five-Hour Limit","usageKnown":false,"window":{"usedPercent":0,"windowMinutes":300}}]`, []string{"primary:weekly", "secondary:5h", "antigravity-quota-summary-gemini-weekly:weekly", "antigravity-quota-summary-gemini-5h limit:5h"}},
+		{"minimax", "api", `"primary":{"usedPercent":32,"windowMinutes":300},"secondary":{"usedPercent":65,"windowMinutes":10080}`, []string{"primary:5h", "secondary:weekly"}},
+		{"cursor", "web", `"primary":{"usedPercent":63,"windowMinutes":44640},"extraRateWindows":[{"id":"grok-bot","window":{"usedPercent":34,"windowMinutes":10080}},{"title":"Monthly trial display only","window":{"usedPercent":77}},{"id":"invalid id","window":{"usedPercent":25,"windowMinutes":240}}]`, []string{"primary:monthly", "grok-bot:weekly", ":", ":"}},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			raw := `[{"provider":"` + tc.provider + `","source":"` + tc.source + `","diagnostic":"not-retained","usage":{"updatedAt":"2026-12-10T04:00:00Z",` + tc.windows + `}}]`
+			s, err := ParseCodexBar(strings.NewReader(raw), tc.provider, now)
+			if err != nil || s.State != "known" {
+				t.Fatalf("parse: %+v %v", s, err)
+			}
+			home := t.TempDir()
+			if err := SaveSubscription(home, "", "fixture", s); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := ReadSubscription(home, "", "fixture", now)
+			if err != nil || stored == nil || len(stored.Windows) != len(tc.want) {
+				t.Fatalf("read: %+v %v", stored, err)
+			}
+			for i, w := range stored.Windows {
+				meta, err := json.Marshal(w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var match struct{ ID, Period string }
+				if err := json.Unmarshal(meta, &match); err != nil {
+					t.Fatal(err)
+				}
+				if got := match.ID + ":" + match.Period; got != tc.want[i] {
+					t.Errorf("window %d: got %q want %q", i, got, tc.want[i])
+				}
+			}
+			if tc.provider == "antigravity" && stored.Windows[3].Remaining != nil {
+				t.Fatal("unknown bucket gained usable quota")
+			}
+		})
+	}
+}
+
+func TestCodexBar086UnverifiedSources(t *testing.T) {
+	for _, pair := range [][2]string{{"antigravity", "offline"}, {"antigravity", "oauth"}, {"minimax", "web"}} {
+		raw := `[{"provider":"` + pair[0] + `","source":"` + pair[1] + `","usage":{"updatedAt":"2026-12-10T04:00:00Z","primary":{"usedPercent":15}}}]`
+		s, err := ParseCodexBar(strings.NewReader(raw), pair[0], time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC))
+		if err != nil || s.State != "unsupported_source" || len(s.Windows) != 0 {
+			t.Fatalf("%v: %+v %v", pair, s, err)
+		}
+	}
+}
+
 func TestCodexBarUnknownNeverBecomesZero(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, tc := range []struct {

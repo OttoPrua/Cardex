@@ -2,15 +2,19 @@ package sched
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -158,6 +162,209 @@ func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubscriptionRuleDispatchHoldLifecycle(t *testing.T) {
+	for _, release := range []string{"expiry", "off", "mapping_changed", "fresh_recovery"} {
+		t.Run(release, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			const active = `{"rules":[{"id":"agy-week","mode":"on","match":{"channel":"agy","models":["gemini-*"],"provider":"antigravity","source":"cli","window":{"id":"gemini-weekly","period":"weekly"}},"exclude_below":0.05}]}`
+			subscriptionConfig(t, r.Home, active)
+			addPinChannel(t, db, pinChannel{id: "agy", modelName: "gemini-4-neon-xhigh", pref: 1})
+			ch, err := db.GetChannel(ctx, "agy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			const provider = "antigravity"
+			if _, err := quota.SaveMappingConfirmation(r.Home, ch, provider, *now); err != nil {
+				t.Fatal(err)
+			}
+			reset := now.Add(time.Hour)
+			write := func(remaining float64) {
+				t.Helper()
+				s := quota.Subscription{Provider: provider, Source: "cli", CapturedAt: *now, Windows: []quota.SubscriptionWindow{
+					{ID: "gemini-weekly", Period: "weekly", Remaining: &remaining, ResetAt: reset},
+				}}
+				if err := quota.SaveSubscription(r.Home, ch.SourceGroup, ch.ID, s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(.04)
+			subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
+			sim, err := r.SimulateRoute(ctx, db, "work", "current")
+			if err != nil || sim.Current == nil || sim.Current.Route.Channel != "" ||
+				len(sim.Current.Reason.SubscriptionRules) != 1 || sim.Current.Reason.SubscriptionRules[0].Latched {
+				t.Fatalf("wrong initial preview: %+v %v", sim.Current, err)
+			}
+			holds := func() []string {
+				t.Helper()
+				files, err := filepath.Glob(filepath.Join(r.Home, "subscription-usage", "rule-hold-*.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return files
+			}
+			if len(holds()) != 0 {
+				t.Fatal("simulation wrote a hold")
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			files := holds()
+			if len(files) != 1 {
+				t.Fatalf("expected one model-window hold: %v", files)
+			}
+			if info, err := os.Stat(files[0]); err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("hold permissions: %v %v", info, err)
+			}
+			*now = now.Add(20 * time.Minute)
+			sim, err = r.SimulateRoute(ctx, db, "work", "current")
+			if err != nil || sim.Current == nil || sim.Current.Route.Channel != "" ||
+				len(sim.Current.Reason.SubscriptionRules) != 1 || !sim.Current.Reason.SubscriptionRules[0].Latched {
+				t.Fatalf("stale snapshot lost hold: %+v %v", sim.Current, err)
+			}
+			switch release {
+			case "expiry":
+				*now = reset
+			case "off":
+				subscriptionConfig(t, r.Home, strings.Replace(active, `"mode":"on"`, `"mode":"off"`, 1))
+			case "mapping_changed":
+				if err := quota.RevokeMappingConfirmation(r.Home, ch); err != nil {
+					t.Fatal(err)
+				}
+			case "fresh_recovery":
+				write(.30)
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			a := subscriptionAttempt(t, db, "work")
+			if a.Route.Channel != ch.ID || len(a.RouteReason.SubscriptionRules) != 0 {
+				t.Fatalf("rule remained active after release: %+v", a)
+			}
+		})
+	}
+}
+
+func TestSubscriptionRuleAppliesToAutomaticFallbackDefault(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	subscriptionConfig(t, r.Home, `{"rules":[{"id":"agy-week","mode":"on","match":{"channel":"agy","models":["gemini-*"],"provider":"antigravity","window":{"id":"primary"}},"exclude_below":0.05}]}`)
+	ch := model.Channel{ID: "agy", Runner: model.RunnerAGY, Models: []string{"gemini-default", "claude-fallback"}, Health: model.HealthOK}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(r.Home, ch, "antigravity", *now); err != nil {
+		t.Fatal(err)
+	}
+	remaining := .04
+	if err := quota.SaveSubscription(r.Home, "", ch.ID, quota.Subscription{Provider: "antigravity", Source: "cli",
+		CapturedAt: *now, Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining, ResetAt: now.Add(time.Hour)}}}); err != nil {
+		t.Fatal(err)
+	}
+	loop.LoadSubscriptionPolicy(ctx, []model.Channel{ch}, *now)
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "work", Objective: objID, Tier: model.TierT1, Kind: model.KindDev, Channel: "agy", Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rows := []model.Positioning{{Model: ch.Models[0], Tiers: []model.Tier{model.TierT1}}, {Model: ch.Models[1], Tiers: []model.Tier{model.TierT1}}}
+	selectRoute := func() (model.Route, model.RouteReason) {
+		t.Helper()
+		rt, why, _, _, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, model.TierT1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt, why
+	}
+	if rt, _ := selectRoute(); rt.Model != ch.Models[0] {
+		t.Fatalf("changed explicit pin: %+v", rt)
+	}
+	prior := model.Attempt{ID: "prior", Card: card.ID, Route: model.Route{Channel: "failed"}, Outcome: model.OutcomeQuotaHit, EndedAt: now.Add(-time.Second)}
+	if err := db.CreateAttempt(ctx, &prior); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID, Type: "auto_route",
+		Data: json.RawMessage(`{"channel":"agy","model":"claude-fallback","exclude":"failed","attempt":"prior"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	rt, why := selectRoute()
+	if rt.Model != ch.Models[1] || len(why.SubscriptionRules) != 1 || why.SubscriptionRules[0].Action != route.RuleExclude {
+		t.Fatalf("fallback launched excluded default: %+v %+v", rt, why)
+	}
+	other := model.Channel{ID: "other", Models: []string{"eligible"}, Health: model.HealthOK}
+	failed := model.Channel{ID: "failed", Models: []string{"already-failed"}, Health: model.HealthOK}
+	rows = []model.Positioning{
+		{Model: ch.Models[0], Tiers: []model.Tier{model.TierT1}},
+		{Model: failed.Models[0], Tiers: []model.Tier{model.TierT1}, Preference: 1},
+		{Model: other.Models[0], Tiers: []model.Tier{model.TierT1}, Preference: 2},
+	}
+	rt, _, _, _, err = r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch, failed, other}, rows, nil, nil, model.TierT1)
+	if err != nil || rt.Channel != other.ID {
+		t.Fatalf("fallback should move outside the failed chain: %+v %v", rt, err)
+	}
+}
+
+func TestSubscriptionRuleAppliesToUnpinnedHeldReview(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	subscriptionConfig(t, r.Home, `{"rules":[{"id":"review-week","mode":"on","match":{"channel":"first","provider":"codex","window":{"id":"primary"}},"exclude_below":0.05}]}`)
+	addPinChannel(t, db, pinChannel{id: "first", modelName: "one", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "second", modelName: "two", pref: 2})
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := channelByID(channels, "first")
+	if _, err := quota.SaveMappingConfirmation(r.Home, first, "codex", *now); err != nil {
+		t.Fatal(err)
+	}
+	remaining := .04
+	if err := quota.SaveSubscription(r.Home, first.SourceGroup, first.ID, quota.Subscription{
+		Provider: "codex", Source: "codex-cli", CapturedAt: *now,
+		Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining, ResetAt: now.Add(time.Hour)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loop.LoadSubscriptionPolicy(ctx, channels, *now)
+	card := model.Card{ID: "rework-review", Objective: objID, Tier: model.TierT1, Kind: model.KindReview,
+		Status: model.CardReady, Body: loop.AppendReviewHold("", model.TierT1, "", "")}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rt, why, _, asked, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, rows, nil, nil, model.TierT1)
+	if err != nil || asked || rt.Channel != "second" || len(why.SubscriptionRules) != 1 {
+		t.Fatalf("unpinned held review used excluded channel: %+v %+v asked=%v err=%v", rt, why, asked, err)
+	}
+	card.Tier = model.TierT3
+	card.Body = loop.AppendReviewHold("", model.TierT3, "", "")
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rows = []model.Positioning{{Model: "one", Tiers: []model.Tier{model.TierT3}}}
+	_, _, _, asked, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{first}, rows, nil, nil, model.TierT3)
+	var refusal subscriptionNoCandidate
+	if asked || !errors.As(err, &refusal) {
+		t.Fatalf("empty T1 fallback swallowed the T3 quota refusal: asked=%v err=%v", asked, err)
+	}
+	ctx = loop.WithSubscriptionTick(t.Context(), r.Home)
+	loop.LoadSubscriptionPolicy(ctx, []model.Channel{first}, now.Add(time.Hour))
+	rt, _, _, asked, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{first}, rows, nil, nil, model.TierT3)
+	if err != nil || asked || rt.Channel != first.ID {
+		t.Fatalf("review did not recover on quota reset: %+v asked=%v err=%v", rt, asked, err)
 	}
 }
 

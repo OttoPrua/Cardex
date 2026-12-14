@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -327,12 +328,16 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 
 	req := launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now())
 	req.Objective.Channel, req.Objective.Model = "", ""
+	req.SubscriptionPolicy = loop.TickSubscriptionPolicy(ctx)
 	rt, reason, err := selectHeldReviewRoute(ctx, req)
 	if err == nil {
 		return rt, reason, pinRelease{}, false, nil
 	}
 	if !errors.Is(err, route.ErrNoCandidate) && !errors.Is(err, route.ErrPinnedUnavailable) {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	if blocked := subscriptionRefusal(reason, probe, classified); errors.Is(err, route.ErrNoCandidate) && blocked != nil {
+		return model.Route{}, reason, pinRelease{}, false, blocked
 	}
 	if len(inUse) > 0 {
 		req.InUse = nil
@@ -364,7 +369,10 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 	if errors.Is(err, route.ErrNoCandidate) && card.Tier == model.TierT3 {
 		// The ordinary selector borrows one tier. A held review can also use T1.
 		req.Card.Tier = model.TierT1
-		rt, reason, err = chooseRoute(ctx, req)
+		next, nextReason, nextErr := chooseRoute(ctx, req)
+		if !errors.Is(nextErr, route.ErrNoCandidate) || subscriptionRefusal(reason, card, req.Classified) == nil {
+			rt, reason, err = next, nextReason, nextErr
+		}
 	}
 	if err == nil && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
 		(card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||
@@ -401,6 +409,23 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		req.AvoidChannels, rel.failoverOrigin, err = loop.AutomaticFallbackExclusions(ctx, db, card)
 		if err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+		}
+	}
+	if !rel.released && card.Channel != "" && card.Model == "" && req.SubscriptionPolicy != nil {
+		if ch, found := channelByID(routed, card.Channel); found && len(ch.Models) > 0 &&
+			slices.ContainsFunc(req.SubscriptionPolicy.RuleHits[ch.ID][route.SubscriptionModelName(ch.Models[0], ch.ID)], func(h model.SubscriptionRuleHit) bool {
+				return h.Mode == "on" && h.Action == route.RuleExclude
+			}) {
+			avoid, automatic, err := loop.AutomaticFallbackExclusions(ctx, db, card)
+			if err != nil {
+				return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+			}
+			if automatic != "" {
+				delete(avoid, ch.ID)
+				req.AvoidChannels = avoid
+				req.Card.Channel, req.Card.Model = "", ""
+				req.Objective.Channel, req.Objective.Model = "", ""
+			}
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)

@@ -67,7 +67,8 @@ func loadSubscriptionPolicy(home string, channels []model.Channel, now time.Time
 }
 
 func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time, c SubscriptionRoutingConfig) *route.SubscriptionPolicy {
-	if c.Mode == "off" && c.RedlineMode == "off" && c.ResetBoostMode == "off" {
+	legacy := c.Mode != "off" || c.RedlineMode != "off" || c.ResetBoostMode != "off"
+	if !legacy && len(c.Rules) == 0 {
 		return nil
 	}
 	groups := c.Groups
@@ -79,7 +80,7 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 		ApplySoftAvoid: c.Mode == "soft", ShadowSoftAvoid: c.Mode != "off",
 		ApplyResetBoost: c.ResetBoostMode == "on", ShadowResetBoost: c.ResetBoostMode == "shadow",
 		DefaultRedline: c.DefaultRedline, SoftFloor: c.Floor, ResetGrace: c.ResetGrace, Groups: groups,
-		Holds: make(map[string]*quota.RedlineHold), RecordSignals: true,
+		Holds: make(map[string]*quota.RedlineHold), RecordSignals: legacy,
 	}
 	if c.Mode != "off" {
 		p.SoftGroups = c.Groups
@@ -97,5 +98,6 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 			}
 		}
 	}
+	buildSubscriptionRules(home, channels, c.Rules, p, now)
 	return p
 }

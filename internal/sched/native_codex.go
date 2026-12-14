@@ -12,8 +12,11 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/quota"
 )
@@ -37,6 +40,14 @@ func fetchCodexUsage(ctx context.Context, binary string, env []string, timeout, 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "-s", "read-only", "-a", "never", "app-server")
 	cmd.Env = env
+	proc.NewGroup(cmd)
+	cmd.Cancel = sync.OnceValue(func() error {
+		pid := cmd.Process.Pid
+		if err := host.SignalGroup(pid, syscall.SIGKILL); err != nil {
+			return host.SignalProcess(pid, syscall.SIGKILL)
+		}
+		return nil
+	})
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, "collector_failed"
@@ -54,7 +65,7 @@ func fetchCodexUsage(ctx context.Context, binary string, env []string, timeout, 
 		return nil, "collector_failed"
 	}
 	defer func() {
-		_ = cmd.Process.Kill()
+		_ = cmd.Cancel()
 		_ = cmd.Wait()
 	}()
 	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })

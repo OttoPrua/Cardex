@@ -93,7 +93,7 @@ func TestNativeCodexAppServerTimeout(t *testing.T) {
 	}
 	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("FAKE_CODEX_HOME", os.Getenv("CODEX_HOME"))
-	path := writeFakeCodex(t, t.TempDir(), "exec /bin/sleep 8\n")
+	path := writeFakeCodex(t, t.TempDir(), "/bin/sleep 8 &\nwait\n")
 	start := time.Now()
 	got, status := fetchCodexUsage(t.Context(), path, os.Environ(), 200*time.Millisecond, quota.SubscriptionMaxAge)
 	if got != nil || status != "collector_timeout" || time.Since(start) > 4*time.Second {

@@ -21,17 +21,21 @@ const (
 // Config is the development-loop thresholds. Zero soft or hard objective
 // lines are unset and do not fire; those live on the objective, not here.
 type Config struct {
-	ReworkLimit        int
-	TransportRetries   int
-	RetryBackoff       time.Duration
-	BreakerConsecutive int
-	BreakerSameError   int
-	BreakerRepair      int
-	BreakerStall       time.Duration
-	BreakerSpend       int64
-	Budgets            map[model.CardKind]model.Budget
-	NotifyFallback     string
-	Warnings           []string
+	ReworkLimit      int
+	TransportRetries int
+	RetryBackoff     time.Duration
+	// ObjectiveAcceptanceBackoff is the wait after a deterministic objective
+	// acceptance failure. Zero, the default, runs that acceptance on every tick.
+	// It does not change RetryBackoff or the transport retry counter.
+	ObjectiveAcceptanceBackoff time.Duration
+	BreakerConsecutive         int
+	BreakerSameError           int
+	BreakerRepair              int
+	BreakerStall               time.Duration
+	BreakerSpend               int64
+	Budgets                    map[model.CardKind]model.Budget
+	NotifyFallback             string
+	Warnings                   []string
 	// DeduplicateAppendedTest omits one automatically appended project test
 	// at merge time when it repeats the last card acceptance command.
 	// Empty config leaves it false, so merge checks stay as they are.
@@ -141,7 +145,8 @@ func LoadConfig(home string) Config {
 	}
 	known := map[string]bool{
 		"rework_limit": true, "transport_retries": true, "retry_backoff_seconds": true,
-		"breaker_consecutive": true, "breaker_same_error": true, "breaker_repair": true,
+		"objective_acceptance_backoff_seconds": true,
+		"breaker_consecutive":                  true, "breaker_same_error": true, "breaker_repair": true,
 		"breaker_stall_hours": true, "breaker_spend_tokens": true, "budgets": true,
 	}
 	for key := range loop {
@@ -157,6 +162,9 @@ func LoadConfig(home string) Config {
 	}
 	if n, ok := intFrom(loop, "retry_backoff_seconds"); ok && n >= 0 {
 		cfg.RetryBackoff = time.Duration(n) * time.Second
+	}
+	if n, ok := intFrom(loop, "objective_acceptance_backoff_seconds"); ok && n >= 0 {
+		cfg.ObjectiveAcceptanceBackoff = time.Duration(n) * time.Second
 	}
 	if n, ok := intFrom(loop, "breaker_consecutive"); ok && n > 0 {
 		cfg.BreakerConsecutive = n
@@ -273,7 +281,7 @@ func applyBlockedReviewRecovery(cfg *Config, raw json.RawMessage) {
 
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission":
 		return true
 	default:
 		return false

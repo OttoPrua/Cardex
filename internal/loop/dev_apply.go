@@ -348,6 +348,16 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 	if hasPrior {
 		body = AppendReviewHold(body, plan.Tier, holdChannel, holdModel)
 	}
+	admission, err := st.postFixReviewAdmission(card, attempt, plan)
+	if err != nil {
+		return err
+	}
+	if admission.Mode == reviewAdmissionIncremental {
+		if !strings.HasSuffix(body, "\n") {
+			body += "\n"
+		}
+		body += admission.Note
+	}
 	review := model.Card{
 		Objective:    card.Objective,
 		Node:         card.Node,
@@ -367,7 +377,12 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 		return err
 	}
 	wire, _ := model.TranslateLegacyTier(plan.Tier)
-	return st.event("card:"+card.ID, "review_planned", map[string]string{"card": card.ID, "review": created.ID, "mode": string(plan.Mode), "tier": string(wire), "tier_convention": model.LegacyTierWire, "reason": plan.Why})
+	fields := map[string]string{"card": card.ID, "review": created.ID, "mode": string(plan.Mode), "tier": string(wire), "tier_convention": model.LegacyTierWire, "reason": plan.Why}
+	if admission.Mode == reviewAdmissionIncremental || admission.Mode == reviewAdmissionFull {
+		fields["admission"] = admission.Mode
+		fields["admission_reason"] = admission.Reason
+	}
+	return st.event("card:"+card.ID, "review_planned", fields)
 }
 
 // priorReview is the latest finished review of cardID. Canceled and unanswered reviews do not set the floor.
@@ -2370,23 +2385,7 @@ func (st *step) complete() error {
 		}
 		return st.openComparisonCandidate(pin, excluded, custody)
 	}
-	ok, err := acceptancePasses(st.ctx, st.snap.project.RepoPath, obj.IntegrationBranch, obj.Acceptance.Commands, roots.Load(st.home).EffectiveScratch(st.snap.project.ScratchDir))
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-	st.snap.obj.Status = model.ObjectiveDoneCandidate
-	if err := st.saveObjective(); err != nil {
-		return err
-	}
-	text := "objective is a done candidate; approve to merge the integration branch locally"
-	if obj.Mode == model.ModeAuto {
-		text += st.doneReport()
-	}
-	_, err = st.openQuestion(model.QuestionDone, obj.ID, "objective", text, true)
-	return err
+	return st.finishOrdinaryAcceptance(obj)
 }
 
 func (st *step) allFrozen() bool {

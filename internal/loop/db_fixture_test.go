@@ -38,7 +38,10 @@ var (
 // loopScratchPrefixes are template directories this package creates under
 // os.TempDir. TestMain removes the ones it created. Names that were already
 // there belong to another process and are left alone.
-var loopScratchPrefixes = []string{"cardex-loop-db-", "cardex-loop-git-"}
+//
+// Repositories stay on real git init. That step is a fraction of a second
+// for the whole package, so there is no git template directory to clean.
+var loopScratchPrefixes = []string{"cardex-loop-db-"}
 
 func openFixtureDB(t *testing.T, path string) *store.Store {
 	t.Helper()

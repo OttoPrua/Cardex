@@ -13,8 +13,8 @@ import (
 // session"). Tests that need the marker set it themselves.
 //
 // After the package finishes, template directories created under TMPDIR are
-// deleted. A failure to delete one, or a new cardex-loop-db-* / cardex-loop-git-*
-// directory that is still there, fails the package.
+// deleted. A failure to delete one, or a new cardex-loop-db-* directory that
+// is still there, fails the package.
 func TestMain(m *testing.M) {
 	os.Unsetenv("CARDEX_MANAGED_EXECUTOR")
 	before, err := loopScratchNames()

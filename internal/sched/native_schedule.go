@@ -241,7 +241,18 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 						err := db.WithWriteTx(ctx, func(context.Context) error {
 							var saveErr error
 							saved, saveErr = quota.SaveCollectedSubscription(home, target.channel.SourceGroup, target.channel.ID, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge)
-							return saveErr
+							if saveErr != nil || !saved || status != quota.GrokBalanceExhausted {
+								return saveErr
+							}
+							for _, ch := range channels {
+								if quota.SubscriptionKey(ch.SourceGroup, ch.ID) == target.mapping.Key &&
+									quota.MappingFingerprint(ch, provider) == target.mapping.Fingerprint {
+									if err := quota.SaveCollectedGrokExhaustion(home, ch, snapshot.CapturedAt, target.mapping); err != nil {
+										return err
+									}
+								}
+							}
+							return nil
 						})
 						if err != nil {
 							state = "save_failed"
@@ -272,6 +283,8 @@ func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota
 		native, fallback = collectKimi(ctx, cfg.ScheduledJobs.NativeKimi, cfg.SubscriptionRouting.MaxAge)
 	case provider == "codex" && cfg.ScheduledJobs.NativeCodex.Enabled:
 		native, fallback = collectCodex(ctx, cfg.SubscriptionRouting.MaxAge)
+	case provider == "grok" && cfg.ScheduledJobs.NativeGrok.Enabled:
+		native, fallback = collectGrok(ctx, cfg.SubscriptionRouting.MaxAge)
 	}
 	if fallback != "" && fallback != "collector_missing" {
 		return native, fallback, ""
@@ -303,6 +316,10 @@ func collectExternalUsage(ctx context.Context, cfg loop.Config, provider string)
 		argv := make([]string, len(spec.CollectorCommand))
 		for i, arg := range spec.CollectorCommand {
 			argv[i] = expand(arg)
+		}
+		if provider == "grok" && spec.NativeGrok.Enabled &&
+			slices.Equal(spec.CollectorCommand, loop.DefaultConfig().ScheduledJobs.CollectorCommand) {
+			argv = append(argv, "--source", "cli")
 		}
 		call, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()

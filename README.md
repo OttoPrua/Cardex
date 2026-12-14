@@ -209,6 +209,20 @@ CardeX 通过本地 `codex app-server` 调用 `account/rateLimits/read`，不读
 
 使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。找不到 `codex` 时报告 `fallback_reason: collector_missing`，使用已配置的外部采集器；未登录、协议异常或超时只记录状态，不触发回退。
 
+##### Grok Build CLI 原生额度采集（默认关闭）
+
+需要已确认的 Grok 订阅映射，且 CardeX 进程的 PATH 中有已登录对应账号的 Grok Build CLI。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"grok":{"enabled":true}}}
+```
+
+CardeX 启动 `grok agent stdio`，只调用初始化和 `_x.ai/billing`，由 CLI 使用自己的登录状态。CardeX 不读取 `auth.json` 或 Cookie，不传 xAI 平台 API key，不发推理请求。若使用自定义 `GROK_HOME`，应设置在 CardeX 进程环境中并确认它对应已绑定的订阅账号。
+
+订阅额度沿用 CodexBar 的 `primary` 窗口。只有预付余额时，订阅额度仍为未知；如果账单明确返回预付余额为零，且没有报告可用的订阅额度，则接入现有 Grok 402 锁存，不改渠道健康或不可用计数。和原来的 402 锁存一样，需要比锁存更新的可用订阅额度快照才能自动恢复，单有正的预付余额不会自动恢复。
+
+使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。找不到 `grok` 时报告 `fallback_reason: collector_missing`，使用已配置的外部采集器；默认 CodexBar 命令限定 `--source cli`，不启用网页回退。自定义外部采集器也应配置为不读 Cookie。未登录、协议异常或超时不回退。
+
 原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 
 | 供应商 | 已有可靠采集路径 / 本次接受的 JSON `source` | 用户决定授权后如何取得 | 不混淆的边界 |

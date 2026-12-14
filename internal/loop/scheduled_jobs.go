@@ -23,6 +23,11 @@ type ScheduledJobsConfig struct {
 	NativeMiniMax           MiniMaxCollectorConfig
 	NativeKimi              KimiCollectorConfig
 	NativeCodex             CodexCollectorConfig
+	NativeGrok              GrokCollectorConfig
+}
+
+type GrokCollectorConfig struct {
+	Enabled bool `json:"enabled"`
 }
 
 type CodexCollectorConfig struct {
@@ -87,6 +92,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 				MiniMax MiniMaxCollectorConfig `json:"minimax"`
 				Kimi    KimiCollectorConfig    `json:"kimi"`
 				Codex   CodexCollectorConfig   `json:"codex"`
+				Grok    GrokCollectorConfig    `json:"grok"`
 			} `json:"native"`
 		}
 		every := time.Duration(0)
@@ -121,6 +127,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 		cfg.ScheduledJobs.NativeMiniMax = body.Native.MiniMax
 		cfg.ScheduledJobs.NativeKimi = body.Native.Kimi
 		cfg.ScheduledJobs.NativeCodex = body.Native.Codex
+		cfg.ScheduledJobs.NativeGrok = body.Native.Grok
 		cfg.ScheduledJobs.ProviderEvery = make(map[string]time.Duration)
 		for provider, raw := range body.ProviderEvery {
 			d, err := time.ParseDuration(raw)

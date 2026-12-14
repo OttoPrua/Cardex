@@ -1,135 +1,34 @@
 package sched
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"math"
-	"os"
-	"os/exec"
 	"strconv"
-	"strings"
-	"sync"
-	"syscall"
 	"time"
 
-	"github.com/OttoPrua/Cardex/internal/host"
-	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
 const nativeCodexTimeout = 15 * time.Second
 
 func collectCodex(ctx context.Context, maxAge time.Duration) (*quota.Subscription, string) {
-	env := proc.CompatibleChildEnv(ctx, os.Environ())
-	binary, err := proc.LookPath("codex", env)
-	if errors.Is(err, exec.ErrNotFound) {
-		return nil, "collector_missing"
-	}
-	if err != nil {
-		return nil, "collector_failed"
+	binary, env, status := nativeRPCBinary(ctx, "codex")
+	if status != "" {
+		return nil, status
 	}
 	return fetchCodexUsage(ctx, binary, env, nativeCodexTimeout, maxAge)
 }
 
 func fetchCodexUsage(ctx context.Context, binary string, env []string, timeout, maxAge time.Duration) (*quota.Subscription, string) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, "-s", "read-only", "-a", "never", "app-server")
-	cmd.Env = env
-	proc.NewGroup(cmd)
-	cmd.Cancel = sync.OnceValue(func() error {
-		pid := cmd.Process.Pid
-		if err := host.SignalGroup(pid, syscall.SIGKILL); err != nil {
-			return host.SignalProcess(pid, syscall.SIGKILL)
-		}
-		return nil
-	})
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, "collector_failed"
-	}
-	defer stdin.Close()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, "collector_failed"
-	}
-	defer stdout.Close()
-	if err := cmd.Start(); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, "collector_missing"
-		}
-		return nil, "collector_failed"
-	}
-	defer func() {
-		_ = cmd.Cancel()
-		_ = cmd.Wait()
-	}()
-	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
-	defer stop()
-
-	output := &io.LimitedReader{R: stdout, N: collectorMaxOutput + 1}
-	lines := bufio.NewScanner(output)
-	lines.Buffer(make([]byte, 4096), collectorMaxOutput)
-	rpcStatus := func(status string) string {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "collector_timeout"
-		}
-		return status
-	}
-	if _, err := io.WriteString(stdin, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"cardex\",\"version\":\"1\"}}}\n"); err != nil {
-		return nil, rpcStatus("collector_failed")
-	}
-	if _, status := readCodexReply(lines, output, 1); status != "" {
-		return nil, rpcStatus(status)
-	}
-	if _, err := io.WriteString(stdin, "{\"method\":\"initialized\",\"params\":{}}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n"); err != nil {
-		return nil, rpcStatus("collector_failed")
-	}
-	raw, status := readCodexReply(lines, output, 2)
+	raw, status := readNativeRPC(ctx, binary, []string{"-s", "read-only", "-a", "never", "app-server"}, env, timeout,
+		"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"cardex\",\"version\":\"1\"}}}\n",
+		"{\"method\":\"initialized\",\"params\":{}}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n")
 	if status != "" {
-		return nil, rpcStatus(status)
+		return nil, status
 	}
 	return parseCodexLimits(raw, time.Now().UTC(), maxAge)
-}
-
-func readCodexReply(lines *bufio.Scanner, output *io.LimitedReader, id int) (json.RawMessage, string) {
-	for lines.Scan() {
-		var reply struct {
-			ID     *int            `json:"id"`
-			Method string          `json:"method"`
-			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if output.N == 0 || json.Unmarshal(lines.Bytes(), &reply) != nil {
-			break
-		}
-		if reply.ID == nil && reply.Method != "" && reply.Result == nil && reply.Error == nil {
-			continue
-		}
-		if reply.ID == nil || *reply.ID != id || reply.Method != "" {
-			break
-		}
-		if e := reply.Error; e != nil && reply.Result == nil {
-			msg := strings.ToLower(e.Message)
-			if e.Code == 401 || strings.Contains(msg, "authentication required") ||
-				strings.Contains(msg, "not authenticated") || strings.Contains(msg, "not logged in") {
-				return nil, "collector_unauthorized"
-			}
-			return nil, "collector_failed"
-		}
-		if reply.Error == nil && len(reply.Result) > 0 && reply.Result[0] == '{' {
-			return reply.Result, ""
-		}
-		break
-	}
-	return nil, "invalid_snapshot"
 }
 
 type codexRPCWindow struct {

@@ -20,6 +20,7 @@ func writeFakeAGY(t *testing.T, dir, version, body string) string {
 	script := `#!/bin/sh
 set -eu
 [ -z "${CARDEX_API_AGY_TEST+x}" ]
+[ "${AGY_CLI_DISABLE_AUTO_UPDATE:-}" = true ]
 if [ "$*" = "--version" ]; then
     printf '%s\n' '` + version + `'
     exit
@@ -42,6 +43,7 @@ func TestNativeAntigravityCLI(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CARDEX_API_AGY_TEST", "not-for-child")
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
 	t.Setenv("FAKE_AGY_CALL", filepath.Join(dir, "usage"))
 	reset := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
 	success := fmt.Sprintf(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
@@ -103,6 +105,9 @@ func TestNativeAntigravityCLI(t *testing.T) {
 				}
 			}
 		})
+	}
+	if got := os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE"); got != "false" {
+		t.Fatalf("collector changed parent updater setting: %q", got)
 	}
 }
 

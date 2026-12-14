@@ -31,6 +31,7 @@ func collectAntigravity(ctx context.Context, maxAge time.Duration) (*quota.Subsc
 }
 
 func fetchAntigravityUsage(ctx context.Context, binary string, env []string, timeout, maxAge time.Duration) (*quota.Subscription, string) {
+	env = append(append([]string(nil), env...), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
 	version, status := runAGY(ctx, binary, env, "", 3*time.Second, "--version")
 	if status != "" {
 		return nil, status
@@ -54,7 +55,7 @@ func fetchAntigravityUsage(ctx context.Context, binary string, env []string, tim
 			path = dir + string(os.PathListSeparator) + val
 		}
 	}
-	env = append(append([]string(nil), env...), "PATH="+path, "BROWSER="+filepath.Join(dir, "open"))
+	env = append(env, "PATH="+path, "BROWSER="+filepath.Join(dir, "open"))
 	out, status := runAGY(ctx, binary, env, dir, timeout, "-p", "/usage", "--output-format", "json", "--print-timeout", "90s")
 	if status != "" {
 		return nil, status

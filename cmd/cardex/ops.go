@@ -254,6 +254,7 @@ parameters:
   import  --objective <id> --file <manifest.json> [--dispatch-preview | --apply] [--origin <kind:id>] --json
   list    --objective --changed-since <RFC3339> --fields <name> [--origin <kind:id>] --json
   show    <id> --brief --claims --attempts all [--origin <kind:id>] --json --summary
+  show    <id> --retry-handoff-preview --json
   show    <id>... --receipt --json
   show    <id>... --receipt --evidence --json
   cancel  <id>

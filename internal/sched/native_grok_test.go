@@ -221,12 +221,17 @@ func TestNativeGrokExhaustionRevokedWithSharedMapping(t *testing.T) {
 	}
 	assertActive(first, true)
 	assertActive(second, true)
+	if _, err := quota.SaveMappingConfirmation(home, first, "grok", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(first, true)
+	assertActive(second, true)
 	if err := quota.RevokeMappingConfirmation(home, second); err != nil {
 		t.Fatal(err)
 	}
 	assertActive(first, true)
 	assertActive(second, false)
-	if _, err := quota.SaveMappingConfirmation(home, first, "grok", now.Add(time.Second)); err != nil {
+	if _, err := quota.SaveMappingConfirmation(home, first, "grok", now.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	assertActive(first, true)

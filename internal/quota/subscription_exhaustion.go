@@ -15,82 +15,92 @@ import (
 const GrokBalanceExhausted = "grok_build_balance_exhausted"
 
 type exhaustionHold struct {
-	Fingerprint string               `json:"fingerprint"`
-	ObservedAt  time.Time            `json:"observed_at"`
-	Collected   *collectedExhaustion `json:"collected,omitempty"`
+	Fingerprint     string    `json:"fingerprint"`
+	ObservedAt      time.Time `json:"observed_at"`
+	LegacyCollected *struct {
+		ConfirmedAt time.Time `json:"confirmed_at"`
+		ObservedAt  time.Time `json:"observed_at"`
+	} `json:"collected,omitempty"`
 }
 
 type collectedExhaustion struct {
-	ConfirmedAt time.Time `json:"confirmed_at"`
-	ObservedAt  time.Time `json:"observed_at"`
+	MappingID  string    `json:"mapping_id"`
+	ObservedAt time.Time `json:"observed_at"`
 }
 
 func exhaustionPath(home, channel string) string {
 	return filepath.Join(home, "subscription-usage", fmt.Sprintf("exhaustion-%x.json", sha256.Sum256([]byte(channel))))
 }
 
-func readExhaustion(home, channel string) exhaustionHold {
-	f, err := os.Open(exhaustionPath(home, channel))
+func collectedExhaustionPath(home, channel string) string {
+	return filepath.Join(home, "subscription-usage", fmt.Sprintf("collected-exhaustion-%x.json", sha256.Sum256([]byte(channel))))
+}
+
+func readExhaustion[T any](path string) T {
+	var h T
+	f, err := os.Open(path)
 	if err != nil {
-		return exhaustionHold{}
+		return h
 	}
 	defer f.Close()
-	var h exhaustionHold
 	b, err := io.ReadAll(io.LimitReader(f, subscriptionMaxBytes+1))
 	if err != nil || len(b) > subscriptionMaxBytes || json.Unmarshal(b, &h) != nil {
-		return exhaustionHold{}
+		var zero T
+		return zero
 	}
 	return h
 }
 
 func SaveGrokExhaustion(home string, ch model.Channel, at time.Time) error {
-	return saveGrokExhaustion(home, ch, at, nil)
-}
-
-func SaveCollectedGrokExhaustion(home string, ch model.Channel, at time.Time, mapping MappingConfirmation) error {
-	if mappingDecision(&mapping, SubscriptionKey(ch.SourceGroup, ch.ID), "grok", ch) != "" {
-		return nil
-	}
-	return saveGrokExhaustion(home, ch, at, &mapping)
-}
-
-func saveGrokExhaustion(home string, ch model.Channel, at time.Time, mapping *MappingConfirmation) error {
 	if ch.Runner != model.RunnerGrok || at.IsZero() {
 		return nil
 	}
+	path := exhaustionPath(home, ch.ID)
 	fp := MappingFingerprint(ch, "grok")
-	h := readExhaustion(home, ch.ID)
+	h := readExhaustion[exhaustionHold](path)
 	if h.Fingerprint != fp {
 		h = exhaustionHold{Fingerprint: fp}
 	}
-	if mapping != nil {
-		if h.Collected != nil && h.Collected.ConfirmedAt.Equal(mapping.ConfirmedAt) && !at.After(h.Collected.ObservedAt) {
-			return nil
-		}
-		h.Collected = &collectedExhaustion{ConfirmedAt: mapping.ConfirmedAt, ObservedAt: at}
-	} else {
-		if !at.After(h.ObservedAt) {
-			return nil
-		}
-		h.ObservedAt = at
+	if !at.After(h.ObservedAt) {
+		return nil
 	}
-	return writeSubscriptionRecord(exhaustionPath(home, ch.ID), ".exhaustion-*", h)
+	h.ObservedAt = at
+	return writeSubscriptionRecord(path, ".exhaustion-*", h)
+}
+
+func SaveCollectedGrokExhaustion(home string, ch model.Channel, at time.Time, mapping MappingConfirmation) error {
+	if ch.Runner != model.RunnerGrok || at.IsZero() || mappingDecision(&mapping, SubscriptionKey(ch.SourceGroup, ch.ID), "grok", ch) != "" {
+		return nil
+	}
+	path := collectedExhaustionPath(home, ch.ID)
+	id := mapping.grokHoldIdentity()
+	if old := readExhaustion[collectedExhaustion](path); old.MappingID == id && !at.After(old.ObservedAt) {
+		return nil
+	}
+	return writeSubscriptionRecord(path, ".exhaustion-*", collectedExhaustion{MappingID: id, ObservedAt: at})
 }
 
 func GrokExhaustion(home string, ch model.Channel, s SubscriptionSignal) (active, recovered bool) {
 	if ch.Runner != model.RunnerGrok {
 		return false, false
 	}
-	h := readExhaustion(home, ch.ID)
+	h := readExhaustion[exhaustionHold](exhaustionPath(home, ch.ID))
 	if h.Fingerprint != MappingFingerprint(ch, "grok") {
-		return false, false
+		h = exhaustionHold{}
 	}
 	at := h.ObservedAt
-	if h.Collected != nil && h.Collected.ObservedAt.After(at) {
+	collected := readExhaustion[collectedExhaustion](collectedExhaustionPath(home, ch.ID))
+	if collected.ObservedAt.After(at) || h.LegacyCollected != nil && h.LegacyCollected.ObservedAt.After(at) {
 		key := SubscriptionKey(ch.SourceGroup, ch.ID)
 		m, err := readMappingConfirmation(home, key)
-		if err == nil && mappingDecision(m, key, "grok", ch) == "" && m.ConfirmedAt.Equal(h.Collected.ConfirmedAt) {
-			at = h.Collected.ObservedAt
+		if err == nil && mappingDecision(m, key, "grok", ch) == "" {
+			id := m.grokHoldIdentity()
+			if collected.MappingID == id && collected.ObservedAt.After(at) {
+				at = collected.ObservedAt
+			}
+			if old := h.LegacyCollected; old != nil && old.ConfirmedAt.UTC().Format(time.RFC3339Nano) == id && old.ObservedAt.After(at) {
+				at = old.ObservedAt
+			}
 		}
 	}
 	if at.IsZero() {
@@ -103,8 +113,10 @@ func GrokExhaustion(home string, ch model.Channel, s SubscriptionSignal) (active
 }
 
 func ClearGrokExhaustion(home, channel string) error {
-	if err := os.Remove(exhaustionPath(home, channel)); err != nil && !os.IsNotExist(err) {
-		return err
+	for _, path := range []string{exhaustionPath(home, channel), collectedExhaustionPath(home, channel)} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }

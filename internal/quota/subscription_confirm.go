@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -36,10 +37,25 @@ func SaveMappingConfirmation(home string, ch model.Channel, provider string, con
 		Fingerprint: MappingFingerprint(ch, provider),
 		ConfirmedAt: confirmedAt,
 	}
+	if provider == "grok" {
+		old, err := readMappingConfirmation(home, m.Key)
+		if err == nil && mappingDecision(old, m.Key, provider, ch) == "" {
+			m.GrokHoldID = old.grokHoldIdentity()
+		} else {
+			m.GrokHoldID = rand.Text()
+		}
+	}
 	if err := writeMappingConfirmation(home, m); err != nil {
 		return MappingConfirmation{}, err
 	}
 	return m, nil
+}
+
+func (m MappingConfirmation) grokHoldIdentity() string {
+	if m.GrokHoldID != "" {
+		return m.GrokHoldID
+	}
+	return m.ConfirmedAt.UTC().Format(time.RFC3339Nano)
 }
 
 // RevokeMappingConfirmation removes the confirmation for the channel's current subscription key.

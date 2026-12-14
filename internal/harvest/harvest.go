@@ -25,6 +25,43 @@ import (
 
 const defaultAcceptanceTimeout = 10 * time.Minute
 
+type acceptanceBudgetKey struct{}
+
+// WithAcceptanceBudget bounds the host acceptance deadline for this context.
+// A missing or non-positive value keeps the ten-minute default. A parent
+// deadline still wins when it is sooner. Production ticks do not set it.
+func WithAcceptanceBudget(ctx context.Context, d time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, acceptanceBudgetKey{}, d)
+}
+
+func acceptanceBudget(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if d, ok := ctx.Value(acceptanceBudgetKey{}).(time.Duration); ok && d > 0 {
+			return d
+		}
+	}
+	return defaultAcceptanceTimeout
+}
+
+// ResumeContext is the context for one acceptance resume. A parent whose
+// deadline already fired does not poison the resume; cancellation still does.
+// A live parent is returned unchanged.
+func ResumeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != context.DeadlineExceeded {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), acceptanceBudget(ctx))
+}
+
 // Harvest reads the exit code, the event stream, the diff, acceptance, and the result file.
 func Harvest(ctx context.Context, in Input) (Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -234,7 +271,7 @@ func runAcceptance(ctx context.Context, dir string, commands []string, env []str
 	if len(cmds) == 0 {
 		return acceptOK, "", nil, nil, nil
 	}
-	timeout := defaultAcceptanceTimeout
+	timeout := acceptanceBudget(ctx)
 	if dl, ok := ctx.Deadline(); ok {
 		if remain := time.Until(dl); remain < timeout {
 			timeout = remain

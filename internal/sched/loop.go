@@ -252,6 +252,7 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 	if err != nil {
 		return err
 	}
+	resumeOn := harvest.ResumePendingEnabled(r.Home)
 	var first error
 	for i := range attempts {
 		attempt := attempts[i]
@@ -335,12 +336,45 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		if attempt.Exit != nil {
 			exitCode = *attempt.Exit
 		}
-		res, err := harvest.Harvest(ctx, r.harvestInput(ctx, db, card, attempt, exitCode, output))
-		if err != nil {
-			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
-				return err
+		var res harvest.Result
+		usedCache := false
+		if resumeOn {
+			res, usedCache, err = r.cachedAcceptancePass(ctx, db, attempt)
+			if err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
 			}
-			continue
+		}
+		deliverCtx := ctx
+		var releaseResume context.CancelFunc
+		if !usedCache {
+			res, err = harvest.Harvest(ctx, r.harvestInput(ctx, db, card, attempt, exitCode, output))
+			if err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if resumeOn {
+				rctx, cancel := harvest.ResumeContext(ctx)
+				next, applied, rerr := r.resumeAcceptance(rctx, db, attempt, res)
+				if rerr != nil {
+					cancel()
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, rerr, &first); err != nil {
+						return err
+					}
+					continue
+				}
+				if applied {
+					res = next
+					deliverCtx = rctx
+					releaseResume = cancel
+				} else {
+					cancel()
+				}
+			}
 		}
 		if fam := r.attemptFamilyOf(ctx, db, attempt); fam != "" && card.AuthorFamily == "" {
 			card.AuthorFamily = fam
@@ -355,11 +389,17 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		if len(kept) > 0 {
 			card.Claims = kept
 		}
-		if err := r.deliver(ctx, db, &card, &attempt, res); err != nil {
+		if err := r.deliver(deliverCtx, db, &card, &attempt, res); err != nil {
+			if releaseResume != nil {
+				releaseResume()
+			}
 			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 				return err
 			}
 			continue
+		}
+		if releaseResume != nil {
+			releaseResume()
 		}
 		if res.EvidenceErr != nil {
 			_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, res.EvidenceErr)

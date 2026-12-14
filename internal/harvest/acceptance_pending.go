@@ -5,14 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/claims"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/roots"
+	"github.com/OttoPrua/Cardex/internal/runner"
+	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
 const (
@@ -30,8 +35,18 @@ const (
 // A missing file, an empty file, a missing key, false, or a value that is
 // not a boolean all stay off. Off does not write or delete a pending record.
 func preserveCandidateOnTimeout(home string) bool {
+	return acceptanceFlag(home, "preserve_candidate_on_timeout")
+}
+
+// ResumePendingEnabled reads acceptance.resume_pending. The same absent,
+// empty, false, null, and non-boolean values stay off. Off does not resume.
+func ResumePendingEnabled(home string) bool {
+	return acceptanceFlag(home, "resume_pending")
+}
+
+func acceptanceFlag(home, key string) bool {
 	home = strings.TrimSpace(home)
-	if home == "" {
+	if home == "" || key == "" {
 		return false
 	}
 	data, err := os.ReadFile(filepath.Join(home, "config.json"))
@@ -46,13 +61,19 @@ func preserveCandidateOnTimeout(home string) bool {
 	if !ok || len(bytes.TrimSpace(raw)) == 0 {
 		return false
 	}
-	var body struct {
-		Preserve *bool `json:"preserve_candidate_on_timeout"`
-	}
-	if json.Unmarshal(raw, &body) != nil || body.Preserve == nil {
+	var body map[string]json.RawMessage
+	if json.Unmarshal(raw, &body) != nil {
 		return false
 	}
-	return *body.Preserve
+	value, ok := body[key]
+	if !ok || len(bytes.TrimSpace(value)) == 0 {
+		return false
+	}
+	var flag bool
+	if json.Unmarshal(value, &flag) != nil {
+		return false
+	}
+	return flag
 }
 
 // timeoutSourcePreservable is true only for an explicit acceptance source.
@@ -239,4 +260,134 @@ func LoadAcceptancePending(home string, attempt model.Attempt) (model.Acceptance
 		return model.AcceptancePending{}, errors.New("acceptance pending is not bound to this attempt")
 	}
 	return record, nil
+}
+
+const (
+	// ResumeReasonIdentity means the pending record is not this attempt.
+	ResumeReasonIdentity = "identity"
+	// ResumeReasonCandidateChanged means HEAD is no longer the frozen candidate.
+	ResumeReasonCandidateChanged = "candidate_changed"
+	// ResumeReasonContractChanged means the card acceptance commands changed.
+	ResumeReasonContractChanged = "contract_changed"
+	// ResumeReasonCanceled means the card or the objective is canceled.
+	ResumeReasonCanceled = "canceled"
+	// ResumeReasonCheckoutUntrusted means the worktree is not this attempt's checkout.
+	ResumeReasonCheckoutUntrusted = "checkout_untrusted"
+)
+
+// AcceptanceResumeBlock reports why this pending record must not be resumed.
+// An empty reason means the candidate, contract, checkout, and cancellation
+// checks all passed. Cancellation is reported before a contract or candidate
+// change so the reason stays put when more than one check fails.
+func AcceptanceResumeBlock(ctx context.Context, in Input, pending model.AcceptancePending, objectiveStatus model.ObjectiveStatus) string {
+	if !pending.Valid() || pending.CountsAsPassed() ||
+		pending.AttemptID != in.Attempt.ID || pending.CardID != in.Card.ID || pending.CardID != in.Attempt.Card ||
+		pending.BaseCommit != in.Attempt.BaseCommit {
+		return ResumeReasonIdentity
+	}
+	if head := strings.TrimSpace(in.Attempt.HeadCommit); head != "" && head != pending.CandidateHead {
+		return ResumeReasonCandidateChanged
+	}
+	if in.Card.Status == model.CardCanceled || objectiveStatus == model.ObjectiveCanceled {
+		return ResumeReasonCanceled
+	}
+	if model.AcceptanceContractDigest(in.Card.Acceptance) != pending.AcceptanceDigest {
+		return ResumeReasonContractChanged
+	}
+	dir := strings.TrimSpace(in.Attempt.Worktree)
+	if dir == "" {
+		dir = strings.TrimSpace(in.Repo)
+	}
+	if stageCandidate(ctx, in, dir) != pending.CandidateHead {
+		return ResumeReasonCandidateChanged
+	}
+	if !trustedFrozenCheckout(ctx, in, dir, pending.CandidateHead) {
+		return ResumeReasonCheckoutUntrusted
+	}
+	return ""
+}
+
+// ExecuteAcceptanceResume reruns the card's acceptance commands and writes
+// this run's evidence. It does not call Harvest, invalidate stage evidence,
+// commit, or change the pending record.
+func ExecuteAcceptanceResume(ctx context.Context, in Input, pending model.AcceptancePending) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	dir := strings.TrimSpace(in.Attempt.Worktree)
+	if dir == "" {
+		dir = strings.TrimSpace(in.Repo)
+	}
+	if dir == "" {
+		return Result{}, fmt.Errorf("harvest: worktree is required")
+	}
+	ctx = runner.WithCompatibleCredentialEnv(ctx, in.Home)
+	ctx = workspace.WithGitEvidence(ctx, in.Card.ID, in.Attempt.ID, dir)
+	if in.Card.UsesStrictReviewObjects(in.Attempt) {
+		ctx = proc.WithExactGitObjects(ctx)
+	}
+	changed, err := claims.WorktreeSymbols(ctx, dir, strings.TrimSpace(in.Attempt.BaseCommit))
+	if err != nil {
+		return Result{}, claimGitFailure(ctx, dir, err)
+	}
+	env := proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, os.Environ()))
+	if proc.ExactGitObjects(ctx) {
+		env = proc.GitObjectScopeEnv(env)
+	}
+	scratchRoot := roots.Load(in.Home).EffectiveScratch(in.Scratch)
+	scratchDir, cleanup, err := roots.PrepareAttemptScratch(scratchRoot, in.Attempt.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	acc, accOut, accLog, runs, err := runAcceptance(ctx, dir, in.Card.Acceptance, roots.ApplyTempEnv(env, scratchDir))
+	_ = cleanup()
+	if err != nil {
+		return Result{}, err
+	}
+	raw, result, err := readResult(filepath.Join(dir, ".cardex-result.md"))
+	if err != nil {
+		return Result{}, err
+	}
+	outcome := decide(facts{
+		ProducesCode: producesCode(in.Card.Kind),
+		HasChanges:   len(changed) > 0,
+		Acceptance:   acc,
+		AcceptRan:    true,
+		Result:       result,
+		Exit:         in.Exit,
+	})
+	timeoutSource := recordedTimeoutSource(false, acc == acceptTimeout, outcome)
+	events, truncated := readEvents(in.Output)
+	res := Result{
+		Outcome:       outcome,
+		TimeoutSource: timeoutSource,
+		Excerpt:       excerptFor(outcome, acc, accOut, in.Output),
+		Claims:        mergeClaims(in.Card.ID, in.Card.Claims, changed),
+		ResultText:    raw,
+		Evidence:      evidenceLine(in.Exit, events, truncated, len(changed) > 0, acceptLabel(acc), resultLabel(result), "", timeoutSource),
+	}
+	if outcome == model.OutcomeTimeout && acc == acceptTimeout {
+		res.ErrorClass = model.ErrorTimeout
+	}
+	if outcome == model.OutcomeTestsFailed {
+		res.ErrorClass = model.ErrorTestsFailed
+	}
+	if werr := writeEvidence(in.Home, in.Attempt.ID, in.Attempt.PromptPath, accLog, result != resultMissing, []byte(raw)); werr != nil {
+		res.EvidenceErr = werr
+	}
+	acceptance := acceptanceResults(ctx, in.Home, dir, in.Attempt.BaseCommit, runs, env, scratchRoot)
+	sum := buildSummary(ctx, in, dir, in.Attempt.BaseCommit, acceptance, raw, result != resultMissing)
+	sum.TimeoutSource = timeoutSource
+	if werr := writeSummary(in.Home, in.Attempt, sum); werr != nil {
+		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+	}
+	if paths, ok := currentFrozenPaths(ctx, in, dir, pending.CandidateHead); ok {
+		if werr := saveStageEvidence(in, pending.CandidateHead, paths, outcome, runs, sum); werr != nil {
+			res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+		}
+		if werr := saveShortEvidence(in, pending.CandidateHead, paths, outcome, runs, sum); werr != nil {
+			res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+		}
+	}
+	return res, nil
 }

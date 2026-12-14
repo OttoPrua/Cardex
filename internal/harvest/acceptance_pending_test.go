@@ -45,6 +45,41 @@ func TestPreserveSwitchDefaultsOff(t *testing.T) {
 	}
 }
 
+func TestAcceptanceResumeSwitchDefaultsOff(t *testing.T) {
+	if ResumePendingEnabled("") || ResumePendingEnabled(t.TempDir()) {
+		t.Fatal("missing config enabled resume")
+	}
+	home := t.TempDir()
+	for _, body := range []string{
+		"",
+		"{}",
+		`{"acceptance":{}}`,
+		`{"acceptance":{"resume_pending":false}}`,
+		`{"acceptance":{"resume_pending":null}}`,
+		`{"acceptance":{"resume_pending":"true"}}`,
+		`{"acceptance":{"preserve_candidate_on_timeout":true}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if ResumePendingEnabled(home) {
+			t.Fatalf("config %s enabled resume", body)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"acceptance":{"preserve_candidate_on_timeout":false,"resume_pending":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ResumePendingEnabled(home) || preserveCandidateOnTimeout(home) {
+		t.Fatal("resume and preserve were not independent")
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"acceptance":{"preserve_candidate_on_timeout":true,"resume_pending":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ResumePendingEnabled(home) || !preserveCandidateOnTimeout(home) {
+		t.Fatal("explicit true stayed off")
+	}
+}
+
 func TestTimeoutSourcePreservable(t *testing.T) {
 	old := "exit=0 events=0 truncated=false changes=true acceptance=timeout result=missing class="
 	source, ok := TimeoutSourceFromEvidence(old)

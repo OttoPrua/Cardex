@@ -20,7 +20,7 @@ import (
 func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("channel import-usage", "import one explicitly authorized CodexBar usage snapshot; never reads credentials or starts a collector", "--id --provider --input", stdout, stderr)
 	id := fs.String("id", "", "target channel (shares usage with its source_group)")
-	provider := fs.String("provider", "", "codex, claude, cursor, grok, gemini, or kimi")
+	provider := fs.String("provider", "", "antigravity, claude, codex, cursor, gemini, grok, kimi, or minimax")
 	input := fs.String("input", "", "CodexBar JSON file, or - for stdin; required")
 	if code, ok := parseSet(fs, args); !ok {
 		return code

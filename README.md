@@ -147,7 +147,7 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 
 快照必须有供应商采集时间，**15 分钟内有效**；未来超出 1 分钟、已过重置时间、缺失比例、超出 0–100、非有限数、synthetic placeholder、`usageKnown: false` 或显式 `estimated`/`unknown` confidence 均显示 unknown。合法 0% 剩余仍显示 0%，不解释为缺测。兼容 CodexBar 省略 confidence 的原生响应，但仍严格校验来源、百分比和时间。采集失败的标准 error payload 会覆盖旧快照为 unknown；无效 JSON 被拒绝，已有快照仅在其原有效期内保留，并始终显示采集时间。页面的 5 秒刷新只重读本地快照，**不代表重新采集**。导入不修改渠道健康、本地 quota ledger 或路由权重。
 
-六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，未用真实账号探测；“可导入”是对已有采集实现及其 JSON 来源的判断，不保证供应商私有接口持续稳定：
+原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 
 | 供应商 | 已有可靠采集路径 / 本次接受的 JSON `source` | 用户决定授权后如何取得 | 不混淆的边界 |
 |---|---|---|---|
@@ -157,6 +157,10 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 | [Grok](https://github.com/steipete/CodexBar/blob/1f6da9bec44455288ddee5ef6f3617a803d8eb2a/docs/grok.md) | 官方 CLI ACP `_x.ai/billing`：`grok-cli`；CLI-proxy billing：`grok-cli-proxy` | 已登录 Grok CLI，优先 `--source cli`；代理路径由 CodexBar 管理授权 | 团队账号若只有 identity 则 unknown；不接受浏览器/gRPC-web 兜底 |
 | [Gemini](https://github.com/steipete/CodexBar/blob/1f6da9bec44455288ddee5ef6f3617a803d8eb2a/docs/gemini.md) | Code Assist `retrieveUserQuota`：`oauth-api` | Gemini CLI Google OAuth + quota project；CodexBar `--source api`；部分消费者订阅不支持 | 仅 CLI/Code Assist 池，不混入 Gemini app 网页或 Antigravity |
 | [Kimi Code](https://github.com/steipete/CodexBar/blob/1f6da9bec44455288ddee5ef6f3617a803d8eb2a/docs/kimi.md) | `/coding/v1/usages`：`Kimi Code API key` / `Kimi Code CLI` | 用户可在 [Code Console](https://www.kimi.com/code/console) 创建专用 key，仅交给 CodexBar；或复用已登录 Code CLI | 不是 Moonshot API 余额；本次不接受 `Kimi web cookie`；若不授权 Cookie enrichment，应在 CodexBar 中关掉 Cookie source |
+| [Antigravity](https://github.com/steipete/CodexBar/blob/v0.86.0/docs/antigravity.md) | `cli` | `codexbar usage --provider antigravity --source cli --format json` | Gemini 与 Claude/GPT 的额度桶分别保留；不当作 Gemini CLI 的 Code Assist 额度 |
+| [MiniMax](https://github.com/steipete/CodexBar/blob/v0.86.0/docs/minimax.md) | Coding Plan API：`api` | 在 CodexBar 完成授权后用 `codexbar usage --provider minimax --source api --format json` | 不接受 Web 会话或账单金额；执行器是 Claude 时也用 `--provider minimax` |
+
+窗口保留 CodexBar 的 extra 窗口 ID；`primary`、`secondary`、`tertiary` 用自身的槽位名作 ID，不代表固定的额度周期。周期仅按已知的窗口时长标记为 `5h`、`daily`、`weekly` 或 `monthly`，不从显示标题猜测。旧快照仍可读取；重新导入后才有新增元数据。
 
 本次不接入浏览器抓取、API 账单金额、本地 token 估算或 CodexBar `cost`。不具备上述来源、未授权、响应不可读或字段不足时继续 unknown。验证适配器而不访问任何真实账号：`go test -v ./internal/quota ./internal/board ./cmd/cardex -run 'Subscription|CodexBar|ChannelImportUsage'`。
 

@@ -27,6 +27,8 @@ type Subscription struct {
 }
 
 type SubscriptionWindow struct {
+	ID            string    `json:"id,omitempty"`
+	Period        string    `json:"period,omitempty"`
 	Name          string    `json:"name"`
 	Remaining     *float64  `json:"remaining"`
 	ResetAt       time.Time `json:"reset_at"`
@@ -55,6 +57,7 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 			Secondary  *codexBarWindow `json:"secondary"`
 			Tertiary   *codexBarWindow `json:"tertiary"`
 			Extra      []struct {
+				ID     string         `json:"id"`
 				Title  string         `json:"title"`
 				Known  *bool          `json:"usageKnown"`
 				Window codexBarWindow `json:"window"`
@@ -91,7 +94,7 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 	if u := row.Usage; u != nil {
 		s.CapturedAt = u.UpdatedAt
 		known := u.Confidence == "" || u.Confidence == "exact" || u.Confidence == "percentOnly"
-		add := func(w *codexBarWindow, label string, reported bool) {
+		add := func(w *codexBarWindow, id, label string, reported bool) {
 			if w == nil || len(s.Windows) >= 32 {
 				return
 			}
@@ -105,18 +108,19 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 				label = "quota"
 			}
 			label = string([]rune(label)[:min(len([]rune(label)), 96)])
-			v := SubscriptionWindow{Name: label, ResetAt: w.ResetAt, WindowMinutes: w.Minutes}
+			v := SubscriptionWindow{ID: subscriptionWindowID(id), Period: subscriptionWindowPeriod(w.Minutes),
+				Name: label, ResetAt: w.ResetAt, WindowMinutes: w.Minutes}
 			if known && reported && !w.Placeholder && w.UsedPercent != nil && finite(*w.UsedPercent) && *w.UsedPercent >= 0 && *w.UsedPercent <= 100 {
 				left := math.Max(0, 1-*w.UsedPercent/100)
 				v.Remaining = &left
 			}
 			s.Windows = append(s.Windows, v)
 		}
-		add(u.Primary, row.Labels.Primary, true)
-		add(u.Secondary, row.Labels.Secondary, true)
-		add(u.Tertiary, row.Labels.Tertiary, true)
+		add(u.Primary, "primary", row.Labels.Primary, true)
+		add(u.Secondary, "secondary", row.Labels.Secondary, true)
+		add(u.Tertiary, "tertiary", row.Labels.Tertiary, true)
 		for _, extra := range u.Extra {
-			add(&extra.Window, extra.Title, extra.Known == nil || *extra.Known)
+			add(&extra.Window, extra.ID, extra.Title, extra.Known == nil || *extra.Known)
 		}
 	}
 	// Codex credits are not dollars or another provider's balance.
@@ -126,9 +130,37 @@ func ParseCodexBar(r io.Reader, provider string, now time.Time) (Subscription, e
 	return s.current(now), nil
 }
 
+func subscriptionWindowID(id string) string {
+	if len(id) > 128 {
+		return ""
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return ""
+		}
+	}
+	return id
+}
+
+func subscriptionWindowPeriod(minutes int) string {
+	const day = 24 * 60
+	switch minutes {
+	case 5 * 60:
+		return "5h"
+	case day:
+		return "daily"
+	case 7 * day:
+		return "weekly"
+	case 28 * day, 29 * day, 30 * day, 31 * day:
+		return "monthly"
+	default:
+		return ""
+	}
+}
+
 func IsSubscriptionProvider(provider string) bool {
 	switch provider {
-	case "codex", "claude", "cursor", "grok", "gemini", "kimi":
+	case "codex", "claude", "cursor", "grok", "gemini", "kimi", "antigravity", "minimax":
 		return true
 	}
 	return false
@@ -148,6 +180,10 @@ func subscriptionSource(provider, source string) bool {
 		return source == "oauth-api"
 	case "kimi":
 		return source == "Kimi Code API key" || source == "Kimi Code CLI"
+	case "antigravity":
+		return source == "cli"
+	case "minimax":
+		return source == "api"
 	}
 	return false
 }

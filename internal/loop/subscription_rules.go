@@ -27,14 +27,16 @@ type SubscriptionRuleConfig struct {
 			Period string `json:"period"`
 		} `json:"window"`
 	} `json:"match"`
-	DemoteBelow  *float64 `json:"demote_below"`
-	ExcludeBelow *float64 `json:"exclude_below"`
-	Boost        []struct {
+	DemoteBelow   *float64 `json:"demote_below"`
+	ExcludeBelow  *float64 `json:"exclude_below"`
+	ReleaseWithin string   `json:"release_within"`
+	Boost         []struct {
 		ResetWithin      string   `json:"reset_within"`
 		RemainingAtLeast *float64 `json:"remaining_at_least"`
 		within           time.Duration
 	} `json:"boost"`
 	fingerprint string
+	release     time.Duration
 }
 
 func parseSubscriptionRules(raw []json.RawMessage, warnings *[]string) []SubscriptionRuleConfig {
@@ -82,10 +84,18 @@ func (r *SubscriptionRuleConfig) valid() bool {
 		(r.DemoteBelow != nil && r.ExcludeBelow != nil && *r.ExcludeBelow > *r.DemoteBelow) {
 		return false
 	}
+	if r.ReleaseWithin != "" {
+		d, err := time.ParseDuration(r.ReleaseWithin)
+		if err != nil || d <= 0 {
+			return false
+		}
+		r.release = d
+	}
 	for i := range r.Boost {
 		b := &r.Boost[i]
 		d, err := time.ParseDuration(b.ResetWithin)
-		if err != nil || d <= 0 || b.RemainingAtLeast == nil || !validRemaining(b.RemainingAtLeast) {
+		if err != nil || d <= 0 || b.RemainingAtLeast == nil || !validRemaining(b.RemainingAtLeast) ||
+			(r.DemoteBelow != nil && *b.RemainingAtLeast <= *r.DemoteBelow) {
 			return false
 		}
 		b.within = d
@@ -133,17 +143,23 @@ func (r SubscriptionRuleConfig) hit(ch model.Channel, name string, w quota.Subsc
 		h.Action = route.RuleExclude
 	case r.DemoteBelow != nil && h.Remaining < *r.DemoteBelow:
 		h.Action = route.RuleDemote
-	default:
-		if ttl := w.ResetAt.Sub(now); ttl > 0 {
-			for _, b := range r.Boost {
-				if ttl <= b.within && h.Remaining >= *b.RemainingAtLeast {
-					h.Action = route.RuleBoost
-					break
-				}
+	}
+	if h.Action != "" && r.releases(w.ResetAt, now) {
+		h.Action = route.RuleReleased
+	}
+	if ttl := w.ResetAt.Sub(now); ttl > 0 && (h.Action == "" || h.Action == route.RuleReleased) {
+		for _, b := range r.Boost {
+			if ttl <= b.within && h.Remaining >= *b.RemainingAtLeast {
+				h.Action = route.RuleBoost
+				break
 			}
 		}
 	}
 	return h
+}
+
+func (r SubscriptionRuleConfig) releases(reset, now time.Time) bool {
+	return reset.After(now) && reset.Sub(now) <= r.release
 }
 
 func buildSubscriptionRules(home string, channels []model.Channel, rules []SubscriptionRuleConfig, p *route.SubscriptionPolicy, now time.Time) {
@@ -210,8 +226,12 @@ func (r SubscriptionRuleConfig) eval(home string, ch model.Channel, name string,
 		return hit
 	}
 	if valid {
+		action := route.RuleExclude
+		if r.releases(old.ResetAt, now) {
+			action = route.RuleReleased
+		}
 		return model.SubscriptionRuleHit{Rule: r.ID, Mode: r.Mode, Channel: ch.ID, Key: subKey, Model: name, Window: old.Window,
-			Period: old.Period, Remaining: old.Remaining, ResetAt: &old.ResetAt, Action: route.RuleExclude, Latched: true}
+			Period: old.Period, Remaining: old.Remaining, ResetAt: &old.ResetAt, Action: action, Latched: true}
 	}
 	if old != nil {
 		p.RuleHoldChanges[key] = nil

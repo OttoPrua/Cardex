@@ -81,6 +81,68 @@ func TestSubscriptionRuleRoutingThresholds(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRuleReleaseWindow(t *testing.T) {
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "agy", Models: []string{"gemini-4-carbon-high"}}
+	channels := []model.Channel{ch}
+	home := t.TempDir()
+	definition := strings.TrimSuffix(agyRule, "}") + `,"release_within":"24h","boost":[{"reset_within":"72h","remaining_at_least":0.3}]}`
+	remaining := .04
+	s := quota.Subscription{Provider: "antigravity", Source: "cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{
+		{ID: "gemini-weekly", Period: "weekly", Remaining: &remaining, ResetAt: now.Add(25 * time.Hour)},
+	}}
+	if _, err := quota.SaveMappingConfirmation(home, ch, s.Provider, now); err != nil {
+		t.Fatal(err)
+	}
+	save := func() {
+		t.Helper()
+		if err := quota.SaveSubscription(home, "", ch.ID, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	p := subscriptionFixturePolicy(t, home, definition, channels, now)
+	for key, hold := range p.RuleHoldChanges {
+		if err := quota.WriteSubscriptionRuleHold(home, key, hold); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(at time.Time, action string, latched bool) {
+		t.Helper()
+		p := subscriptionFixturePolicy(t, home, definition, channels, at)
+		got := p.RuleHits[ch.ID][ch.Models[0]]
+		if len(got) != 1 || got[0].Action != action || got[0].Latched != latched {
+			t.Fatalf("got %+v, want %s latched=%v", got, action, latched)
+		}
+	}
+	check(now.Add(time.Hour-time.Second), route.RuleExclude, true)
+	check(now.Add(time.Hour), route.RuleReleased, true)
+	s.CapturedAt = now.Add(time.Hour)
+	save()
+	check(s.CapturedAt, route.RuleReleased, false)
+	remaining = .24
+	save()
+	check(s.CapturedAt, route.RuleReleased, false)
+	remaining = .40
+	save()
+	check(s.CapturedAt, route.RuleBoost, false)
+	remaining = .04
+	s.Windows[0].ResetAt = time.Time{}
+	save()
+	check(s.CapturedAt, route.RuleExclude, false)
+
+	for _, invalid := range []string{
+		strings.Replace(definition, "24h", "0h", 1),
+		strings.Replace(definition, "0.3", "0.25", 1),
+	} {
+		var cfg Config
+		applySubscriptionRouting(&cfg, json.RawMessage(`{"rules":[`+invalid+`]}`))
+		if len(cfg.Warnings) != 1 || len(cfg.SubscriptionRouting.Rules) != 0 {
+			t.Fatalf("invalid rule accepted: %+v", cfg.SubscriptionRouting.Rules)
+		}
+	}
+}
+
 func TestSubscriptionRuleMonthlyBoost(t *testing.T) {
 	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {

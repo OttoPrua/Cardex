@@ -162,8 +162,8 @@ const (
 
 // BuildRetryHandoff returns a deterministic summary of one re-dispatch.
 // It does not read the filesystem, the database, or a model, and it does not
-// modify the next execution input. Callers that preview or inject the summary
-// are separate cards; this function only decides whether a summary exists.
+// modify the next execution input. Preview and injection call this function
+// and then decide whether to show or attach the summary.
 func BuildRetryHandoff(in RetryHandoffInput) (RetryHandoff, HandoffDecision) {
 	if reason := retryIdentity(in); reason != "" {
 		return rejectRetry(reason)

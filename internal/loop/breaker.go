@@ -2,6 +2,7 @@
 package loop
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -44,8 +45,39 @@ type Config struct {
 	// can open a new review after that evidence is restored. Empty config
 	// leaves it false, so review handoff and merge stay as they are.
 	BlockedReviewRecovery bool
+	// RetryHandoff is a direction whitelist for cold-start redispatch
+	// summaries. An empty list leaves prompts and launch behavior unchanged.
+	RetryHandoff RetryHandoffConfig
 
 	SubscriptionRouting SubscriptionRoutingConfig
+}
+
+// RetryHandoffDirection is one allowed cold-start redispatch, from the
+// previous attempt's configured runner to the next attempt's runner.
+// Identifiers are channel runner names, not model names.
+type RetryHandoffDirection struct {
+	From string
+	To   string
+}
+
+// RetryHandoffConfig lists the only runner pairs that may receive a summary.
+// There is no global enable. A zero config injects nothing.
+type RetryHandoffConfig struct {
+	Directions []RetryHandoffDirection
+}
+
+// Allows reports whether a summary may move from one configured runner to another.
+// The match is exact and directional. The reverse pair is a different direction.
+func (c RetryHandoffConfig) Allows(from, to string) bool {
+	if from == "" || to == "" {
+		return false
+	}
+	for _, direction := range c.Directions {
+		if direction.From == from && direction.To == to {
+			return true
+		}
+	}
+	return false
 }
 
 // Frozen-diff gap names recorded on a blocked review. They are data, not verdicts.
@@ -148,12 +180,14 @@ func LoadConfig(home string) Config {
 		"objective_acceptance_backoff_seconds": true,
 		"breaker_consecutive":                  true, "breaker_same_error": true, "breaker_repair": true,
 		"breaker_stall_hours": true, "breaker_spend_tokens": true, "budgets": true,
+		"retry_handoff": true,
 	}
 	for key := range loop {
 		if !known[key] {
 			cfg.Warnings = append(cfg.Warnings, "unknown loop key "+key)
 		}
 	}
+	applyRetryHandoff(&cfg, loop["retry_handoff"])
 	if n, ok := intFrom(loop, "rework_limit"); ok && n > 0 {
 		cfg.ReworkLimit = n
 	}
@@ -262,6 +296,55 @@ func applyDeduplicateAppendedTest(cfg *Config, raw json.RawMessage) {
 		return
 	}
 	cfg.DeduplicateAppendedTest = enabled
+}
+
+// applyRetryHandoff accepts only an explicit direction list. Absent, empty,
+// null, and every other shape leave the whitelist empty. A boolean or a
+// global "on" does not enable every pair.
+func applyRetryHandoff(cfg *Config, raw json.RawMessage) {
+	raw = bytesTrim(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var doc struct {
+		Directions []json.RawMessage `json:"directions"`
+	}
+	if err := dec.Decode(&doc); err != nil || dec.More() {
+		cfg.Warnings = append(cfg.Warnings, "retry_handoff invalid")
+		return
+	}
+	if doc.Directions == nil {
+		return
+	}
+	directions := make([]RetryHandoffDirection, 0, len(doc.Directions))
+	for _, item := range doc.Directions {
+		itemDec := json.NewDecoder(bytes.NewReader(item))
+		itemDec.DisallowUnknownFields()
+		var direction struct {
+			From string `json:"from"`
+			To   string `json:"to"`
+		}
+		if err := itemDec.Decode(&direction); err != nil || itemDec.More() || !retryRunnerID(direction.From) || !retryRunnerID(direction.To) {
+			cfg.Warnings = append(cfg.Warnings, "retry_handoff invalid")
+			return
+		}
+		directions = append(directions, RetryHandoffDirection{From: direction.From, To: direction.To})
+	}
+	cfg.RetryHandoff.Directions = directions
+}
+
+func retryRunnerID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // applyBlockedReviewRecovery enables the recovery path only for the exact

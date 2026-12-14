@@ -1468,6 +1468,10 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		in.FailureLocators = raw
 		in.FailureBound = bound
 	}
+	retryDoc, err := r.retryHandoffForPrompt(ctx, db, card, *attempt, stage, stageFallback)
+	if err != nil {
+		return err
+	}
 	var (
 		text     string
 		metrics  prompt.Measurement
@@ -1494,6 +1498,7 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		}
 		metrics.StageFallback = stageFallback
 	}
+	text = prompt.AppendRetryHandoff(text, retryDoc)
 	promptPath := filepath.Join(dir, "prompt.txt")
 	if err := os.WriteFile(promptPath, []byte(text), 0o644); err != nil {
 		return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -343,6 +344,67 @@ func TestSubscriptionGrokHoldsRefreshWithinTick(t *testing.T) {
 				t.Fatalf("hold missing in same tick: %s", held.ID)
 			}
 		}
+	}
+}
+
+func TestSubscriptionGrokEarlierCarrierRecoversAfterSecondExhaustion(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+	for i, id := range []string{"first", "second"} {
+		addPinChannel(t, db, pinChannel{id: id, modelName: "grok-" + id, pref: i + 1})
+		ch, err := db.GetChannel(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Runner = model.RunnerGrok
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"first", "second"} {
+		attempts, err := db.ListAttempts(ctx, "work")
+		slices.SortFunc(attempts, func(a, b model.Attempt) int { return a.Index - b.Index })
+		if err != nil || len(attempts) != i+1 || attempts[i].Route.Channel != id {
+			t.Fatalf("attempts %+v: %v", attempts, err)
+		}
+		a := attempts[i]
+		code := 1
+		*now = now.Add(time.Second)
+		a.PID, a.Exit, a.EndedAt = 0, &code, *now
+		a.ErrorClass = model.ErrorSubscriptionExhausted
+		if err := db.UpdateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	*now = now.Add(time.Second)
+	ch, err := db.GetChannel(ctx, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(r.Home, ch, "grok", *now); err != nil {
+		t.Fatal(err)
+	}
+	remaining := .4
+	if err := quota.SaveSubscription(r.Home, ch.SourceGroup, ch.ID, quota.Subscription{
+		Provider: "grok", Source: "grok-cli", CapturedAt: *now, Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "work")
+	slices.SortFunc(attempts, func(a, b model.Attempt) int { return a.Index - b.Index })
+	if err != nil || len(attempts) != 3 || attempts[2].Route.Channel != "first" {
+		t.Fatalf("the cleared first carrier must be retried, got %+v: %v", attempts, err)
 	}
 }
 

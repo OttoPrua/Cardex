@@ -55,7 +55,9 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	after := lastPassingAttempt(attempts, card.ID)
 	auto := latestAutoChoice(events, card.ID, after)
 	excluded := autoExcludedSince(events, card.ID, after)
+	policy := LoadSubscriptionPolicy(ctx, channels, now)
 	if deciding {
+		restoreSubscriptionCarriers(excluded, card, channels, attempts, events, policy, after)
 		probe.Channel = ""
 		probe.Model = ""
 		obj.Channel = ""
@@ -117,8 +119,50 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	}
 	return BuildRouteRequest(RouteInputs{
 		Objective: obj, Channels: withoutChannel(channels, omit), Positioning: rows, InUse: inUse,
-		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: LoadSubscriptionPolicy(ctx, channels, now),
+		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: policy,
 	}, probe, now), nil
+}
+
+func restoreSubscriptionCarriers(excluded map[string]bool, card model.Card, channels []model.Channel,
+	attempts []model.Attempt, events []model.Event, p *route.SubscriptionPolicy, after time.Time) {
+	if p == nil || !p.EnforceRedline || len(excluded) == 0 {
+		return
+	}
+	recorded := make(map[string]model.Attempt)
+	for _, a := range attempts {
+		if a.Card == card.ID {
+			recorded[a.ID] = a
+		}
+	}
+	hard, exhausted := map[string]bool{}, map[string]bool{}
+	for _, e := range events {
+		if release, ok := activeRelease(e, card.ID, after); ok {
+			hard[release.PinChannel] = true
+		}
+		if !activeAutoRoute(e, card.ID, after) {
+			continue
+		}
+		var data struct {
+			Exclude string `json:"exclude"`
+			Attempt string `json:"attempt"`
+		}
+		if json.Unmarshal(e.Data, &data) != nil || data.Exclude == "" {
+			continue
+		}
+		a := recorded[data.Attempt]
+		if a.Route.Channel == data.Exclude && a.Outcome == model.OutcomeSubscriptionExhausted {
+			exhausted[data.Exclude] = true
+		} else {
+			hard[data.Exclude] = true
+		}
+	}
+	for _, ch := range channels {
+		key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+		if ch.Runner == model.RunnerGrok && (p.Groups[key] || p.Groups["*"]) &&
+			exhausted[ch.ID] && !hard[ch.ID] && !p.Exhausted[ch.ID] {
+			delete(excluded, ch.ID)
+		}
+	}
 }
 
 // AutomaticFallbackExclusions returns the active chain's exclusions and event

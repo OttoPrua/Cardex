@@ -2,15 +2,18 @@ package sched
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -241,6 +244,57 @@ func TestSubscriptionRuleDispatchHoldLifecycle(t *testing.T) {
 				t.Fatalf("rule remained active after release: %+v", a)
 			}
 		})
+	}
+}
+
+func TestSubscriptionRuleAppliesToAutomaticFallbackDefault(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	subscriptionConfig(t, r.Home, `{"rules":[{"id":"agy-week","mode":"on","match":{"channel":"agy","models":["gemini-*"],"provider":"antigravity","window":{"id":"primary"}},"exclude_below":0.05}]}`)
+	ch := model.Channel{ID: "agy", Runner: model.RunnerAGY, Models: []string{"gemini-default", "claude-fallback"}, Health: model.HealthOK}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(r.Home, ch, "antigravity", *now); err != nil {
+		t.Fatal(err)
+	}
+	remaining := .04
+	if err := quota.SaveSubscription(r.Home, "", ch.ID, quota.Subscription{Provider: "antigravity", Source: "cli",
+		CapturedAt: *now, Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining, ResetAt: now.Add(time.Hour)}}}); err != nil {
+		t.Fatal(err)
+	}
+	loop.LoadSubscriptionPolicy(ctx, []model.Channel{ch}, *now)
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "work", Objective: objID, Tier: model.TierT1, Kind: model.KindDev, Channel: "agy", Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rows := []model.Positioning{{Model: ch.Models[0], Tiers: []model.Tier{model.TierT1}}, {Model: ch.Models[1], Tiers: []model.Tier{model.TierT1}}}
+	selectRoute := func() (model.Route, model.RouteReason) {
+		t.Helper()
+		rt, why, _, _, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, model.TierT1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt, why
+	}
+	if rt, _ := selectRoute(); rt.Model != ch.Models[0] {
+		t.Fatalf("changed explicit pin: %+v", rt)
+	}
+	prior := model.Attempt{ID: "prior", Card: card.ID, Route: model.Route{Channel: "failed"}, Outcome: model.OutcomeQuotaHit, EndedAt: now.Add(-time.Second)}
+	if err := db.CreateAttempt(ctx, &prior); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID, Type: "auto_route",
+		Data: json.RawMessage(`{"channel":"agy","model":"claude-fallback","exclude":"failed","attempt":"prior"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	rt, why := selectRoute()
+	if rt.Model != ch.Models[1] || len(why.SubscriptionRules) != 1 || why.SubscriptionRules[0].Action != route.RuleExclude {
+		t.Fatalf("fallback launched excluded default: %+v %+v", rt, why)
 	}
 }
 

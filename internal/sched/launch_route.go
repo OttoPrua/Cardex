@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -404,6 +405,20 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)
+	if err == nil && !rel.released && rt.Channel == card.Channel && card.Model == "" && req.SubscriptionPolicy != nil &&
+		slices.ContainsFunc(req.SubscriptionPolicy.RuleHits[rt.Channel][route.SubscriptionModelName(rt.Model, rt.Channel)], func(h model.SubscriptionRuleHit) bool {
+			return h.Mode == "on" && h.Action == route.RuleExclude
+		}) {
+		if _, automatic, lookupErr := loop.AutomaticFallbackExclusions(ctx, db, card); lookupErr != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, lookupErr
+		} else if automatic != "" {
+			ch, _ := channelByID(routed, rt.Channel)
+			req.Channels = []model.Channel{ch}
+			req.Card.Channel, req.Card.Model = "", ""
+			req.Objective.Channel, req.Objective.Model = "", ""
+			rt, reason, err = chooseRoute(ctx, req)
+		}
+	}
 	if err == nil {
 		return rt, reason, rel, false, nil
 	}

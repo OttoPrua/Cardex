@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	miniMaxKeyEnv      = "MINIMAX_API_KEY"
+	miniMaxKeyEnv      = "CARDEX_API_MINIMAX_USAGE_KEY"
 	miniMaxKeyMaxBytes = 4096
 )
 

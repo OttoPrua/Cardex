@@ -181,7 +181,7 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 {"native":{"minimax":{"enabled":true,"region":"global","api_key_file":"/absolute/private/minimax.key"}}}
 ```
 
-使用仅当前用户可读的 key 文件（例如权限 `0600`）；也可省略 `api_key_file`，通过 CardeX 进程的 `MINIMAX_API_KEY` 环境变量提供。不要把 key 写入 `config.json`、命令行参数或共享日志。默认使用 `global`；中国大陆账号显式设置 `"region":"cn"`。原生采集只查询用量，不发模型请求，不读取 Cookie，不在快照或报告中保留 key、账号信息或原始响应。
+使用仅当前用户可读的 key 文件（例如权限 `0600`）；也可省略 `api_key_file`，通过 CardeX 进程的 `CARDEX_API_MINIMAX_USAGE_KEY` 环境变量提供。该变量不传给执行器或项目验收测试，与执行器使用的 `MINIMAX_API_KEY` 分开。不要把 key 写入 `config.json`、命令行参数或共享日志。默认使用 `global`；中国大陆账号显式设置 `"region":"cn"`。原生采集只查询用量，不发模型请求，不读取 Cookie，不在快照或报告中保留 key、账号信息或原始响应。
 
 可先用 `cardex schedule run usage_import --json` 验证，不需要启用周期任务；若要周期运行，再打开 `usage_import.enabled`。原生 key 缺失时，JSON 报告记录 `fallback_reason: collector_missing`，并使用原有的命令采集器（默认 CodexBar，若已配置 JSON 文件则用该文件）；401/403、429 和异常响应只报告状态，不触发外部回退。
 

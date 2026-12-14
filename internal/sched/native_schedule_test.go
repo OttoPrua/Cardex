@@ -214,4 +214,16 @@ func TestNativeUsageKeepsNewerManualSnapshot(t *testing.T) {
 	if err != nil || stored == nil || !stored.CapturedAt.Equal(now) {
 		t.Fatalf("manual snapshot replaced: %+v %v", stored, err)
 	}
+
+	if err := os.WriteFile(file, []byte(`[{"provider":"codex","source":"codex-cli","error":{"message":"unavailable"}}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report, err = RunNativeSchedule(ctx, home, UsageImportJob)
+	if err != nil || len(report.Results) != 1 || report.Results[0].Status != "unavailable" {
+		t.Fatalf("collector error report: %+v %v", report, err)
+	}
+	stored, err = quota.ReadSubscription(home, "", ch.ID, now)
+	if err != nil || stored == nil || stored.State != "unavailable" || len(stored.Windows) != 0 {
+		t.Fatalf("collector error left quota known: %+v %v", stored, err)
+	}
 }

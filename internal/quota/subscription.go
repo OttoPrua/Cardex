@@ -271,8 +271,7 @@ func SaveCollectedSubscription(home, group, channel string, s Subscription, now 
 	if err != nil {
 		return false, err
 	}
-	if old != nil && subscriptionFresh(old.CapturedAt, now, maxAge) &&
-		(s.CapturedAt.IsZero() || olderSubscriptionWindows(s, *old, now)) {
+	if old != nil && subscriptionFresh(old.CapturedAt, now, maxAge) && olderSubscriptionWindows(s, *old, now) {
 		return false, nil
 	}
 	err = SaveSubscription(home, group, channel, s)
@@ -280,7 +279,7 @@ func SaveCollectedSubscription(home, group, channel string, s Subscription, now 
 }
 
 func olderSubscriptionWindows(incoming, stored Subscription, now time.Time) bool {
-	if incoming.Provider != stored.Provider || incoming.Source != stored.Source ||
+	if incoming.CapturedAt.IsZero() || incoming.Provider != stored.Provider || incoming.Source != stored.Source ||
 		!incoming.CapturedAt.Before(stored.CapturedAt) {
 		return false
 	}

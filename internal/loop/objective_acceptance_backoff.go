@@ -185,7 +185,8 @@ func (st *step) noteObjectiveAcceptanceFailure(obj model.Objective) error {
 	if streak == "" {
 		streak = ts.Format(time.RFC3339Nano)
 	}
-	until := st.now.UTC().Add(acceptanceBackoffWait(st.cfg.ObjectiveAcceptanceBackoff, count))
+	// Count the delay from the end of the failed check, not from the step start.
+	until := clockFrom(st.ctx).UTC().Add(acceptanceBackoffWait(st.cfg.ObjectiveAcceptanceBackoff, count))
 	rec := acceptanceBackoffRecord{
 		IntegrationOID: key.oid,
 		ContractDigest: key.contract,

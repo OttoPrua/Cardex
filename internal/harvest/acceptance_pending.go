@@ -298,6 +298,11 @@ func AcceptanceResumeBlock(ctx context.Context, in Input, pending model.Acceptan
 	if dir == "" {
 		dir = strings.TrimSpace(in.Repo)
 	}
+	// The scheduler validates before ExecuteAcceptanceResume enables the
+	// exact-object scope, so a strict review applies it here as harvest does.
+	if in.Card.UsesStrictReviewObjects(in.Attempt) {
+		ctx = proc.WithExactGitObjects(ctx)
+	}
 	if stageCandidate(ctx, in, dir) != pending.CandidateHead {
 		return ResumeReasonCandidateChanged
 	}
@@ -330,6 +335,10 @@ func ExecuteAcceptanceResume(ctx context.Context, in Input, pending model.Accept
 	if err != nil {
 		return Result{}, claimGitFailure(ctx, dir, err)
 	}
+	var cleanReviewCheckout *bool
+	if in.Card.Kind == model.KindReview && in.Attempt.HeadCommit == "" && strings.TrimSpace(in.Attempt.BaseCommit) != "" {
+		cleanReviewCheckout = checkReviewCheckout(ctx, dir, strings.TrimSpace(in.Attempt.BaseCommit))
+	}
 	env := proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, os.Environ()))
 	if proc.ExactGitObjects(ctx) {
 		env = proc.GitObjectScopeEnv(env)
@@ -343,6 +352,9 @@ func ExecuteAcceptanceResume(ctx context.Context, in Input, pending model.Accept
 	_ = cleanup()
 	if err != nil {
 		return Result{}, err
+	}
+	if cleanReviewCheckout != nil && *cleanReviewCheckout {
+		cleanReviewCheckout = checkReviewCheckout(ctx, dir, strings.TrimSpace(in.Attempt.BaseCommit))
 	}
 	raw, result, err := readResult(filepath.Join(dir, ".cardex-result.md"))
 	if err != nil {
@@ -378,6 +390,9 @@ func ExecuteAcceptanceResume(ctx context.Context, in Input, pending model.Accept
 	acceptance := acceptanceResults(ctx, in.Home, dir, in.Attempt.BaseCommit, runs, env, scratchRoot)
 	sum := buildSummary(ctx, in, dir, in.Attempt.BaseCommit, acceptance, raw, result != resultMissing)
 	sum.TimeoutSource = timeoutSource
+	// The replacement summary keeps the clean checkout proof that verify
+	// requires for a passing review whose attempt head is empty.
+	sum.CleanReviewCheckout = cleanReviewCheckout
 	if werr := writeSummary(in.Home, in.Attempt, sum); werr != nil {
 		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
 	}

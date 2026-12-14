@@ -139,9 +139,9 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 			h = "channel " + f.Channel + " reached its subscription redline"
 			ruleHit := false
 			for _, rule := range why.SubscriptionRules {
-				if rule.Channel == f.Channel && rule.Model == f.Model && rule.Mode == "on" && rule.Action == route.RuleExclude {
+				if rule.Channel == f.Channel && rule.Model == route.SubscriptionModelName(f.Model, f.Channel) && rule.Mode == "on" && rule.Action == route.RuleExclude {
 					ruleHit = true
-					h = f.Channel + "/" + f.Model + " reached subscription rule " + rule.Rule
+					h = f.Channel + "/" + rule.Model + " reached subscription rule " + rule.Rule
 					if rule.ResetAt != nil {
 						h += "; estimated reset_at " + rule.ResetAt.UTC().Format(time.RFC3339)
 					}

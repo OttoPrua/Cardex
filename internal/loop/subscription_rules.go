@@ -132,7 +132,7 @@ func (r SubscriptionRuleConfig) window(s quota.SubscriptionSignal, now time.Time
 		(match.ResetAt.IsZero() || match.ResetAt.After(now))
 }
 
-func (r SubscriptionRuleConfig) hit(ch model.Channel, name string, w quota.SubscriptionWindow, now time.Time) model.SubscriptionRuleHit {
+func (r SubscriptionRuleConfig) hits(ch model.Channel, name string, w quota.SubscriptionWindow, now time.Time) []model.SubscriptionRuleHit {
 	h := model.SubscriptionRuleHit{Rule: r.ID, Mode: r.Mode, Channel: ch.ID, Key: quota.SubscriptionKey(ch.SourceGroup, ch.ID), Model: name,
 		Window: w.ID, Period: w.Period, Remaining: *w.Remaining}
 	if !w.ResetAt.IsZero() {
@@ -147,15 +147,20 @@ func (r SubscriptionRuleConfig) hit(ch model.Channel, name string, w quota.Subsc
 	if h.Action != "" && r.releases(w.ResetAt, now) {
 		h.Action = route.RuleReleased
 	}
+	var hits []model.SubscriptionRuleHit
+	if h.Action != "" {
+		hits = append(hits, h)
+	}
 	if ttl := w.ResetAt.Sub(now); ttl > 0 && (h.Action == "" || h.Action == route.RuleReleased) {
 		for _, b := range r.Boost {
 			if ttl <= b.within && h.Remaining >= *b.RemainingAtLeast {
 				h.Action = route.RuleBoost
+				hits = append(hits, h)
 				break
 			}
 		}
 	}
-	return h
+	return hits
 }
 
 func (r SubscriptionRuleConfig) releases(reset, now time.Time) bool {
@@ -180,12 +185,12 @@ func buildSubscriptionRules(home string, channels []model.Channel, rules []Subsc
 				if !rule.matchesModel(name) {
 					continue
 				}
-				hit := rule.eval(home, ch, name, sig, p, window, known, now)
-				if hit.Action != "" {
+				hits := rule.eval(home, ch, name, sig, p, window, known, now)
+				if len(hits) != 0 {
 					if p.RuleHits[ch.ID] == nil {
 						p.RuleHits[ch.ID] = make(map[string][]model.SubscriptionRuleHit)
 					}
-					p.RuleHits[ch.ID][name] = append(p.RuleHits[ch.ID][name], hit)
+					p.RuleHits[ch.ID][name] = append(p.RuleHits[ch.ID][name], hits...)
 				}
 			}
 		}
@@ -193,13 +198,13 @@ func buildSubscriptionRules(home string, channels []model.Channel, rules []Subsc
 }
 
 func (r SubscriptionRuleConfig) eval(home string, ch model.Channel, name string, s quota.SubscriptionSignal,
-	p *route.SubscriptionPolicy, w quota.SubscriptionWindow, known bool, now time.Time) model.SubscriptionRuleHit {
-	var hit model.SubscriptionRuleHit
+	p *route.SubscriptionPolicy, w quota.SubscriptionWindow, known bool, now time.Time) []model.SubscriptionRuleHit {
+	var hits []model.SubscriptionRuleHit
 	if known {
-		hit = r.hit(ch, name, w, now)
+		hits = r.hits(ch, name, w, now)
 	}
 	if r.Mode != "on" || r.ExcludeBelow == nil {
-		return hit
+		return hits
 	}
 	subKey := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
 	mapping := p.Confirmations[subKey]
@@ -214,7 +219,7 @@ func (r SubscriptionRuleConfig) eval(home string, ch model.Channel, name string,
 		(s.Source == "" || s.Source == old.Source)
 
 	if known && (!valid || !s.CapturedAt.Before(old.CapturedAt)) {
-		if hit.Action == route.RuleExclude && w.ID != "" && w.ResetAt.After(now) {
+		if len(hits) > 0 && hits[0].Action == route.RuleExclude && w.ID != "" && w.ResetAt.After(now) {
 			next := quota.SubscriptionRuleHold{Key: key, Fingerprint: fingerprint, Source: s.Source, Window: w.ID, Period: w.Period,
 				Remaining: *w.Remaining, CapturedAt: s.CapturedAt, ResetAt: w.ResetAt}
 			if old == nil || next != *old {
@@ -223,18 +228,18 @@ func (r SubscriptionRuleConfig) eval(home string, ch model.Channel, name string,
 		} else if old != nil {
 			p.RuleHoldChanges[key] = nil
 		}
-		return hit
+		return hits
 	}
 	if valid {
 		action := route.RuleExclude
 		if r.releases(old.ResetAt, now) {
 			action = route.RuleReleased
 		}
-		return model.SubscriptionRuleHit{Rule: r.ID, Mode: r.Mode, Channel: ch.ID, Key: subKey, Model: name, Window: old.Window,
-			Period: old.Period, Remaining: old.Remaining, ResetAt: &old.ResetAt, Action: action, Latched: true}
+		return []model.SubscriptionRuleHit{{Rule: r.ID, Mode: r.Mode, Channel: ch.ID, Key: subKey, Model: name, Window: old.Window,
+			Period: old.Period, Remaining: old.Remaining, ResetAt: &old.ResetAt, Action: action, Latched: true}}
 	}
 	if old != nil {
 		p.RuleHoldChanges[key] = nil
 	}
-	return hit
+	return hits
 }

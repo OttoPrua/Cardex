@@ -370,7 +370,11 @@ func readGoalChunk(ctx context.Context, r io.Reader, buf []byte, sessionDir stri
 	}
 }
 
-func (g Grok) Classify(_ int, output []byte) model.ErrorClass {
+func (g Grok) Classify(exit int, output []byte) model.ErrorClass {
+	if exit != 0 && strings.TrimSpace(string(output)) != strings.TrimSpace(g.Prompt) &&
+		grokBalanceExhausted.MatchString(errorScan(output, g.Prompt)) {
+		return model.ErrorSubscriptionExhausted
+	}
 	if grokBudgetLimited(output, g.Prompt) {
 		return model.ErrorBudgetLimited
 	}
@@ -819,9 +823,11 @@ func walkScanLines(lines []scanLine, prompt string, fn func(line scanLine)) {
 	w.flush(fn)
 }
 
+var grokBalanceExhausted = regexp.MustCompile(`(?im)^(?:error:\s*)?api error \(status 402 payment required\): grok build usage balance exhausted\.?[ \t]*$`)
+
 func plainDiagnostic(line string) bool {
 	switch {
-	case plainQuotaLine.MatchString(line), plainTransportLine.MatchString(line), plainTimeoutLine.MatchString(line):
+	case grokBalanceExhausted.MatchString(line), plainQuotaLine.MatchString(line), plainTransportLine.MatchString(line), plainTimeoutLine.MatchString(line):
 		return true
 	case line == acceptedBootstrapBeforeProviderRefusal:
 		return true

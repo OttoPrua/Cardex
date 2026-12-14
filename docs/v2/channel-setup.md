@@ -78,6 +78,57 @@ cardex channel show cursor --json
 4. 经确认后可按 `groups`（如 `["group:my-codex"]`）启用 `mode: "soft"`，仅做同档降位；单独用 `redline_mode: "enforce"` 启用红线、`reset_boost_mode: "on"` 启用重置优先。用 `cardex channel set --id <channel> --redline 0.1` 设置渠道红线。显式 pin 等不走订阅自动选路；红线不改本地额度和渠道健康。
 5. 三种模式默认都是 `off`，全部设回 `off` 下一 tick 恢复旧行为。`cardex channel clear-redline-hold --id <channel>` 只清锁存，不删除确认或快照；新鲜快照仍触线时，实时红线仍然生效。
 
+明确的 Grok Build 余额耗尽（402）会记录为独立的渠道订阅锁存，未报告重置时间时不猜测。锁存在红线 `shadow` 中只记录，在 `enforce` 和命中 `groups` 时才从自动候选移除；不会改渠道健康或本地额度。更新且已确认的 Grok 快照报告正余量即可恢复，或运行 `cardex channel clear-redline-hold --id <channel>` 手动清除。已有的 degraded 状态不随之重置。
+
+### 按模型和额度窗口试行
+
+把下面的 `rules` 合并到 `config.json` 的 `subscription_routing` 中；无需开启旧的渠道级模式。示例先只观察：确认导入的窗口和模型匹配后，再单独把试行规则的 `mode` 改为 `on`。
+
+```json
+{
+  "subscription_routing": {
+    "rules": [
+      {
+        "id": "agy-gemini-weekly",
+        "mode": "shadow",
+        "match": {
+          "channel": "agy",
+          "models": ["gemini-*"],
+          "provider": "antigravity",
+          "source": "cli",
+          "window": {"id": "antigravity-quota-summary-gemini-weekly", "period": "weekly"}
+        },
+        "demote_below": 0.25,
+        "exclude_below": 0.05,
+        "release_within": "24h"
+      },
+      {
+        "id": "cursor-monthly",
+        "mode": "shadow",
+        "match": {
+          "channel": "cursor",
+          "models": ["grok-4.7-high", "cursor-grok-4.6-xhigh"],
+          "provider": "cursor",
+          "source": "web",
+          "window": {"period": "monthly"}
+        },
+        "boost": [
+          {"reset_within": "168h", "remaining_at_least": 0.50},
+          {"reset_within": "72h", "remaining_at_least": 0.25}
+        ]
+      }
+    ]
+  }
+}
+```
+
+- `id` 必须唯一；`mode` 可选 `off`（忽略）、`shadow`（记录）或 `on`（实际应用）。`provider` 必填，`channel`、`source` 可选；`models` 支持精确 ID 和 glob，不填则匹配所有符合其余条件的模型。Gemini 的 glob 不匹配同渠道的 Claude 模型。
+- `window` 必须指定稳定 ID 或周期（`5h`、`daily`、`weekly`、`monthly`）；两者都填时必须同时匹配。没有唯一、可用的窗口时不产生新命中。Cursor 周池不匹配示例月池；只有真实快照报告月池时才试行。
+- 阈值按 0–1 剩余比例。严格低于 `exclude_below` 才从自动候选移除；严格低于 `demote_below` 则排在本档末尾。满足任一 boost 档的两项条件即提到本档最前；移除优先于降序，降序优先于提权。不改变复核族优先、借档范围或显式路线。
+- `release_within` 可选，接受正时长（如 `24h`）。有可信重置时间且进入这段时间时，该规则撤销降序和排除（包括锁存），证据记为 `released`；boost 仍可生效，其剩余阈值须严格高于该规则的 `demote_below`（若配置）。无重置时间不应用释放。
+- 有可信重置时间的排除可按渠道、模型和规则窗口锁存，快照过期后仍可持续到重置或进入释放期；映射失效或更新的匹配快照恢复时可解除。把该规则改为 `off`（或移除）下个 tick 就忽略它；旧的 `clear-redline-hold` 只清渠道级锁存。
+- `route explain` 返回派发时的 `subscription_rules` 以及当前可模拟自动路线的 `current_subscription_rule_hits`；`route simulate --policy full` 可只读试算启用影子规则后的结果；`route shadow-report` 的 `rule_hits` 按候选的订阅组、规则、模式和动作计数。
+
 试行前应有至少 7 天或 30 次分歧的同组影子数据。经 Otto 确认先只打开一组，试行 7–14 天，其他组保留影子观察。每周对比该组的撞线率、撞线后跨渠道重派、实测改选撞线率和排队等待；仅当前两项下降、改选撞线率未上升、排队中位数上升不超过 20% 时考虑扩大。没有可信排队样本时不能判定该项达标。改选连续两次撞线、归因于避让的等待超过一小时、可用信号年龄中位数超过 10 分钟，或人工判断选路失常时，改回 `shadow` 并记录原因。
 
 ## 4. 加进自动路由池（定位表）

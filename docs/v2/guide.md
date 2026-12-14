@@ -100,7 +100,7 @@ cardex notify test <id>
 
 Hermes 接收者读取 `<root>/control/manager-wake/hermes-inbox/<id>/*.json`。入站字段是 `schema`、`subscription_id`、`provider`、`session_type`、`session_id`、`profile`、`wake_event_ids`、`message`、`inbound_digest`、`ts`。读完后在同一目录写 `<wake>.ack.json`。确认字段是 `schema`、`wake_event_ids`、`inbound_digest`、`received_at`。`notify test` 要等这个确认文件出现才报告已经收到。
 
-`config.json` 里一条完整的 `notify` 配置如下。`scope` 全空时这条只用来解析 origin，不主动订阅。`events` 为空表示全部问题种类。`root` 省略时 Hermes 收件目录落在本次数据目录。
+`config.json` 里一条完整的 `notify` 配置如下。`scope` 全空时这条只用来解析 origin，不主动订阅。接收者的 `events` 只接受问题种类，不接受 `merged`、`failed` 等卡片状态。非空时，主动订阅只接收匹配的问题，不接收卡片生命周期通知；留空时，范围匹配的接收者可收到所有问题种类和已启用的生命周期通知。此过滤不改变 origin 或 fallback 的路由。`root` 省略时 Hermes 收件目录落在本次数据目录。
 
 ```json
 {
@@ -127,6 +127,8 @@ Hermes 接收者读取 `<root>/control/manager-wake/hermes-inbox/<id>/*.json`。
 ```
 
 `cardex notify list` 列出每个接收者以及 enabled 或 disabled。`cardex notify remove <id>` 删除一条。重复的 id 不会覆盖已有条目。
+
+默认逐条发送已启用的卡片生命周期通知。可先对一个目标和一个可信管理落点试用 `cardex objective set --id <目标> --lifecycle-digest 30m`：从首条普通合并起等 30 分钟，按当前有权接收的地址发送汇总（含卡片 ID 和 SHA）；没有合并则不发。同类失败首报立即发送，距该地址上次成功投递满 15 分钟且还有未处理的成员才提醒；证据不足的失败单独通知。审批和问题沿用原路径。`--events off` 仍停止生命周期投递；用 `--lifecycle-digest off` 回滚，尚未送达的事件在后续调度时恢复逐条发送。
 
 ## 看板
 

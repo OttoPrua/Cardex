@@ -124,7 +124,7 @@ export CARDEX_HOME="$HOME/.cardex-demo"
 - **模型运行**：按实际选路汇总每个模型的并行路数、渠道和正在处理的卡；已配置但空闲的模型也保留。
 - **渠道与额度**：显示执行器、订阅组、本地并发占用、原始渠道等级和本地额度窗口。并发上限为 0 表示不设本地上限，不是没有容量。
 
-额度展示参考 [CodexBar](https://github.com/steipete/CodexBar/blob/main/docs/providers.md) 的渠道隔离、窗口/重置时间和未知值处理。CardeX 可以显式导入其供应商用量 JSON，但不启动 CodexBar、不读取供应商凭据，也不自动采集。未导入时显示 **unknown**；本地额度窗口单独标记，未配置上限、置信度不大于 0、无效比例或已过重置时间时也显示 unknown，不把耗时估算冒充订阅余额。同订阅组的数据不累加为总余额。
+额度展示参考 [CodexBar](https://github.com/steipete/CodexBar/blob/main/docs/providers.md) 的渠道隔离、窗口/重置时间和未知值处理。CardeX 可以显式导入其供应商用量 JSON；自动采集和原生凭据读取均须显式开启。未导入时显示 **unknown**；本地额度窗口单独标记，未配置上限、置信度不大于 0、无效比例或已过重置时间时也显示 unknown，不把耗时估算冒充订阅余额。同订阅组的数据不累加为总余额。
 
 #### 导入供应商订阅用量（默认不采集）
 
@@ -135,19 +135,107 @@ cardex channel import-usage --id my-codex-channel --provider codex --input /path
 
 命令只接受 CodexBar `usage --format json` 的单元素数组，支持 `--input -` 从标准输入读取。由用户把选定的供应商账号映射到已有渠道；CardeX 不保留账号邮箱、身份信息、诊断、原始错误或未知字段，**因此不会自动核验该账号与渠道是否相符**。有 `source_group` 的渠道共用该组的一份快照；未设置订阅组则仅属于当前渠道。不同账号应登记在不同订阅组中，不能把 Cursor 的 Grok 共享池登记为独立 Grok 账户余额。
 
-仅在用户明确授权本地采集后，才由用户或获准的本地采集任务运行以下命令；CardeX 自己不会执行它，也不会替用户创建定时任务：
+仅在用户明确授权本地采集后，才运行以下手动导入命令，或开启下文的内置任务。默认不采集：
 
 ```sh
 codexbar usage --provider codex --source cli --format json | cardex channel import-usage --id my-codex-channel --provider codex --input -
 ```
 
-授权在 CodexBar/对应 CLI 中完成，**不应把 token、Cookie 或 API key 传给 CardeX**。多账号时先在 CodexBar 侧选择对应账号，避免 `--all-accounts`。原始输出可能包含身份和诊断，勿打印、提交或留在共享目录；CardeX 只落盘白名单字段到 `$CARDEX_HOME/subscription-usage/`（默认 `~/.cardex/subscription-usage/`），文件权限为 0600。
+手动导入的授权在 CodexBar/对应 CLI 中完成；不要把 token、Cookie 或 API key 放进导入 JSON。多账号时先在 CodexBar 侧选择对应账号，避免 `--all-accounts`。原始输出可能包含身份和诊断，勿打印、提交或留在共享目录；CardeX 只落盘白名单字段到 `$CARDEX_HOME/subscription-usage/`（默认 `~/.cardex/subscription-usage/`），文件权限为 0600。
 
 订阅选路默认关闭。导入并确认映射后，可用 `cardex route explain <card>` 查看上次派发的订阅依据和当前锁存，或用 `cardex route simulate <card>` 只读对比当前配置与完整订阅策略。试行和回滚步骤见[渠道设置](docs/v2/channel-setup.md#订阅选路)。
 
-快照必须有供应商采集时间，**15 分钟内有效**；未来超出 1 分钟、已过重置时间、缺失比例、超出 0–100、非有限数、synthetic placeholder、`usageKnown: false` 或显式 `estimated`/`unknown` confidence 均显示 unknown。合法 0% 剩余仍显示 0%，不解释为缺测。兼容 CodexBar 省略 confidence 的原生响应，但仍严格校验来源、百分比和时间。采集失败的标准 error payload 会覆盖旧快照为 unknown；无效 JSON 被拒绝，已有快照仅在其原有效期内保留，并始终显示采集时间。页面的 5 秒刷新只重读本地快照，**不代表重新采集**。导入不修改渠道健康、本地 quota ledger 或路由权重。
+`subscription_routing.rules[]` 可以按渠道、模型（含 glob）、来源和额度窗口配置红线与临期提权。三个阶段的配合：
 
-六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，未用真实账号探测；“可导入”是对已有采集实现及其 JSON 来源的判断，不保证供应商私有接口持续稳定：
+1. **平时**：剩余比例严格低于 `demote_below` 时排到本档末尾，严格低于 `exclude_below` 时移出自动候选。
+2. **临期**：仍有大量余量且满足一档 `boost` 时提到本档队首；红线仍生效，排除优先于降序，降序优先于提权。同一条规则的 boost 余量阈值须大于该规则的降序阈值。
+3. **最后一天**：配置 `"release_within": "24h"` 后，该窗口距可信重置时间不超过 24 小时即撤销规则降序与排除（含锁存），留下 `released` 证据；boost 继续按原条件判断。无重置时间不释放，也不改变其他窗口、显式路线或借档范围。
+
+完整配置示例见[按模型和额度窗口试行](docs/v2/channel-setup.md#按模型和额度窗口试行)。
+
+快照必须有供应商采集时间，**默认 15 分钟内有效**，可用 `subscription_routing.max_age` 调整（例如 `"15m"`）；未来超出 1 分钟、已过重置时间、缺失比例、超出 0–100、非有限数、synthetic placeholder、`usageKnown: false` 或显式 `estimated`/`unknown` confidence 均显示 unknown。合法 0% 剩余仍显示 0%，不解释为缺测。兼容 CodexBar 省略 confidence 的原生响应，但仍严格校验来源、百分比和时间。采集失败的标准 error payload 会覆盖旧快照为 unknown；无效 JSON 被拒绝，已有快照仅在其原有效期内保留，并始终显示采集时间。页面的 5 秒刷新只重读本地快照，**不代表重新采集**。导入不修改渠道健康、本地 quota ledger 或路由权重。
+
+#### 内置额度导入和每周模型核对
+
+两个任务默认关闭；`cardex serve` 运行中可重新读取配置，改动不需重启。开启示例（将这一段合并到现有 `config.json`）：
+
+```json
+{
+  "scheduled_jobs": {
+    "usage_import": {"enabled": true, "every": "10m", "provider_every": {"minimax": "12m"}},
+    "model_check": {"enabled": false, "every": "168h"}
+  }
+}
+```
+
+- **额度导入**只刷新已有确认映射，不自动绑定账号。默认调用 PATH 中的 `codexbar usage --provider {provider} --format json`。没有 CodexBar 时，可用 `"command": ["/absolute/collector", "{provider}"]` 或 `"file": "/absolute/usage/{provider}.json"` 指定同格式采集源（二选一）。只配置可信命令并使用已授权账号。找不到采集源时报告 `collector_missing` 并跳过，其他 provider 照常处理。保证采集间隔小于快照时效；延长间隔不会隐式延长时效。默认采集命令是查用量，不是模型探测；自定义采集器的开销由其实现决定。
+- **模型核对**默认每 168 小时一次；开启或手动运行会向定位表中的已登记模型发送极短探测，**可能消耗额度**。仅写报告，不修改渠道模型、定位、健康或红线。已知列表命令支持 Grok、OpenCode；其余 runner 仍可在 macOS 对普通 CLI 渠道探测。绑定了 engine profile、不支持的 runner 或无沙箱的平台会在报告中标明跳过。报告保存在数据目录 `schedule-reports/`。
+- `cardex schedule list` 显示已开启任务；`cardex schedule run usage_import` 手动执行一次；`cardex schedule report usage_import --json`、`cardex schedule report model_check --json` 只读最后一份报告。
+- **迁移 LaunchAgent**：先备份配置并开启内置导入，验证 `serve` 生成报告且快照时间推进后，再在 Mac 上手动停用原 `local.cardex.subscription-shadow`（`launchctl bootout "gui/$UID/local.cardex.subscription-shadow"`）。CardeX 不会替你停用或删除该任务。不要长期并行运行两个采集器。
+
+##### MiniMax 原生额度采集（默认关闭）
+
+需要一个已确认的 MiniMax 订阅映射和对应的 Token Plan / Coding Plan API key。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"minimax":{"enabled":true,"region":"global","api_key_file":"/absolute/private/minimax.key"}}}
+```
+
+使用仅当前用户可读的 key 文件（例如权限 `0600`）；也可省略 `api_key_file`，通过 CardeX 进程的 `CARDEX_API_MINIMAX_USAGE_KEY` 环境变量提供。该变量不传给执行器或项目验收测试，与执行器使用的 `MINIMAX_API_KEY` 分开。不要把 key 写入 `config.json`、命令行参数或共享日志。默认使用 `global`；中国大陆账号显式设置 `"region":"cn"`。原生采集只查询用量，不发模型请求，不读取 Cookie，不在快照或报告中保留 key、账号信息或原始响应。
+
+可先用 `cardex schedule run usage_import --json` 验证，不需要启用周期任务；若要周期运行，再打开 `usage_import.enabled`。原生 key 缺失时，JSON 报告记录 `fallback_reason: collector_missing`，并使用原有的命令采集器（默认 CodexBar，若已配置 JSON 文件则用该文件）；401/403、429 和异常响应只报告状态，不触发外部回退。
+
+##### Kimi Code 原生额度采集（默认关闭）
+
+需要已确认的 Kimi 订阅映射和对应账号的 **Kimi Code API key**。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"kimi":{"enabled":true,"region":"cn","api_key_file":"/absolute/private/kimi.key"}}}
+```
+
+默认用中国区 `api.kimi.com`，国际版 key 设置 `"region":"global"`（`api.kimi.ai`）。用仅当前用户可读的 key 文件（例如权限 `0600`），或省略 `api_key_file`，通过 CardeX 进程的 `CARDEX_API_KIMI_USAGE_KEY` 环境变量提供。不要把 key 写进配置或命令行。原生路径只发送用量 GET，不发模型请求、不读 Cookie 或 CLI 登录文件、不刷新 token、不记录 key 或原始响应。窗口沿用 CodexBar：`primary` 为周额度、`secondary` 为短周期（通常 5 小时），`kimi-monthly` 为 API 返回的共享月池；Code 月度分项不是独立额度。
+
+使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。缺 key 时以 `fallback_reason: collector_missing` 记录并回退至已配置的命令或文件采集器；401/403、429 或异常响应不回退。
+
+##### Codex CLI 原生额度采集（默认关闭）
+
+需要已确认的 Codex 订阅映射，且 CardeX 进程的 PATH 中有已登录对应 ChatGPT 账号的 `codex`。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"codex":{"enabled":true}}}
+```
+
+CardeX 通过本地 `codex app-server` 调用 `account/rateLimits/read`，不读取登录文件、Cookie 或主动刷新 token，也不发送推理请求。Codex CLI 仍可按其正常机制自行续期；如使用自定义 `CODEX_HOME`，应设置在 CardeX 进程环境中并确认它对应同一映射账号。沿用 CodexBar CLI 的 `primary`（短周期，通常 5 小时）和 `secondary`（周）窗口；credits 余额按独立采集时间保存。
+
+使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。找不到 `codex` 时报告 `fallback_reason: collector_missing`，使用已配置的外部采集器；未登录、协议异常或超时只记录状态，不触发回退。
+
+##### Grok Build CLI 原生额度采集（默认关闭）
+
+需要已确认的 Grok 订阅映射，且 CardeX 进程的 PATH 中有已登录对应账号的 Grok Build CLI。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"grok":{"enabled":true}}}
+```
+
+CardeX 启动 `grok agent stdio`，只调用初始化和 `_x.ai/billing`，由 CLI 使用自己的登录状态。CardeX 不读取 `auth.json` 或 Cookie，不传 xAI 平台 API key，不发推理请求。若使用自定义 `GROK_HOME`，应设置在 CardeX 进程环境中并确认它对应已绑定的订阅账号。
+
+订阅额度沿用 CodexBar 的 `primary` 窗口。只有预付余额时，订阅额度仍为未知；如果账单明确返回预付余额为零，且没有报告可用的订阅额度，则接入现有 Grok 402 锁存，不改渠道健康或不可用计数。和原来的 402 锁存一样，需要比锁存更新的可用订阅额度快照才能自动恢复，单有正的预付余额不会自动恢复。
+
+使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。找不到 `grok` 时报告 `fallback_reason: collector_missing`，使用已配置的外部采集器；默认 CodexBar 命令限定 `--source cli`，不启用网页回退。自定义外部采集器也应配置为不读 Cookie。未登录、协议异常或超时不回退。
+
+##### Antigravity CLI 原生额度采集（默认关闭）
+
+需要已确认的 Antigravity 订阅映射，以及 CardeX 进程的 PATH 中有已登录对应账号的 `agy`。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"antigravity":{"enabled":true}}}
+```
+
+CardeX 先运行 `agy --version`；只有能确认版本达到 `1.1.11` 才调用结构化 `/usage`。旧版或无法识别的版本不调用 `/usage`，记录 `fallback_reason: unsupported_cli_version`，与缺少 CLI（`collector_missing`）一样回退至外部采集器。默认 CodexBar 回退限定 `--source cli`；自定义采集器也应避免读 Cookie 和 OAuth 文件。CLI 未登录、异常输出和超时不回退。
+
+CardeX 复用 agy 自己的登录状态，不读 Cookie 或 OAuth 文件，不发推理请求。Gemini 和 Claude/GPT 各额度池分别记录，保留 CodexBar 的 `antigravity-quota-summary-<bucketId>`（包括 ID 内的空格）；周期来自报告的窗口元数据，不从距重置的剩余时间推算。手动验证用 `cardex schedule run usage_import --json`；周期导入另需开启 `usage_import.enabled`。
+
+原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 
 | 供应商 | 已有可靠采集路径 / 本次接受的 JSON `source` | 用户决定授权后如何取得 | 不混淆的边界 |
 |---|---|---|---|
@@ -157,6 +245,10 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 | [Grok](https://github.com/steipete/CodexBar/blob/1f6da9bec44455288ddee5ef6f3617a803d8eb2a/docs/grok.md) | 官方 CLI ACP `_x.ai/billing`：`grok-cli`；CLI-proxy billing：`grok-cli-proxy` | 已登录 Grok CLI，优先 `--source cli`；代理路径由 CodexBar 管理授权 | 团队账号若只有 identity 则 unknown；不接受浏览器/gRPC-web 兜底 |
 | [Gemini](https://github.com/steipete/CodexBar/blob/1f6da9bec44455288ddee5ef6f3617a803d8eb2a/docs/gemini.md) | Code Assist `retrieveUserQuota`：`oauth-api` | Gemini CLI Google OAuth + quota project；CodexBar `--source api`；部分消费者订阅不支持 | 仅 CLI/Code Assist 池，不混入 Gemini app 网页或 Antigravity |
 | [Kimi Code](https://github.com/steipete/CodexBar/blob/1f6da9bec44455288ddee5ef6f3617a803d8eb2a/docs/kimi.md) | `/coding/v1/usages`：`Kimi Code API key` / `Kimi Code CLI` | 用户可在 [Code Console](https://www.kimi.com/code/console) 创建专用 key，仅交给 CodexBar；或复用已登录 Code CLI | 不是 Moonshot API 余额；本次不接受 `Kimi web cookie`；若不授权 Cookie enrichment，应在 CodexBar 中关掉 Cookie source |
+| [Antigravity](https://github.com/steipete/CodexBar/blob/v0.86.0/docs/antigravity.md) | `cli` | `codexbar usage --provider antigravity --source cli --format json` | Gemini 与 Claude/GPT 的额度桶分别保留；不当作 Gemini CLI 的 Code Assist 额度 |
+| [MiniMax](https://github.com/steipete/CodexBar/blob/v0.86.0/docs/minimax.md) | Coding Plan API：`api` | 在 CodexBar 完成授权后用 `codexbar usage --provider minimax --source api --format json` | 不接受 Web 会话或账单金额；执行器是 Claude 时也用 `--provider minimax` |
+
+窗口保留 CodexBar 的 extra 窗口 ID；`primary`、`secondary`、`tertiary` 用自身的槽位名作 ID，不代表固定的额度周期。周期仅按已知的窗口时长标记为 `5h`、`daily`、`weekly` 或 `monthly`，不从显示标题猜测。旧快照仍可读取；重新导入后才有新增元数据。
 
 本次不接入浏览器抓取、API 账单金额、本地 token 估算或 CodexBar `cost`。不具备上述来源、未授权、响应不可读或字段不足时继续 unknown。验证适配器而不访问任何真实账号：`go test -v ./internal/quota ./internal/board ./cmd/cardex -run 'Subscription|CodexBar|ChannelImportUsage'`。
 

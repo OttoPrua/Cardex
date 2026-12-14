@@ -56,6 +56,26 @@ func TestChannelClearRedlineHold(t *testing.T) {
 	}
 }
 
+func TestChannelClearGrokExhaustionHold(t *testing.T) {
+	home := t.TempDir()
+	ch := model.Channel{ID: "grok", Runner: model.RunnerGrok, Health: model.HealthOK}
+	withDB(t, home, func(db *store.Store) {
+		if err := db.CreateChannel(t.Context(), &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := quota.SaveGrokExhaustion(home, ch, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := quota.GrokExhaustion(home, ch, quota.SubscriptionSignal{}); !active {
+		t.Fatal("missing exhaustion hold")
+	}
+	mustHome(t, home, "channel", "clear-redline-hold", "--id", ch.ID)
+	if active, _ := quota.GrokExhaustion(home, ch, quota.SubscriptionSignal{}); active {
+		t.Fatal("manual clear left the exhaustion hold")
+	}
+}
+
 func TestChannelImportUsage(t *testing.T) {
 	home := t.TempDir()
 	mustHome(t, home, "channel", "set", "--id", "sub", "--runner", "codex")
@@ -77,6 +97,27 @@ func TestChannelImportUsage(t *testing.T) {
 	after := mustHome(t, home, "--json", "channel", "show", "sub")
 	if before != after {
 		t.Fatal("import changed channel configuration/local quota")
+	}
+	for _, sample := range []struct {
+		capturedAt, creditsAt time.Time
+		used, credits         int
+		wantLeft              float64
+	}{
+		{now.Add(-time.Minute), now, 90, 5, .75},
+		{now, now.Add(-time.Minute), 50, 1, .50},
+	} {
+		raw := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":%d,"windowMinutes":300}},"credits":{"remaining":%d,"updatedAt":%q}}]`,
+			sample.capturedAt.Format(time.RFC3339), sample.used, sample.credits, sample.creditsAt.Format(time.RFC3339))
+		if err := os.WriteFile(input, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := mustHome(t, home, "--json", "channel", "import-usage", "--id", "sub", "--provider", "codex", "--input", input)
+		var got quota.Subscription
+		if err := json.Unmarshal([]byte(out), &got); err != nil || got.Credits == nil || *got.Credits != 5 ||
+			!got.CreditsAt.Equal(now) || !got.CapturedAt.Equal(now) || len(got.Windows) != 1 ||
+			got.Windows[0].Remaining == nil || *got.Windows[0].Remaining != sample.wantLeft {
+			t.Fatalf("expected independent quota and credit updates: %+v %v", got, err)
+		}
 	}
 	for _, args := range [][]string{
 		{"--id", "sub", "--provider", "codex"},

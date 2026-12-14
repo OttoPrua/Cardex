@@ -190,6 +190,25 @@ func TestGrokWritablePathsAbsent(t *testing.T) {
 	}
 }
 
+func TestGrokClassifiesBuildBalanceExhaustion(t *testing.T) {
+	const msg = "API error (status 402 Payment Required): Grok Build usage balance exhausted"
+	g := runner.Grok{}
+	const want = model.ErrorClass("subscription_exhausted")
+	for _, output := range []string{msg, `{"type":"error","message":"` + msg + `"}`} {
+		if got := g.Classify(1, []byte(output)); got != want {
+			t.Errorf("classified %q as %q, want %q", output, got, want)
+		}
+	}
+	for _, output := range []string{"API error (status 402 Payment Required): update payment details", "Error: prompt.txt is not valid UTF-8", `{"type":"assistant","text":"` + msg + `"}`} {
+		if got := g.Classify(1, []byte(output)); got == want {
+			t.Errorf("false positive for %q", output)
+		}
+	}
+	if g.Classify(0, []byte(msg)) == want || (runner.Grok{Prompt: msg}).Classify(1, []byte(msg)) == want {
+		t.Fatal("a successful exit or prompt echo is not an exhaustion signal")
+	}
+}
+
 func TestGrokClassifyAndUsage(t *testing.T) {
 	g := runner.Grok{}
 	cases := []struct {

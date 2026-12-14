@@ -18,6 +18,10 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
+func flushLifecycle(ctx context.Context, db *store.Store, now time.Time) error {
+	return flushLifecycleClock(ctx, db, func() time.Time { return now })
+}
+
 func TestLifecycleIdempotentAndDefaultOff(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
@@ -892,6 +896,79 @@ func TestLifecycleMergedReachesProjectAndDirReceivers(t *testing.T) {
 	if !strings.Contains(inbox, `"status":"merged"`) {
 		t.Fatalf("inbox %s", inbox)
 	}
+}
+
+func TestLifecycleReceiverEventsFilterQuestionsNotCardStatuses(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"notify":{"fallback":"codex:thread-fallback"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previousExec := lifecycleExec
+	calls := map[string]int{}
+	lifecycleExec = func(_ context.Context, argv []string) error {
+		calls[argv[3]]++
+		return nil
+	}
+	t.Cleanup(func() { lifecycleExec = previousExec })
+	var receivers []Receiver
+	for _, item := range []struct {
+		id, objective string
+		events        []string
+	}{
+		{"only-freeze", "o1", []string{string(model.QuestionFreeze)}},
+		{"unfiltered", "o1", nil},
+		{"wrong-scope", "elsewhere", nil},
+	} {
+		rec := Receiver{ID: item.id, Adapter: "file", Target: filepath.Join(home, item.id+".txt"),
+			Enabled: true, Scope: Scope{Objectives: []string{item.objective}}, Events: item.events}
+		if err := AddReceiver(home, rec); err != nil {
+			t.Fatal(err)
+		}
+		receivers = append(receivers, rec)
+	}
+	count := func(rec Receiver, text string) int {
+		t.Helper()
+		raw, err := os.ReadFile(rec.Target)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return strings.Count(string(raw), text)
+	}
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	merged := [3]int{}
+	for i, rec := range receivers {
+		merged[i] = count(rec, `"status":"merged"`)
+	}
+	if merged != [3]int{0, 1, 0} || calls["thread-1"] != 1 || calls["thread-fallback"] != 1 {
+		t.Fatalf("merged counts=%v, origin/fallback=%v; want [0 1 0], one each", merged, calls)
+	}
+	q := model.Question{ID: "freeze-1", Kind: model.QuestionFreeze, Text: "freeze approval", Scope: "o1", Objective: "o1"}
+	if err := db.CreateQuestion(ctx, &q); err != nil {
+		t.Fatal(err)
+	}
+	q, err := db.GetQuestion(ctx, q.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := New(lifecycleExec, nil).Deliver(ctx, Message{QuestionID: q.ID, Kind: string(q.Kind), Text: q.Text,
+		Objective: "o1", Home: home, Origin: "codex:thread-1", Fallback: configuredFallback(home), Receivers: receivers}); err != nil {
+		t.Fatal(err)
+	}
+	freeze := [3]int{}
+	for i, rec := range receivers {
+		freeze[i] = count(rec, q.Text)
+	}
+	if freeze != [3]int{1, 1, 0} || calls["thread-1"] != 2 || calls["thread-fallback"] != 2 {
+		t.Fatalf("freeze counts=%v, total origin/fallback=%v; want [1 1 0], two each", freeze, calls)
+	}
+	t.Logf("merged=%v freeze=%v; origin and fallback each got both events", merged, freeze)
 }
 
 func TestLifecycleQuestionDeliveryStillSucceeds(t *testing.T) {

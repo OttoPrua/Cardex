@@ -50,6 +50,7 @@ type Config struct {
 	RetryHandoff RetryHandoffConfig
 
 	SubscriptionRouting SubscriptionRoutingConfig
+	ScheduledJobs       ScheduledJobsConfig
 }
 
 // RetryHandoffDirection is one allowed cold-start redispatch, from the
@@ -106,6 +107,7 @@ func DefaultConfig() Config {
 		Budgets:            map[model.CardKind]model.Budget{},
 
 		SubscriptionRouting: defaultSubscriptionRouting(),
+		ScheduledJobs:       defaultScheduledJobs(),
 	}
 	for _, kind := range model.AllCardKinds() {
 		cfg.Budgets[kind] = design
@@ -166,6 +168,7 @@ func LoadConfig(home string) Config {
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
 	applyBlockedReviewRecovery(&cfg, top["blocked_review_recovery"])
+	applyScheduledJobs(&cfg, top["scheduled_jobs"])
 	raw, ok := top["loop"]
 	if !ok {
 		return cfg
@@ -364,7 +367,7 @@ func applyBlockedReviewRecovery(cfg *Config, raw json.RawMessage) {
 
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs":
 		return true
 	default:
 		return false

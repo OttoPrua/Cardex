@@ -81,6 +81,8 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 		fmt.Fprintf(w, "serve listening %s\n", ln.Addr())
 	}
 	runner := New(home)
+	stopJobs := startNativeSchedules(ctx, home)
+	defer stopJobs()
 	return serveTicks(ctx, runner, now, wait, os.Stderr)
 }
 

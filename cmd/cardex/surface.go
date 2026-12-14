@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/apiusage"
@@ -980,11 +983,12 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 
 type routeExplanation struct {
 	model.RouteReason
-	Comparison  *model.ComparisonResult    `json:"comparison_result,omitempty"`
-	Metering    *apiusage.View             `json:"api_metering,omitempty"`
-	Current     []quota.SubscriptionStatus `json:"current_subscription,omitempty"`
-	RedlineMode string                     `json:"subscription_redline_mode,omitempty"`
-	note        string
+	Comparison      *model.ComparisonResult     `json:"comparison_result,omitempty"`
+	Metering        *apiusage.View              `json:"api_metering,omitempty"`
+	Current         []quota.SubscriptionStatus  `json:"current_subscription,omitempty"`
+	RedlineMode     string                      `json:"subscription_redline_mode,omitempty"`
+	CurrentRuleHits []model.SubscriptionRuleHit `json:"current_subscription_rule_hits,omitempty"`
+	note            string
 }
 
 func explainRoute(home string, db *store.Store, cardID string, text bool) (routeExplanation, error) {
@@ -1026,6 +1030,12 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 	}
 	cfg := loop.LoadConfig(home).SubscriptionRouting
 	out.Current = quota.SubscriptionStatuses(home, channels, time.Now(), cfg.MaxAge, cfg.DefaultRedline)
+	if len(cfg.Rules) > 0 {
+		simulation, err := (&sched.Runner{Home: home}).SimulateRoute(ctx, db, cardID, "current")
+		if err == nil && simulation.Current != nil {
+			out.CurrentRuleHits = simulation.Current.Reason.SubscriptionRules
+		}
+	}
 	if len(out.Current) > 0 {
 		out.RedlineMode = cfg.RedlineMode
 	}
@@ -1324,12 +1334,13 @@ func positioningDecide(home string, approve bool, args []string, stdout, stderr 
 	return 0
 }
 
-const scheduleGroupUsage = `schedule — list configured schedules and enqueue one template
-purpose: list prints names from config.json. run enqueues that name's card template once and does not start an executor
+const scheduleGroupUsage = `schedule — list schedules, run a template or built-in job, or view a report
+purpose: built-in jobs are usage_import and model_check (model_check may consume provider quota)
 
 parameters:
   list --json
   run <name> --json
+  report <job> --json
 `
 
 func cmdSchedule(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
@@ -1341,6 +1352,8 @@ func cmdSchedule(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		return scheduleList(home, asJSON, args[1:], stdout, stderr)
 	case "run":
 		return scheduleRun(home, asJSON, args[1:], stdout, stderr)
+	case "report":
+		return scheduleReport(home, asJSON, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown schedule verb %q\n", args[0])
 		return 2
@@ -1398,7 +1411,7 @@ func scheduleList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
-	items, _, err := loadSchedules(home)
+	items, dir, err := loadSchedules(home)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -1407,6 +1420,18 @@ func scheduleList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	for _, item := range items {
 		if strings.TrimSpace(item.Name) != "" {
 			names = append(names, item.Name)
+		}
+	}
+	jobs := loop.LoadConfig(dir).ScheduledJobs
+	for _, job := range []struct {
+		name    string
+		enabled bool
+	}{
+		{sched.UsageImportJob, jobs.UsageImport.Enabled},
+		{sched.ModelCheckJob, jobs.ModelCheck.Enabled},
+	} {
+		if job.enabled && !slices.Contains(names, job.name) {
+			names = append(names, job.name)
 		}
 	}
 	if asJSON {
@@ -1419,7 +1444,7 @@ func scheduleList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 }
 
 func scheduleRun(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("schedule run", "enqueue one card from the named template and do not start an executor", "<name> --json", stdout, stderr)
+	fs := newFlagSet("schedule run", "enqueue one template card or run a built-in job (model_check can consume quota)", "<name> --json", stdout, stderr)
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
@@ -1428,7 +1453,7 @@ func scheduleRun(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		return 2
 	}
 	name := fs.Arg(0)
-	items, _, err := loadSchedules(home)
+	items, dir, err := loadSchedules(home)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -1441,6 +1466,16 @@ func scheduleRun(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		}
 	}
 	if entry == nil {
+		if sched.NativeJob(name) {
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer cancel()
+			report, err := sched.RunNativeSchedule(ctx, dir, name)
+			if err != nil {
+				fmt.Fprintln(stderr, "built-in schedule could not run")
+				return 1
+			}
+			return emitNativeReport(stdout, report, asJSON)
+		}
 		fmt.Fprintf(stderr, "unknown schedule %q\n", name)
 		return 1
 	}
@@ -1456,6 +1491,39 @@ func scheduleRun(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		return 1
 	}
 	return emit(stdout, asJSON, card, card.ID+"\t"+card.Title)
+}
+
+func scheduleReport(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("schedule report", "view the last built-in job report without running it", "<job> --json", stdout, stderr)
+	if code, ok := parseSet(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 1 || !sched.NativeJob(fs.Arg(0)) {
+		fmt.Fprintln(stderr, "schedule report <usage_import|model_check>")
+		return 2
+	}
+	dir, err := resolveHome(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	report, err := sched.ReadNativeReport(dir, fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(stderr, "no readable built-in schedule report")
+		return 1
+	}
+	return emitNativeReport(stdout, report, asJSON)
+}
+
+func emitNativeReport(stdout io.Writer, report sched.NativeReport, asJSON bool) int {
+	if asJSON {
+		return writeJSON(stdout, report)
+	}
+	fmt.Fprintf(stdout, "%s\t%s\n", report.Job, report.At.Format(time.RFC3339))
+	for _, item := range report.Results {
+		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", item.Provider, item.Channel, item.Model, item.Status)
+	}
+	return 0
 }
 
 func enqueueTemplate(ctx context.Context, db *store.Store, entry scheduleEntry) (model.Card, error) {

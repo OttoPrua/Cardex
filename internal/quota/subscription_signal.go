@@ -59,18 +59,19 @@ type MappingConfirmation struct {
 	Provider    string    `json:"provider"`
 	Fingerprint string    `json:"fingerprint"` // sha256(runner|engine_profile|source_group|provider)
 	ConfirmedAt time.Time `json:"confirmed_at"`
+	GrokHoldID  string    `json:"grok_hold_id,omitempty"`
 }
 
 // readSubscription and readMappingConfirm are the readers LoadSignals uses.
 // Tests replace them to count one read per shared key.
 var (
-	readSubscription   = ReadSubscription
+	readSubscription   = ReadSubscriptionWithAge
 	readMappingConfirm = readMappingConfirmation
 )
 
 // Signal derives a subscription signal. It does not read files or infer from credits.
 // Precedence: read error, missing snapshot, snapshot state, age, mapping, then known windows.
-// maxAge defaults to SubscriptionMaxAge when it is not positive, and it is capped there.
+// maxAge defaults to SubscriptionMaxAge when it is not positive.
 // A window is known only when remaining is inside 0..1 and reset is zero or after now.
 // Equal remaining uses the earliest reset. Exactly-now and earlier resets do not count.
 func Signal(s *Subscription, readErr error, m *MappingConfirmation, ch model.Channel, now time.Time, maxAge time.Duration) SubscriptionSignal {
@@ -152,7 +153,7 @@ func loadSignals(home string, chans []model.Channel, now time.Time, maxAge time.
 		key := SubscriptionKey(ch.SourceGroup, ch.ID)
 		loaded, ok := cache[key]
 		if !ok {
-			loaded.sub, loaded.err = readSubscription(home, ch.SourceGroup, ch.ID, now)
+			loaded.sub, loaded.err = readSubscription(home, ch.SourceGroup, ch.ID, now, effectiveSignalMaxAge(maxAge))
 			if includeMappings || (loaded.err == nil && loaded.sub != nil) {
 				loaded.mapping, loaded.mapErr = readMappingConfirm(home, key)
 			}
@@ -180,7 +181,7 @@ type loadedSnapshot struct {
 }
 
 func effectiveSignalMaxAge(maxAge time.Duration) time.Duration {
-	if maxAge <= 0 || maxAge > SubscriptionMaxAge {
+	if maxAge <= 0 {
 		return SubscriptionMaxAge
 	}
 	return maxAge

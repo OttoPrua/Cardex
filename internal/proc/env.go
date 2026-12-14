@@ -16,6 +16,7 @@ const ManagedExecutorEnv = "CARDEX_MANAGED_EXECUTOR"
 // remotes fail with "remote-http is not a git command". GIT_TEMPLATE_DIR and
 // GIT_CONFIG_* (init.templateDir) make git init skip .git/hooks.
 var acceptanceDropPrefixes = []string{
+	"CARDEX_API_",
 	"CARDEX_SCHED_",
 	"CURSOR_",
 	"KIMI_",

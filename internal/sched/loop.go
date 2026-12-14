@@ -315,12 +315,28 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
+		if attempt.ErrorClass == model.ErrorSubscriptionExhausted {
+			ch, err := db.GetChannel(ctx, attempt.Route.Channel)
+			if err == nil && (d == nil || d.Runner == model.RunnerGrok) {
+				err = quota.SaveGrokExhaustion(r.Home, ch, attempt.EndedAt)
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			loop.InvalidateSubscriptionTick(ctx)
+		}
 		if info, statErr := os.Stat(attempt.Worktree); statErr != nil || !info.IsDir() {
 			excerpt := attempt.ErrorExcerpt
 			if excerpt == "" {
 				excerpt = "host lost"
 			}
 			res := harvest.Result{Outcome: model.OutcomeNoOutput, Excerpt: excerpt}
+			if attempt.ErrorClass == model.ErrorSubscriptionExhausted {
+				res.Outcome, res.ErrorClass = model.OutcomeSubscriptionExhausted, attempt.ErrorClass
+			}
 			if err := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, card, attempt, 1, nil)); err != nil {
 				_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, err)
 			}

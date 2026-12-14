@@ -576,7 +576,7 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		return nil
 	}
 	if dec.OtherChannel {
-		channelID, modelName, waiting, err := st.nextRoute(card, attempt.Route.Channel, subscriptionWaiting)
+		channelID, modelName, waiting, err := st.nextRoute(card, attempt.Route.Channel, attempt.Outcome == model.OutcomeSubscriptionExhausted, subscriptionWaiting)
 		if err != nil {
 			return err
 		}
@@ -592,6 +592,10 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 			_, err := st.blockOnRetryQuestion(&card, model.QuestionCustom, noOtherChannelText(attempt, st.snap.channels),
 				attempt, model.CardRetryChannelsExhausted)
 			return err
+		}
+		if channelID == attempt.Route.Channel {
+			card.Status = model.CardReady
+			return st.saveCard(card)
 		}
 		pin := keptPin(st.snap.events, card, lastPassingAttempt(st.snap.attempts[card.ID], card.ID))
 		// The objective pin stays stored. This card's own later request
@@ -720,7 +724,7 @@ func (st *step) retrySubscriptionRoute(card model.Card) error {
 	return nil
 }
 
-func (st *step) nextRoute(card model.Card, failed string, alreadyWaiting bool) (channel, name string, waiting bool, err error) {
+func (st *step) nextRoute(card model.Card, failed string, exhausted, alreadyWaiting bool) (channel, name string, waiting bool, err error) {
 	// A recovery has been approved for one named channel, not for sending
 	// the repair to a different provider if that channel fails again.
 	if pin, ok := route.RecoveryPin(card, st.snap.events); ok && pin.Channel == failed {
@@ -730,11 +734,18 @@ func (st *step) nextRoute(card model.Card, failed string, alreadyWaiting bool) (
 	if err != nil {
 		return "", "", false, err
 	}
+	if exhausted && (alreadyWaiting || req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline && req.SubscriptionPolicy.Exhausted[failed]) {
+		req, err = routeRequestFrom(st.ctx, st.db, card, st.snap.obj, st.now, "", true)
+		if err != nil {
+			return "", "", false, err
+		}
+		failed = ""
+	}
 	picked, _, err := route.Select(st.ctx, req)
 	if usableFallback(picked, failed, err) {
 		return picked.Channel, surfaceModel(picked.Model), false, nil
 	}
-	enforcing := req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline
+	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions())
 	if !errors.Is(err, route.ErrNoCandidate) || (!enforcing && !alreadyWaiting) {
 		return "", "", false, nil
 	}
@@ -744,6 +755,7 @@ func (st *step) nextRoute(card model.Card, failed string, alreadyWaiting bool) (
 	if enforcing {
 		probe := *req.SubscriptionPolicy
 		probe.EnforceRedline = false
+		probe.IgnoreRuleExclusions = true
 		req.SubscriptionPolicy = &probe
 	}
 	otherwise, _, probeErr := route.Select(st.ctx, req)

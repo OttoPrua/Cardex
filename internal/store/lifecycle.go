@@ -23,13 +23,14 @@ type Pulse struct {
 
 type LifecyclePayload struct {
 	Pulse
-	CardID          string `json:"card_id"`
-	AttemptID       string `json:"attempt_id"`
-	NextCommand     string `json:"next_command"`
-	Category        string `json:"category,omitempty"`
-	Blocker         string `json:"blocker,omitempty"`
-	RequestedAction string `json:"requested_action,omitempty"`
-	Candidate       string `json:"candidate,omitempty"`
+	CardID          string                `json:"card_id"`
+	AttemptID       string                `json:"attempt_id"`
+	NextCommand     string                `json:"next_command"`
+	Category        string                `json:"category,omitempty"`
+	Blocker         string                `json:"blocker,omitempty"`
+	RequestedAction string                `json:"requested_action,omitempty"`
+	Candidate       string                `json:"candidate,omitempty"`
+	Digest          *LifecycleDigestEvent `json:"lifecycle_digest_event,omitempty"`
 }
 
 const (
@@ -110,6 +111,8 @@ func progressNoticeReason(notice ProgressNotice) string {
 // Even without the hook, committed events remain available to the scheduler.
 var PublishCardNote func(context.Context, *Store, int64)
 
+var lifecycleNow = time.Now
+
 func hasLifecycleStatus(status model.CardStatus) bool {
 	switch status {
 	case model.CardMerged, model.CardNeedsInput, model.CardFailed:
@@ -189,7 +192,7 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	pulse, attemptID, err := s.cardPulse(ctx, note.card)
+	pulse, attempt, err := s.cardPulse(ctx, note.card)
 	if err != nil {
 		return 0, err
 	}
@@ -198,10 +201,11 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 		pulse.Reason = note.reason
 	}
 	if note.attempt.ID != "" {
-		attemptID = note.attempt.ID
-		pulse.Model = note.attempt.Route.Model
-		pulse.SHA = firstCommit(note.attempt.HeadCommit, note.attempt.BaseCommit)
+		attempt = note.attempt
+		pulse.Model = attempt.Route.Model
+		pulse.SHA = firstCommit(attempt.HeadCommit, attempt.BaseCommit)
 	}
+	attemptID := attempt.ID
 	episode := attemptID
 	if note.kind == eventReworkLimit {
 		pulse.QuestionID = note.questionID
@@ -236,6 +240,10 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 	if err != nil {
 		return 0, err
 	}
+	digest, err := s.lifecycleDigestEvent(ctx, note, pulse, attempt)
+	if err != nil {
+		return 0, err
+	}
 	body, err := json.Marshal(LifecyclePayload{
 		Pulse: pulse, CardID: note.card.ID, AttemptID: attemptID,
 		NextCommand:     lifecycleNextCommand(note.card.ID, pulse.QuestionID),
@@ -243,6 +251,7 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 		Blocker:         note.blocker,
 		RequestedAction: note.requestedAction,
 		Candidate:       candidate,
+		Digest:          digest,
 	})
 	if err != nil {
 		return 0, err
@@ -280,18 +289,18 @@ func (s *Store) CardPulse(ctx context.Context, card model.Card) (Pulse, error) {
 	return pulse, err
 }
 
-func (s *Store) cardPulse(ctx context.Context, card model.Card) (Pulse, string, error) {
+func (s *Store) cardPulse(ctx context.Context, card model.Card) (Pulse, model.Attempt, error) {
 	pulse := Pulse{ID: card.ID, Status: string(card.Status), Reason: card.WaitReason}
 	attempt, err := scanAttempt(s.q(ctx).QueryRowContext(ctx, attemptSelect+
 		` WHERE card_id=? ORDER BY attempt_index DESC, ended_at DESC, id DESC LIMIT 1`, card.ID))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return pulse, "", err
+		return pulse, attempt, err
 	}
 	pulse.Model = attempt.Route.Model
 	pulse.SHA = firstCommit(attempt.HeadCommit, attempt.BaseCommit)
 	question, err := s.pendingLifecycleQuestion(ctx, card.Objective, card.ID, card.WaitQuestionID)
 	if err != nil {
-		return pulse, "", err
+		return pulse, attempt, err
 	}
 	pulse.QuestionID = question.ID
 	if pulse.Reason == "" {
@@ -306,7 +315,7 @@ func (s *Store) cardPulse(ctx context.Context, card model.Card) (Pulse, string, 
 		}
 	}
 	pulse.Reason = compactReason(pulse.Reason)
-	return pulse, attempt.ID, nil
+	return pulse, attempt, nil
 }
 
 // ObjectivePulse uses the objective's latest observed attempt when its own state is reported.
@@ -377,7 +386,10 @@ type LifecycleState struct {
 const lifecycleCanDeliver = `EXISTS (SELECT 1 FROM objectives o LEFT JOIN projects p ON p.id=o.project_id
 	WHERE o.id=lifecycle_outbox.objective_id AND o.origin=lifecycle_outbox.origin AND ` + lifecycleEnabled + `)`
 
-const lifecycleDue = `done=0 AND attempts < ? AND available_at <= ? AND ` + lifecycleCanDeliver
+const lifecycleOrdinary = `json_extract(payload,'$.lifecycle_digest_event') IS NULL
+	AND json_extract(payload,'$.lifecycle_digest_batch') IS NULL`
+
+const lifecycleDue = `done=0 AND attempts < ? AND available_at <= ? AND ` + lifecycleOrdinary + ` AND ` + lifecycleCanDeliver
 
 // DueLifecycle lists pending events available for delivery or retry.
 func (s *Store) DueLifecycle(ctx context.Context, now time.Time) ([]int64, error) {
@@ -442,7 +454,7 @@ func (s *Store) ListLifecycle(ctx context.Context) ([]LifecycleState, error) {
 // clock, so this check does too. An in-flight final attempt still owns the
 // lease; failing it blocks FinishLifecycle, which records a result only while done=0.
 func (s *Store) StuckLifecycle(ctx context.Context) ([]LifecycleState, error) {
-	return s.listLifecycle(ctx, lifecycleStateSelect+` WHERE done=0 AND attempts>=? AND available_at<=? ORDER BY id`,
+	return s.listLifecycle(ctx, lifecycleStateSelect+` WHERE done=0 AND attempts>=? AND available_at<=? AND `+lifecycleOrdinary+` ORDER BY id`,
 		LifecycleMaxAttempts, time.Now().UnixMilli())
 }
 

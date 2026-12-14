@@ -172,6 +172,7 @@ type channelView struct {
 	Subscription *subscriptionView `json:"subscription,omitempty"`
 	Mapping      string            `json:"subscription_mapping,omitempty"`
 	HeldUntil    string            `json:"subscription_held_until,omitempty"`
+	HoldReason   string            `json:"subscription_hold_reason,omitempty"`
 }
 
 type subscriptionView struct {
@@ -222,13 +223,14 @@ func loadSubscriptions(home string, view *channelsView, channels []model.Channel
 	status := quota.SubscriptionStatuses(home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
 	for i := range view.Channels {
 		ch := &view.Channels[i]
-		s, err := quota.ReadSubscription(home, ch.SourceGroup, ch.ID, now)
+		s, err := quota.ReadSubscriptionWithAge(home, ch.SourceGroup, ch.ID, now, cfg.MaxAge)
 		if s != nil || err != nil || status[i].HasMappingOrHold {
 			ch.Mapping = status[i].Mapping
 		}
 		if status[i].HoldUntil != nil {
 			ch.HeldUntil = formatReset(*status[i].HoldUntil)
 		}
+		ch.HoldReason = status[i].HoldReason
 		if err != nil {
 			ch.Subscription = &subscriptionView{State: "read_failed"}
 			continue

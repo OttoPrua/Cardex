@@ -2,6 +2,7 @@ package route
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -9,6 +10,11 @@ import (
 )
 
 type SubscriptionPolicy struct {
+	Exhausted                         map[string]bool
+	RecoveredExhaustion               []string
+	RuleHits                          map[string]map[string][]model.SubscriptionRuleHit
+	RuleHoldChanges                   map[string]*quota.SubscriptionRuleHold
+	IgnoreRuleExclusions              bool
 	EnforceRedline, ShadowRedline     bool
 	DefaultRedline                    float64
 	Holds                             map[string]*quota.RedlineHold
@@ -28,15 +34,84 @@ type SubscriptionPolicy struct {
 }
 
 type subscriptionRank struct {
+	ruleAction                                   string
 	blocked, softDemoted, shadowDemoted, boosted bool
 	cycleReset                                   time.Time
 	cycleRemaining                               float64
 }
 
 type subscriptionSelection struct {
-	policy    *SubscriptionPolicy
-	evaluated map[string]subscriptionRank
-	evidence  []model.SubscriptionEvidence
+	policy       *SubscriptionPolicy
+	evaluated    map[string]subscriptionRank
+	evidence     []model.SubscriptionEvidence
+	ruleEvidence []model.SubscriptionRuleHit
+	rulesSeen    map[[2]string]bool
+}
+
+const (
+	RuleExclude           = "exclude"
+	RuleDemote            = "demote"
+	RuleBoost             = "boost"
+	RuleReleased          = "released"
+	ChannelModelSeparator = "\x1f"
+)
+
+func SubscriptionModelName(name, channel string) string {
+	return strings.TrimSuffix(name, ChannelModelSeparator+channel)
+}
+
+func (s *subscriptionSelection) evaluateRules(ch model.Channel, name string) string {
+	if s.policy == nil || len(s.policy.RuleHits) == 0 {
+		return ""
+	}
+	name = SubscriptionModelName(name, ch.ID)
+	hits := s.policy.RuleHits[ch.ID][name]
+	if len(hits) == 0 {
+		return ""
+	}
+	key := [2]string{ch.ID, name}
+	if !s.rulesSeen[key] {
+		if s.rulesSeen == nil {
+			s.rulesSeen = make(map[[2]string]bool)
+		}
+		s.rulesSeen[key] = true
+		s.ruleEvidence = append(s.ruleEvidence, hits...)
+	}
+	action := ""
+	for _, h := range hits {
+		if h.Mode != "on" {
+			continue
+		}
+		switch h.Action {
+		case RuleExclude:
+			if !s.policy.IgnoreRuleExclusions {
+				return RuleExclude
+			}
+		case RuleDemote:
+			action = RuleDemote
+		case RuleBoost:
+			if action == "" {
+				action = RuleBoost
+			}
+		}
+	}
+	return action
+}
+
+func (p *SubscriptionPolicy) HasRuleExclusions() bool {
+	if p == nil {
+		return false
+	}
+	for _, models := range p.RuleHits {
+		for _, hits := range models {
+			for _, hit := range hits {
+				if hit.Mode == "on" && hit.Action == RuleExclude {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (s *subscriptionSelection) evaluate(ch model.Channel, now time.Time) (r subscriptionRank) {
@@ -73,6 +148,9 @@ func (s *subscriptionSelection) evaluate(ch model.Channel, now time.Time) (r sub
 	var eval quota.RedlineEval
 	if inGroup && (p.EnforceRedline || p.ShadowRedline) {
 		eval = quota.EvaluateRedline(sig, p.Holds[key], p.Confirmations[key], ch, redline, now)
+		if p.Exhausted[ch.ID] {
+			eval = quota.RedlineEval{Active: true, Source: quota.GrokBalanceExhausted}
+		}
 		r.blocked = p.EnforceRedline && eval.Active
 	}
 	if p.RecordSignals || (inGroup && (p.EnforceRedline || p.ShadowRedline)) {
@@ -162,6 +240,21 @@ func (s *subscriptionSelection) order(kept []ranked, reason *model.RouteReason) 
 		if p.ApplyResetBoost {
 			kept = boost
 		}
+	}
+	if len(s.ruleEvidence) > 0 {
+		priority := func(a string) int {
+			switch a {
+			case RuleBoost:
+				return -1
+			case RuleDemote:
+				return 1
+			default:
+				return 0
+			}
+		}
+		slices.SortStableFunc(kept, func(a, b ranked) int {
+			return priority(a.ruleAction) - priority(b.ruleAction)
+		})
 	}
 	return kept
 }

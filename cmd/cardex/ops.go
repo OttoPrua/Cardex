@@ -105,7 +105,7 @@ parameters:
   list    --project --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> [--pending | --node-tree] --json
-  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit
+  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off
   pause   <id>
   resume  <id>
   cancel  <id> [--cascade] --json
@@ -124,6 +124,7 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	fs.Var(priority, "priority", "priority")
 	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (empty inherits the project; default off)")
+	digestMode := fs.String("lifecycle-digest", "", "batch merged events and remind on unresolved failures: 30m or off (default off)")
 	var rules stringsFlag
 	fs.Var(&rules, "hard-rule", "replace objective hard rules; repeat for multiple rules or pass an empty value to clear")
 	if code, ok := parseSet(fs, args); !ok {
@@ -134,6 +135,10 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	}
 	if *id == "" {
 		fmt.Fprintln(stderr, "objective set requires --id")
+		return 2
+	}
+	if flagSeen(fs, "lifecycle-digest") && *digestMode != "30m" && *digestMode != "off" {
+		fmt.Fprintln(stderr, "lifecycle-digest must be 30m or off")
 		return 2
 	}
 	db, err := openStoreForWrite(home)
@@ -185,7 +190,15 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	if flagSeen(fs, "events") {
 		o.Events = *eventsMode
 	}
-	if err := db.UpdateObjective(context.Background(), &o); err != nil {
+	if err := db.WithWriteTx(context.Background(), func(ctx context.Context) error {
+		if err := db.UpdateObjective(ctx, &o); err != nil {
+			return err
+		}
+		if flagSeen(fs, "lifecycle-digest") {
+			return db.SetLifecycleDigest(ctx, o.ID, *digestMode)
+		}
+		return nil
+	}); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

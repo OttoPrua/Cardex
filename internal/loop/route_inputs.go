@@ -41,6 +41,13 @@ func WithSubscriptionTick(ctx context.Context, home string) context.Context {
 	return context.WithValue(ctx, subscriptionTickKey{}, &subscriptionTick{home: home})
 }
 
+func InvalidateSubscriptionTick(ctx context.Context) {
+	if tick, ok := ctx.Value(subscriptionTickKey{}).(*subscriptionTick); ok {
+		tick.loaded = false
+		tick.policy = nil
+	}
+}
+
 func TickSubscriptionPolicy(ctx context.Context) *route.SubscriptionPolicy {
 	if tick, ok := ctx.Value(subscriptionTickKey{}).(*subscriptionTick); ok {
 		return tick.policy
@@ -67,7 +74,8 @@ func loadSubscriptionPolicy(home string, channels []model.Channel, now time.Time
 }
 
 func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time, c SubscriptionRoutingConfig) *route.SubscriptionPolicy {
-	if c.Mode == "off" && c.RedlineMode == "off" && c.ResetBoostMode == "off" {
+	legacy := c.Mode != "off" || c.RedlineMode != "off" || c.ResetBoostMode != "off"
+	if !legacy && len(c.Rules) == 0 {
 		return nil
 	}
 	groups := c.Groups
@@ -79,7 +87,7 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 		ApplySoftAvoid: c.Mode == "soft", ShadowSoftAvoid: c.Mode != "off",
 		ApplyResetBoost: c.ResetBoostMode == "on", ShadowResetBoost: c.ResetBoostMode == "shadow",
 		DefaultRedline: c.DefaultRedline, SoftFloor: c.Floor, ResetGrace: c.ResetGrace, Groups: groups,
-		Holds: make(map[string]*quota.RedlineHold), RecordSignals: true,
+		Holds: make(map[string]*quota.RedlineHold), RecordSignals: legacy,
 	}
 	if c.Mode != "off" {
 		p.SoftGroups = c.Groups
@@ -90,12 +98,23 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 	}
 	p.Signals, p.Confirmations = quota.LoadSignalsWithConfirmations(home, channels, now, c.MaxAge)
 	if p.EnforceRedline || p.ShadowRedline {
+		p.Exhausted = make(map[string]bool)
 		for _, ch := range channels {
 			key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
 			if _, loaded := p.Holds[key]; !loaded && (groups[key] || groups["*"]) {
 				p.Holds[key], _ = quota.ReadRedlineHold(home, key)
 			}
+			if groups[key] || groups["*"] {
+				active, recovered := quota.GrokExhaustion(home, ch, p.Signals[ch.ID])
+				if active {
+					p.Exhausted[ch.ID] = true
+				}
+				if recovered {
+					p.RecoveredExhaustion = append(p.RecoveredExhaustion, ch.ID)
+				}
+			}
 		}
 	}
+	buildSubscriptionRules(home, channels, c.Rules, p, now)
 	return p
 }

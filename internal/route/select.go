@@ -66,6 +66,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	reason := emptyReason()
 	reason.Filtered = filtered
 	reason.Subscription = sub.evidence
+	reason.SubscriptionRules = sub.ruleEvidence
 	if reason.Filtered == nil {
 		reason.Filtered = []model.FilteredCandidate{}
 	}
@@ -106,7 +107,8 @@ func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, 
 	kept := make([]ranked, 0, len(cands))
 	for _, c := range cands {
 		subRank := sub.evaluate(c.ch, now)
-		if reason := rejectReason(c, req, now, subRank.blocked); reason != "" {
+		subRank.ruleAction = sub.evaluateRules(c.ch, c.modelName)
+		if reason := rejectReason(c, req, now, subRank.blocked || subRank.ruleAction == RuleExclude); reason != "" {
 			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: reason})
 			continue
 		}

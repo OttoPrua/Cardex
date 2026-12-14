@@ -12,6 +12,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/positioning"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
@@ -136,7 +137,25 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 			h = "channel " + f.Channel + " is out of quota for now; it is retried after the reset, or add another channel"
 		case route.ReasonSubscriptionRedline:
 			h = "channel " + f.Channel + " reached its subscription redline"
+			ruleHit := false
+			for _, rule := range why.SubscriptionRules {
+				if rule.Channel == f.Channel && rule.Model == route.SubscriptionModelName(f.Model, f.Channel) && rule.Mode == "on" && rule.Action == route.RuleExclude {
+					ruleHit = true
+					h = f.Channel + "/" + rule.Model + " reached subscription rule " + rule.Rule
+					if rule.ResetAt != nil {
+						h += "; estimated reset_at " + rule.ResetAt.UTC().Format(time.RFC3339)
+					}
+					break
+				}
+			}
 			for _, e := range why.Subscription {
+				if ruleHit {
+					break
+				}
+				if e.Channel == f.Channel && e.RedlineSource == quota.GrokBalanceExhausted {
+					h = "channel " + f.Channel + " exhausted its Grok Build balance (402); refresh subscription usage or clear the hold"
+					break
+				}
 				if e.Channel == f.Channel && e.RedlineUntil != nil {
 					h += "; estimated reset_at " + e.RedlineUntil.UTC().Format(time.RFC3339)
 					break

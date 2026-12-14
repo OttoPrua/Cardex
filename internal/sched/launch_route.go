@@ -328,12 +328,16 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 
 	req := launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now())
 	req.Objective.Channel, req.Objective.Model = "", ""
+	req.SubscriptionPolicy = loop.TickSubscriptionPolicy(ctx)
 	rt, reason, err := selectHeldReviewRoute(ctx, req)
 	if err == nil {
 		return rt, reason, pinRelease{}, false, nil
 	}
 	if !errors.Is(err, route.ErrNoCandidate) && !errors.Is(err, route.ErrPinnedUnavailable) {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	if blocked := subscriptionRefusal(reason, probe, classified); errors.Is(err, route.ErrNoCandidate) && blocked != nil {
+		return model.Route{}, reason, pinRelease{}, false, blocked
 	}
 	if len(inUse) > 0 {
 		req.InUse = nil

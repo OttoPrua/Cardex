@@ -298,6 +298,47 @@ func TestSubscriptionRuleAppliesToAutomaticFallbackDefault(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRuleAppliesToUnpinnedHeldReview(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	subscriptionConfig(t, r.Home, `{"rules":[{"id":"review-week","mode":"on","match":{"channel":"first","provider":"codex","window":{"id":"primary"}},"exclude_below":0.05}]}`)
+	addPinChannel(t, db, pinChannel{id: "first", modelName: "one", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "second", modelName: "two", pref: 2})
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := channelByID(channels, "first")
+	if _, err := quota.SaveMappingConfirmation(r.Home, first, "codex", *now); err != nil {
+		t.Fatal(err)
+	}
+	remaining := .04
+	if err := quota.SaveSubscription(r.Home, first.SourceGroup, first.ID, quota.Subscription{
+		Provider: "codex", Source: "codex-cli", CapturedAt: *now,
+		Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining, ResetAt: now.Add(time.Hour)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loop.LoadSubscriptionPolicy(ctx, channels, *now)
+	card := model.Card{ID: "rework-review", Objective: objID, Tier: model.TierT1, Kind: model.KindReview,
+		Status: model.CardReady, Body: loop.AppendReviewHold("", model.TierT1, "", "")}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rt, why, _, asked, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, rows, nil, nil, model.TierT1)
+	if err != nil || asked || rt.Channel != "second" || len(why.SubscriptionRules) != 1 {
+		t.Fatalf("unpinned held review used excluded channel: %+v %+v asked=%v err=%v", rt, why, asked, err)
+	}
+}
+
 func TestSubscriptionFillDeduplicatesAcrossHeldChannels(t *testing.T) {
 	r, db, obj, now := subscriptionDispatch(t)
 	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce","default_redline":0.1}`)

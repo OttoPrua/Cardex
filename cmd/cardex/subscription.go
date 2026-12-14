@@ -61,7 +61,9 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		fmt.Fprintln(stderr, "target channel not found")
 		return 1
 	}
-	err = quota.SaveSubscription(dir, ch.SourceGroup, ch.ID, s)
+	err = db.WithWriteTx(context.Background(), func(context.Context) error {
+		return quota.SaveSubscription(dir, ch.SourceGroup, ch.ID, s)
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "cannot save subscription usage")
 		return 1

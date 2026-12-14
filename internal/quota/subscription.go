@@ -259,6 +259,26 @@ func ReadSubscription(home, group, channel string, now time.Time) (*Subscription
 }
 
 func ReadSubscriptionWithAge(home, group, channel string, now time.Time, maxAge time.Duration) (*Subscription, error) {
+	s, err := readStoredSubscription(home, group, channel)
+	if s != nil {
+		*s = s.currentWithAge(now, maxAge)
+	}
+	return s, err
+}
+
+func SaveSubscriptionIfNewer(home, group, channel string, s Subscription) (bool, error) {
+	old, err := readStoredSubscription(home, group, channel)
+	if err != nil {
+		return false, err
+	}
+	if old != nil && !old.CapturedAt.IsZero() && !s.CapturedAt.After(old.CapturedAt) {
+		return false, nil
+	}
+	err = SaveSubscription(home, group, channel, s)
+	return err == nil, err
+}
+
+func readStoredSubscription(home, group, channel string) (*Subscription, error) {
 	f, err := os.Open(subscriptionPath(home, group, channel))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -272,6 +292,5 @@ func ReadSubscriptionWithAge(home, group, channel string, now time.Time, maxAge 
 	if err != nil || len(b) > subscriptionMaxBytes || json.Unmarshal(b, &s) != nil {
 		return nil, errors.New("invalid subscription snapshot")
 	}
-	s = s.currentWithAge(now, maxAge)
 	return &s, nil
 }

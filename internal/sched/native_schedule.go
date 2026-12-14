@@ -235,8 +235,18 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 					state := status
 					if len(current[provider]) != 1 || current[provider][0].mapping != target.mapping {
 						state = "mapping_changed"
-					} else if snapshot != nil && quota.SaveSubscription(home, target.channel.SourceGroup, target.channel.ID, *snapshot) != nil {
-						state = "save_failed"
+					} else if snapshot != nil {
+						saved := false
+						err := db.WithWriteTx(ctx, func(context.Context) error {
+							var saveErr error
+							saved, saveErr = quota.SaveSubscriptionIfNewer(home, target.channel.SourceGroup, target.channel.ID, *snapshot)
+							return saveErr
+						})
+						if err != nil {
+							state = "save_failed"
+						} else if !saved {
+							state = "older_snapshot"
+						}
 					}
 					results = append(results, JobResult{Provider: provider, Channel: target.channel.ID, Status: state, At: now})
 				}

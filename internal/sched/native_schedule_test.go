@@ -179,3 +179,39 @@ func TestNativeUsageDoesNotCopyAcrossAccounts(t *testing.T) {
 		t.Fatalf("ambiguous collector scope: %+v %v", report, err)
 	}
 }
+
+func TestNativeUsageKeepsNewerManualSnapshot(t *testing.T) {
+	home, db, _ := newHome(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	ch := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	remaining := .8
+	if err := quota.SaveSubscription(home, "", ch.ID, quota.Subscription{
+		Provider: "codex", Source: "codex-cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{{Remaining: &remaining}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, "collector.json")
+	raw := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":90}}}]`, now.Add(-time.Minute).Format(time.RFC3339))
+	if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf(`{"scheduled_jobs":{"usage_import":{"file":%q}}}`, file)
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := RunNativeSchedule(ctx, home, UsageImportJob)
+	if err != nil || len(report.Results) != 1 || report.Results[0].Status != "older_snapshot" {
+		t.Fatalf("unexpected report: %+v %v", report, err)
+	}
+	stored, err := quota.ReadSubscription(home, "", ch.ID, now)
+	if err != nil || stored == nil || !stored.CapturedAt.Equal(now) {
+		t.Fatalf("manual snapshot replaced: %+v %v", stored, err)
+	}
+}

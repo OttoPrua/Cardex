@@ -255,11 +255,60 @@ func TestRetryHandoffOverBudget(t *testing.T) {
 	if !strings.Contains(text, keep) || !strings.Contains(text, `"state":"passed"`) {
 		t.Fatalf("core fact dropped\n%s", text)
 	}
-	if strings.Contains(text, "z/p19") || strings.Contains(text, "u29_") {
-		t.Fatalf("low-priority material kept\n%s", text)
+	if strings.Contains(text, "z/p19") {
+		t.Fatalf("truncated path kept\n%s", text)
+	}
+	if !first.Truncated || !strings.Contains(text, `"truncated":true`) || !strings.Contains(text, "u29_") {
+		t.Fatalf("warning token dropped or truncation unmarked\n%s", text)
 	}
 	if first.Version != 1 || first.SourceAttempt != "a17" || first.TargetCard != "c1" || first.Candidate != retryHead() || first.Base != retryBase() || first.RetryReason != "quota" {
 		t.Fatalf("core %+v", first)
+	}
+}
+
+func TestRetryHandoffPathTruncationKeepsWarnings(t *testing.T) {
+	const keep = "a/keep.go"
+	paths := []string{keep}
+	for i := 0; i < 20; i++ {
+		paths = append(paths, budgetPath(i))
+	}
+	pathBody, err := json.Marshal(paths)
+	if err != nil || len(pathBody) <= RetryHandoffMaxBytes {
+		t.Fatalf("fixture paths are %d bytes, need to exceed %d", len(pathBody), RetryHandoffMaxBytes)
+	}
+	in := retryHappyInput(t)
+	in.Target.Acceptance = []string{"go test ./internal/sched", "go test ./internal/harvest"}
+	in.Source.AuthorClaim = retryLeakClaim
+	in.ShortEvidence = retryShortPack(t, retryBase(), retryHead(), paths, []harvest.ShortCheck{{
+		Command: "go test ./internal/sched", Exit: 1,
+	}}, "")
+	if len(in.ShortEvidence) > 16<<10 {
+		t.Fatalf("fixture short pack %d exceeds the reader cap", len(in.ShortEvidence))
+	}
+	first, decision := BuildRetryHandoff(in)
+	second, secondDecision := BuildRetryHandoff(in)
+	raw := mustRetryJSON(t, first)
+	if !bytes.Equal(raw, mustRetryJSON(t, second)) || !bytes.Equal(mustRetryJSON(t, decision), mustRetryJSON(t, secondDecision)) {
+		t.Fatal("trimmed summaries differed")
+	}
+	if !decision.Eligible || decision.Reason != RetryReasonSameCandidate || decision.Bytes != len(raw) || len(raw) > RetryHandoffMaxBytes {
+		t.Fatalf("decision %+v bytes %d", decision, len(raw))
+	}
+	text := string(raw)
+	assertRetryClean(t, raw)
+	if !first.Truncated || !strings.Contains(text, `"truncated":true`) {
+		t.Fatalf("truncated marker missing\n%s", text)
+	}
+	if len(first.VerifiedPaths) == 0 || !strings.Contains(text, keep) || strings.Contains(text, "z/p19") {
+		t.Fatalf("paths were not truncated ahead of warnings\n%s", text)
+	}
+	for _, token := range []string{"author_claim", "integration_acceptance", "acceptance_failed", "acceptance_incomplete"} {
+		if !strings.Contains(text, token) {
+			t.Fatalf("warning token %s dropped\n%s", token, text)
+		}
+	}
+	if !strings.Contains(text, `"state":"failed"`) || first.Base != retryBase() || first.Candidate != retryHead() {
+		t.Fatalf("core fact dropped\n%s", text)
 	}
 }
 
@@ -325,6 +374,50 @@ func TestRetryHandoffDamagedShortEvidence(t *testing.T) {
 	in.ShortEvidence = []byte(`{"version":1,"base":"` + retryBase() + `","head":"` + retryHead() + `"`)
 	got, decision = BuildRetryHandoff(in)
 	assertRejected(t, got, decision, RetryReasonEvidenceDamaged)
+}
+
+func TestRetryHandoffUnknownShortEvidence(t *testing.T) {
+	stage := retryStagePack(t, model.OutcomeQuotaHit, []string{"internal/sched/retry_handoff.go"}, []harvest.StageCheck{{
+		Command: "go test ./internal/sched", Exit: 0,
+	}}, retryLeakInstruction)
+	cases := []struct {
+		name  string
+		short json.RawMessage
+	}{
+		{name: "canonical", short: harvest.UnknownShortEvidenceJSON()},
+		{name: "reordered", short: json.RawMessage(`{"verdict":{"status":"unknown"},"unverified":[{"reason":"unbound","item":"short_evidence"}],"version":1}`)},
+		{name: "empty-shas", short: json.RawMessage(`{"version":1,"base":"","head":"","unverified":[{"item":"short_evidence","reason":"unbound"}],"verdict":{"status":"unknown","base":"","head":""}}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := retryHappyInput(t)
+			in.ShortEvidence = tc.short
+			in.StageEvidence = stage
+			missing := in
+			missing.ShortEvidence = nil
+			got, decision := BuildRetryHandoff(in)
+			want, wantDecision := BuildRetryHandoff(missing)
+			again, _ := BuildRetryHandoff(in)
+			if decision.Reason == RetryReasonEvidenceDamaged || !decision.Eligible || decision.Reason != RetryReasonSameCandidate || decision.Reason != wantDecision.Reason {
+				t.Fatalf("decision %+v", decision)
+			}
+			if !bytes.Equal(mustRetryJSON(t, got), mustRetryJSON(t, want)) || !bytes.Equal(mustRetryJSON(t, got), mustRetryJSON(t, again)) {
+				t.Fatalf("unknown short was not treated as missing\n got %s\nwant %s", mustRetryJSON(t, got), mustRetryJSON(t, want))
+			}
+			raw := mustRetryJSON(t, got)
+			assertRetryClean(t, raw)
+			if !strings.Contains(string(raw), "internal/sched/retry_handoff.go") || strings.Contains(string(raw), `"truncated"`) {
+				t.Fatalf("stage evidence was not kept\n%s", raw)
+			}
+		})
+	}
+
+	in := retryHappyInput(t)
+	in.StageEvidence = stage
+	in.ShortEvidence = []byte(`{"version":1,"verdict":{"status":"unknown"},"note":"` + retryLeakInstruction + `"}`)
+	got, decision := BuildRetryHandoff(in)
+	assertRejected(t, got, decision, RetryReasonEvidenceDamaged)
+	assertRetryClean(t, mustRetryJSON(t, decision))
 }
 
 func TestRetryHandoffAcceptanceContract(t *testing.T) {

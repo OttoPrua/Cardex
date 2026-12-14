@@ -292,14 +292,16 @@ func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota
 }
 
 type limitedOutput struct {
-	bytes.Buffer
+	buf bytes.Buffer
 }
 
+func (o *limitedOutput) Bytes() []byte { return o.buf.Bytes() }
+
 func (o *limitedOutput) Write(p []byte) (int, error) {
-	if len(p) > collectorMaxOutput-o.Len() {
+	if len(p) > collectorMaxOutput-o.buf.Len() {
 		return 0, errors.New("output limit exceeded")
 	}
-	return o.Buffer.Write(p)
+	return o.buf.Write(p)
 }
 
 func boundedOutput(cmd *exec.Cmd) ([]byte, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -136,5 +137,15 @@ func TestNativeUsageMissingAndOversizedCollector(t *testing.T) {
 	}
 	if got, status := collectUsage(t.Context(), cfg, "codex"); got != nil || status == "known" {
 		t.Fatalf("oversized collector: %+v %s", got, status)
+	}
+}
+
+func TestNativeCollectorCommandBoundsOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("portable shell fixture")
+	}
+	out, err := boundedOutput(exec.CommandContext(t.Context(), "head", "-c", "2097152", "/dev/zero"))
+	if err == nil || len(out) > collectorMaxOutput {
+		t.Fatalf("unbounded command output: %d bytes, %v", len(out), err)
 	}
 }

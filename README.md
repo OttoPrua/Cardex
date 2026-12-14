@@ -145,6 +145,14 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 
 订阅选路默认关闭。导入并确认映射后，可用 `cardex route explain <card>` 查看上次派发的订阅依据和当前锁存，或用 `cardex route simulate <card>` 只读对比当前配置与完整订阅策略。试行和回滚步骤见[渠道设置](docs/v2/channel-setup.md#订阅选路)。
 
+`subscription_routing.rules[]` 可以按渠道、模型（含 glob）、来源和额度窗口配置红线与临期提权。三个阶段的配合：
+
+1. **平时**：剩余比例严格低于 `demote_below` 时排到本档末尾，严格低于 `exclude_below` 时移出自动候选。
+2. **临期**：仍有大量余量且满足一档 `boost` 时提到本档队首；红线仍生效，排除优先于降序，降序优先于提权。同一条规则的 boost 余量阈值须大于该规则的降序阈值。
+3. **最后一天**：配置 `"release_within": "24h"` 后，该窗口距可信重置时间不超过 24 小时即撤销规则降序与排除（含锁存），留下 `released` 证据；boost 继续按原条件判断。无重置时间不释放，也不改变其他窗口、显式路线或借档范围。
+
+完整配置示例见[按模型和额度窗口试行](docs/v2/channel-setup.md#按模型和额度窗口试行)。
+
 快照必须有供应商采集时间，**15 分钟内有效**；未来超出 1 分钟、已过重置时间、缺失比例、超出 0–100、非有限数、synthetic placeholder、`usageKnown: false` 或显式 `estimated`/`unknown` confidence 均显示 unknown。合法 0% 剩余仍显示 0%，不解释为缺测。兼容 CodexBar 省略 confidence 的原生响应，但仍严格校验来源、百分比和时间。采集失败的标准 error payload 会覆盖旧快照为 unknown；无效 JSON 被拒绝，已有快照仅在其原有效期内保留，并始终显示采集时间。页面的 5 秒刷新只重读本地快照，**不代表重新采集**。导入不修改渠道健康、本地 quota ledger 或路由权重。
 
 原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：

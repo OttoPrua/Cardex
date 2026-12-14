@@ -139,6 +139,23 @@ func TestNativeMiniMaxServiceWindows(t *testing.T) {
 	}
 }
 
+func TestNativeMiniMaxCountdownUsesMilliseconds(t *testing.T) {
+	now := time.Date(2026, 3, 25, 3, 0, 0, 0, time.UTC)
+	raw := `{"model_remains":[{"model_name":"general",
+		"current_interval_remaining_percent":"20","remains_time":240000,
+		"current_weekly_remaining_percent":"50","weekly_remains_time":567459830
+	}]}`
+	got, status := parseMiniMaxUsage(strings.NewReader(raw), now, quota.SubscriptionMaxAge)
+	if status != "known" || got == nil || len(got.Windows) != 2 {
+		t.Fatalf("unexpected countdown snapshot: %+v %s", got, status)
+	}
+	for i, ms := range []time.Duration{240000, 567459830} {
+		if reset := got.Windows[i].ResetAt; !reset.Equal(now.Add(ms * time.Millisecond)) {
+			t.Fatalf("window %d reset = %s, want %s", i, reset, now.Add(ms*time.Millisecond))
+		}
+	}
+}
+
 func TestNativeMiniMaxMissingKeyFallsBackToCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("portable shell fixture")

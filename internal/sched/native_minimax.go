@@ -287,12 +287,8 @@ func (w miniMaxWindow) rate(now time.Time, text, weekly bool) *miniMaxRateWindow
 		return nil
 	}
 	if !end.After(now) {
-		seconds := w.resetIn.number()
-		if seconds > 1e6 {
-			seconds /= 1000
-		}
-		if seconds > 0 && seconds < 253402300 {
-			end = now.Add(time.Duration(seconds * float64(time.Second)))
+		if millis := w.resetIn.number(); millis > 0 && millis < 253402300000 {
+			end = now.Add(time.Duration(millis * float64(time.Millisecond)))
 		}
 	}
 	out := &miniMaxRateWindow{UsedPercent: 100 - left, Minutes: minutes}

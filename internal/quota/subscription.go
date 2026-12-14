@@ -296,8 +296,7 @@ func olderSubscriptionWindows(incoming, stored Subscription, now time.Time) bool
 			continue
 		}
 		for _, next := range incoming.Windows {
-			if next.ID == previous.ID && next.WindowMinutes == previous.WindowMinutes &&
-				(next.ResetAt.IsZero() || previous.ResetAt.IsZero() || next.ResetAt.Equal(previous.ResetAt)) {
+			if next.ID == previous.ID {
 				return true
 			}
 		}

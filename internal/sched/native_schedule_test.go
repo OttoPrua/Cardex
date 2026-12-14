@@ -193,12 +193,13 @@ func TestNativeUsageKeepsNewerManualSnapshot(t *testing.T) {
 	}
 	remaining := .8
 	if err := quota.SaveSubscription(home, "", ch.ID, quota.Subscription{
-		Provider: "codex", Source: "codex-cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining}},
+		Provider: "codex", Source: "codex-cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{{ID: "primary", Remaining: &remaining, ResetAt: now.Add(time.Hour)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(home, "collector.json")
-	raw := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":90}}}]`, now.Add(-time.Minute).Format(time.RFC3339))
+	raw := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":90,"resetsAt":%q}}}]`,
+		now.Add(-time.Minute).Format(time.RFC3339), now.Add(-time.Second).Format(time.RFC3339))
 	if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +212,8 @@ func TestNativeUsageKeepsNewerManualSnapshot(t *testing.T) {
 		t.Fatalf("unexpected report: %+v %v", report, err)
 	}
 	stored, err := quota.ReadSubscription(home, "", ch.ID, now)
-	if err != nil || stored == nil || !stored.CapturedAt.Equal(now) {
+	if err != nil || stored == nil || !stored.CapturedAt.Equal(now) || stored.State != "known" ||
+		len(stored.Windows) != 1 || stored.Windows[0].Remaining == nil || *stored.Windows[0].Remaining != remaining {
 		t.Fatalf("manual snapshot replaced: %+v %v", stored, err)
 	}
 

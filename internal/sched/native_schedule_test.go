@@ -149,3 +149,16 @@ func TestNativeCollectorCommandBoundsOutput(t *testing.T) {
 		t.Fatalf("unbounded command output: %d bytes, %v", len(out), err)
 	}
 }
+
+func TestNativeManualUsageRejectsInvalidCollectorConfig(t *testing.T) {
+	home, _, _ := newHome(t)
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"scheduled_jobs":{"usage_import":{"command":[]}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunNativeSchedule(t.Context(), home, UsageImportJob); err == nil {
+		t.Fatal("invalid custom collector fell back to the default")
+	}
+	if _, err := os.Stat(filepath.Join(home, "schedule-reports")); !os.IsNotExist(err) {
+		t.Fatalf("invalid config reached scheduler: %v", err)
+	}
+}

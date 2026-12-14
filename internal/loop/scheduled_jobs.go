@@ -15,6 +15,7 @@ type ScheduledJobConfig struct {
 
 type ScheduledJobsConfig struct {
 	UsageImport, ModelCheck ScheduledJobConfig
+	UsageImportInvalid      bool
 	ProviderEvery           map[string]time.Duration
 	CollectorCommand        []string
 	CollectorFile           string
@@ -41,6 +42,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 	}
 	var jobs map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &jobs); err != nil || jobs == nil {
+		cfg.ScheduledJobs.UsageImportInvalid = true
 		cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs")
 		return
 	}
@@ -66,6 +68,9 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 			len(body.Command) > 0 && body.File != "" ||
 			body.Command != nil && (len(body.Command) == 0 || strings.TrimSpace(body.Command[0]) == "") {
 			cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs."+name)
+			if name == "usage_import" {
+				cfg.ScheduledJobs.UsageImportInvalid = true
+			}
 			continue
 		}
 		job := ScheduledJobConfig{Enabled: body.Enabled, Every: interval}

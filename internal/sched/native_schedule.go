@@ -113,6 +113,9 @@ func runNativeSchedule(ctx context.Context, home, job string, cfg loop.Config, f
 	if !NativeJob(job) {
 		return NativeReport{}, errors.New("unknown built-in schedule")
 	}
+	if job == UsageImportJob && cfg.ScheduledJobs.UsageImportInvalid {
+		return NativeReport{}, errors.New("invalid scheduled_jobs.usage_import configuration")
+	}
 	ctx = runner.WithCompatibleCredentialEnv(ctx, home)
 	now := time.Now().UTC()
 	previous, _ := ReadNativeReport(home, job)

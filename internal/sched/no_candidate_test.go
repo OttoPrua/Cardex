@@ -7,7 +7,19 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/route"
 )
+
+func TestNoCandidateReportsRuleForSharedModel(t *testing.T) {
+	reason := model.RouteReason{
+		Filtered:          []model.FilteredCandidate{{Channel: "agy", Model: "gemini" + route.ChannelModelSeparator + "agy", Reason: route.ReasonSubscriptionRedline}},
+		SubscriptionRules: []model.SubscriptionRuleHit{{Channel: "agy", Model: "gemini", Rule: "agy-weekly", Mode: "on", Action: route.RuleExclude}},
+	}
+	got, show := describeFiltered(noCandidateExplanation{}, nil, reason)
+	if !show || !strings.Contains(got.Hint, "agy/gemini reached subscription rule agy-weekly") {
+		t.Fatalf("no rule hint: %+v", got)
+	}
+}
 
 func TestExplainNoCandidate(t *testing.T) {
 	ctx := context.Background()

@@ -143,6 +143,29 @@ func TestSubscriptionRuleReleaseWindow(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRuleReportsReleaseAndBoostTogether(t *testing.T) {
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "agy", Models: []string{"gemini-4-carbon-high"}}
+	home := t.TempDir()
+	remaining := .04
+	s := quota.Subscription{Provider: "antigravity", Source: "cli", CapturedAt: now, Windows: []quota.SubscriptionWindow{
+		{ID: "gemini-weekly", Period: "weekly", Remaining: &remaining, ResetAt: now.Add(time.Hour)},
+	}}
+	if err := quota.SaveSubscription(home, "", ch.ID, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(home, ch, s.Provider, now); err != nil {
+		t.Fatal(err)
+	}
+	definition := strings.Replace(agyRule, `"demote_below":0.25,`, "", 1)
+	definition = strings.TrimSuffix(definition, "}") + `,"release_within":"24h","boost":[{"reset_within":"24h","remaining_at_least":0.03}]}`
+	p := subscriptionFixturePolicy(t, home, definition, []model.Channel{ch}, now)
+	hits := p.RuleHits[ch.ID][ch.Models[0]]
+	if len(hits) != 2 || hits[0].Action != route.RuleReleased || hits[1].Action != route.RuleBoost {
+		t.Fatalf("want release and boost evidence, got %+v", hits)
+	}
+}
+
 func TestSubscriptionRuleMonthlyBoost(t *testing.T) {
 	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {

@@ -78,6 +78,74 @@ func TestCollectedSubscriptionCreditsRefreshIndependently(t *testing.T) {
 	}
 }
 
+func TestCollectedSubscriptionCreditsOnlyPreserveOAuthWindows(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	oldAt := now.Add(-time.Minute)
+	left := .75
+	old := Subscription{Provider: "codex", Source: "oauth", CapturedAt: oldAt,
+		Windows: []SubscriptionWindow{{ID: "primary", Remaining: &left}}}
+	if err := SaveSubscription(home, "", "codex", old); err != nil {
+		t.Fatal(err)
+	}
+	balance := 4.5
+	incoming := Subscription{Provider: "codex", Source: "codex-cli", Credits: &balance, CreditsAt: now}
+	if saved, err := SaveCollectedSubscription(home, "", "codex", incoming, now, SubscriptionMaxAge); err != nil || !saved {
+		t.Fatalf("credits not saved: %v", err)
+	}
+	got, err := ReadSubscription(home, "", "codex", now)
+	if err != nil || got == nil || got.Source != "oauth" || !got.CapturedAt.Equal(oldAt) || got.State != "known" ||
+		len(got.Windows) != 1 || got.Windows[0].Remaining == nil || *got.Windows[0].Remaining != left ||
+		got.Credits == nil || *got.Credits != balance || !got.CreditsAt.Equal(now) {
+		t.Fatalf("expected OAuth window with original source and new CLI credits: %+v %v", got, err)
+	}
+}
+
+func TestCollectedSubscriptionCreditsOnlyReplaceUnsupportedSnapshot(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	if err := SaveSubscription(home, "", "codex", Subscription{Provider: "codex", State: "unsupported_source"}); err != nil {
+		t.Fatal(err)
+	}
+	credits := 8.
+	incoming := Subscription{Provider: "codex", Source: "codex-cli", Credits: &credits, CreditsAt: now}
+	if saved, err := SaveCollectedSubscription(home, "", "codex", incoming, now, SubscriptionMaxAge); err != nil || !saved {
+		t.Fatalf("credits not saved: %v", err)
+	}
+	got, err := ReadSubscription(home, "", "codex", now)
+	if err != nil || got == nil || got.Source != "codex-cli" || got.Credits == nil || *got.Credits != credits ||
+		!got.CreditsAt.Equal(now) || got.State != "unavailable" {
+		t.Fatalf("expected supported balance without windows: %+v %v", got, err)
+	}
+}
+
+func TestCollectedSubscriptionWindowSourceChangePreservesCredits(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	oldAt, creditsAt := now.Add(-2*time.Minute), now.Add(-time.Minute)
+	oldLeft, newLeft, balance := .75, .5, 4.5
+	old := Subscription{Provider: "codex", Source: "oauth", CapturedAt: oldAt,
+		Windows: []SubscriptionWindow{{ID: "primary", Remaining: &oldLeft}}}
+	if err := SaveSubscription(home, "", "codex", old); err != nil {
+		t.Fatal(err)
+	}
+	for _, incoming := range []Subscription{
+		{Provider: "codex", Source: "codex-cli", Credits: &balance, CreditsAt: creditsAt},
+		{Provider: "codex", Source: "codex-cli", CapturedAt: now,
+			Windows: []SubscriptionWindow{{ID: "primary", Remaining: &newLeft}}},
+	} {
+		if saved, err := SaveCollectedSubscription(home, "", "codex", incoming, now, SubscriptionMaxAge); err != nil || !saved {
+			t.Fatalf("observation not saved: %v", err)
+		}
+	}
+	got, err := ReadSubscription(home, "", "codex", now)
+	if err != nil || got == nil || got.Source != "codex-cli" || !got.CapturedAt.Equal(now) || got.State != "known" ||
+		len(got.Windows) != 1 || got.Windows[0].Remaining == nil || *got.Windows[0].Remaining != newLeft ||
+		got.Credits == nil || *got.Credits != balance || !got.CreditsAt.Equal(creditsAt) {
+		t.Fatalf("expected CLI windows and unchanged credits: %+v %v", got, err)
+	}
+}
+
 func TestCodexBarSubscriptionProviders(t *testing.T) {
 	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct{ provider, source string }{

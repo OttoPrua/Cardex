@@ -272,15 +272,17 @@ func SaveCollectedSubscription(home, group, channel string, s Subscription, now 
 		return false, err
 	}
 	s = s.currentWithAge(now, maxAge)
-	if old != nil && old.Provider == s.Provider && old.Source == s.Source && (!s.CapturedAt.IsZero() || s.Credits != nil) {
+	if old != nil && old.Provider == s.Provider && (!s.CapturedAt.IsZero() || s.Credits != nil) {
 		*old = old.currentWithAge(now, maxAge)
-		keepWindows := olderSubscriptionWindows(s, *old) || (s.CapturedAt.IsZero() && s.Credits != nil)
+		creditsOnly := s.CapturedAt.IsZero() && s.Credits != nil
+		keepWindows := (creditsOnly && len(old.Windows) > 0) ||
+			(old.Source == s.Source && olderSubscriptionWindows(s, *old))
 		newCredits := s.Credits != nil && (old.Credits == nil || !s.CreditsAt.Before(old.CreditsAt))
-		if keepWindows && !newCredits {
+		if (keepWindows || creditsOnly) && !newCredits {
 			return false, nil
 		}
 		if keepWindows {
-			s.CapturedAt, s.Windows = old.CapturedAt, old.Windows
+			s.Source, s.CapturedAt, s.Windows = old.Source, old.CapturedAt, old.Windows
 		}
 		if !newCredits {
 			s.Credits, s.CreditsAt = old.Credits, old.CreditsAt

@@ -270,6 +270,8 @@ func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota
 		native, fallback = collectMiniMax(ctx, cfg.ScheduledJobs.NativeMiniMax, cfg.SubscriptionRouting.MaxAge)
 	case provider == "kimi" && cfg.ScheduledJobs.NativeKimi.Enabled:
 		native, fallback = collectKimi(ctx, cfg.ScheduledJobs.NativeKimi, cfg.SubscriptionRouting.MaxAge)
+	case provider == "codex" && cfg.ScheduledJobs.NativeCodex.Enabled:
+		native, fallback = collectCodex(ctx, cfg.SubscriptionRouting.MaxAge)
 	}
 	if fallback != "" && fallback != "collector_missing" {
 		return native, fallback, ""

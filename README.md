@@ -197,6 +197,18 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 
 使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。缺 key 时以 `fallback_reason: collector_missing` 记录并回退至已配置的命令或文件采集器；401/403、429 或异常响应不回退。
 
+##### Codex CLI 原生额度采集（默认关闭）
+
+需要已确认的 Codex 订阅映射，且 CardeX 进程的 PATH 中有已登录对应 ChatGPT 账号的 `codex`。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"codex":{"enabled":true}}}
+```
+
+CardeX 通过本地 `codex app-server` 调用 `account/rateLimits/read`，不读取登录文件、Cookie 或主动刷新 token，也不发送推理请求。Codex CLI 仍可按其正常机制自行续期；如使用自定义 `CODEX_HOME`，应设置在 CardeX 进程环境中并确认它对应同一映射账号。沿用 CodexBar CLI 的 `primary`（短周期，通常 5 小时）和 `secondary`（周）窗口；credits 余额按独立采集时间保存。
+
+使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。找不到 `codex` 时报告 `fallback_reason: collector_missing`，使用已配置的外部采集器；未登录、协议异常或超时只记录状态，不触发回退。
+
 原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 
 | 供应商 | 已有可靠采集路径 / 本次接受的 JSON `source` | 用户决定授权后如何取得 | 不混淆的边界 |

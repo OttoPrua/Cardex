@@ -230,7 +230,8 @@ func (r SubscriptionRuleConfig) eval(home string, ch model.Channel, name string,
 			if old == nil || next != *old {
 				p.RuleHoldChanges[key] = &next
 			}
-		} else if old != nil {
+		} else if old != nil && !(valid && len(hits) > 0 && hits[0].Action == route.RuleExclude &&
+			w.ID == old.Window && w.ResetAt.IsZero()) {
 			p.RuleHoldChanges[key] = nil
 		}
 		return hits

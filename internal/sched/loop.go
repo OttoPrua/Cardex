@@ -325,7 +325,7 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				}
 				continue
 			}
-			ctx = loop.WithSubscriptionTick(ctx, r.Home)
+			loop.InvalidateSubscriptionTick(ctx)
 		}
 		if info, statErr := os.Stat(attempt.Worktree); statErr != nil || !info.IsDir() {
 			excerpt := attempt.ErrorExcerpt

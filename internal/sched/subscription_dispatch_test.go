@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
 	"github.com/OttoPrua/Cardex/internal/quota"
@@ -316,6 +317,32 @@ func TestSubscriptionGrokExhaustionWaitsForFreshBalance(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(r.Home, "subscription-usage", "exhaustion-*.json"))
 	if err != nil || len(files) != 0 {
 		t.Fatalf("recovery did not remove the hold: %v %v", files, err)
+	}
+}
+
+func TestSubscriptionGrokHoldsRefreshWithinTick(t *testing.T) {
+	r, db, _, now := subscriptionDispatch(t)
+	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	channels := []model.Channel{
+		{ID: "first", Runner: model.RunnerGrok, Models: []string{"grok-4.7"}, Health: model.HealthOK},
+		{ID: "second", Runner: model.RunnerGrok, Models: []string{"grok-4.7"}, Health: model.HealthOK},
+	}
+	for i := range channels {
+		ch := &channels[i]
+		if err := db.CreateChannel(ctx, ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := quota.SaveGrokExhaustion(r.Home, *ch, *now); err != nil {
+			t.Fatal(err)
+		}
+		loop.InvalidateSubscriptionTick(ctx)
+		p := loop.LoadSubscriptionPolicy(ctx, channels, *now)
+		for _, held := range channels[:i+1] {
+			if !p.Exhausted[held.ID] {
+				t.Fatalf("hold missing in same tick: %s", held.ID)
+			}
+		}
 	}
 }
 

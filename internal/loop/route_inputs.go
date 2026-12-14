@@ -41,6 +41,13 @@ func WithSubscriptionTick(ctx context.Context, home string) context.Context {
 	return context.WithValue(ctx, subscriptionTickKey{}, &subscriptionTick{home: home})
 }
 
+func InvalidateSubscriptionTick(ctx context.Context) {
+	if tick, ok := ctx.Value(subscriptionTickKey{}).(*subscriptionTick); ok {
+		tick.loaded = false
+		tick.policy = nil
+	}
+}
+
 func TickSubscriptionPolicy(ctx context.Context) *route.SubscriptionPolicy {
 	if tick, ok := ctx.Value(subscriptionTickKey{}).(*subscriptionTick); ok {
 		return tick.policy

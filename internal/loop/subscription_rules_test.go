@@ -143,6 +143,35 @@ func TestSubscriptionRuleReleaseWindow(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRuleImportedThresholdEquality(t *testing.T) {
+	now := time.Now().UTC()
+	raw := `[{"provider":"antigravity","source":"cli","usage":{"updatedAt":"` + now.Format(time.RFC3339Nano) +
+		`","primary":{"usedPercent":80,"windowMinutes":10080,"resetsAt":"` + now.Add(time.Hour).Format(time.RFC3339Nano) + `"}}}]`
+	s, err := quota.ParseCodexBar(strings.NewReader(raw), "antigravity", now)
+	if err != nil || len(s.Windows) != 1 || s.Windows[0].Remaining == nil {
+		t.Fatalf("invalid import: %+v %v", s, err)
+	}
+	threshold := .2
+	window := s.Windows[0]
+	exclude := SubscriptionRuleConfig{ExcludeBelow: &threshold}
+	demote := SubscriptionRuleConfig{DemoteBelow: &threshold}
+	boost := SubscriptionRuleConfig{}
+	definition := `{"id":"boost","mode":"on","match":{"provider":"antigravity","window":{"period":"weekly"}},"boost":[{"reset_within":"2h","remaining_at_least":0.2}]}`
+	var cfg Config
+	applySubscriptionRouting(&cfg, json.RawMessage(`{"rules":[`+definition+`]}`))
+	if len(cfg.SubscriptionRouting.Rules) != 1 {
+		t.Fatal(cfg.Warnings)
+	}
+	boost = cfg.SubscriptionRouting.Rules[0]
+	ch := model.Channel{ID: "agy"}
+	if len(exclude.hits(ch, "gemini", window, now)) != 0 || len(demote.hits(ch, "gemini", window, now)) != 0 {
+		t.Fatal("80% used incorrectly crossed 20% remaining")
+	}
+	if hits := boost.hits(ch, "gemini", window, now); len(hits) != 1 || hits[0].Action != route.RuleBoost {
+		t.Fatalf("inclusive boost missed at equality: %+v", hits)
+	}
+}
+
 func TestSubscriptionRuleReportsReleaseAndBoostTogether(t *testing.T) {
 	now := time.Now().UTC()
 	ch := model.Channel{ID: "agy", Models: []string{"gemini-4-carbon-high"}}

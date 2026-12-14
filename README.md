@@ -185,6 +185,18 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 
 可先用 `cardex schedule run usage_import --json` 验证，不需要启用周期任务；若要周期运行，再打开 `usage_import.enabled`。原生 key 缺失时，JSON 报告记录 `fallback_reason: collector_missing`，并使用原有的命令采集器（默认 CodexBar，若已配置 JSON 文件则用该文件）；401/403、429 和异常响应只报告状态，不触发外部回退。
 
+##### Kimi Code 原生额度采集（默认关闭）
+
+需要已确认的 Kimi 订阅映射和对应账号的 **Kimi Code API key**。把以下字段合并到现有 `scheduled_jobs.usage_import` 对象：
+
+```json
+{"native":{"kimi":{"enabled":true,"region":"cn","api_key_file":"/absolute/private/kimi.key"}}}
+```
+
+默认用中国区 `api.kimi.com`，国际版 key 设置 `"region":"global"`（`api.kimi.ai`）。用仅当前用户可读的 key 文件（例如权限 `0600`），或省略 `api_key_file`，通过 CardeX 进程的 `CARDEX_API_KIMI_USAGE_KEY` 环境变量提供。不要把 key 写进配置或命令行。原生路径只发送用量 GET，不发模型请求、不读 Cookie 或 CLI 登录文件、不刷新 token、不记录 key 或原始响应。窗口沿用 CodexBar：`primary` 为周额度、`secondary` 为短周期（通常 5 小时），`kimi-monthly` 为 API 返回的共享月池；Code 月度分项不是独立额度。
+
+使用 `cardex schedule run usage_import --json` 手动验证；周期导入另需开启 `usage_import.enabled`。缺 key 时以 `fallback_reason: collector_missing` 记录并回退至已配置的命令或文件采集器；401/403、429 或异常响应不回退。
+
 原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 
 | 供应商 | 已有可靠采集路径 / 本次接受的 JSON `source` | 用户决定授权后如何取得 | 不混淆的边界 |

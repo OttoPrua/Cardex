@@ -178,3 +178,57 @@ func TestNativeGrokMappingFallbackAndExhaustion(t *testing.T) {
 		t.Fatalf("collector changed health: %+v %v", got, err)
 	}
 }
+
+func TestNativeGrokExhaustionRevokedWithSharedMapping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX fake Grok CLI")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("GROK_HOME", t.TempDir())
+	t.Setenv("FAKE_GROK_HOME", os.Getenv("GROK_HOME"))
+	writeFakeGrok(t, bin, grokBillingReply(`{"config":{"prepaidBalance":{}}}`))
+	home, db, _ := newHome(t)
+	ctx := t.Context()
+	first := model.Channel{ID: "grok-a", Runner: model.RunnerGrok, Health: model.HealthOK, SourceGroup: "shared"}
+	second := first
+	second.ID = "grok-b"
+	for _, ch := range []*model.Channel{&first, &second} {
+		if err := db.CreateChannel(ctx, ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := `{"scheduled_jobs":{"usage_import":{"native":{"grok":{"enabled":true}}}}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := quota.SaveMappingConfirmation(home, first, "grok", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.SaveGrokExhaustion(home, first, now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	report, err := RunNativeSchedule(ctx, home, UsageImportJob)
+	if err != nil || len(report.Results) != 1 || report.Results[0].Status != quota.GrokBalanceExhausted {
+		t.Fatalf("expected exhausted import: %+v %v", report, err)
+	}
+	assertActive := func(ch model.Channel, want bool) {
+		t.Helper()
+		if active, recovered := quota.GrokExhaustion(home, ch, quota.SubscriptionSignal{}); active != want || recovered {
+			t.Fatalf("%s: active=%v, recovered=%v, want active=%v", ch.ID, active, recovered, want)
+		}
+	}
+	assertActive(first, true)
+	assertActive(second, true)
+	if err := quota.RevokeMappingConfirmation(home, second); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(first, true)
+	assertActive(second, false)
+	if _, err := quota.SaveMappingConfirmation(home, first, "grok", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(first, true)
+	assertActive(second, false)
+}

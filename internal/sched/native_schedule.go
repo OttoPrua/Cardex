@@ -247,7 +247,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 							for _, ch := range channels {
 								if quota.SubscriptionKey(ch.SourceGroup, ch.ID) == target.mapping.Key &&
 									quota.MappingFingerprint(ch, provider) == target.mapping.Fingerprint {
-									if err := quota.SaveGrokExhaustion(home, ch, snapshot.CapturedAt); err != nil {
+									if err := quota.SaveCollectedGrokExhaustion(home, ch, snapshot.CapturedAt, target.mapping); err != nil {
 										return err
 									}
 								}

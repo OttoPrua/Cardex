@@ -14,10 +14,7 @@ func openRework(t *testing.T) *store.Store {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("CARDEX_HOME", home)
-	st, err := store.Open(filepath.Join(home, "cardex.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := openFixtureDB(t, filepath.Join(home, "cardex.db"))
 	t.Cleanup(func() { _ = st.Close() })
 	return st
 }

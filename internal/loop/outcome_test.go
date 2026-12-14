@@ -27,10 +27,7 @@ func newFx(t *testing.T, mode model.ObjectiveMode) *fx {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("CARDEX_HOME", home)
-	db, err := store.Open(filepath.Join(home, "cardex.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openFixtureDB(t, filepath.Join(home, "cardex.db"))
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
 	project := &model.Project{ID: "p", RepoPath: home}

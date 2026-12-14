@@ -14,10 +14,7 @@ import (
 
 func openLoop(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(t.TempDir() + "/cardex.db")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := openFixtureDB(t, t.TempDir()+"/cardex.db")
 	t.Cleanup(func() { _ = st.Close() })
 	return st
 }

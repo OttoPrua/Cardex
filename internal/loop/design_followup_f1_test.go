@@ -397,10 +397,7 @@ func TestNormalizePlanSplitRecordsBatch(t *testing.T) {
 	t.Run("plan", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("CARDEX_HOME", home)
-		st, err := store.Open(filepath.Join(home, "cardex.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		st := openFixtureDB(t, filepath.Join(home, "cardex.db"))
 		t.Cleanup(func() { _ = st.Close() })
 		obj := seedObjective(t, st, "", model.ModeAuto, model.FreezeSafe)
 		node := seedNode(t, st, obj.ID, "", model.LayerModule)

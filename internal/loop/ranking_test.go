@@ -182,10 +182,7 @@ func plantRankingHome(t *testing.T, home, posModel, family, channelID, channelMo
 			t.Fatal(err)
 		}
 	}
-	db, err := store.Open(filepath.Join(home, "cardex.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openFixtureDB(t, filepath.Join(home, "cardex.db"))
 	defer db.Close()
 	if err := db.CreatePositioning(ctx, &model.Positioning{
 		ID: "pos-" + posModel, Model: posModel, Family: family,
@@ -1158,10 +1155,7 @@ func rankingHome(t *testing.T) (string, *store.Store) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("CARDEX_HOME", home)
-	db, err := store.Open(filepath.Join(home, "cardex.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openFixtureDB(t, filepath.Join(home, "cardex.db"))
 	t.Cleanup(func() { _ = db.Close() })
 	return home, db
 }

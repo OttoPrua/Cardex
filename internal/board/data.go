@@ -223,7 +223,7 @@ func loadSubscriptions(home string, view *channelsView, channels []model.Channel
 	status := quota.SubscriptionStatuses(home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
 	for i := range view.Channels {
 		ch := &view.Channels[i]
-		s, err := quota.ReadSubscription(home, ch.SourceGroup, ch.ID, now)
+		s, err := quota.ReadSubscriptionWithAge(home, ch.SourceGroup, ch.ID, now, cfg.MaxAge)
 		if s != nil || err != nil || status[i].HasMappingOrHold {
 			ch.Mapping = status[i].Mapping
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -39,7 +40,12 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		defer f.Close()
 		r = f
 	}
-	s, err := quota.ParseCodexBar(r, *provider, time.Now())
+	dir, err := resolveHome(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	s, err := quota.ParseCodexBarWithAge(r, *provider, time.Now(), loop.LoadConfig(dir).SubscriptionRouting.MaxAge)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -55,10 +61,7 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		fmt.Fprintln(stderr, "target channel not found")
 		return 1
 	}
-	dir, err := resolveHome(home)
-	if err == nil {
-		err = quota.SaveSubscription(dir, ch.SourceGroup, ch.ID, s)
-	}
+	err = quota.SaveSubscription(dir, ch.SourceGroup, ch.ID, s)
 	if err != nil {
 		fmt.Fprintln(stderr, "cannot save subscription usage")
 		return 1

@@ -135,7 +135,7 @@ cardex channel import-usage --id my-codex-channel --provider codex --input /path
 
 命令只接受 CodexBar `usage --format json` 的单元素数组，支持 `--input -` 从标准输入读取。由用户把选定的供应商账号映射到已有渠道；CardeX 不保留账号邮箱、身份信息、诊断、原始错误或未知字段，**因此不会自动核验该账号与渠道是否相符**。有 `source_group` 的渠道共用该组的一份快照；未设置订阅组则仅属于当前渠道。不同账号应登记在不同订阅组中，不能把 Cursor 的 Grok 共享池登记为独立 Grok 账户余额。
 
-仅在用户明确授权本地采集后，才由用户或获准的本地采集任务运行以下命令；CardeX 自己不会执行它，也不会替用户创建定时任务：
+仅在用户明确授权本地采集后，才运行以下手动导入命令，或开启下文的内置任务。默认不采集：
 
 ```sh
 codexbar usage --provider codex --source cli --format json | cardex channel import-usage --id my-codex-channel --provider codex --input -
@@ -153,7 +153,25 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 
 完整配置示例见[按模型和额度窗口试行](docs/v2/channel-setup.md#按模型和额度窗口试行)。
 
-快照必须有供应商采集时间，**15 分钟内有效**；未来超出 1 分钟、已过重置时间、缺失比例、超出 0–100、非有限数、synthetic placeholder、`usageKnown: false` 或显式 `estimated`/`unknown` confidence 均显示 unknown。合法 0% 剩余仍显示 0%，不解释为缺测。兼容 CodexBar 省略 confidence 的原生响应，但仍严格校验来源、百分比和时间。采集失败的标准 error payload 会覆盖旧快照为 unknown；无效 JSON 被拒绝，已有快照仅在其原有效期内保留，并始终显示采集时间。页面的 5 秒刷新只重读本地快照，**不代表重新采集**。导入不修改渠道健康、本地 quota ledger 或路由权重。
+快照必须有供应商采集时间，**默认 15 分钟内有效**，可用 `subscription_routing.max_age` 调整（例如 `"15m"`）；未来超出 1 分钟、已过重置时间、缺失比例、超出 0–100、非有限数、synthetic placeholder、`usageKnown: false` 或显式 `estimated`/`unknown` confidence 均显示 unknown。合法 0% 剩余仍显示 0%，不解释为缺测。兼容 CodexBar 省略 confidence 的原生响应，但仍严格校验来源、百分比和时间。采集失败的标准 error payload 会覆盖旧快照为 unknown；无效 JSON 被拒绝，已有快照仅在其原有效期内保留，并始终显示采集时间。页面的 5 秒刷新只重读本地快照，**不代表重新采集**。导入不修改渠道健康、本地 quota ledger 或路由权重。
+
+#### 内置额度导入和每周模型核对
+
+两个任务默认关闭；`cardex serve` 运行中可重新读取配置，改动不需重启。开启示例（将这一段合并到现有 `config.json`）：
+
+```json
+{
+  "scheduled_jobs": {
+    "usage_import": {"enabled": true, "every": "10m", "provider_every": {"minimax": "12m"}},
+    "model_check": {"enabled": false, "every": "168h"}
+  }
+}
+```
+
+- **额度导入**只刷新已有确认映射，不自动绑定账号。默认调用 PATH 中的 `codexbar usage --provider {provider} --format json`。没有 CodexBar 时，可用 `"command": ["/absolute/collector", "{provider}"]` 或 `"file": "/absolute/usage/{provider}.json"` 指定同格式采集源（二选一）。只配置可信命令并使用已授权账号。找不到采集源时报告 `collector_missing` 并跳过，其他 provider 照常处理。保证采集间隔小于快照时效；延长间隔不会隐式延长时效。默认采集命令是查用量，不是模型探测；自定义采集器的开销由其实现决定。
+- **模型核对**默认每 168 小时一次；开启或手动运行会向定位表中的已登记模型发送极短探测，**可能消耗额度**。仅写报告，不修改渠道模型、定位、健康或红线。已知列表命令支持 Grok、OpenCode；其余 runner 仍可在 macOS 对普通 CLI 渠道探测。绑定了 engine profile、不支持的 runner 或无沙箱的平台会在报告中标明跳过。报告保存在数据目录 `schedule-reports/`。
+- `cardex schedule list` 显示已开启任务；`cardex schedule run usage_import` 手动执行一次；`cardex schedule report usage_import --json`、`cardex schedule report model_check --json` 只读最后一份报告。
+- **迁移 LaunchAgent**：先备份配置并开启内置导入，验证 `serve` 生成报告且快照时间推进后，再在 Mac 上手动停用原 `local.cardex.subscription-shadow`（`launchctl bootout "gui/$UID/local.cardex.subscription-shadow"`）。CardeX 不会替你停用或删除该任务。不要长期并行运行两个采集器。
 
 原有六家来源审计基于 [CodexBar `1f6da9b`](https://github.com/steipete/CodexBar/tree/1f6da9bec44455288ddee5ef6f3617a803d8eb2a)，Antigravity 与 MiniMax 按 [CodexBar 0.86.0](https://github.com/steipete/CodexBar/tree/v0.86.0) 的源码与脱敏夹具验证，未用真实账号探测：
 

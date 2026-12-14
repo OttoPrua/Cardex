@@ -57,7 +57,7 @@ func TestSignal(t *testing.T) {
 		{name: "age-15m-plus-1ns", sub: aged(SubscriptionMaxAge+time.Nanosecond, window("5h", 0.4, future)), mapping: match, ch: ch, why: ReasonStale},
 		{name: "tighter-max-age-exact", sub: aged(10*time.Minute, window("5h", 0.4, future)), mapping: match, ch: ch, maxAge: 10 * time.Minute, floor: ptr(0.4), floorName: "5h", floorReset: future},
 		{name: "tighter-max-age-plus-1ns", sub: aged(10*time.Minute+time.Nanosecond, window("5h", 0.4, future)), mapping: match, ch: ch, maxAge: 10 * time.Minute, why: ReasonStale},
-		{name: "max-age-cap", sub: aged(20*time.Minute, window("5h", 0.4, future)), mapping: match, ch: ch, maxAge: time.Hour, why: ReasonStale},
+		{name: "extended-max-age", sub: aged(20*time.Minute, window("5h", 0.4, future)), mapping: match, ch: ch, maxAge: time.Hour, floor: ptr(0.4), floorName: "5h", floorReset: future},
 		{name: "captured-plus-1m", sub: capturedSub(knownSub(now, 99, window("5h", 0.4, future)), now.Add(time.Minute)), mapping: match, ch: ch, floor: ptr(0.4), floorName: "5h", floorReset: future},
 		{name: "captured-plus-1m-1ns", sub: capturedSub(knownSub(now, 99, window("5h", 0.4, future)), now.Add(time.Minute+time.Nanosecond)), mapping: match, ch: ch, why: ReasonStale},
 		{name: "captured-zero", sub: capturedSub(knownSub(now, 99, window("5h", 0.4, future)), time.Time{}), mapping: match, ch: ch, why: ReasonUnavailable},
@@ -677,9 +677,9 @@ func countLoads(t *testing.T) (*int, *int) {
 	t.Helper()
 	var subs, maps int
 	prevSub, prevMap := readSubscription, readMappingConfirm
-	readSubscription = func(home, group, channel string, now time.Time) (*Subscription, error) {
+	readSubscription = func(home, group, channel string, now time.Time, maxAge time.Duration) (*Subscription, error) {
 		subs++
-		return prevSub(home, group, channel, now)
+		return prevSub(home, group, channel, now, maxAge)
 	}
 	readMappingConfirm = func(home, key string) (*MappingConfirmation, error) {
 		maps++

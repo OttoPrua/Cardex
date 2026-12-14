@@ -1,0 +1,91 @@
+package loop
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/quota"
+)
+
+type ScheduledJobConfig struct {
+	Enabled bool
+	Every   time.Duration
+}
+
+type ScheduledJobsConfig struct {
+	UsageImport, ModelCheck ScheduledJobConfig
+	ProviderEvery           map[string]time.Duration
+	CollectorCommand        []string
+	CollectorFile           string
+}
+
+func defaultScheduledJobs() ScheduledJobsConfig {
+	return ScheduledJobsConfig{
+		UsageImport:      ScheduledJobConfig{Every: 10 * time.Minute},
+		ModelCheck:       ScheduledJobConfig{Every: 7 * 24 * time.Hour},
+		CollectorCommand: []string{"codexbar", "usage", "--provider", "{provider}", "--format", "json"},
+	}
+}
+
+func (c ScheduledJobsConfig) UsageEvery(provider string) time.Duration {
+	if every := c.ProviderEvery[provider]; every > 0 {
+		return every
+	}
+	return c.UsageImport.Every
+}
+
+func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var jobs map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &jobs); err != nil || jobs == nil {
+		cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs")
+		return
+	}
+	for name, value := range jobs {
+		var body struct {
+			Enabled       bool              `json:"enabled"`
+			Every         string            `json:"every"`
+			ProviderEvery map[string]string `json:"provider_every"`
+			Command       []string          `json:"command"`
+			File          string            `json:"file"`
+		}
+		every := time.Duration(0)
+		switch name {
+		case "usage_import":
+			every = cfg.ScheduledJobs.UsageImport.Every
+		case "model_check":
+			every = cfg.ScheduledJobs.ModelCheck.Every
+		}
+		body.Every = every.String()
+		err := json.Unmarshal(value, &body)
+		interval, parseErr := time.ParseDuration(body.Every)
+		if err != nil || parseErr != nil || interval < time.Minute || every == 0 ||
+			len(body.Command) > 0 && body.File != "" ||
+			body.Command != nil && (len(body.Command) == 0 || strings.TrimSpace(body.Command[0]) == "") {
+			cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs."+name)
+			continue
+		}
+		job := ScheduledJobConfig{Enabled: body.Enabled, Every: interval}
+		if name == "model_check" {
+			cfg.ScheduledJobs.ModelCheck = job
+			continue
+		}
+		cfg.ScheduledJobs.UsageImport = job
+		if body.Command != nil {
+			cfg.ScheduledJobs.CollectorCommand = body.Command
+		}
+		cfg.ScheduledJobs.CollectorFile = body.File
+		cfg.ScheduledJobs.ProviderEvery = make(map[string]time.Duration)
+		for provider, raw := range body.ProviderEvery {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d < time.Minute || !quota.IsSubscriptionProvider(provider) {
+				cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs.usage_import.provider_every entry")
+				continue
+			}
+			cfg.ScheduledJobs.ProviderEvery[provider] = d
+		}
+	}
+}

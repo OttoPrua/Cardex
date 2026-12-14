@@ -39,8 +39,8 @@ func TestSubscriptionRoutingConfig(t *testing.T) {
 	cfg = load(`{"subscription_routing":{"mode":"soft","redline_mode":"enforce","reset_boost_mode":"on","groups":["group:sub"],"floor":0.25,"default_redline":0.1,"max_age":"1h","reset_grace":"1m"}}`)
 	c := cfg.SubscriptionRouting
 	if len(cfg.Warnings) != 0 || c.Mode != "soft" || c.RedlineMode != "enforce" || c.ResetBoostMode != "on" ||
-		!c.Groups["group:sub"] || c.Floor != .25 || c.DefaultRedline != .1 || c.MaxAge != 15*time.Minute || c.ResetGrace != time.Minute {
-		t.Fatalf("legal config did not parse with 15m clamp: %+v / %v", c, cfg.Warnings)
+		!c.Groups["group:sub"] || c.Floor != .25 || c.DefaultRedline != .1 || c.MaxAge != time.Hour || c.ResetGrace != time.Minute {
+		t.Fatalf("legal config did not parse: %+v / %v", c, cfg.Warnings)
 	}
 }
 

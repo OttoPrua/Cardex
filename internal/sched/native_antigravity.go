@@ -11,13 +11,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
 const unsupportedAGYVersion = "unsupported_cli_version"
+const agyQuotaPrefix = "antigravity-quota-summary-"
 
 var agyVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+var agySessionAliases = [...]string{"session", "5h", "5-hour", "five hour", "five-hour"}
 
 func collectAntigravity(ctx context.Context, maxAge time.Duration) (*quota.Subscription, string) {
 	binary, env, status := nativeRPCBinary(ctx, "agy")
@@ -161,8 +164,8 @@ func agyQuotaMinutes(window, id, name string) int {
 	}
 	minutes := 0
 	for _, value := range values {
-		value = strings.TrimSuffix(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "_", "-"), " limit")
-		for _, alias := range []string{"session", "5h", "5-hour", "five hour", "five-hour"} {
+		value = normalizeAGYCadence(value)
+		for _, alias := range agySessionAliases {
 			if value == alias || strings.HasSuffix(value, "-"+alias) {
 				return 300
 			}
@@ -172,6 +175,72 @@ func agyQuotaMinutes(window, id, name string) int {
 		}
 	}
 	return minutes
+}
+
+func normalizeAGYCadence(value string) string {
+	return strings.TrimSuffix(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "_", "-"), " limit")
+}
+
+type agyRateWindow struct {
+	UsedPercent *float64   `json:"usedPercent,omitempty"`
+	Minutes     int        `json:"windowMinutes"`
+	Reset       *time.Time `json:"resetsAt,omitempty"`
+}
+
+type agyNamedWindow struct {
+	ID     string        `json:"id"`
+	Title  string        `json:"title"`
+	Known  bool          `json:"usageKnown"`
+	Window agyRateWindow `json:"window"`
+}
+
+func (w agyNamedWindow) slot() string {
+	id, title := strings.ToLower(w.ID), strings.ToLower(w.Title)
+	switch {
+	case strings.Contains(id, "gemini"):
+		return "primary"
+	case strings.Contains(id, "3p") || strings.Contains(id, "third-party"):
+		return "secondary"
+	case strings.Contains(title, "gemini"):
+		return "primary"
+	case strings.Contains(title, "claude") || strings.Contains(title, "gpt"):
+		return "secondary"
+	}
+	return ""
+}
+
+func (w agyNamedWindow) ordinaryGemini() bool {
+	name, ok := strings.CutPrefix(normalizeAGYCadence(w.ID), agyQuotaPrefix+"gemini-")
+	if !ok {
+		return false
+	}
+	for _, alias := range agySessionAliases {
+		if name == alias {
+			return true
+		}
+	}
+	return name == "weekly"
+}
+
+func (w agyNamedWindow) preferredTo(other agyNamedWindow) bool {
+	if w.ordinaryGemini() != other.ordinaryGemini() {
+		return w.ordinaryGemini()
+	}
+	if *w.Window.UsedPercent != *other.Window.UsedPercent {
+		return *w.Window.UsedPercent > *other.Window.UsedPercent
+	}
+	return strings.ToLower(w.Title) < strings.ToLower(other.Title)
+}
+
+func agyGroupTitle(title string) string {
+	lower := strings.ToLower(title)
+	if strings.Contains(lower, "gemini") && !strings.ContainsFunc(title, unicode.IsNumber) {
+		return "Gemini"
+	}
+	if strings.Contains(lower, "claude") || strings.Contains(lower, "gpt") {
+		return "Claude/GPT"
+	}
+	return title
 }
 
 func parseAGYReport(out []byte, now time.Time, maxAge time.Duration) (*quota.Subscription, string) {
@@ -192,10 +261,11 @@ func parseAGYReport(out []byte, now time.Time, maxAge time.Duration) (*quota.Sub
 	if json.Unmarshal(out, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
 		return nil, "invalid_snapshot"
 	}
-	var windows []map[string]any
+	var windows []agyNamedWindow
+	slots := make(map[string]agyNamedWindow)
 	seen := make(map[string]bool)
 	for _, group := range report.Command.Data.Groups {
-		title := agyQuotaLabel(group.DisplayName, group.CamelName, group.Name, "Quota")
+		title := agyGroupTitle(agyQuotaLabel(group.DisplayName, group.CamelName, group.Name, "Quota"))
 		for _, bucket := range group.Buckets {
 			id := agyQuotaLabel(bucket.BucketID, bucket.CamelBucketID, bucket.ID)
 			if id == "" || seen[id] {
@@ -203,26 +273,42 @@ func parseAGYReport(out []byte, now time.Time, maxAge time.Duration) (*quota.Sub
 			}
 			seen[id] = true
 			label := agyQuotaLabel(bucket.DisplayName, bucket.CamelName, bucket.Name, id)
-			window := map[string]any{"windowMinutes": agyQuotaMinutes(bucket.Window, id, label)}
+			window := agyRateWindow{Minutes: agyQuotaMinutes(bucket.Window, id, label)}
+			switch window.Minutes {
+			case 300:
+				label = "5-hour"
+			case 10080:
+				label = "weekly"
+			}
 			if at, err := time.Parse(time.RFC3339Nano, agyQuotaLabel(bucket.Reset, bucket.CamelReset)); err == nil {
-				window["resetsAt"] = at
+				window.Reset = &at
 			}
 			fraction := bucket.fraction()
 			known := !bucket.Disabled && fraction != nil && *fraction >= 0 && *fraction <= 1
 			if known {
-				window["usedPercent"] = (1 - *fraction) * 100
+				used := 100 - *fraction*100
+				window.UsedPercent = &used
 			}
-			windows = append(windows, map[string]any{
-				"id": "antigravity-quota-summary-" + id, "title": title + " " + label, "usageKnown": known, "window": window,
-			})
+			named := agyNamedWindow{ID: agyQuotaPrefix + id, Title: title + " " + label, Known: known, Window: window}
+			windows = append(windows, named)
+			if slot := named.slot(); known && slot != "" {
+				if old, ok := slots[slot]; !ok || named.preferredTo(old) {
+					slots[slot] = named
+				}
+			}
 		}
 	}
 	if len(windows) == 0 {
 		return nil, "invalid_snapshot"
 	}
+	usage := map[string]any{"updatedAt": now, "extraRateWindows": windows}
+	for slot, representative := range slots {
+		usage[slot] = representative.Window
+	}
 	normalized, err := json.Marshal([]map[string]any{{
 		"provider": "antigravity", "source": "cli",
-		"usage": map[string]any{"updatedAt": now, "extraRateWindows": windows},
+		"usage":            usage,
+		"rateWindowLabels": map[string]string{"primary": "Gemini Models", "secondary": "Claude and GPT"},
 	}})
 	if err != nil {
 		return nil, "invalid_snapshot"

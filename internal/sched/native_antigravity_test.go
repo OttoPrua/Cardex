@@ -76,8 +76,14 @@ func TestNativeAntigravityCLI(t *testing.T) {
 			if got == nil {
 				return
 			}
-			if got.Provider != "antigravity" || got.Source != "cli" || len(got.Windows) != 5 {
+			if got.Provider != "antigravity" || got.Source != "cli" || len(got.Windows) != 7 {
 				t.Fatalf("unexpected snapshot: %+v", got)
+			}
+			for i, slot := range []string{"primary", "secondary"} {
+				w := got.Windows[i]
+				if w.ID != slot || w.Period != "weekly" || !w.ResetAt.Equal(reset) {
+					t.Fatalf("unexpected representative: %+v", w)
+				}
 			}
 			for i, want := range []struct {
 				id, period string
@@ -90,13 +96,52 @@ func TestNativeAntigravityCLI(t *testing.T) {
 				{"3p-weekly", "weekly", .8, reset},
 				{"3p-5h", "5h", -1, time.Time{}},
 			} {
-				w := got.Windows[i]
+				w := got.Windows[i+2]
 				if w.ID != "antigravity-quota-summary-"+want.id || w.Period != want.period || !w.ResetAt.Equal(want.reset) ||
 					(w.Remaining != nil) != (want.remaining >= 0) || w.Remaining != nil && math.Abs(*w.Remaining-want.remaining) > 1e-12 {
 					t.Fatalf("unexpected window: %+v; want %+v", w, want)
 				}
 			}
 		})
+	}
+}
+
+func TestNativeAntigravityCodexBarWindowParity(t *testing.T) {
+	now := time.Now().UTC()
+	report := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Gemini 4 Argon","buckets":[{"id":"gemini-argon-wtu-weekly","window":"weekly","remaining_fraction":0.07}]},
+		{"name":"Gemini Models","buckets":[
+			{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8},
+			{"id":"gemini-5h limit","remaining_fraction":0.5}]},
+		{"name":"Claude and GPT","buckets":[
+			{"id":"3p-weekly","window":"weekly","remaining_fraction":0.27},
+			{"id":"3p-5h","window":"5h","remaining_fraction":0.01,"disabled":true}]}]}}}`)
+	got, status := parseAGYReport(report, now, quota.SubscriptionMaxAge)
+	if got == nil || status != "known" {
+		t.Fatalf("unexpected snapshot status %q", status)
+	}
+	want := map[string]struct {
+		minutes   int
+		remaining float64
+	}{
+		"primary":   {300, .5},
+		"secondary": {10080, .27},
+		"antigravity-quota-summary-gemini-weekly":           {10080, .8},
+		"antigravity-quota-summary-gemini-5h limit":         {300, .5},
+		"antigravity-quota-summary-gemini-argon-wtu-weekly": {10080, .07},
+		"antigravity-quota-summary-3p-weekly":               {10080, .27},
+		"antigravity-quota-summary-3p-5h":                   {300, -1},
+	}
+	for _, w := range got.Windows {
+		expected, ok := want[w.ID]
+		if !ok || w.WindowMinutes != expected.minutes || (w.Remaining == nil) != (expected.remaining < 0) ||
+			w.Remaining != nil && math.Abs(*w.Remaining-expected.remaining) > 1e-12 {
+			t.Fatalf("unexpected window %+v", w)
+		}
+		delete(want, w.ID)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing CodexBar window IDs: %v", want)
 	}
 }
 

@@ -40,9 +40,24 @@ type Config struct {
 	// at merge time when it repeats the last card acceptance command.
 	// Empty config leaves it false, so merge checks stay as they are.
 	DeduplicateAppendedTest bool
+	// BlockedReviewRecovery records which frozen-diff fact is missing and
+	// can open a new review after that evidence is restored. Empty config
+	// leaves it false, so review handoff and merge stay as they are.
+	BlockedReviewRecovery bool
 
 	SubscriptionRouting SubscriptionRoutingConfig
 }
+
+// Frozen-diff gap names recorded on a blocked review. They are data, not verdicts.
+const (
+	FrozenDiffCandidateHeadEmpty      = "candidate_head_empty"
+	FrozenDiffCandidateHeadInvalid    = "candidate_head_invalid"
+	FrozenDiffCandidateHeadMismatch   = "candidate_head_mismatch"
+	FrozenDiffRecordedBaseEmpty       = "recorded_base_empty"
+	FrozenDiffRecordedBaseInvalid     = "recorded_base_invalid"
+	FrozenDiffRecordedBaseNotAncestor = "recorded_base_not_ancestor"
+	FrozenDiffRecordedBaseMismatch    = "recorded_base_mismatch"
+)
 
 // DefaultConfig returns the design defaults. Research is one quarter of design.
 func DefaultConfig() Config {
@@ -118,6 +133,7 @@ func LoadConfig(home string) Config {
 	applyNotify(&cfg, top)
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
+	applyBlockedReviewRecovery(&cfg, top["blocked_review_recovery"])
 	raw, ok := top["loop"]
 	if !ok {
 		return cfg
@@ -248,9 +264,24 @@ func applyDeduplicateAppendedTest(cfg *Config, raw json.RawMessage) {
 	cfg.DeduplicateAppendedTest = enabled
 }
 
+// applyBlockedReviewRecovery enables the recovery path only for the exact
+// string "on". Absent, empty, and every other value leave review and merge
+// behavior unchanged.
+func applyBlockedReviewRecovery(cfg *Config, raw json.RawMessage) {
+	if len(bytesTrim(raw)) == 0 || string(bytesTrim(raw)) == "null" {
+		return
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "blocked_review_recovery unparsable")
+		return
+	}
+	cfg.BlockedReviewRecovery = value == "on"
+}
+
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "incremental_review_admission":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission":
 		return true
 	default:
 		return false

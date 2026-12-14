@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -207,9 +208,122 @@ func TestAcceptanceResume(t *testing.T) {
 		fx.assertRefused(t, harvest.ResumeReasonCanceled)
 		fx.assertTimeoutRetry(t)
 	})
+
+	t.Run("deliver fails then disposes cached pass", func(t *testing.T) {
+		fx := newResumeFixture(t, boolPtr(true), boolPtr(true), true)
+		card, err := fx.db.GetCard(context.Background(), fx.cardID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		card.Kind = model.KindDesign
+		if err := fx.db.UpdateCard(context.Background(), &card); err != nil {
+			t.Fatal(err)
+		}
+		const conclusion = "resume-kept-conclusion"
+		writeResumeFile(t, fx.repo, ".cardex-result.md", "## 结论\n"+conclusion+"\n")
+		if err := os.MkdirAll(filepath.Dir(fx.evidence("output.log")), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fx.evidence("output.log"), []byte("resume-excerpt-line\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var seen []harvest.Result
+		real := fx.r.Dispose
+		fx.r.Dispose = func(ctx context.Context, card *model.Card, res harvest.Result) error {
+			seen = append(seen, res)
+			if len(seen) == 1 {
+				return errors.New("deliver down")
+			}
+			return real(ctx, card, res)
+		}
+		ctx := harvest.WithAcceptanceBudget(context.Background(), 2*time.Second)
+		if err := fx.r.harvest(ctx, fx.db); err == nil || !strings.Contains(err.Error(), "deliver down") {
+			t.Fatalf("first deliver: %v", err)
+		}
+		att, err := fx.db.GetAttempt(context.Background(), fx.attemptID)
+		if err != nil || att.Outcome != "" || fx.eventCount(t, "dev_disposed") != 0 || fx.eventCount(t, "loop.absorbed") != 0 {
+			t.Fatalf("attempt handled: %+v disposed %d absorbed %d %v", att, fx.eventCount(t, "dev_disposed"), fx.eventCount(t, "loop.absorbed"), err)
+		}
+		notes := fx.resumeNotes(t)
+		if len(notes) != 1 || notes[0].Outcome != string(model.OutcomePassed) || !strings.Contains(notes[0].ResultText, conclusion) {
+			t.Fatalf("note %+v", notes)
+		}
+		lines := markerLines(t, fx.marker)
+		stamp := fx.evidenceStamp(t)
+		if err := fx.r.harvest(ctx, fx.db); err != nil {
+			t.Fatal(err)
+		}
+		if markerLines(t, fx.marker) != lines {
+			t.Fatalf("acceptance reran: %d", markerLines(t, fx.marker))
+		}
+		if got := fx.evidenceStamp(t); !sameStamp(stamp, got) {
+			t.Fatal("cached pass rewrote evidence")
+		}
+		if len(seen) != 2 {
+			t.Fatalf("deliveries %d", len(seen))
+		}
+		got := seen[1]
+		if got.Outcome != model.OutcomePassed || !strings.Contains(got.ResultText, conclusion) || got.ResultText != seen[0].ResultText {
+			t.Fatalf("result text %q", got.ResultText)
+		}
+		if !strings.Contains(got.Evidence, "acceptance=ok") || got.Evidence != seen[0].Evidence {
+			t.Fatalf("evidence %q", got.Evidence)
+		}
+		if !strings.Contains(got.Excerpt, "resume-excerpt-line") || got.Excerpt != seen[0].Excerpt {
+			t.Fatalf("excerpt %q", got.Excerpt)
+		}
+		if !sameClaims(got.Claims, seen[0].Claims) || !claimPath(got.Claims, "b.go") {
+			t.Fatalf("claims %+v", got.Claims)
+		}
+		fresh, err := fx.db.GetCard(context.Background(), fx.cardID)
+		if err != nil || fresh.Status != model.CardDone || strings.Contains(fresh.WaitReason, "unusable_design_result") {
+			t.Fatalf("card %+v %v", fresh, err)
+		}
+		if !claimPath(fresh.Claims, "b.go") {
+			t.Fatalf("stored claims %+v", fresh.Claims)
+		}
+		cards, err := fx.db.ListCards(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range cards {
+			if item.Kind == model.KindNormalize {
+				t.Fatalf("bad_artifact %+v", item)
+			}
+		}
+		settled, err := fx.db.GetAttempt(context.Background(), fx.attemptID)
+		if err != nil || settled.Outcome != model.OutcomePassed {
+			t.Fatalf("attempt %+v %v", settled, err)
+		}
+		fx.assertPendingNotPassed(t)
+		if fx.launches != 0 {
+			t.Fatalf("executor launches %d", fx.launches)
+		}
+	})
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func sameClaims(a, b []model.Claim) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func claimPath(claims []model.Claim, path string) bool {
+	for _, claim := range claims {
+		if claim.Path == path {
+			return true
+		}
+	}
+	return false
+}
 
 type resumeFixture struct {
 	home, repo, base, head string

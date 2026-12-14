@@ -13,8 +13,8 @@ import (
 )
 
 // cachedAcceptancePass is a resume that already passed for this pending record.
-// The caller delivers it without Harvest, so stage evidence is not invalidated
-// and the candidate is not submitted again.
+// The caller delivers the result stored with that pass and does not Harvest,
+// so stage evidence is not invalidated and acceptance is not run again.
 func (r *Runner) cachedAcceptancePass(ctx context.Context, db *store.Store, attempt model.Attempt) (harvest.Result, bool, error) {
 	pending, err := harvest.LoadAcceptancePending(r.Home, attempt)
 	if err != nil {
@@ -24,7 +24,7 @@ func (r *Runner) cachedAcceptancePass(ctx context.Context, db *store.Store, atte
 	if err != nil || !ok || note.Outcome != string(model.OutcomePassed) {
 		return harvest.Result{}, false, err
 	}
-	return harvest.Result{Outcome: model.OutcomePassed}, true, nil
+	return resultFromResumeNote(note), true, nil
 }
 
 // resumeAcceptance reruns acceptance for one pending record and, when that
@@ -60,13 +60,13 @@ func (r *Runner) resumeAcceptance(ctx context.Context, db *store.Store, attempt 
 	}
 	if noted && note.Outcome != "" {
 		if note.Outcome == string(model.OutcomePassed) {
-			return harvest.Result{Outcome: model.OutcomePassed}, true, nil
+			return resultFromResumeNote(note), true, nil
 		}
 		return harvested, false, nil
 	}
 	in := r.resumeInput(ctx, db, card, attempt)
 	if reason := harvest.AcceptanceResumeBlock(ctx, in, pending, obj.Status); reason != "" {
-		if err := loop.NoteAcceptanceResume(ctx, db, resumeNote(pending, "", reason)); err != nil {
+		if err := loop.NoteAcceptanceResume(ctx, db, resumeNote(pending, harvest.Result{}, reason)); err != nil {
 			return harvested, false, err
 		}
 		return harvested, false, nil
@@ -77,20 +77,44 @@ func (r *Runner) resumeAcceptance(ctx context.Context, db *store.Store, attempt 
 	}
 	// The pending file stays pending. Pass, failure, and a second timeout are
 	// all recorded on the event; only a pass is disposed as a pass.
-	if err := loop.NoteAcceptanceResume(ctx, db, resumeNote(pending, string(res.Outcome), "")); err != nil {
+	// The event is written before deliver, so it keeps the result a later
+	// cache hit must hand to disposition without harvesting again.
+	if err := loop.NoteAcceptanceResume(ctx, db, resumeNote(pending, res, "")); err != nil {
 		return harvested, false, err
 	}
 	return res, true, nil
 }
 
-func resumeNote(pending model.AcceptancePending, outcome, reason string) loop.AcceptanceResumeNote {
-	return loop.AcceptanceResumeNote{
+func resumeNote(pending model.AcceptancePending, res harvest.Result, reason string) loop.AcceptanceResumeNote {
+	note := loop.AcceptanceResumeNote{
 		AttemptID:        pending.AttemptID,
 		CardID:           pending.CardID,
 		CandidateHead:    pending.CandidateHead,
 		AcceptanceDigest: pending.AcceptanceDigest,
-		Outcome:          outcome,
+		Outcome:          string(res.Outcome),
 		Reason:           reason,
+	}
+	if res.Outcome == "" {
+		return note
+	}
+	note.ResultText = res.ResultText
+	note.Claims = append([]model.Claim(nil), res.Claims...)
+	note.Evidence = res.Evidence
+	note.Excerpt = res.Excerpt
+	note.ErrorClass = string(res.ErrorClass)
+	note.TimeoutSource = res.TimeoutSource
+	return note
+}
+
+func resultFromResumeNote(note loop.AcceptanceResumeNote) harvest.Result {
+	return harvest.Result{
+		Outcome:       model.Outcome(note.Outcome),
+		ErrorClass:    model.ErrorClass(note.ErrorClass),
+		TimeoutSource: note.TimeoutSource,
+		Excerpt:       note.Excerpt,
+		Claims:        append([]model.Claim(nil), note.Claims...),
+		Evidence:      note.Evidence,
+		ResultText:    note.ResultText,
 	}
 }
 

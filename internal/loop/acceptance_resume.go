@@ -14,14 +14,22 @@ import (
 const EventAcceptanceResume = "acceptance_resume"
 
 // AcceptanceResumeNote is the event payload. Outcome is empty when resume
-// did not run. Reason is a stable refusal token.
+// did not run. Reason is a stable refusal token. An execution also keeps the
+// result that disposition needs, because the note is written before deliver
+// and a later pass does not harvest again.
 type AcceptanceResumeNote struct {
-	AttemptID        string `json:"attempt_id"`
-	CardID           string `json:"card_id"`
-	CandidateHead    string `json:"candidate_head"`
-	AcceptanceDigest string `json:"acceptance_digest"`
-	Outcome          string `json:"outcome,omitempty"`
-	Reason           string `json:"reason,omitempty"`
+	AttemptID        string        `json:"attempt_id"`
+	CardID           string        `json:"card_id"`
+	CandidateHead    string        `json:"candidate_head"`
+	AcceptanceDigest string        `json:"acceptance_digest"`
+	Outcome          string        `json:"outcome,omitempty"`
+	Reason           string        `json:"reason,omitempty"`
+	ResultText       string        `json:"result_text,omitempty"`
+	Claims           []model.Claim `json:"claims,omitempty"`
+	Evidence         string        `json:"evidence,omitempty"`
+	Excerpt          string        `json:"excerpt,omitempty"`
+	ErrorClass       string        `json:"error_class,omitempty"`
+	TimeoutSource    string        `json:"timeout_source,omitempty"`
 }
 
 // Matches reports that this note is for the same pending record.

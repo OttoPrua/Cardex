@@ -43,6 +43,41 @@ func TestCollectedSubscriptionWindowOrder(t *testing.T) {
 	}
 }
 
+func TestCollectedSubscriptionCreditsRefreshIndependently(t *testing.T) {
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	for _, mode := range []string{"older windows", "equal windows", "credits only"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			oldLeft, oldCredits, newCredits := .8, 1., 5.
+			old := Subscription{Provider: "codex", Source: "codex-cli", CapturedAt: now.Add(-time.Minute),
+				Windows: []SubscriptionWindow{{ID: "primary", Remaining: &oldLeft}}, Credits: &oldCredits, CreditsAt: now.Add(-time.Minute)}
+			if err := SaveSubscription(home, "", "codex", old); err != nil {
+				t.Fatal(err)
+			}
+			incoming := old
+			incoming.Credits, incoming.CreditsAt = &newCredits, now
+			switch mode {
+			case "older windows":
+				newLeft := .1
+				incoming.CapturedAt = old.CapturedAt.Add(-time.Second)
+				incoming.Windows = []SubscriptionWindow{{ID: "primary", Remaining: &newLeft}}
+			case "credits only":
+				incoming.CapturedAt, incoming.Windows = time.Time{}, nil
+			}
+			saved, err := SaveCollectedSubscription(home, "", "codex", incoming, now, SubscriptionMaxAge)
+			if err != nil || !saved {
+				t.Fatalf("credits not saved: %v", err)
+			}
+			got, err := ReadSubscription(home, "", "codex", now)
+			if err != nil || got == nil || got.Credits == nil || *got.Credits != newCredits || !got.CreditsAt.Equal(now) ||
+				!got.CapturedAt.Equal(old.CapturedAt) || len(got.Windows) != 1 ||
+				got.Windows[0].Remaining == nil || *got.Windows[0].Remaining != oldLeft {
+				t.Fatalf("expected new credits and unchanged usage: %+v %v", got, err)
+			}
+		})
+	}
+}
+
 func TestCodexBarSubscriptionProviders(t *testing.T) {
 	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct{ provider, source string }{

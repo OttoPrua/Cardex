@@ -25,7 +25,29 @@ const (
 	disposeAttemptKey
 	disposeStoreKey
 	disposeReceiptKey
+	designIssueBoundKey
 )
+
+// designIssueBinding is the harvest payload for this Dispose call.
+// An empty payload is still bound: it must not fall through to some other attempt.
+type designIssueBinding struct {
+	text string
+}
+
+func withBoundDesignIssue(ctx context.Context, text string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, designIssueBoundKey, designIssueBinding{text: text})
+}
+
+func boundDesignIssue(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	b, ok := ctx.Value(designIssueBoundKey).(designIssueBinding)
+	return b.text, ok
+}
 
 // WithHome tells Dispose which CARDEX_HOME holds cardex.db.
 func WithHome(ctx context.Context, home string) context.Context {
@@ -483,6 +505,9 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 		return nil, err
 	}
 	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: snap, now: time.Now().UTC()}
+	// ResultText is this attempt's harvest payload. decideHarvest uses it for
+	// a design issue and does not read an older attempt's result file instead.
+	st.ctx = withBoundDesignIssue(st.ctx, res.ResultText)
 	current, ok := st.snap.card(card.ID)
 	if !ok {
 		current = *card

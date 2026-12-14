@@ -267,21 +267,12 @@ func spikeQuestionID(body string) string {
 	return ""
 }
 
-func (d Deps) absorbDevReview(ctx context.Context, obj model.Objective, card model.Card, result string, outcome model.Outcome) error {
+func (d Deps) absorbDevReview(ctx context.Context, obj model.Objective, card model.Card, attemptID, result string, outcome model.Outcome) error {
+	if err := d.recordDesignIssue(ctx, obj, card, attemptID, result, outcome); err != nil {
+		return err
+	}
 	secs := splitSections(result)
 	problem := strings.TrimSpace(secs["设计问题"])
-	if problem != "" && card.Node != "" {
-		if _, err := d.questions().Create(ctx, model.Question{
-			Objective: obj.ID,
-			Scope:     card.Node,
-			ScopeKind: "node",
-			Kind:      model.QuestionReopen,
-			Text:      problem,
-			Options:   []string{"同意", "拒绝"},
-		}); err != nil {
-			return err
-		}
-	}
 	if card.Kind == model.KindReview && problem == "" && passedReview(secs["复核结论"]) && card.Node != "" && freezePassAllowed(card.Status, outcome) {
 		raw, err := json.Marshal(reviewBind{Design: card.ID})
 		if err != nil {
@@ -292,6 +283,79 @@ func (d Deps) absorbDevReview(ctx context.Context, obj model.Objective, card mod
 		}
 	}
 	return d.markAbsorbed(ctx, card.ID, nil)
+}
+
+// recordDesignIssue stores one current dev or review design issue.
+// A node gets an unanswered reopen question. A card with no node gets one
+// management event. Neither path approves the reopen, queues a merge, or
+// creates a design card. An empty section, a non-current attempt, and a
+// repeated harvest of the same attempt leave those records unchanged.
+func (d Deps) recordDesignIssue(ctx context.Context, obj model.Objective, card model.Card, attemptID, result string, outcome model.Outcome) error {
+	if card.Kind != model.KindDev && card.Kind != model.KindReview {
+		return nil
+	}
+	problem := strings.TrimSpace(splitSections(result)["设计问题"])
+	if problem == "" || d.Store == nil {
+		return nil
+	}
+	if card.Status == model.CardCanceled || skippedOutcome(outcome, card.Status) {
+		return nil
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return nil
+	}
+	current, err := d.currentAttemptID(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	if current != attemptID {
+		return nil
+	}
+	done, err := d.hasEvent(ctx, attemptKey(attemptID), designIssueHarvestedEvent)
+	if err != nil || done {
+		return err
+	}
+	nodeID := strings.TrimSpace(card.Node)
+	if nodeID == "" {
+		raw, err := json.Marshal(map[string]string{
+			"objective": obj.ID,
+			"card":      card.ID,
+			"attempt":   attemptID,
+			"kind":      string(card.Kind),
+			"problem":   problem,
+			"reason":    "card has no node",
+		})
+		if err != nil {
+			return err
+		}
+		entity := "objective:" + obj.ID
+		if strings.TrimSpace(obj.ID) == "" {
+			entity = "card:" + card.ID
+		}
+		if err := d.Store.AppendEvent(ctx, &model.Event{Entity: entity, Type: designIssueUnscopedEvent, Data: raw}); err != nil {
+			return err
+		}
+	} else if _, err := d.questions().Create(ctx, model.Question{
+		Objective: obj.ID,
+		Scope:     nodeID,
+		ScopeKind: "node",
+		Kind:      model.QuestionReopen,
+		Text:      problem,
+		Options:   []string{"同意", "拒绝"},
+	}); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]string{
+		"card":    card.ID,
+		"attempt": attemptID,
+		"node":    nodeID,
+		"problem": problem,
+	})
+	if err != nil {
+		return err
+	}
+	return d.noteEvent(ctx, attemptKey(attemptID), designIssueHarvestedEvent, raw)
 }
 
 func (d Deps) createSpike(ctx context.Context, obj model.Objective, node model.DesignNode, q model.OpenQuestion) error {
@@ -2254,7 +2318,7 @@ func (d Deps) absorbAttemptTx(ctx context.Context, obj model.Objective, card mod
 			return err
 		}
 	case model.KindDev, model.KindReview:
-		if err := d.absorbDevReview(ctx, obj, card, text, outcome); err != nil {
+		if err := d.absorbDevReview(ctx, obj, card, attemptID, text, outcome); err != nil {
 			return err
 		}
 	case model.KindNormalize:

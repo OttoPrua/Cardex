@@ -97,6 +97,12 @@ func (st *step) decideHarvest(card model.Card, attempt model.Attempt) error {
 	if err := st.apply(card, attempt); err != nil {
 		return err
 	}
+	if saved, ok := st.snap.card(card.ID); ok {
+		card = saved
+	}
+	if err := st.recordHarvestedDesignIssue(card, attempt); err != nil {
+		return err
+	}
 	if !designKind(card.Kind) || !designFailureOutcome(attempt.Outcome) {
 		return nil
 	}
@@ -109,6 +115,24 @@ func (st *step) decideHarvest(card model.Card, attempt model.Attempt) error {
 	}
 	st.snap.putCard(current)
 	return nil
+}
+
+// recordHarvestedDesignIssue applies ## 设计问题 from the current dev or review
+// harvest. Dispose binds ResultText; a non-empty payload wins over the attempt
+// file. An empty payload uses this attempt's own result file.
+func (st *step) recordHarvestedDesignIssue(card model.Card, attempt model.Attempt) error {
+	if card.Kind != model.KindDev && card.Kind != model.KindReview || st.db == nil {
+		return nil
+	}
+	d := Deps{Store: st.db}
+	return d.recordDesignIssue(st.ctx, st.snap.obj, card, attempt.ID, st.designIssueResult(attempt), attempt.Outcome)
+}
+
+func (st *step) designIssueResult(attempt model.Attempt) string {
+	if text, ok := boundDesignIssue(st.ctx); ok && strings.TrimSpace(text) != "" {
+		return text
+	}
+	return readResult(attempt)
 }
 
 func (st *step) apply(card model.Card, attempt model.Attempt) error {

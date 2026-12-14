@@ -2,6 +2,7 @@ package loop
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,6 +20,18 @@ type ScheduledJobsConfig struct {
 	ProviderEvery           map[string]time.Duration
 	CollectorCommand        []string
 	CollectorFile           string
+	NativeMiniMax           MiniMaxCollectorConfig
+}
+
+type MiniMaxCollectorConfig struct {
+	Enabled    bool   `json:"enabled"`
+	Region     string `json:"region"`
+	APIKeyFile string `json:"api_key_file"`
+}
+
+func (c MiniMaxCollectorConfig) valid() bool {
+	return (c.Region == "" || c.Region == "global" || c.Region == "cn") &&
+		(c.APIKeyFile == "" || filepath.IsAbs(c.APIKeyFile))
 }
 
 func defaultScheduledJobs() ScheduledJobsConfig {
@@ -53,6 +66,9 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 			ProviderEvery map[string]string `json:"provider_every"`
 			Command       []string          `json:"command"`
 			File          string            `json:"file"`
+			Native        struct {
+				MiniMax MiniMaxCollectorConfig `json:"minimax"`
+			} `json:"native"`
 		}
 		every := time.Duration(0)
 		switch name {
@@ -64,7 +80,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 		body.Every = every.String()
 		err := json.Unmarshal(value, &body)
 		interval, parseErr := time.ParseDuration(body.Every)
-		if err != nil || parseErr != nil || interval < time.Minute || every == 0 ||
+		if err != nil || parseErr != nil || interval < time.Minute || every == 0 || !body.Native.MiniMax.valid() ||
 			len(body.Command) > 0 && body.File != "" ||
 			body.Command != nil && (len(body.Command) == 0 || strings.TrimSpace(body.Command[0]) == "") {
 			cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs."+name)
@@ -83,6 +99,7 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 			cfg.ScheduledJobs.CollectorCommand = body.Command
 		}
 		cfg.ScheduledJobs.CollectorFile = body.File
+		cfg.ScheduledJobs.NativeMiniMax = body.Native.MiniMax
 		cfg.ScheduledJobs.ProviderEvery = make(map[string]time.Duration)
 		for provider, raw := range body.ProviderEvery {
 			d, err := time.ParseDuration(raw)

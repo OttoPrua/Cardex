@@ -29,11 +29,12 @@ const (
 )
 
 type JobResult struct {
-	Provider string    `json:"provider,omitempty"`
-	Channel  string    `json:"channel,omitempty"`
-	Model    string    `json:"model,omitempty"`
-	Status   string    `json:"status"`
-	At       time.Time `json:"at"`
+	Provider       string    `json:"provider,omitempty"`
+	Channel        string    `json:"channel,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	Status         string    `json:"status"`
+	FallbackReason string    `json:"fallback_reason,omitempty"`
+	At             time.Time `json:"at"`
 }
 
 type NativeReport struct {
@@ -221,7 +222,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 			results = append(results, JobResult{Provider: provider, Status: "ambiguous_subscription_mapping", At: now})
 			continue
 		}
-		snapshot, status := collectUsage(ctx, cfg, provider)
+		snapshot, status, fallback := collectUsage(ctx, cfg, provider)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -248,7 +249,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 							state = "older_snapshot"
 						}
 					}
-					results = append(results, JobResult{Provider: provider, Channel: target.channel.ID, Status: state, At: now})
+					results = append(results, JobResult{Provider: provider, Channel: target.channel.ID, Status: state, FallbackReason: fallback, At: now})
 				}
 				continue
 			}
@@ -256,12 +257,25 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 		if status != "collector_missing" {
 			status = "channel_read_failed"
 		}
-		results = append(results, JobResult{Provider: provider, Status: status, At: now})
+		results = append(results, JobResult{Provider: provider, Status: status, FallbackReason: fallback, At: now})
 	}
 	return results, nil
 }
 
-func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string) {
+func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string, string) {
+	fallback := ""
+	if provider == "minimax" && cfg.ScheduledJobs.NativeMiniMax.Enabled {
+		snapshot, status := collectMiniMax(ctx, cfg.ScheduledJobs.NativeMiniMax, cfg.SubscriptionRouting.MaxAge)
+		if status != "collector_missing" {
+			return snapshot, status, ""
+		}
+		fallback = status
+	}
+	snapshot, status := collectExternalUsage(ctx, cfg, provider)
+	return snapshot, status, fallback
+}
+
+func collectExternalUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string) {
 	spec := cfg.ScheduledJobs
 	expand := func(s string) string { return strings.ReplaceAll(s, "{provider}", provider) }
 	var input io.Reader

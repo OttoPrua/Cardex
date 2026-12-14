@@ -2370,23 +2370,7 @@ func (st *step) complete() error {
 		}
 		return st.openComparisonCandidate(pin, excluded, custody)
 	}
-	ok, err := acceptancePasses(st.ctx, st.snap.project.RepoPath, obj.IntegrationBranch, obj.Acceptance.Commands, roots.Load(st.home).EffectiveScratch(st.snap.project.ScratchDir))
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-	st.snap.obj.Status = model.ObjectiveDoneCandidate
-	if err := st.saveObjective(); err != nil {
-		return err
-	}
-	text := "objective is a done candidate; approve to merge the integration branch locally"
-	if obj.Mode == model.ModeAuto {
-		text += st.doneReport()
-	}
-	_, err = st.openQuestion(model.QuestionDone, obj.ID, "objective", text, true)
-	return err
+	return st.finishOrdinaryAcceptance(obj)
 }
 
 func (st *step) allFrozen() bool {

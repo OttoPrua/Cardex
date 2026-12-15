@@ -198,7 +198,7 @@ func recoverPin(ctx context.Context, db *store.Store, c model.Card, obj model.Ob
 		return route.RecoveryAuthorization{}, retryError("there is no recorded channel to recover")
 	}
 	channel, err := db.GetChannel(ctx, channelID)
-	if err != nil || channel.Health != model.HealthOK || (modelName != "" && !slices.Contains(channel.Models, modelName)) {
+	if err != nil || channel.HealthBlocksModel(modelName) || (modelName != "" && !slices.Contains(channel.Models, modelName)) {
 		return route.RecoveryAuthorization{}, retryError("the recorded recovery channel or model is unavailable")
 	}
 	return route.RecoveryAuthorization{Route: model.Route{Channel: channelID, Model: modelName}, Question: questionID, Attempt: latest.ID, AutoRoute: auto.EventID}, nil

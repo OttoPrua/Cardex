@@ -14,7 +14,7 @@ import (
 // Write-capable runs use --mode accept-edits plus --dangerously-skip-permissions.
 // accept-edits without that flag is the interactive shape v1 marks as needing a person.
 // Empty config effort is the v1 default "high". A thinking model, or a model
-// that already ends in -low, -medium, or -high, omits --effort.
+// that already ends in -low, -medium, -high, or -xhigh, omits --effort.
 type AGY struct{}
 
 var _ Runner = AGY{}
@@ -74,7 +74,7 @@ func agyOmitsEffort(model string) bool {
 	if strings.Contains(m, "thinking") {
 		return true
 	}
-	for _, suffix := range []string{"-low", "-medium", "-high"} {
+	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
 		if strings.HasSuffix(m, suffix) {
 			return true
 		}

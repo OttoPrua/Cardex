@@ -58,7 +58,7 @@ func TestAGYBuildSnapshot(t *testing.T) {
 	if !argPair(cmd, "--effort", "high") {
 		t.Fatalf("default argv missing --effort high: %q", cmd)
 	}
-	for _, modelName := range []string{"gemini-4-argon-medium", "gemini-4-argon-low", "gemini-4-argon-high"} {
+	for _, modelName := range []string{"gemini-4-argon-medium", "gemini-4-argon-low", "gemini-4-argon-high", "gemini-4-neon-xhigh"} {
 		got, _, err := (runner.AGY{}).Build(runner.LaunchSpec{Model: modelName, PromptPath: path})
 		if err != nil {
 			t.Fatal(err)

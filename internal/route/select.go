@@ -222,7 +222,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	ch, chosen, found := findPinTarget(req.Channels, channelID, modelName)
 	// A model-only pin with no healthy provider stays on the pin path.
 	// matchPinned returns ErrPinnedUnavailable instead of the candidate pool.
-	if channelID == "" && found && ch.Health != model.HealthOK {
+	if channelID == "" && found && ch.HealthBlocksModel(modelName) {
 		return false
 	}
 	modelToUse := modelName
@@ -286,7 +286,7 @@ func findPinTarget(channels []model.Channel, channelID, modelName string) (model
 		if modelName == "" || !offers(ch, modelName) {
 			continue
 		}
-		if ch.Health == model.HealthOK && !ch.CompatibleRuntimeHeld() {
+		if !ch.HealthBlocksModel(modelName) && !ch.CompatibleRuntimeHeld() {
 			return ch, modelName, true
 		}
 		if !found {
@@ -338,12 +338,12 @@ func matchPinned(channels []model.Channel, channelID, modelName string) (model.C
 			if ch.ID != channelID {
 				continue
 			}
-			if ch.Health != model.HealthOK || ch.CompatibleRuntimeHeld() {
+			if ch.HealthBlocksModel(modelName) || ch.CompatibleRuntimeHeld() {
 				return model.Channel{}, "", ErrPinnedUnavailable
 			}
 			chosen := modelName
-			if chosen == "" && len(ch.Models) > 0 {
-				chosen = ch.Models[0]
+			if chosen == "" {
+				chosen = ch.FirstUsableModel()
 			}
 			return ch, chosen, nil
 		}
@@ -355,7 +355,7 @@ func matchPinned(channels []model.Channel, channelID, modelName string) (model.C
 		if !offers(ch, modelName) || ch.CompatibleRuntimeHeld() {
 			continue
 		}
-		if ch.Health == model.HealthOK {
+		if !ch.HealthBlocksModel(modelName) {
 			return ch, modelName, nil
 		}
 		if !found {
@@ -363,7 +363,7 @@ func matchPinned(channels []model.Channel, channelID, modelName string) (model.C
 			found = true
 		}
 	}
-	if found && fallback.Health != model.HealthOK {
+	if found && fallback.HealthBlocksModel(modelName) {
 		return model.Channel{}, "", ErrPinnedUnavailable
 	}
 	return model.Channel{}, "", ErrPinnedUnavailable
@@ -464,7 +464,7 @@ func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) 
 	if req.AvoidChannels[c.ch.ID] {
 		return ReasonPriorFailure
 	}
-	if c.ch.Health != model.HealthOK {
+	if c.ch.HealthBlocksModel(c.modelName) {
 		return ReasonHealth
 	}
 	inUse := 0

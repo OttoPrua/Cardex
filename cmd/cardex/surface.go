@@ -689,6 +689,9 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 		// prevent the operator from taking this identity out of routing.
 		if previouslyCompatible && deactivationOnly {
 			ch.Health = requestedHealth
+			if requestedHealth == model.HealthDegraded {
+				ch.LastError = model.MarkManualDegraded(ch.LastError)
+			}
 			return db.UpdateChannel(ctx, &ch)
 		}
 		if missing {
@@ -736,6 +739,12 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 			val := model.Health(strings.TrimSpace(*health))
 			if val.Valid() {
 				ch.Health = val
+				if val == model.HealthDegraded {
+					ch.LastError = model.MarkManualDegraded(ch.LastError)
+				}
+				if val == model.HealthOK {
+					ch.LastError = model.ClearHealthScope(ch.LastError)
+				}
 			} else {
 				notes = append(notes, "health "+*health)
 				if !ch.Health.Valid() {
@@ -815,6 +824,7 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 			}
 			if ch.Health == model.HealthOK {
 				ch.Health = model.HealthDegraded
+				ch.LastError = model.MarkManualDegraded(ch.LastError)
 			}
 		}
 		if missing {

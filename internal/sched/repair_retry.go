@@ -35,7 +35,7 @@ func (r *Runner) recoveryTarget(ctx context.Context, db *store.Store, card model
 		}
 		return model.Route{}, false, nil
 	}
-	bad, _, err := channelUnusable(ctx, target.Channel, channels, quotas, r.now())
+	bad, _, err := channelUnusable(ctx, target.Channel, target.Model, channels, quotas, r.now())
 	if err != nil {
 		return target, false, err
 	}

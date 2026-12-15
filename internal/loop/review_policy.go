@@ -240,7 +240,13 @@ func reviewConstraintMet(channels []model.Channel, rows []model.Positioning, cha
 		if channel != "" && ch.ID != channel {
 			continue
 		}
-		if ch.Health != "" && ch.Health != model.HealthOK {
+		if modelName != "" && ch.HealthBlocksModel(modelName) {
+			if channel != "" {
+				return false
+			}
+			continue
+		}
+		if modelName == "" && ch.HealthBlocksModel("") {
 			if channel != "" {
 				return false
 			}
@@ -254,6 +260,9 @@ func reviewConstraintMet(channels []model.Channel, rows []model.Positioning, cha
 			names = []string{modelName}
 		}
 		for _, name := range names {
+			if ch.HealthBlocksModel(name) {
+				continue
+			}
 			if modelMeetsFloor(rows, ch, name, floor) {
 				return true
 			}

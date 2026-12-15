@@ -95,7 +95,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		// current eligible routes, but also never change an explicit API pin.
 		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
-	if !found || ch.Health != model.HealthOK {
+	if !found || ch.HealthBlocksModel(saved.Model) {
 		why := pinReasonMissing
 		health := ""
 		if found {
@@ -526,7 +526,7 @@ func launchRequest(card model.Card, obj model.Objective, channels []model.Channe
 func releaseUnusablePin(ctx context.Context, now time.Time, card model.Card, obj model.Objective, channels []model.Channel, quotas route.Quotas) (model.Card, model.Objective, []model.Channel, pinRelease, error) {
 	var rel pinRelease
 	if card.Channel != "" {
-		bad, reason, err := channelUnusable(ctx, card.Channel, channels, quotas, now)
+		bad, reason, err := channelUnusable(ctx, card.Channel, card.Model, channels, quotas, now)
 		if err != nil {
 			return card, obj, nil, pinRelease{}, err
 		}
@@ -542,7 +542,7 @@ func releaseUnusablePin(ctx context.Context, now time.Time, card model.Card, obj
 		return releaseModelPin(ctx, now, card, obj, channels, quotas, card.Model)
 	}
 	if obj.Channel != "" {
-		bad, reason, err := channelUnusable(ctx, obj.Channel, channels, quotas, now)
+		bad, reason, err := channelUnusable(ctx, obj.Channel, obj.Model, channels, quotas, now)
 		if err != nil {
 			return card, obj, nil, pinRelease{}, err
 		}
@@ -590,7 +590,7 @@ func withoutUnusableModelCarriers(ctx context.Context, name string, channels []m
 	for i := range channels {
 		ch := channels[i]
 		if channelOffers(ch, name) {
-			bad, _, err := channelUnusable(ctx, ch.ID, channels, quotas, now)
+			bad, _, err := channelUnusable(ctx, ch.ID, name, channels, quotas, now)
 			if err != nil {
 				return nil, err
 			}
@@ -630,7 +630,7 @@ func usableModelCarriers(ctx context.Context, now time.Time, card model.Card, ob
 	return true, filtered, nil
 }
 
-func channelUnusable(ctx context.Context, id string, channels []model.Channel, quotas route.Quotas, now time.Time) (bool, string, error) {
+func channelUnusable(ctx context.Context, id, modelName string, channels []model.Channel, quotas route.Quotas, now time.Time) (bool, string, error) {
 	if id == "" {
 		return false, "", nil
 	}
@@ -647,7 +647,7 @@ func channelUnusable(ctx context.Context, id string, channels []model.Channel, q
 	if found.CompatibleRuntimeHeld() {
 		return true, route.ReasonCompatibleRuntime, nil
 	}
-	if found.Health != model.HealthOK {
+	if found.HealthBlocksModel(modelName) {
 		return true, route.ReasonHealth, nil
 	}
 	blocked, err := quotaBlocked(ctx, quotas, id, now)
@@ -675,7 +675,7 @@ func modelPinUnusable(ctx context.Context, name string, channels []model.Channel
 			continue
 		}
 		saw = true
-		if ch.Health != model.HealthOK || ch.CompatibleRuntimeHeld() {
+		if ch.HealthBlocksModel(name) || ch.CompatibleRuntimeHeld() {
 			continue
 		}
 		held, err := quotaBlocked(ctx, quotas, ch.ID, now)

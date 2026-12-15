@@ -157,6 +157,7 @@ func ObserveGrokBillingExhaustion(home string, ch model.Channel, snapshot Subscr
 func applyPoolSnapshot(records map[string]exhaustionObservation, pool ExhaustionPool, snapshot Subscription, now time.Time) bool {
 	changed := false
 	healthy := map[string]bool{}
+	datedEmpty := map[string]bool{}
 	canonical := map[string]bool{}
 	if pool.Provider == "antigravity" {
 		for _, w := range snapshot.Windows {
@@ -185,11 +186,16 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		if prior, seen := healthy[scope]; !seen || prior {
 			healthy[scope] = !empty
 		}
-		changed = putPoolObservation(records, "window:"+id, exhaustionObservation{scope, snapshot.CapturedAt, w.ResetAt, empty}) || changed
+		if putPoolObservation(records, "window:"+id, exhaustionObservation{scope, snapshot.CapturedAt, w.ResetAt, empty}) {
+			changed = true
+			if empty && !w.ResetAt.IsZero() {
+				datedEmpty[scope] = true
+			}
+		}
 	}
 	for scope, positive := range healthy {
 		id := "runtime:" + scope
-		if positive {
+		if positive || (datedEmpty[scope] && records[id].Empty && records[id].Reset.IsZero()) {
 			changed = putPoolObservation(records, id, exhaustionObservation{Scope: scope, At: snapshot.CapturedAt}) || changed
 		}
 	}

@@ -107,3 +107,27 @@ func TestExhaustionPoolRejectsSnapshotNotNewerThanLock(t *testing.T) {
 		t.Fatal("stale snapshot extended a newer lock beyond its trusted reset")
 	}
 }
+
+func TestExhaustionPoolUsesSnapshotResetForUndatedRuntimeHold(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "codex", Runner: model.RunnerCodex}
+	if _, err := SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	pool := PoolForChannel(home, ch)
+	if err := ObserveRuntimeExhaustion(home, pool, "", now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	reset := now.Add(time.Hour)
+	zero := 0.
+	snapshot := Subscription{Provider: "codex", Source: "codex-cli", CapturedAt: now.Add(time.Second),
+		Windows: []SubscriptionWindow{{ID: "primary", Remaining: &zero, ResetAt: reset}}}
+	if err := ObserveSnapshotExhaustion(home, ch, snapshot, snapshot.CapturedAt, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if !ActiveExhaustion(home, pool, reset.Add(-time.Second)).Blocks(pool, "") ||
+		ActiveExhaustion(home, pool, reset).Blocks(pool, "") {
+		t.Fatal("pool must block until the snapshot's reset and release at that reset")
+	}
+}

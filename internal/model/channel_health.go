@@ -1,6 +1,9 @@
 package model
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+)
 
 const unavailableModelPrefix = "unavailable: model "
 
@@ -18,29 +21,50 @@ func SplitHealthScope(lastError string) (scope string, models []string, diagnost
 	if !strings.HasPrefix(s, healthScopePrefix) {
 		return "", nil, s
 	}
-	end := strings.Index(s, "]")
-	if end < 0 {
-		return "", nil, s
-	}
-	body := s[len(healthScopePrefix):end]
-	diagnostic = strings.TrimSpace(s[end+1:])
-	switch {
-	case body == healthScopeManual:
+	rest := s[len(healthScopePrefix):]
+	if strings.HasPrefix(rest, healthScopeManual+"]") {
+		diagnostic = strings.TrimSpace(rest[len(healthScopeManual)+1:])
 		return healthScopeManual, nil, diagnostic
-	case strings.HasPrefix(body, healthScopeModels):
-		for _, part := range strings.Split(body[len(healthScopeModels):], ",") {
+	}
+	if strings.HasPrefix(rest, healthScopeModels) {
+		payload := rest[len(healthScopeModels):]
+		if strings.HasPrefix(payload, "[") {
+			var decoded []string
+			dec := json.NewDecoder(strings.NewReader(payload))
+			if err := dec.Decode(&decoded); err != nil {
+				return "", nil, s
+			}
+			after := payload[dec.InputOffset():]
+			if !strings.HasPrefix(after, "]") {
+				return "", nil, s
+			}
+			for _, name := range decoded {
+				if name != "" && !containsModel(models, name) {
+					models = append(models, name)
+				}
+			}
+			if len(models) == 0 {
+				return "", nil, strings.TrimSpace(after[1:])
+			}
+			return "models", models, strings.TrimSpace(after[1:])
+		}
+		end := strings.Index(payload, "]")
+		if end < 0 {
+			return "", nil, s
+		}
+		for _, part := range strings.Split(payload[:end], ",") {
 			name := strings.TrimSpace(part)
 			if name != "" && !containsModel(models, name) {
 				models = append(models, name)
 			}
 		}
+		diagnostic = strings.TrimSpace(payload[end+1:])
 		if len(models) == 0 {
 			return "", nil, diagnostic
 		}
 		return "models", models, diagnostic
-	default:
-		return "", nil, s
 	}
+	return "", nil, s
 }
 
 // JoinHealthScope stores scope in front of diagnostic. An empty scope returns diagnostic.
@@ -61,7 +85,11 @@ func JoinHealthScope(scope string, models []string, diagnostic string) string {
 		if len(clean) == 0 {
 			return diagnostic
 		}
-		prefix = healthScopePrefix + healthScopeModels + strings.Join(clean, ", ") + "]"
+		encoded, err := json.Marshal(clean)
+		if err != nil {
+			return diagnostic
+		}
+		prefix = healthScopePrefix + healthScopeModels + string(encoded) + "]"
 	default:
 		return diagnostic
 	}

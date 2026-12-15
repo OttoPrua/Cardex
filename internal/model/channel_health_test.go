@@ -104,3 +104,32 @@ func TestHealthScopeSurvivesDiagnosticOverwrite(t *testing.T) {
 		t.Fatalf("clear scope kept %q", cleared)
 	}
 }
+
+func TestBracketedModelIDStaysQuarantined(t *testing.T) {
+	bracketed := "claude-fable-5-1-reversed[1m]"
+	comma := "model,with,commas"
+	stored := MarkModelQuarantine("", []string{bracketed, comma}, "unavailable: model "+bracketed+": unknown model")
+	stored = PreserveHealthScope(stored, "quota blocked until 2026-12-15T12:00:00Z")
+	ch := Channel{
+		ID:        "claude",
+		Models:    []string{bracketed, comma, "healthy"},
+		Health:    HealthDegraded,
+		LastError: stored,
+	}
+	if !ch.HealthBlocksModel(bracketed) || !ch.HealthBlocksModel(comma) {
+		t.Fatalf("encoded quarantine lost a model id: %s", ch.LastError)
+	}
+	if ch.HealthBlocksModel("healthy") {
+		t.Fatalf("healthy sibling blocked: %s", ch.LastError)
+	}
+
+	legacy := Channel{
+		ID:        "agy",
+		Models:    []string{"gemini-4-carbon-high", "gemini-4-neon-high"},
+		Health:    HealthDegraded,
+		LastError: "[health-scope:models=gemini-4-carbon-high] unavailable: model gemini-4-carbon-high",
+	}
+	if !legacy.HealthBlocksModel("gemini-4-carbon-high") || legacy.HealthBlocksModel("gemini-4-neon-high") {
+		t.Fatalf("legacy comma scope changed: %s", legacy.LastError)
+	}
+}

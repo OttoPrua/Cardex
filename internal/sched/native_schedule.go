@@ -232,7 +232,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 	}
 	results := []JobResult{}
 	for _, provider := range providers {
-		recheck := exhaustionRecheck(home, targets[provider], cfg, provider, now)
+		recheck := !force && exhaustionRecheck(home, targets[provider], cfg, provider, now)
 		every := cfg.ScheduledJobs.UsageEvery(provider)
 		if recheck && cfg.ScheduledJobs.ExhaustionEvery > 0 {
 			every = cfg.ScheduledJobs.ExhaustionEvery

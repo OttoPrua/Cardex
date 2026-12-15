@@ -142,6 +142,17 @@ func TestNativeExhaustionRecheckNoExternalFallback(t *testing.T) {
 	if !quota.ActiveExhaustion(home, pool, now).Blocks(pool, "") {
 		t.Fatal("failed recheck cleared exhausted pool")
 	}
+	if cfg.ScheduledJobs.UsageImport.Enabled {
+		t.Fatal("fixture unexpectedly enables the background schedule")
+	}
+	report, err := RunNativeSchedule(t.Context(), home, UsageImportJob)
+	if err != nil || len(report.Results) != 1 || report.Results[0].Status != "known" ||
+		report.Results[0].FallbackReason != "collector_missing" {
+		t.Fatalf("manual run did not use the configured fallback: %+v, %v", report, err)
+	}
+	if quota.ActiveExhaustion(home, pool, now).Blocks(pool, "") {
+		t.Fatal("positive manual fallback snapshot did not clear exhausted pool")
+	}
 	cfg.ScheduledJobs.NativeCodex.Enabled = false
 	run(now, "known")
 }

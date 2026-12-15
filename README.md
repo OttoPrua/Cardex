@@ -169,6 +169,7 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 ```
 
 - **额度导入**只刷新已有确认映射，不自动绑定账号。默认调用 PATH 中的 `codexbar usage --provider {provider} --format json`。没有 CodexBar 时，可用 `"command": ["/absolute/collector", "{provider}"]` 或 `"file": "/absolute/usage/{provider}.json"` 指定同格式采集源（二选一）。只配置可信命令并使用已授权账号。找不到采集源时报告 `collector_missing` 并跳过，其他 provider 照常处理。保证采集间隔小于快照时效；延长间隔不会隐式延长时效。默认采集命令是查用量，不是模型探测；自定义采集器的开销由其实现决定。
+- **耗尽复查**：已启用原生采集且确认映射唯一的 Codex、Kimi、Grok、MiniMax 和 Antigravity，额度池耗尽期间改用 `scheduled_jobs.usage_import.exhaustion_every`（默认 `"15m"`，最小 `"1m"`）。复查不回退到外部采集器；原生查询失败不会解锁。额度恢复后回到正常采集间隔。
 - **模型核对**默认每 168 小时一次；开启或手动运行会向定位表中的已登记模型发送极短探测，**可能消耗额度**。仅写报告，不修改渠道模型、定位、健康或红线。已知列表命令支持 Grok、OpenCode；其余 runner 仍可在 macOS 对普通 CLI 渠道探测。绑定了 engine profile、不支持的 runner 或无沙箱的平台会在报告中标明跳过。报告保存在数据目录 `schedule-reports/`。
 - `cardex schedule list` 显示已开启任务；`cardex schedule run usage_import` 手动执行一次；`cardex schedule report usage_import --json`、`cardex schedule report model_check --json` 只读最后一份报告。
 - **迁移 LaunchAgent**：先备份配置并开启内置导入，验证 `serve` 生成报告且快照时间推进后，再在 Mac 上手动停用原 `local.cardex.subscription-shadow`（`launchctl bootout "gui/$UID/local.cardex.subscription-shadow"`）。CardeX 不会替你停用或删除该任务。不要长期并行运行两个采集器。

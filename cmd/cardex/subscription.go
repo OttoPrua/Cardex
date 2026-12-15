@@ -64,8 +64,14 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 	}
 	err = db.WithWriteTx(context.Background(), func(context.Context) error {
 		now := time.Now()
-		if _, err := quota.SaveCollectedSubscription(dir, ch.SourceGroup, ch.ID, s, now, maxAge); err != nil {
+		saved, err := quota.SaveCollectedSubscription(dir, ch.SourceGroup, ch.ID, s, now, maxAge)
+		if err != nil {
 			return err
+		}
+		if saved {
+			if err := quota.ObserveSnapshotExhaustion(dir, ch, s, now, maxAge); err != nil {
+				return err
+			}
 		}
 		stored, err := quota.ReadSubscriptionWithAge(dir, ch.SourceGroup, ch.ID, now, maxAge)
 		if stored != nil {
@@ -83,7 +89,57 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 const confirmUsageParams = "--id <channel> --provider <provider> | --id <channel> --revoke | --list [--json]"
 
 func isChannelSubscriptionRecord(args []string) bool {
-	return len(args) > 1 && args[0] == "channel" && (args[1] == "confirm-usage" || args[1] == "clear-redline-hold")
+	return len(args) > 1 && args[0] == "channel" && (args[1] == "confirm-usage" || args[1] == "clear-redline-hold" || args[1] == "clear-exhaustion-pool")
+}
+
+func channelClearExhaustionPool(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("channel clear-exhaustion-pool", "clear the exhaustion state for the channel's subscription pool", "--id <channel> [--json]", stdout, stderr)
+	id := fs.String("id", "", "channel identifying the pool")
+	if code, ok := parseSet(fs, args); !ok {
+		return code
+	}
+	if *id == "" || fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "channel clear-exhaustion-pool requires --id <channel>")
+		return 2
+	}
+	dir, err := resolveHome(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	db, err := openStore(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer db.Close()
+	var pool quota.ExhaustionPool
+	err = db.WithWriteTx(context.Background(), func(ctx context.Context) error {
+		ch, err := db.GetChannel(ctx, *id)
+		if err != nil {
+			return err
+		}
+		pool = quota.PoolForChannel(dir, ch)
+		if pool.Provider == "grok" {
+			channels, err := db.ListChannels(ctx)
+			if err != nil {
+				return err
+			}
+			for _, item := range channels {
+				if quota.PoolForChannel(dir, item) == pool {
+					if err := quota.ClearGrokExhaustion(dir, item.ID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return quota.ClearExhaustionPool(dir, pool, time.Now())
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return emit(stdout, asJSON, map[string]string{"provider": pool.Provider, "key": pool.Key, "status": "cleared"}, pool.Key+"\tcleared")
 }
 
 func channelClearRedlineHold(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {

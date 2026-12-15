@@ -9,6 +9,16 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
+var subscriptionEmptyRe = regexp.MustCompile(`(?i)\b(?:usage limit (?:reached|exceeded)|(?:hit|reached) (?:your|the) (?:[a-z]+ )?usage limit|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|out of (?:extra usage|usage credits|credits))\b`)
+
+func ConfirmedSubscriptionExhaustion(class model.ErrorClass, excerpt string, output []byte) bool {
+	if class == model.ErrorSubscriptionExhausted {
+		return true
+	}
+	return class == model.ErrorQuotaHit &&
+		(subscriptionEmptyRe.MatchString(excerpt) || subscriptionEmptyRe.MatchString(errorScan(output, "")))
+}
+
 // Patterns are ported from v1 failure_class.go and wait_error_fact.go.
 // input_too_long, executor_crash, in_flight, unknown, and cancellation have
 // no v2 ErrorClass and stay unclassified.

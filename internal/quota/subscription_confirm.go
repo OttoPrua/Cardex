@@ -37,11 +37,15 @@ func SaveMappingConfirmation(home string, ch model.Channel, provider string, con
 		Fingerprint: MappingFingerprint(ch, provider),
 		ConfirmedAt: confirmedAt,
 	}
-	if provider == "grok" {
-		old, err := readMappingConfirmation(home, m.Key)
-		if err == nil && mappingDecision(old, m.Key, provider, ch) == "" {
+	old, err := readMappingConfirmation(home, m.Key)
+	if err == nil && mappingDecision(old, m.Key, provider, ch) == "" {
+		m.PoolID = old.poolIdentity()
+		if provider == "grok" {
 			m.GrokHoldID = old.grokHoldIdentity()
-		} else {
+		}
+	} else {
+		m.PoolID = rand.Text()
+		if provider == "grok" {
 			m.GrokHoldID = rand.Text()
 		}
 	}
@@ -49,6 +53,13 @@ func SaveMappingConfirmation(home string, ch model.Channel, provider string, con
 		return MappingConfirmation{}, err
 	}
 	return m, nil
+}
+
+func (m MappingConfirmation) poolIdentity() string {
+	if m.PoolID != "" {
+		return m.PoolID
+	}
+	return m.Fingerprint + ":" + m.ConfirmedAt.UTC().Format(time.RFC3339Nano)
 }
 
 func (m MappingConfirmation) grokHoldIdentity() string {

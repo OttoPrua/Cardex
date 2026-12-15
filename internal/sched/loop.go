@@ -272,6 +272,12 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			continue
 		}
 		if classifying {
+			if err := r.observePoolFailure(ctx, db, attempt); err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
 			if attempt.Outcome == "" {
 				attempt.Outcome = model.OutcomeNoOutput
 				pctx, cancel := classifyPersistContext(ctx)
@@ -327,6 +333,12 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 			loop.InvalidateSubscriptionTick(ctx)
+		}
+		if err := r.observePoolFailure(ctx, db, attempt); err != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+				return err
+			}
+			continue
 		}
 		if info, statErr := os.Stat(attempt.Worktree); statErr != nil || !info.IsDir() {
 			excerpt := attempt.ErrorExcerpt
@@ -940,6 +952,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if ch, ok := channelByID(channels, rt.Channel); ok {
 		d.Runner = ch.Runner
 		d.CompatibleBindingID = runner.CompatibleBindingID(ch.EngineProfile)
+		if pool := quota.PoolForChannel(r.Home, ch); ch.Runner != "fake" && pool.Mapping != "" {
+			d.ExhaustionPoolID = pool.Identity()
+		}
 	}
 	if d.Tier != model.TierNone {
 		selected := reason.SelectedTier(rt)

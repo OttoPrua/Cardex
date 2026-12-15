@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -576,13 +577,13 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		return nil
 	}
 	if dec.OtherChannel {
-		channelID, modelName, waiting, err := st.nextRoute(card, attempt.Route.Channel, attempt.Outcome == model.OutcomeSubscriptionExhausted, subscriptionWaiting)
+		channelID, modelName, waiting, err := st.nextRoute(card, attempt.Route, attempt.Outcome == model.OutcomeSubscriptionExhausted, subscriptionWaiting, strings.HasPrefix(previousWait, poolRetryPrefix))
 		if err != nil {
 			return err
 		}
-		if waiting {
+		if waiting != "" {
 			card.Status = model.CardWaiting
-			card.WaitReason = subscriptionRetryPrefix + attempt.ID
+			card.WaitReason = waiting + attempt.ID
 			if card.WaitReason == previousWait {
 				return nil
 			}
@@ -683,9 +684,10 @@ func backoffDeadline(reason string) (time.Time, bool) {
 }
 
 const subscriptionRetryPrefix = "subscription-redline-retry:"
+const poolRetryPrefix = "subscription-pool-retry:"
 
 func WaitingForSubscriptionRetry(card model.Card) bool {
-	return card.Status == model.CardWaiting && strings.HasPrefix(card.WaitReason, subscriptionRetryPrefix)
+	return card.Status == model.CardWaiting && (strings.HasPrefix(card.WaitReason, subscriptionRetryPrefix) || strings.HasPrefix(card.WaitReason, poolRetryPrefix))
 }
 
 // ResumeSubscriptionRetry also serves manual objectives, which Tick does not advance via DevStep.
@@ -716,7 +718,7 @@ func (st *step) retrySubscriptionRoutes() error {
 
 func (st *step) retrySubscriptionRoute(card model.Card) error {
 	if WaitingForSubscriptionRetry(card) {
-		id := strings.TrimPrefix(card.WaitReason, subscriptionRetryPrefix)
+		id := strings.TrimPrefix(strings.TrimPrefix(card.WaitReason, subscriptionRetryPrefix), poolRetryPrefix)
 		if attempt := st.attempt(card.ID, id); attempt.ID != "" {
 			return st.reschedule(card, attempt, Decision{OtherChannel: true})
 		}
@@ -724,30 +726,35 @@ func (st *step) retrySubscriptionRoute(card model.Card) error {
 	return nil
 }
 
-func (st *step) nextRoute(card model.Card, failed string, exhausted, alreadyWaiting bool) (channel, name string, waiting bool, err error) {
+func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alreadyWaiting, waitingForPool bool) (channel, name, waitPrefix string, err error) {
+	failed := previous.Channel
 	// A recovery has been approved for one named channel, not for sending
 	// the repair to a different provider if that channel fails again.
 	if pin, ok := route.RecoveryPin(card, st.snap.events); ok && pin.Channel == failed {
-		return "", "", false, nil
+		return "", "", "", nil
 	}
 	req, err := routeRequestFrom(st.ctx, st.db, card, st.snap.obj, st.now, failed, true)
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", err
 	}
-	if exhausted && (alreadyWaiting || req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline && req.SubscriptionPolicy.Exhausted[failed]) {
+	if waitingForPool || (exhausted && (alreadyWaiting || req.SubscriptionPolicy != nil && req.SubscriptionPolicy.EnforceRedline && req.SubscriptionPolicy.Exhausted[failed])) {
 		req, err = routeRequestFrom(st.ctx, st.db, card, st.snap.obj, st.now, "", true)
 		if err != nil {
-			return "", "", false, err
+			return "", "", "", err
 		}
 		failed = ""
 	}
-	picked, _, err := route.Select(st.ctx, req)
+	picked, reason, err := route.Select(st.ctx, req)
 	if usableFallback(picked, failed, err) {
-		return picked.Channel, surfaceModel(picked.Model), false, nil
+		return picked.Channel, surfaceModel(picked.Model), "", nil
+	}
+	if errors.Is(err, route.ErrNoCandidate) && (req.SubscriptionPolicy.PoolBlocked(previous.Channel, previous.Model) ||
+		slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool { return f.Reason == route.ReasonExhaustionPool })) {
+		return "", "", poolRetryPrefix, nil
 	}
 	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions())
 	if !errors.Is(err, route.ErrNoCandidate) || (!enforcing && !alreadyWaiting) {
-		return "", "", false, nil
+		return "", "", "", nil
 	}
 	// Probe reachability without either transient gate. A free slot on one
 	// channel or a reset on another can make the next real selection succeed.
@@ -759,7 +766,10 @@ func (st *step) nextRoute(card model.Card, failed string, exhausted, alreadyWait
 		req.SubscriptionPolicy = &probe
 	}
 	otherwise, _, probeErr := route.Select(st.ctx, req)
-	return "", "", usableFallback(otherwise, failed, probeErr), nil
+	if usableFallback(otherwise, failed, probeErr) {
+		return "", "", subscriptionRetryPrefix, nil
+	}
+	return "", "", "", nil
 }
 
 func usableFallback(picked model.Route, failed string, err error) bool {

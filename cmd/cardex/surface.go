@@ -26,6 +26,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/positioning"
 	"github.com/OttoPrua/Cardex/internal/question"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/sched"
 	"github.com/OttoPrua/Cardex/internal/scorecard"
@@ -520,6 +521,7 @@ parameters:
   import-usage --id <channel> --provider <provider> --input <CodexBar JSON file or ->
   confirm-usage ` + confirmUsageParams + `
   clear-redline-hold --id <channel> [--json]
+  clear-exhaustion-pool --id <channel> [--json]
   quote-fixture --help   read offline fixtures; show synthetic amounts only by explicit flag
 `
 
@@ -542,6 +544,8 @@ func cmdChannel(home string, asJSON bool, args []string, stdout, stderr io.Write
 		return channelConfirmUsage(home, asJSON, args[1:], stdout, stderr)
 	case "clear-redline-hold":
 		return channelClearRedlineHold(home, asJSON, args[1:], stdout, stderr)
+	case "clear-exhaustion-pool":
+		return channelClearExhaustionPool(home, asJSON, args[1:], stdout, stderr)
 	case "quote-fixture":
 		return channelQuoteFixture(args[1:], stdout, stderr)
 	default:
@@ -983,12 +987,13 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 
 type routeExplanation struct {
 	model.RouteReason
-	Comparison      *model.ComparisonResult     `json:"comparison_result,omitempty"`
-	Metering        *apiusage.View              `json:"api_metering,omitempty"`
-	Current         []quota.SubscriptionStatus  `json:"current_subscription,omitempty"`
-	RedlineMode     string                      `json:"subscription_redline_mode,omitempty"`
-	CurrentRuleHits []model.SubscriptionRuleHit `json:"current_subscription_rule_hits,omitempty"`
-	note            string
+	Comparison          *model.ComparisonResult     `json:"comparison_result,omitempty"`
+	Metering            *apiusage.View              `json:"api_metering,omitempty"`
+	Current             []quota.SubscriptionStatus  `json:"current_subscription,omitempty"`
+	RedlineMode         string                      `json:"subscription_redline_mode,omitempty"`
+	CurrentRuleHits     []model.SubscriptionRuleHit `json:"current_subscription_rule_hits,omitempty"`
+	CurrentPoolRefusals []model.FilteredCandidate   `json:"current_pool_refusals,omitempty"`
+	note                string
 }
 
 func explainRoute(home string, db *store.Store, cardID string, text bool) (routeExplanation, error) {
@@ -1030,10 +1035,16 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 	}
 	cfg := loop.LoadConfig(home).SubscriptionRouting
 	out.Current = quota.SubscriptionStatuses(home, channels, time.Now(), cfg.MaxAge, cfg.DefaultRedline)
-	if len(cfg.Rules) > 0 {
-		simulation, err := (&sched.Runner{Home: home}).SimulateRoute(ctx, db, cardID, "current")
-		if err == nil && simulation.Current != nil {
+	simulation, simErr := (&sched.Runner{Home: home}).SimulateRoute(ctx, db, cardID, "current")
+	if simErr == nil {
+		out.CurrentPoolRefusals = simulation.PoolRefusals
+		if simulation.Current != nil {
 			out.CurrentRuleHits = simulation.Current.Reason.SubscriptionRules
+			for _, f := range simulation.Current.Reason.Filtered {
+				if f.Reason == route.ReasonExhaustionPool && !slices.Contains(out.CurrentPoolRefusals, f) {
+					out.CurrentPoolRefusals = append(out.CurrentPoolRefusals, f)
+				}
+			}
 		}
 	}
 	if len(out.Current) > 0 {

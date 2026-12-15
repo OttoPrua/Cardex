@@ -10,6 +10,7 @@ import (
 )
 
 type SubscriptionPolicy struct {
+	PoolBlocks                        map[string]PoolBlock
 	Exhausted                         map[string]bool
 	RecoveredExhaustion               []string
 	RuleHits                          map[string]map[string][]model.SubscriptionRuleHit
@@ -31,6 +32,19 @@ type SubscriptionPolicy struct {
 	SoftGroups, ShadowSoftGroups      map[string]bool
 	RecordSignals                     bool
 	Signals                           map[string]quota.SubscriptionSignal
+}
+
+type PoolBlock struct {
+	Pool   quota.ExhaustionPool
+	Scopes quota.ExhaustionScopes
+}
+
+func (p *SubscriptionPolicy) PoolBlocked(channel, name string) bool {
+	if p == nil {
+		return false
+	}
+	block := p.PoolBlocks[channel]
+	return block.Scopes.Blocks(block.Pool, SubscriptionModelName(name, channel))
 }
 
 type subscriptionRank struct {

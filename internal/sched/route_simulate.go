@@ -13,17 +13,18 @@ import (
 )
 
 type RouteSimulation struct {
-	Card     string                     `json:"card"`
-	Tier     model.Tier                 `json:"tier"`
-	Kind     model.CardKind             `json:"kind"`
-	Status   model.CardStatus           `json:"status"`
-	Path     string                     `json:"path"`
-	Current  *SimulatedRoute            `json:"current,omitempty"`
-	Soft     *SimulatedRoute            `json:"soft,omitempty"`
-	Full     *SimulatedRoute            `json:"full,omitempty"`
-	Diverged bool                       `json:"diverged"`
-	Signals  []quota.SubscriptionStatus `json:"signals,omitempty"`
-	Coverage []string                   `json:"coverage"`
+	Card         string                     `json:"card"`
+	Tier         model.Tier                 `json:"tier"`
+	Kind         model.CardKind             `json:"kind"`
+	Status       model.CardStatus           `json:"status"`
+	Path         string                     `json:"path"`
+	Current      *SimulatedRoute            `json:"current,omitempty"`
+	Soft         *SimulatedRoute            `json:"soft,omitempty"`
+	Full         *SimulatedRoute            `json:"full,omitempty"`
+	Diverged     bool                       `json:"diverged"`
+	Signals      []quota.SubscriptionStatus `json:"signals,omitempty"`
+	PoolRefusals []model.FilteredCandidate  `json:"pool_refusals,omitempty"`
+	Coverage     []string                   `json:"coverage"`
 }
 
 type SimulatedRoute struct {
@@ -62,6 +63,19 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	}
 	_, recovery := route.RecoveryPin(card, events)
 	_, _, _, held := loop.ReviewHold(card)
+	internal := internalPoolPin(card, events)
+	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
+	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
+	addRefusal := func(ch, name string) {
+		if name == "" {
+			if carrier, found := channelByID(channels, ch); found && len(carrier.Models) > 0 {
+				name = carrier.Models[0]
+			}
+		}
+		if poolPolicy.PoolBlocked(ch, name) {
+			out.PoolRefusals = append(out.PoolRefusals, poolRefusal(ch, name).Filtered...)
+		}
+	}
 	switch {
 	case card.StrictComparison():
 		out.Path = "strict_comparison"
@@ -69,19 +83,30 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		out.Path = "api_hold"
 	case held:
 		out.Path = "held_review"
+		if internal {
+			addRefusal(pinCh, pinModel)
+		}
 	case recovery:
 		out.Path = "approved_recovery_pin"
 	default:
 		if pinCh == "" {
-			_, saved, err := savedLaunchRoute(ctx, db, id)
+			savedRoute, saved, err := savedLaunchRoute(ctx, db, id)
 			if err != nil {
 				return out, err
 			}
 			if saved {
 				out.Path = "saved_route"
+				addRefusal(savedRoute.Channel, savedRoute.Model)
 			}
 		}
-		if out.Path == "automatic" && (pinCh != "" || pinModel != "") {
+		if out.Path == "automatic" && internal {
+			addRefusal(pinCh, pinModel)
+			if len(out.PoolRefusals) != 0 {
+				card.Channel, card.Model, obj.Channel, obj.Model = "", "", "", ""
+			} else {
+				out.Path = "pinned"
+			}
+		} else if out.Path == "automatic" && (pinCh != "" || pinModel != "") {
 			out.Path = "pinned"
 		}
 	}
@@ -101,7 +126,6 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		return out, err
 	}
 	now := r.now()
-	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
 	out.Signals = quota.SubscriptionStatuses(r.Home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
 	req = BuildRouteRequest(RouteInputs{Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse}, card, now)
 	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {

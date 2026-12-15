@@ -22,6 +22,7 @@ const (
 	ReasonFamily            = "family"        // 复核卡优先换族：本档有别族可用时，同族候选被滤掉。
 
 	ReasonSubscriptionRedline = "subscription_redline"
+	ReasonExhaustionPool      = "subscription_pool_exhausted"
 )
 
 // ErrPinnedUnavailable means the explicit channel is missing or not healthy.
@@ -39,6 +40,13 @@ type Quotas interface {
 	Remaining(ctx context.Context, channelID string) (quota.Estimate, error)
 }
 
+func (r Request) SubscriptionPolicyPoolBlocks() map[string]PoolBlock {
+	if r.SubscriptionPolicy == nil {
+		return nil
+	}
+	return r.SubscriptionPolicy.PoolBlocks
+}
+
 // Request is one routing decision.
 type Request struct {
 	Card          model.Card          // 待派发的卡，含 tier、requires 和显式渠道。
@@ -54,4 +62,5 @@ type Request struct {
 	Now           time.Time           // 判断封锁和 Pace 的时刻；零值用 time.Now。
 
 	SubscriptionPolicy *SubscriptionPolicy
+	CheckPinnedPool    bool
 }

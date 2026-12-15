@@ -86,6 +86,7 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 				return nil, err
 			}
 			req := launchRequest(probe, goal, available, pos, inUse, quotas, "", r.now())
+			req.SubscriptionPolicy = r.poolPolicy(ctx, available)
 			chosen, _, err := route.Select(ctx, req)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

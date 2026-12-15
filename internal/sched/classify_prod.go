@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/host"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
@@ -44,6 +47,14 @@ func (r *Runner) productionClassify(ctx context.Context, channelID, prompt strin
 	}
 	if ch.CompatibleRuntimeHeld() {
 		return "", errors.New(model.CompatibleRuntimeHold)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	name := ""
+	if len(ch.Models) > 0 {
+		name = ch.Models[0]
+	}
+	if quota.ActiveChannelExhaustion(r.Home, ch, pool, r.now(), loop.LoadConfig(r.Home).SubscriptionRouting.MaxAge).Blocks(pool, name) {
+		return "", errors.New(route.ReasonExhaustionPool)
 	}
 	if _, ok := runner.Lookup(string(ch.Runner)); !ok {
 		err := fmt.Errorf("sched: classifier runner %s is not registered", ch.Runner)
@@ -119,6 +130,9 @@ func (r *Runner) classifyAttempt(ctx context.Context, db *store.Store, cardID st
 		Route:      model.Route{Channel: ch.ID, Model: modelName},
 		Worktree:   wt,
 		PromptPath: promptPath,
+		RouteReason: model.RouteReason{Dispatch: &model.RouteDispatch{
+			Runner: ch.Runner, ExhaustionPoolID: quota.PoolForChannel(r.Home, ch).Identity(),
+		}},
 	}
 	if err := db.CreateAttempt(ctx, &attempt); err != nil {
 		return "", err
@@ -142,6 +156,9 @@ func (r *Runner) classifyAttempt(ctx context.Context, db *store.Store, cardID st
 	defer pcancel()
 	got, gotErr := db.GetAttempt(pctx, attemptID)
 	if gotErr == nil && got.Outcome == "" {
+		if err := r.observePoolFailure(pctx, db, got); err != nil {
+			return "", err
+		}
 		got.Outcome = model.OutcomeNoOutput
 		_ = db.UpdateAttempt(pctx, &got)
 	}

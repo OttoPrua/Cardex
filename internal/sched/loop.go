@@ -2746,14 +2746,14 @@ func attemptFinished(a model.Attempt) bool {
 }
 
 func quotaReset(home string, a model.Attempt) (time.Time, bool) {
-	if t, ok := findReset(a.ErrorExcerpt); ok {
+	if t, ok := quota.FindReset(a.ErrorExcerpt); ok {
 		return t, true
 	}
 	body, err := os.ReadFile(filepath.Join(roots.AttemptDir(home, a.ID, a.PromptPath), "output.log"))
 	if err != nil {
 		return time.Time{}, false
 	}
-	return findReset(string(body))
+	return quota.FindReset(string(body))
 }
 
 func cardBranchName(objectiveID, cardID string) string {

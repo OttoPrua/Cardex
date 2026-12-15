@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -24,8 +23,6 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
-
-var clockRE = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})`)
 
 type harvested struct {
 	cardID    string
@@ -813,10 +810,8 @@ func (st *step) blockQuota(ch model.Channel, excerpt string) error {
 }
 
 func resetTime(excerpt string, ch model.Channel, now time.Time) time.Time {
-	if match := clockRE.FindString(excerpt); match != "" {
-		if parsed, err := time.Parse(time.RFC3339Nano, match); err == nil {
-			return parsed.UTC()
-		}
+	if reset, ok := quota.FindReset(excerpt); ok {
+		return reset.UTC()
 	}
 	for _, window := range ch.QuotaWindows {
 		if !window.ResetAt.IsZero() && window.ResetAt.After(now) {

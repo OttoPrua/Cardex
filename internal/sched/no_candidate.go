@@ -45,7 +45,7 @@ func (e subscriptionNoCandidate) Unwrap() error { return route.ErrNoCandidate }
 
 func subscriptionRefusal(reason model.RouteReason, card model.Card, classified model.Tier) error {
 	for _, f := range reason.Filtered {
-		if f.Reason == route.ReasonSubscriptionRedline {
+		if f.Reason == route.ReasonSubscriptionRedline || f.Reason == route.ReasonExhaustionPool {
 			tier := card.Tier
 			if !tier.Valid() || tier == model.TierNone {
 				tier = classified
@@ -135,6 +135,8 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 			}
 		case route.ReasonRedline, route.ReasonCutoff, route.ReasonBlocked:
 			h = "channel " + f.Channel + " is out of quota for now; it is retried after the reset, or add another channel"
+		case route.ReasonExhaustionPool:
+			h = "refresh subscription usage, wait for the pool reset, or run cardex channel clear-exhaustion-pool --id " + f.Channel
 		case route.ReasonSubscriptionRedline:
 			h = "channel " + f.Channel + " reached its subscription redline"
 			ruleHit := false

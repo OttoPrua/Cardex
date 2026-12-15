@@ -198,6 +198,24 @@ func usageDue(now, last time.Time, every time.Duration) bool {
 	return last.IsZero() || last.After(now) || now.Sub(last) >= every
 }
 
+func exhaustionRecheck(home string, targets []usageTarget, cfg loop.Config, provider string, now time.Time) bool {
+	if len(targets) != 1 {
+		return false
+	}
+	jobs := cfg.ScheduledJobs
+	enabled := map[string]bool{
+		"minimax": jobs.NativeMiniMax.Enabled, "kimi": jobs.NativeKimi.Enabled,
+		"codex": jobs.NativeCodex.Enabled, "grok": jobs.NativeGrok.Enabled,
+		"antigravity": jobs.NativeAntigravity.Enabled,
+	}
+	if !enabled[provider] {
+		return false
+	}
+	ch := targets[0].channel
+	pool := quota.PoolForChannel(home, ch)
+	return len(quota.ActiveExhaustion(home, pool, now)) > 0
+}
+
 func runUsageImport(ctx context.Context, home string, db *store.Store, channels []model.Channel, cfg loop.Config, previous NativeReport, now time.Time, force bool) ([]JobResult, error) {
 	targets, err := usageTargets(home, channels)
 	if err != nil {
@@ -214,7 +232,12 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 	}
 	results := []JobResult{}
 	for _, provider := range providers {
-		if !force && len(last[provider]) > 0 && !usageDue(now, last[provider][0].At, cfg.ScheduledJobs.UsageEvery(provider)) {
+		recheck := !force && exhaustionRecheck(home, targets[provider], cfg, provider, now)
+		every := cfg.ScheduledJobs.UsageEvery(provider)
+		if recheck && cfg.ScheduledJobs.ExhaustionEvery > 0 {
+			every = cfg.ScheduledJobs.ExhaustionEvery
+		}
+		if !force && len(last[provider]) > 0 && !usageDue(now, last[provider][0].At, every) {
 			results = append(results, last[provider]...)
 			continue
 		}
@@ -222,7 +245,13 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 			results = append(results, JobResult{Provider: provider, Status: "ambiguous_subscription_mapping", At: now})
 			continue
 		}
-		snapshot, status, fallback := collectUsage(ctx, cfg, provider)
+		var snapshot *quota.Subscription
+		var status, fallback string
+		if recheck {
+			snapshot, status = collectNativeUsage(ctx, cfg, provider)
+		} else {
+			snapshot, status, fallback = collectUsage(ctx, cfg, provider)
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -238,11 +267,32 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 						state = "mapping_changed"
 					} else if snapshot != nil {
 						saved := false
-						err := db.WithWriteTx(ctx, func(context.Context) error {
+						err := db.WithWriteTx(ctx, func(tx context.Context) error {
+							channels, err := db.ListChannels(tx)
+							if err != nil {
+								return err
+							}
+							current, err := usageTargets(home, channels)
+							if err != nil {
+								return err
+							}
+							if len(current[provider]) != 1 || current[provider][0].mapping != target.mapping {
+								state = "mapping_changed"
+								return nil
+							}
 							var saveErr error
 							saved, saveErr = quota.SaveCollectedSubscription(home, target.channel.SourceGroup, target.channel.ID, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge)
-							if saveErr != nil || !saved || status != quota.GrokBalanceExhausted {
+							if saveErr != nil || !saved {
 								return saveErr
+							}
+							if err := quota.ObserveSnapshotExhaustion(home, target.channel, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge); err != nil {
+								return err
+							}
+							if status != quota.GrokBalanceExhausted {
+								return nil
+							}
+							if err := quota.ObserveGrokBillingExhaustion(home, target.channel, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge); err != nil {
+								return err
 							}
 							for _, ch := range channels {
 								if quota.SubscriptionKey(ch.SourceGroup, ch.ID) == target.mapping.Key &&
@@ -256,7 +306,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 						})
 						if err != nil {
 							state = "save_failed"
-						} else if !saved {
+						} else if !saved && state != "mapping_changed" {
 							state = "older_snapshot"
 						}
 					}
@@ -274,25 +324,28 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 }
 
 func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string, string) {
-	var native *quota.Subscription
-	var fallback string
-	switch {
-	case provider == "minimax" && cfg.ScheduledJobs.NativeMiniMax.Enabled:
-		native, fallback = collectMiniMax(ctx, cfg.ScheduledJobs.NativeMiniMax, cfg.SubscriptionRouting.MaxAge)
-	case provider == "kimi" && cfg.ScheduledJobs.NativeKimi.Enabled:
-		native, fallback = collectKimi(ctx, cfg.ScheduledJobs.NativeKimi, cfg.SubscriptionRouting.MaxAge)
-	case provider == "codex" && cfg.ScheduledJobs.NativeCodex.Enabled:
-		native, fallback = collectCodex(ctx, cfg.SubscriptionRouting.MaxAge)
-	case provider == "grok" && cfg.ScheduledJobs.NativeGrok.Enabled:
-		native, fallback = collectGrok(ctx, cfg.SubscriptionRouting.MaxAge)
-	case provider == "antigravity" && cfg.ScheduledJobs.NativeAntigravity.Enabled:
-		native, fallback = collectAntigravity(ctx, cfg.SubscriptionRouting.MaxAge)
-	}
+	native, fallback := collectNativeUsage(ctx, cfg, provider)
 	if fallback != "" && fallback != "collector_missing" && fallback != unsupportedAGYVersion {
 		return native, fallback, ""
 	}
 	snapshot, status := collectExternalUsage(ctx, cfg, provider)
 	return snapshot, status, fallback
+}
+
+func collectNativeUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string) {
+	switch {
+	case provider == "minimax" && cfg.ScheduledJobs.NativeMiniMax.Enabled:
+		return collectMiniMax(ctx, cfg.ScheduledJobs.NativeMiniMax, cfg.SubscriptionRouting.MaxAge)
+	case provider == "kimi" && cfg.ScheduledJobs.NativeKimi.Enabled:
+		return collectKimi(ctx, cfg.ScheduledJobs.NativeKimi, cfg.SubscriptionRouting.MaxAge)
+	case provider == "codex" && cfg.ScheduledJobs.NativeCodex.Enabled:
+		return collectCodex(ctx, cfg.SubscriptionRouting.MaxAge)
+	case provider == "grok" && cfg.ScheduledJobs.NativeGrok.Enabled:
+		return collectGrok(ctx, cfg.SubscriptionRouting.MaxAge)
+	case provider == "antigravity" && cfg.ScheduledJobs.NativeAntigravity.Enabled:
+		return collectAntigravity(ctx, cfg.SubscriptionRouting.MaxAge)
+	}
+	return nil, ""
 }
 
 func collectExternalUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string) {

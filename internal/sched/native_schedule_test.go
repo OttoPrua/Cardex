@@ -97,6 +97,66 @@ func TestNativeSchedulesOffAndIntervals(t *testing.T) {
 	}
 }
 
+func TestNativeExhaustionRecheckNoExternalFallback(t *testing.T) {
+	home, db, _ := newHome(t)
+	t.Setenv("PATH", t.TempDir())
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK}
+	if err := db.CreateChannel(t.Context(), &ch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(home, ch)
+	if err := quota.ObserveRuntimeExhaustion(home, pool, "", now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loop.DefaultConfig()
+	if cfg.ScheduledJobs.ExhaustionEvery != 15*time.Minute {
+		t.Fatalf("default=%v", cfg.ScheduledJobs.ExhaustionEvery)
+	}
+	file := filepath.Join(home, "external.json")
+	payload := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":20}}}]`, now.Add(time.Second).Format(time.RFC3339Nano))
+	if err := os.WriteFile(file, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgBody := fmt.Sprintf(`{"scheduled_jobs":{"usage_import":{"every":"1h","exhaustion_every":"7m","file":%q,"native":{"codex":{"enabled":true}}}}}`, file)
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(cfgBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = loop.LoadConfig(home)
+	if cfg.ScheduledJobs.ExhaustionEvery != 7*time.Minute {
+		t.Fatalf("configured interval=%v", cfg.ScheduledJobs.ExhaustionEvery)
+	}
+	previous := NativeReport{Results: []JobResult{{Provider: "codex", Status: "known", At: now.Add(-7 * time.Minute)}}}
+	run := func(at time.Time, want string) {
+		t.Helper()
+		got, err := runUsageImport(t.Context(), home, db, []model.Channel{ch}, cfg, previous, at, false)
+		if err != nil || len(got) != 1 || got[0].Status != want {
+			t.Fatalf("status=%+v err=%v want=%s", got, err, want)
+		}
+	}
+	run(now.Add(-time.Second), "known")
+	run(now, "collector_missing")
+	if !quota.ActiveExhaustion(home, pool, now).Blocks(pool, "") {
+		t.Fatal("failed recheck cleared exhausted pool")
+	}
+	if cfg.ScheduledJobs.UsageImport.Enabled {
+		t.Fatal("fixture unexpectedly enables the background schedule")
+	}
+	report, err := RunNativeSchedule(t.Context(), home, UsageImportJob)
+	if err != nil || len(report.Results) != 1 || report.Results[0].Status != "known" ||
+		report.Results[0].FallbackReason != "collector_missing" {
+		t.Fatalf("manual run did not use the configured fallback: %+v, %v", report, err)
+	}
+	if quota.ActiveExhaustion(home, pool, now).Blocks(pool, "") {
+		t.Fatal("positive manual fallback snapshot did not clear exhausted pool")
+	}
+	cfg.ScheduledJobs.NativeCodex.Enabled = false
+	run(now, "known")
+}
+
 func TestNativeModelCheckOnlyReports(t *testing.T) {
 	home, db, _ := newHome(t)
 	ctx := t.Context()

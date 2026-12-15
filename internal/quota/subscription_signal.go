@@ -60,6 +60,7 @@ type MappingConfirmation struct {
 	Fingerprint string    `json:"fingerprint"` // sha256(runner|engine_profile|source_group|provider)
 	ConfirmedAt time.Time `json:"confirmed_at"`
 	GrokHoldID  string    `json:"grok_hold_id,omitempty"`
+	PoolID      string    `json:"pool_id,omitempty"`
 }
 
 // readSubscription and readMappingConfirm are the readers LoadSignals uses.

@@ -18,6 +18,7 @@ type ScheduledJobsConfig struct {
 	UsageImport, ModelCheck ScheduledJobConfig
 	UsageImportInvalid      bool
 	ProviderEvery           map[string]time.Duration
+	ExhaustionEvery         time.Duration
 	CollectorCommand        []string
 	CollectorFile           string
 	NativeMiniMax           MiniMaxCollectorConfig
@@ -64,6 +65,7 @@ func (c MiniMaxCollectorConfig) valid() bool {
 func defaultScheduledJobs() ScheduledJobsConfig {
 	return ScheduledJobsConfig{
 		UsageImport:      ScheduledJobConfig{Every: 10 * time.Minute},
+		ExhaustionEvery:  15 * time.Minute,
 		ModelCheck:       ScheduledJobConfig{Every: 7 * 24 * time.Hour},
 		CollectorCommand: []string{"codexbar", "usage", "--provider", "{provider}", "--format", "json"},
 	}
@@ -88,12 +90,13 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 	}
 	for name, value := range jobs {
 		var body struct {
-			Enabled       bool              `json:"enabled"`
-			Every         string            `json:"every"`
-			ProviderEvery map[string]string `json:"provider_every"`
-			Command       []string          `json:"command"`
-			File          string            `json:"file"`
-			Native        struct {
+			Enabled         bool              `json:"enabled"`
+			Every           string            `json:"every"`
+			ProviderEvery   map[string]string `json:"provider_every"`
+			ExhaustionEvery string            `json:"exhaustion_every"`
+			Command         []string          `json:"command"`
+			File            string            `json:"file"`
+			Native          struct {
 				MiniMax     MiniMaxCollectorConfig     `json:"minimax"`
 				Kimi        KimiCollectorConfig        `json:"kimi"`
 				Codex       CodexCollectorConfig       `json:"codex"`
@@ -126,6 +129,14 @@ func applyScheduledJobs(cfg *Config, raw json.RawMessage) {
 			continue
 		}
 		cfg.ScheduledJobs.UsageImport = job
+		if body.ExhaustionEvery != "" {
+			d, err := time.ParseDuration(body.ExhaustionEvery)
+			if err != nil || d < time.Minute {
+				cfg.Warnings = append(cfg.Warnings, "invalid scheduled_jobs.usage_import.exhaustion_every")
+			} else {
+				cfg.ScheduledJobs.ExhaustionEvery = d
+			}
+		}
 		if body.Command != nil {
 			cfg.ScheduledJobs.CollectorCommand = body.Command
 		}

@@ -226,3 +226,30 @@ func TestChannelConfirmUsage(t *testing.T) {
 		t.Fatalf("revoke changed the snapshot: %+v (%v)", snapshot, err)
 	}
 }
+
+func TestChannelConfirmUsageSeedsExhaustionPool(t *testing.T) {
+	home := t.TempDir()
+	ch := model.Channel{ID: "codex", Runner: model.RunnerCodex, Tier: model.TierT2, Health: model.HealthOK}
+	withDB(t, home, func(db *store.Store) {
+		if err := db.CreateChannel(t.Context(), &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	now := time.Now().UTC()
+	path := filepath.Join(t.TempDir(), "usage.json")
+	raw := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":100,"resetsAt":%q}}}]`,
+		now.Format(time.RFC3339Nano), now.Add(time.Hour).Format(time.RFC3339Nano))
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustHome(t, home, "channel", "import-usage", "--id", ch.ID, "--provider", "codex", "--input", path)
+	pool := quota.PoolForChannel(home, ch)
+	if quota.ActiveExhaustion(home, pool, now).Blocks(pool, "") {
+		t.Fatal("unconfirmed import locked dispatch")
+	}
+	mustHome(t, home, "channel", "confirm-usage", "--id", ch.ID, "--provider", "codex")
+	pool = quota.PoolForChannel(home, ch)
+	if !quota.ActiveExhaustion(home, pool, now).Blocks(pool, "") {
+		t.Fatal("first confirmation did not lock the exhausted pool")
+	}
+}

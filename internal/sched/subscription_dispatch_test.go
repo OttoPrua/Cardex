@@ -77,6 +77,212 @@ func subscriptionAttempt(t *testing.T, db *store.Store, id string) model.Attempt
 	return a[0]
 }
 
+func TestExhaustionPoolDispatchPaths(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "spent", modelName: "shared", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "alternate", modelName: "shared", pref: 2})
+	addPinChannel(t, db, pinChannel{id: "classifier", modelName: "classification", pref: 1})
+	ch, err := db.GetChannel(ctx, "spent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{Route: model.Route{Channel: ch.ID, Model: "shared"}, EndedAt: *now,
+		ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "HTTP 429: Too Many Requests"}
+	if err := r.observePoolFailure(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	if quota.ActiveExhaustion(r.Home, pool, *now).Blocks(pool, "shared") {
+		t.Fatal("bare 429 exhausted the pool")
+	}
+	a.ErrorExcerpt = "HTTP 429: usage limit reached"
+	if err := r.observePoolFailure(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The synthetic classifier is tested separately from the route candidates.
+	channels = slices.DeleteFunc(channels, func(ch model.Channel) bool { return ch.ID == "classifier" })
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id, event, payload, want string
+		held                     bool
+	}{
+		{id: "manual", want: "spent"},
+		{id: "retry", event: "retry_backoff", payload: `{"channel":"spent","pin":""}`, want: "alternate"},
+		{id: "auto", event: "auto_route", payload: `{"channel":"spent","pin":""}`, want: "alternate"},
+		{id: "saved", event: model.EventLaunchFailed, payload: `{"channel":"spent","model":"shared"}`, want: "alternate"},
+		{id: "held", held: true, want: ""},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			card := model.Card{ID: tc.id, Objective: objID, Tier: model.TierT1, Kind: model.KindDev, Status: model.CardReady, Channel: "spent"}
+			if tc.id == "saved" {
+				card.Channel = ""
+			}
+			if tc.held {
+				card.Kind = model.KindReview
+				card.Body = loop.AppendReviewHold("", model.TierT1, "spent", "shared")
+			}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			if tc.event != "" {
+				if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: tc.event, Data: json.RawMessage(tc.payload)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, reason, _, _, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, rows, nil, nil, "")
+			if got.Channel != tc.want || (tc.want == "" && !errors.Is(err, route.ErrNoCandidate)) || (tc.want != "" && err != nil) {
+				t.Fatalf("route=%+v, err=%v reason=%+v", got, err, reason)
+			}
+			if tc.id != "manual" && !slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool { return f.Reason == route.ReasonExhaustionPool }) {
+				t.Fatalf("missing pool refusal: %+v", reason.Filtered)
+			}
+		})
+	}
+	classifier, err := db.GetChannel(ctx, "classifier")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.ObserveRuntimeExhaustion(r.Home, quota.PoolForChannel(r.Home, classifier), "classification", *now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.productionClassify(withClassifyCard(ctx, "manual"), classifier.ID, "must not launch")
+	if err == nil || err.Error() != route.ReasonExhaustionPool {
+		t.Fatalf("classifier was not intercepted: %v", err)
+	}
+	if a, err := db.ListAttempts(ctx, "cls-manual"); err != nil || len(a) != 0 {
+		t.Fatalf("classifier side attempt exists: %+v %v", a, err)
+	}
+}
+
+func TestExhaustionPoolBlocksPreparedAutomaticResume(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "spent", modelName: "shared", pref: 1})
+	ch, err := db.GetChannel(ctx, "spent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := quota.PoolForChannel(r.Home, ch)
+	if err := quota.ObserveRuntimeExhaustion(r.Home, p, "shared", *now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "prepared", Objective: objID, Kind: model.KindDev, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{Route: model.Route{Channel: ch.ID, Model: "shared"}}
+	_, err = r.resumeAttempt(ctx, db, card, obj, &attempt)
+	var refusal subscriptionNoCandidate
+	if !errors.As(err, &refusal) || len(refusal.reason.Filtered) != 1 || refusal.reason.Filtered[0].Reason != route.ReasonExhaustionPool {
+		t.Fatalf("prepared automatic attempt was not stopped: %v", err)
+	}
+	card.Channel = ch.ID
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); err != nil {
+		t.Fatalf("explicit pin refused: %v", err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: "retry_backoff", Data: json.RawMessage(`{"channel":"spent","pin":""}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("internal retry escaped: %v", err)
+	}
+}
+
+func TestExhaustionPoolBlocksReleasedPinReplacement(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "spent", modelName: "shared", pref: 1})
+	ch, err := db.GetChannel(ctx, "spent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "replacement", Objective: objID, Kind: model.KindDev, Status: model.CardReady, Channel: ch.ID, Model: "shared"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendPinRelease(ctx, db, *now, card.ID, pinRelease{released: true, channel: "unavailable"}, model.Route{Channel: card.Channel, Model: card.Model}); err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.ObserveRuntimeExhaustion(r.Home, quota.PoolForChannel(r.Home, ch), card.Model, *now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, nil, nil, nil, ""); !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("scheduler-written replacement bypassed its pool: %v", err)
+	}
+}
+
+func TestExhaustionPoolDoesNotReviveReleasedObjectivePin(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "original", modelName: "shared", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "spent", modelName: "shared", pref: 2})
+	addPinChannel(t, db, pinChannel{id: "alternate", modelName: "shared", pref: 3})
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Channel = "original"
+	card := model.Card{ID: "replacement", Objective: objID, Kind: model.KindDev, Tier: model.TierT1,
+		Status: model.CardReady, Channel: "spent", Model: "shared"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendPinRelease(ctx, db, *now, card.ID, pinRelease{released: true, channel: obj.Channel, reason: route.ReasonBlocked},
+		model.Route{Channel: card.Channel, Model: card.Model}); err != nil {
+		t.Fatal(err)
+	}
+	ledger := quota.New()
+	ledger.SetClock(func() time.Time { return *now })
+	for _, ch := range channels {
+		ledger.Configure(ch)
+		if ch.ID == card.Channel {
+			if err := quota.ObserveRuntimeExhaustion(r.Home, quota.PoolForChannel(r.Home, ch), card.Model, *now, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := ledger.ObserveLimit(ctx, obj.Channel, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, _, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, rows, nil, ledger, "")
+	if err != nil || got.Channel != "alternate" {
+		t.Fatalf("want alternate instead of blocked original, got %+v, %v", got, err)
+	}
+	obj.Channel = "spent"
+	got, _, _, _, err = r.chooseLaunchRoute(ctx, db, card, obj, channels, rows, nil, ledger, "")
+	if err != nil || got.Channel != "spent" {
+		t.Fatalf("new objective pin should still override the pool, got %+v, %v", got, err)
+	}
+}
+
 func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
 	for _, release := range []string{"expiry", "off", "clear", "recovery"} {
 		t.Run(release, func(t *testing.T) {

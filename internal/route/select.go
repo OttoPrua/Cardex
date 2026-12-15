@@ -30,8 +30,30 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrCompatibleRuntimeHeld
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
+		reason := emptyReason()
+		if req.CheckPinnedPool {
+			channels := make([]model.Channel, 0, len(req.Channels))
+			for _, ch := range req.Channels {
+				if (channelID != "" && ch.ID != channelID) || (modelName != "" && channelID == "" && !offers(ch, modelName)) {
+					continue
+				}
+				name := modelName
+				if name == "" && len(ch.Models) > 0 {
+					name = ch.Models[0]
+				}
+				if req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: ReasonExhaustionPool})
+					continue
+				}
+				channels = append(channels, ch)
+			}
+			req.Channels = channels
+		}
 		ch, chosen, err := matchPinned(req.Channels, channelID, modelName)
 		if err != nil {
+			if len(reason.Filtered) != 0 {
+				return model.Route{}, reason, ErrNoCandidate
+			}
 			return model.Route{}, emptyReason(), err
 		}
 		est, _ := fetchEst(ctx, req.Quota, ch.ID)
@@ -40,7 +62,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
 			Candidates: []model.RouteCandidate{cand},
-			Filtered:   []model.FilteredCandidate{},
+			Filtered:   reason.Filtered,
 			Scores:     []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
 		}, nil
 	}
@@ -108,6 +130,10 @@ func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, 
 	for _, c := range cands {
 		subRank := sub.evaluate(c.ch, now)
 		subRank.ruleAction = sub.evaluateRules(c.ch, c.modelName)
+		if req.SubscriptionPolicy.PoolBlocked(c.ch.ID, c.modelName) {
+			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: ReasonExhaustionPool})
+			continue
+		}
 		if reason := rejectReason(c, req, now, subRank.blocked || subRank.ruleAction == RuleExclude); reason != "" {
 			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: reason})
 			continue

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ func TestCardImportHelpExample(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"purpose", "parameters", "--apply", "--file", "--objective", "--origin",
-		`"version": 1`, "body_file", "claims", "deps", "acceptance", "c-parse", "c-doc",
+		`"version": 1`, "body_file", "claims", "deps", "acceptance", "c-parse", "c-doc", `"node"`, "n-parse",
 		"preview",
 	} {
 		if !strings.Contains(out, needle) {
@@ -1205,7 +1206,7 @@ func TestCardImportRejectsAmbiguousOrOversizedInput(t *testing.T) {
 			if err := os.WriteFile(f, []byte(c.manifest), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := loadCardManifest(f); err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 260 {
+			if _, _, err := loadCardManifest(f); err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 260 {
 				t.Fatal("manifest did not fail with a bounded diagnostic")
 			}
 		})
@@ -1219,7 +1220,7 @@ func TestCardImportRejectsAmbiguousOrOversizedInput(t *testing.T) {
 			"version": 1,
 			"cards":   []any{map[string]any{"id": "c-bodied", "kind": "dev", "title": "File story", "body_file": "body.md"}},
 		})
-		if _, err := loadCardManifest(file); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		if _, _, err := loadCardManifest(file); err == nil || !strings.Contains(err.Error(), "exceeds") {
 			t.Fatalf("oversize body accepted: %v", err)
 		}
 	})
@@ -1395,4 +1396,312 @@ func TestCardImportExistingStrictGraphUsesLogicalDependencies(t *testing.T) {
 	if len(got.Deps) != 2 || got.Deps[0] != "strict-empty" || got.Deps[1] != "strict-bound" || got.StrictDeps {
 		t.Fatalf("changed downstream declared deps: %+v", got)
 	}
+}
+
+func TestCardImportFreezesExplicitAcceptanceSpec(t *testing.T) {
+	dir := t.TempDir()
+	bad := writeManifest(t, dir, map[string]any{
+		"version": 1,
+		"cards": []any{map[string]any{
+			"id": "c-bad", "kind": "dev", "title": "坏", "body": "SYNTHETIC-AUTHOR-TASK-BODY",
+			"acceptance_spec": map[string]any{"version": 2, "purpose": "no", "requirements": []string{}, "non_goals": []string{}},
+		}},
+	})
+	if _, _, err := loadCardManifest(bad); err == nil || !strings.Contains(err.Error(), "version mismatch") {
+		t.Fatalf("illegal spec accepted: %v", err)
+	}
+	home, _ := seedImportHome(t)
+	body := "SYNTHETIC-AUTHOR-TASK-BODY\n{\"purpose\":\"BODY-FAKE-PURPOSE\"}\n"
+	manifest := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards": []any{map[string]any{
+			"id": "c-frozen", "kind": "dev", "title": "冻结验收", "body": body,
+			"acceptance": []string{"go test ./internal/model"},
+			"acceptance_spec": map[string]any{
+				"version": 1, "purpose": "FROZEN-ACCEPTANCE-PURPOSE",
+				"requirements": []string{"FROZEN-REQUIREMENT"}, "non_goals": []string{"FROZEN-NON-GOAL"},
+			},
+		}},
+	})
+	args := []string{"--home", home, "--json", "card", "import", "--objective", "o1", "--file", manifest}
+	code, _, errb := callCLI(t, args)
+	if code != 0 {
+		t.Fatalf("preview: %d %s", code, errb)
+	}
+	assertCardMissing(t, home, "c-frozen")
+	code, _, errb = callCLI(t, append(args, "--apply"))
+	if code != 0 {
+		t.Fatalf("apply: %d %s", code, errb)
+	}
+	db := openHome(t, home)
+	defer db.Close()
+	got := mustGetCard(t, db, "c-frozen")
+	if got.Body != body || len(got.Acceptance) != 1 || got.Acceptance[0] != "go test ./internal/model" {
+		t.Fatalf("spec replaced the card: %+v", got)
+	}
+	rec, ok, err := db.LoadAcceptanceSpec(context.Background(), got)
+	if err != nil || !ok || rec.Spec.Purpose != "FROZEN-ACCEPTANCE-PURPOSE" || rec.Source != model.AcceptanceSpecSourceCardImport {
+		t.Fatalf("freeze %+v %v %v", rec, ok, err)
+	}
+	if strings.Contains(rec.Spec.Purpose, "BODY-FAKE") {
+		t.Fatal("author body became the spec")
+	}
+}
+
+func TestCardImportDesignNode(t *testing.T) {
+	t.Run("stores an existing node and leaves omitted cards unattached", func(t *testing.T) {
+		home, _ := seedImportHome(t)
+		seedImportNode(t, home, "n-own", "o1", model.NodeFrozen)
+		nodesBefore := importNodeSnapshot(t, home)
+		manifest := writeManifest(t, t.TempDir(), map[string]any{
+			"version": 1,
+			"cards": []any{
+				map[string]any{"id": "c-bound", "kind": "dev", "title": "挂上节点", "body": "bound-body", "node": "n-own"},
+				map[string]any{"id": "c-plain", "kind": "dev", "title": "不挂节点", "body": "plain-body"},
+				map[string]any{"id": "c-empty", "kind": "dev", "title": "空节点", "body": "empty-body", "node": ""},
+			},
+		})
+		args := []string{"--home", home, "--json", "card", "import", "--objective", "o1", "--file", manifest}
+		before := importFiles(t, home)
+		code, out, errb := callCLI(t, args)
+		if code != 0 {
+			t.Fatalf("preview: %d %s %s", code, out, errb)
+		}
+		assertImportFilesUnchanged(t, home, before)
+		var preview cardImportReport
+		if err := json.Unmarshal([]byte(out), &preview); err != nil {
+			t.Fatal(err)
+		}
+		if preview.Mode != "preview" || len(preview.Cards) != 3 || preview.Cards[0].Node != "n-own" || preview.Cards[1].Node != "" || preview.Cards[2].Node != "" {
+			t.Fatalf("preview nodes: %+v", preview.Cards)
+		}
+		if strings.Count(out, `"node"`) != 1 {
+			t.Fatalf("omitted nodes appeared in preview json:\n%s", out)
+		}
+		code, out, errb = callCLI(t, []string{"--home", home, "card", "import", "--objective", "o1", "--file", manifest})
+		if code != 0 || strings.Count(out, "\n  node:") != 1 || !strings.Contains(out, "  node: \"n-own\"\n") {
+			t.Fatalf("text preview: %d %s %s", code, out, errb)
+		}
+		code, out, errb = callCLI(t, append(args, "--apply"))
+		if code != 0 || !strings.Contains(out, `"applied"`) {
+			t.Fatalf("apply: %d %s %s", code, out, errb)
+		}
+		if !strings.Contains(out, `"node": "n-own"`) || strings.Count(out, `"node"`) != 1 {
+			t.Fatalf("apply json:\n%s", out)
+		}
+		if literalCardNodeID(t, home, "c-bound") != "n-own" {
+			t.Fatalf("node_id %q", literalCardNodeID(t, home, "c-bound"))
+		}
+		for _, id := range []string{"c-plain", "c-empty", "c-keep"} {
+			if got := literalCardNodeID(t, home, id); got != "" {
+				t.Fatalf("%s node_id %q", id, got)
+			}
+		}
+		bound := importGetCard(t, home, "c-bound")
+		if bound.Node != "n-own" || bound.Objective != "o1" || bound.Kind != model.KindDev || bound.Status != model.CardReady || bound.Title != "挂上节点" || bound.Body != "bound-body" {
+			t.Fatalf("bound card %+v", bound)
+		}
+		if ids := listCardIDs(t, home); strings.Join(ids, ",") != "c-bound,c-empty,c-keep,c-plain" {
+			t.Fatalf("cards %v", ids)
+		}
+		assertImportDidNotOpenDesign(t, home)
+		if strings.Join(nodesBefore, "\n") != strings.Join(importNodeSnapshot(t, home), "\n") {
+			t.Fatalf("nodes changed\nbefore %v\nafter %v", nodesBefore, importNodeSnapshot(t, home))
+		}
+	})
+
+	t.Run("omitted node matches the current report and row", func(t *testing.T) {
+		home, _ := seedImportHome(t)
+		nodesBefore := importNodeSnapshot(t, home)
+		manifest := writeManifest(t, t.TempDir(), map[string]any{
+			"version": 1,
+			"cards":   []any{map[string]any{"id": "c-plain", "kind": "dev", "title": "plain", "body": "plain-body"}},
+		})
+		args := []string{"--home", home, "--json", "card", "import", "--objective", "o1", "--file", manifest}
+		code, out, errb := callCLI(t, args)
+		if code != 0 || strings.Contains(out, `"node"`) {
+			t.Fatalf("preview json: %d %s %s", code, out, errb)
+		}
+		var preview cardImportReport
+		if err := json.Unmarshal([]byte(out), &preview); err != nil || preview.Mode != "preview" || len(preview.Cards) != 1 || preview.Cards[0].Node != "" || preview.Cards[0].ID != "c-plain" {
+			t.Fatalf("preview %+v %s", preview, out)
+		}
+		code, out, errb = callCLI(t, []string{"--home", home, "card", "import", "--objective", "o1", "--file", manifest, "--apply"})
+		if code != 0 || errb != "" {
+			t.Fatalf("apply: %d %s %s", code, out, errb)
+		}
+		want := "card import applied\nobjective: o1\ncards:\n- c-plain\tdev\t\"plain\"\n  deps: -\n  claims: -\n  acceptance: -\nconflicts:\n- none\n"
+		if out != want {
+			t.Fatalf("text report\n%s", out)
+		}
+		plain := importGetCard(t, home, "c-plain")
+		if plain.Node != "" || plain.Status != model.CardReady || plain.Tier != "" || plain.Objective != "o1" || plain.Kind != model.KindDev || plain.Title != "plain" || plain.Body != "plain-body" || len(plain.Deps) != 0 || len(plain.Acceptance) != 0 {
+			t.Fatalf("plain card %+v", plain)
+		}
+		if literalCardNodeID(t, home, "c-plain") != "" {
+			t.Fatal("omitted node was stored")
+		}
+		if strings.Join(nodesBefore, "\n") != strings.Join(importNodeSnapshot(t, home), "\n") {
+			t.Fatal("omitted node created a design node or question")
+		}
+		assertImportDidNotOpenDesign(t, home)
+	})
+
+	t.Run("missing node rejects the whole batch", func(t *testing.T) {
+		home, _ := seedImportHome(t)
+		seedImportNode(t, home, "n-own", "o1", model.NodeFrozen)
+		manifest := writeManifest(t, t.TempDir(), map[string]any{
+			"version": 1,
+			"cards": []any{
+				map[string]any{"id": "c-ok", "kind": "dev", "title": "会写入吗", "body": "no", "node": "n-own"},
+				map[string]any{"id": "c-bad", "kind": "dev", "title": "缺节点", "body": "no", "node": "n-missing"},
+			},
+		})
+		rejectImportBatch(t, home, manifest, "node n-missing of c-bad not found")
+		assertCardMissing(t, home, "c-ok")
+		assertCardMissing(t, home, "c-bad")
+		if _, err := importNode(t, home, "n-missing"); err == nil {
+			t.Fatal("missing node was created")
+		}
+	})
+
+	t.Run("node from another objective rejects the whole batch", func(t *testing.T) {
+		home, _ := seedImportHome(t)
+		mustHome(t, home, "objective", "add", "--id", "o2", "--project", "p1", "--title", "别的目标")
+		seedImportNode(t, home, "n-own", "o1", model.NodeFrozen)
+		seedImportNode(t, home, "n-other", "o2", model.NodeDrafting)
+		manifest := writeManifest(t, t.TempDir(), map[string]any{
+			"version": 1,
+			"cards": []any{
+				map[string]any{"id": "c-ok", "kind": "dev", "title": "本目标", "body": "no", "node": "n-own"},
+				map[string]any{"id": "c-cross", "kind": "dev", "title": "跨目标", "body": "no", "node": "n-other"},
+			},
+		})
+		rejectImportBatch(t, home, manifest, "node n-other of c-cross does not belong to this objective")
+		assertCardMissing(t, home, "c-ok")
+		assertCardMissing(t, home, "c-cross")
+		other, err := importNode(t, home, "n-other")
+		if err != nil || other.Objective != "o2" || other.Status != model.NodeDrafting {
+			t.Fatalf("foreign node changed: %+v %v", other, err)
+		}
+	})
+
+	t.Run("malformed node writes nothing", func(t *testing.T) {
+		home, _ := seedImportHome(t)
+		long := strings.Repeat("n", maxImportIDBytes+1)
+		for _, tc := range []struct{ name, node, want string }{
+			{name: "null", node: "null", want: "node must be a string"},
+			{name: "number", node: "1", want: "node must be a string"},
+			{name: "blank", node: `"   "`, want: "not a valid design node id"},
+			{name: "too long", node: strconv.Quote(long), want: "not a valid design node id"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				manifest := filepath.Join(t.TempDir(), "manifest.json")
+				raw := `{"version":1,"cards":[{"id":"c-bad","kind":"dev","title":"坏","body":"no","node":` + tc.node + `}]}`
+				if err := os.WriteFile(manifest, []byte(raw), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				rejectImportBatch(t, home, manifest, tc.want)
+				assertCardMissing(t, home, "c-bad")
+			})
+		}
+	})
+}
+
+func seedImportNode(t *testing.T, home, id, objective string, status model.NodeStatus) {
+	t.Helper()
+	withDB(t, home, func(db *store.Store) {
+		node := model.DesignNode{
+			ID: id, Objective: objective, Layer: model.LayerModule, Status: status,
+			DocPath: "docs/design/" + objective + "/" + id + ".md",
+		}
+		if err := db.CreateNode(context.Background(), &node); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func rejectImportBatch(t *testing.T, home, manifest, want string) {
+	t.Helper()
+	beforeCards := listCardIDs(t, home)
+	beforeNodes := importNodeSnapshot(t, home)
+	for _, apply := range []bool{false, true} {
+		args := []string{"--home", home, "--json", "card", "import", "--objective", "o1", "--file", manifest}
+		if apply {
+			args = append(args, "--apply")
+		}
+		code, out, errb := callCLI(t, args)
+		if code == 0 || !strings.Contains(errb, want) || (out != "" && !strings.Contains(out, want)) {
+			t.Fatalf("apply %v exit %d\nstdout:\n%s\nstderr:\n%s", apply, code, out, errb)
+		}
+		if strings.Contains(out, `"applied"`) {
+			t.Fatalf("rejected batch was applied:\n%s", out)
+		}
+	}
+	if strings.Join(beforeCards, ",") != strings.Join(listCardIDs(t, home), ",") {
+		t.Fatalf("cards %v -> %v", beforeCards, listCardIDs(t, home))
+	}
+	if strings.Join(beforeNodes, "\n") != strings.Join(importNodeSnapshot(t, home), "\n") {
+		t.Fatalf("nodes changed\nbefore %v\nafter %v", beforeNodes, importNodeSnapshot(t, home))
+	}
+	assertImportDidNotOpenDesign(t, home)
+}
+
+func assertImportDidNotOpenDesign(t *testing.T, home string) {
+	t.Helper()
+	withDB(t, home, func(db *store.Store) {
+		cards, err := db.ListCards(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, card := range cards {
+			switch card.Kind {
+			case model.KindDesign, model.KindPlan, model.KindReplan, model.KindResearch, model.KindSpike:
+				t.Fatalf("import opened %s card %s", card.Kind, card.ID)
+			}
+		}
+	})
+}
+
+func importNodeSnapshot(t *testing.T, home string) []string {
+	t.Helper()
+	var lines []string
+	withDB(t, home, func(db *store.Store) {
+		nodes, err := db.ListNodes(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, node := range nodes {
+			lines = append(lines, node.ID+"\t"+node.Objective+"\t"+string(node.Status))
+		}
+		questions, err := db.ListQuestions(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, question := range questions {
+			lines = append(lines, "q:"+question.ID)
+		}
+	})
+	return lines
+}
+
+func importNode(t *testing.T, home, id string) (model.DesignNode, error) {
+	t.Helper()
+	var node model.DesignNode
+	var err error
+	withDB(t, home, func(db *store.Store) {
+		node, err = db.GetNode(context.Background(), id)
+	})
+	return node, err
+}
+
+func literalCardNodeID(t *testing.T, home, id string) string {
+	t.Helper()
+	db := openLiteralSQLite(t, home)
+	defer db.Close()
+	var node string
+	if err := db.QueryRow(`SELECT node_id FROM cards WHERE id=?`, id).Scan(&node); err != nil {
+		t.Fatal(err)
+	}
+	return node
 }

@@ -27,6 +27,11 @@ const stageHandoffName = "stage-handoff.v1.json"
 const stageHandoffFallback = "stage_handoff_fallback"
 const stagePromptLimit = 12 << 10
 
+// verifyStageObjectScope is the exact-object check for a review handoff.
+// Production uses the workspace check. A test may replace it to fail only
+// after a Git range has already been recovered.
+var verifyStageObjectScope = workspace.VerifyReviewObjectScope
+
 type stageLink struct {
 	Card    string `json:"card"`
 	Attempt string `json:"attempt"`
@@ -34,23 +39,31 @@ type stageLink struct {
 }
 
 type stageHandoff struct {
-	Version            int                   `json:"version"`
-	Stage              string                `json:"stage"`
-	TargetCard         string                `json:"target_card"`
-	TargetBase         string                `json:"target_base"`
-	Source             harvest.StageEvidence `json:"source"`
-	FrozenDiff         *stageDiff            `json:"diff,omitempty"`
-	ReworkNote         string                `json:"review_note,omitempty"`
-	SourceTask         string                `json:"source_task"`
-	Constraints        []string              `json:"constraints"`
-	Decisions          []stageDecision       `json:"decisions"`
-	Unresolved         []stageDecision       `json:"unresolved"`
-	RepoReferences     []string              `json:"repo_references"`
-	EvidenceReferences []stageReference      `json:"evidence_references"`
+	Version    int                   `json:"version"`
+	Stage      string                `json:"stage"`
+	TargetCard string                `json:"target_card"`
+	TargetBase string                `json:"target_base"`
+	Source     harvest.StageEvidence `json:"source"`
+	FrozenDiff *stageDiff            `json:"diff,omitempty"`
+	// ReviewScope is the optional range from the previous candidate to this
+	// one. It stays off unless that ancestry is proven, and it never replaces
+	// the cumulative FrozenDiff.
+	ReviewScope        *reviewScope     `json:"review_scope,omitempty"`
+	ReworkNote         string           `json:"review_note,omitempty"`
+	SourceTask         string           `json:"source_task"`
+	Constraints        []string         `json:"constraints"`
+	Decisions          []stageDecision  `json:"decisions"`
+	Unresolved         []stageDecision  `json:"unresolved"`
+	RepoReferences     []string         `json:"repo_references"`
+	EvidenceReferences []stageReference `json:"evidence_references"`
 	// ShortEvidence reuses the harvest pack on the existing stage input.
 	// It is omitted when attaching it would replace that input with the
 	// cold/fallback path (#98). A missing pack is the unknown document.
 	ShortEvidence json.RawMessage `json:"short_evidence,omitempty"`
+	// AcceptanceSpec is the task-creation freeze for an independent review.
+	// It stays off the handoff when the binding is missing or stale, or when
+	// attaching it would drop frozen diff, source evidence, or a bound short pack.
+	AcceptanceSpec *model.FrozenAcceptanceSpec `json:"acceptance_spec,omitempty"`
 }
 
 type stageDiff struct {
@@ -233,13 +246,21 @@ func stageAncestor(ctx context.Context, repo, old, next string) bool {
 // A review after rework still reviews the full candidate, not just the patch
 // from the last attempt. Tests retain their latest-attempt range in Source.
 func stageReviewDiff(ctx context.Context, db *store.Store, source model.Card, attempt model.Attempt, repo string) (*stageDiff, error) {
+	diff, _, err := explainStageReviewDiff(ctx, db, source, attempt, repo)
+	return diff, err
+}
+
+// explainStageReviewDiff returns the frozen range, or a gap name when the
+// range cannot be built. The gap is empty when the failure is not a specific
+// missing fact. Callers that have not enabled recovery ignore the gap.
+func explainStageReviewDiff(ctx context.Context, db *store.Store, source model.Card, attempt model.Attempt, repo string) (*stageDiff, string, error) {
 	id, err := rootCardID(ctx, db, source)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	history, err := db.ListAttempts(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	best := attempt
 	if id != source.ID {
@@ -267,13 +288,40 @@ func stageReviewDiff(ctx context.Context, db *store.Store, source model.Card, at
 		break
 	}
 	if !stageAncestor(ctx, repo, best.BaseCommit, attempt.HeadCommit) {
-		return nil, nil
+		return nil, classifyFrozenDiffGap(ctx, repo, best.BaseCommit, attempt.HeadCommit), nil
 	}
 	paths, err := harvest.FrozenStagePaths(ctx, repo, best.BaseCommit, attempt.HeadCommit)
 	if err != nil {
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	}
-	return &stageDiff{best.BaseCommit, attempt.HeadCommit, paths}, nil
+	return &stageDiff{best.BaseCommit, attempt.HeadCommit, paths}, "", nil
+}
+
+// classifyFrozenDiffGap names the missing fact behind a frozen diff.
+// An empty result means the gap is not one of the recorded facts.
+func classifyFrozenDiffGap(ctx context.Context, repo, base, head string) string {
+	if strings.TrimSpace(head) == "" {
+		return loop.FrozenDiffCandidateHeadEmpty
+	}
+	if !harvest.IsCommitID(head) {
+		return loop.FrozenDiffCandidateHeadInvalid
+	}
+	if strings.TrimSpace(base) == "" {
+		return loop.FrozenDiffRecordedBaseEmpty
+	}
+	if !harvest.IsCommitID(base) {
+		return loop.FrozenDiffRecordedBaseInvalid
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	if stageAncestor(ctx, repo, base, head) {
+		return ""
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	return loop.FrozenDiffRecordedBaseNotAncestor
 }
 
 // pinnedStageReviewRange recovers Git coordinates only, not acceptance, for
@@ -451,7 +499,7 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 		ctx = proc.WithExactGitObjects(ctx)
 	}
 	const unsafeObjects = "strict_review_git_object_scope_unverified"
-	fallback := func(reason string) (*prompt.StageContext, bool, error) {
+	emit := func(reason, missing string) (*prompt.StageContext, bool, error) {
 		// An unstarted attempt may resume after a previous prompt write.
 		// Do not leave a versioned artifact claiming that prompt used evidence.
 		if err := os.Remove(filepath.Join(dir, stageHandoffName)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -459,10 +507,15 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			// event still makes it explicit that it was not used.
 			reason += ":artifact_cleanup_failed"
 		}
-		if err := noteStageFallback(ctx, db, dest.ID, link.Mode, reason); err != nil {
-			return nil, false, err
-		}
+		// The event keeps the reason that entered this fallback. A later
+		// object-scope failure may replace only the prompt reason. missing
+		// stays empty unless recovery is on, so an empty config records the
+		// same stage/reason pair as before.
+		eventReason, eventMissing := reason, missing
 		if link.Mode != "independent_review" {
+			if err := noteStageFallback(ctx, db, dest.ID, link.Mode, eventReason, eventMissing); err != nil {
+				return nil, false, err
+			}
 			return nil, true, nil
 		}
 		// A cold review is an information boundary even when evidence
@@ -472,29 +525,46 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			var err error
 			diff, err = pinnedStageReviewRange(ctx, db, link.Card, card, obj, repo, dest)
 			if err != nil {
+				if noteErr := noteStageFallback(ctx, db, dest.ID, link.Mode, eventReason, eventMissing); noteErr != nil {
+					return nil, false, noteErr
+				}
 				return nil, false, err
 			}
-			if strictScope && diff != nil && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
+			if strictScope && diff != nil && !verifyStageObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 				diff, reason = nil, unsafeObjects
 			}
 		}
 		status := "unavailable"
 		if diff != nil {
 			status = "acceptance_unavailable"
+			// A recovered Git range is not a frozen-diff gap. Leave that
+			// document exactly as it was before recovery was added.
+			missing = ""
+			eventMissing = ""
+		}
+		if strings.HasPrefix(reason, unsafeObjects) {
+			missing = ""
+		}
+		if err := noteStageFallback(ctx, db, dest.ID, link.Mode, eventReason, eventMissing); err != nil {
+			return nil, false, err
 		}
 		body, err := json.Marshal(struct {
 			Version int        `json:"version"`
 			Stage   string     `json:"stage"`
 			Status  string     `json:"evidence_status"`
 			Reason  string     `json:"reason"`
+			Missing string     `json:"missing,omitempty"`
 			Diff    *stageDiff `json:"diff,omitempty"`
-		}{1, link.Mode, status, reason, diff})
+		}{1, link.Mode, status, reason, missing, diff})
 		if err != nil {
 			return nil, false, err
 		}
 		return &prompt.StageContext{Data: body, Review: true, ReviewUnavailable: diff == nil, ReviewAcceptanceUnavailable: diff != nil, StrictReviewObjects: strictScope}, true, nil
 	}
-	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
+	fallback := func(reason string) (*prompt.StageContext, bool, error) {
+		return emit(reason, "")
+	}
+	if strictScope && !verifyStageObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
 	}
 	sourceAttempt, err := stageSourceAttempt(ctx, db, link, dest)
@@ -554,12 +624,18 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 				return fallback("strict_review_source_paths_unverified")
 			}
 		}
-		record.FrozenDiff, err = stageReviewDiff(ctx, db, source, sourceAttempt, repo)
+		var frozenMissing string
+		record.FrozenDiff, frozenMissing, err = explainStageReviewDiff(ctx, db, source, sourceAttempt, repo)
 		if err != nil {
 			return nil, false, err
 		}
 		if record.FrozenDiff == nil {
-			return fallback("frozen_diff_unavailable")
+			// An empty config, or any value other than the exact switch "on",
+			// keeps the historical fallback with no extra field.
+			if !loop.LoadConfig(r.Home).BlockedReviewRecovery {
+				frozenMissing = ""
+			}
+			return emit("frozen_diff_unavailable", frozenMissing)
 		}
 	} else {
 		record.EvidenceReferences = append(record.EvidenceReferences, stageReference{sourceAttempt.ID, harvest.StageEvidenceName})
@@ -584,39 +660,88 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			return nil, false, err
 		}
 	}
-	if strictScope && !workspace.VerifyReviewObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
+	if strictScope && !verifyStageObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
 	}
 	// Attach the short pack onto the stage record. If the pack would push
 	// the handoff over the prompt budget, keep the stage input and drop only
 	// the pack; the cold/fallback path stays reserved for a stage that itself
-	// does not fit.
+	// does not fit. A frozen acceptance spec is added only after that record
+	// already fits, and only when it does not replace any of those bytes.
 	record.ShortEvidence = harvest.ShortEvidenceForHandoff(r.Home, sourceAttempt, evidence.Base, evidence.Candidate)
-	data, err := json.Marshal(record)
+	data, err := fitStageHandoff(record)
 	if err != nil {
 		return nil, false, err
+	}
+	if len(data) > stagePromptLimit {
+		return fallback("stage_evidence_exceeds_prompt_budget")
+	}
+	if link.Mode == "independent_review" {
+		spec, err := frozenAcceptanceForReview(ctx, db, source, sourceAttempt, record.FrozenDiff)
+		if err != nil {
+			return nil, false, err
+		}
+		if spec != nil {
+			withSpec := record
+			withSpec.AcceptanceSpec = spec
+			candidate, err := fitStageHandoff(withSpec)
+			if err != nil {
+				return nil, false, err
+			}
+			if acceptsAcceptanceSpec(data, candidate) {
+				data = candidate
+				record.AcceptanceSpec = spec
+			}
+		}
+	}
+	if link.Mode == "independent_review" && incrementalReviewScopeEnabled(r.Home) {
+		// Derive only after the handoff already fits, including a frozen spec
+		// when one was accepted. A missing switch, an unproven ancestor, or a
+		// scope that would crowd out frozen evidence leaves these bytes as they are.
+		scope, err := deriveIncrementalReviewScope(ctx, db, source, sourceAttempt, repo, record.FrozenDiff)
+		if err != nil {
+			return nil, false, err
+		}
+		if scope != nil {
+			withScope := record
+			withScope.ReviewScope = scope
+			candidate, err := fitStageHandoff(withScope)
+			if err != nil {
+				return nil, false, err
+			}
+			if acceptsReviewScope(data, candidate) {
+				data = candidate
+			}
+		}
+	}
+	if err := harvest.WriteStageJSON(dir, stageHandoffName, append(slices.Clone(data), '\n')); err != nil {
+		return fallback("stage_handoff_write_failed")
+	}
+	return &prompt.StageContext{Data: data, Review: link.Mode == "independent_review", StrictReviewObjects: strictScope, Rework: link.Mode == "review_rework"}, false, nil
+}
+
+// fitStageHandoff applies the existing short-pack ladder. The record is
+// taken by value so a later spec attempt still starts from the full pack.
+func fitStageHandoff(record stageHandoff) ([]byte, error) {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
 	}
 	if len(data) > stagePromptLimit {
 		record.ShortEvidence = harvest.UnknownShortEvidenceJSON()
 		data, err = json.Marshal(record)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 	if len(data) > stagePromptLimit {
 		record.ShortEvidence = nil
 		data, err = json.Marshal(record)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
-	if len(data) > stagePromptLimit {
-		return fallback("stage_evidence_exceeds_prompt_budget")
-	}
-	if err := harvest.WriteStageJSON(dir, stageHandoffName, append(slices.Clone(data), '\n')); err != nil {
-		return fallback("stage_handoff_write_failed")
-	}
-	return &prompt.StageContext{Data: data, Review: link.Mode == "independent_review", StrictReviewObjects: strictScope, Rework: link.Mode == "review_rework"}, false, nil
+	return data, nil
 }
 
 func stageFilePresent(dir, name string) bool {
@@ -701,7 +826,7 @@ func stageGitCommand(ctx context.Context, repo string, args ...string) *exec.Cmd
 	return proc.Git(ctx, env, append(base, args...)...)
 }
 
-func noteStageFallback(ctx context.Context, db *store.Store, attempt, mode, reason string) error {
+func noteStageFallback(ctx context.Context, db *store.Store, attempt, mode, reason, missing string) error {
 	entity := "attempt:" + attempt
 	existing, err := db.ListEvents(ctx, entity)
 	if err != nil {
@@ -712,7 +837,11 @@ func noteStageFallback(ctx context.Context, db *store.Store, attempt, mode, reas
 			return nil
 		}
 	}
-	body, err := json.Marshal(map[string]string{"stage": mode, "reason": reason})
+	payload := map[string]string{"stage": mode, "reason": reason}
+	if missing != "" {
+		payload["missing"] = missing
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}

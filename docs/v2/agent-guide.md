@@ -2,7 +2,9 @@
 
 这是管理 Agent 的按需参考，不必通读。日常派发从 [派发 Skill](../../skills/cardex-dispatch/SKILL.md) 进入。
 
-已验证该目标的通知能送达当前线程时，不做例行巡检，只处理需要行动的通知。没有可靠通知且眼下有明确等待事项时，只执行一次 `cardex wait <id> --until <status> --timeout 5m`，超时就停，不续跑短等待。确实需要查进度时，先用 `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`；与上次查询的时间窗略有重叠，按卡 ID 去重。没有变化就停，确需查看结果才读单卡 `--summary`。
+已验证该目标的通知能送达当前线程时，不做例行巡检，只处理需要行动的通知。主动巡检次数为 0。不要新增定时巡检。没有可靠通知且眼下有明确等待事项时，只执行一次 `cardex wait <id> --until <status> --timeout 5m`，超时就停，不续跑短等待。确实需要查进度时，先用 `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`；与上次查询的时间窗略有重叠，按卡 ID 去重，且只在这个重叠窗口内去重。同一 card ID 重派后的下一轮仍在范围内，不能跨轮次永久去重。读到增强回执之后，不能只按 card ID 去重；`card_id`、`attempt_id` 或状态不同就是新结果，`verify_result`、`review_state` 或 `attention` 变化同样是新结果。没有变化就停，不读取 summary。
+
+本轮收到卡结果时，收集这些 card ID，执行一次 `cardex --json card show <ids...> --receipt --evidence`。常规核验默认读这份增强回执，一次取回最新 attempt（`attempt_id`、`attempt_index`、`attempt_state`、`outcome`）、候选（`base_commit`、`attempt_head`、`candidate_head`）、验收状态（`acceptance_state`、`acceptance_total`、`acceptance_failed`、`acceptance_missing`）、`verify_result`、复核新鲜度（`review_verdict`、`review_head`、`review_state`）和 `attention` 原因。增强回执只陈述已核实事实：不授予批准，不是 `safe_to_merge`，不要把一行摘要当成验收证明。`verify_result` 为 `verified` 与 `cardex verify` 同一判定要求，不降低 verified，也不改变合并门禁。正常结果记录并结束，不读逐卡 `--summary`，也不逐卡 verify。正常卡指 `attention` 为空、证据齐全、复核未过期、状态可以确认。10 张已有结果的正常卡，结果分流最多一次 receipt 查询，且没有逐卡 verify。正常卡的逐卡 summary 查询从每张一次降到零，下降至少 70%。普通 `cardex --json card show <ids...> --receipt` 仍可用，并保持旧的八字段（`id`、`status`、`outcome`、`review_verdict`、`review_head`、`merged`、`summary_first_line`、`pending_question_id`）；不要要求改变旧的八字段格式。`review_state` 为 `unknown` 不是已批准的跳过；已批准的跳过只表示为 `review_required` 为 false 且 `review_phase` 为 `skipped`。只有 `attention` 非空、证据缺失、复核过期或状态无法确认时，才逐卡展开 verify 或详情，漏报数为 0：owner-only、失败、待决问题、复核过期。owner-only（首行是 `owner-only`，或 Hermes 唤醒头包含 `owner-only=true`）转交 使用者（owner），不调查；转交时带上已经拿到的 receipt，不另开 summary。失败（状态 `failed`、非空 outcome 不是 `passed`，或复核结论不是 `pass` 也不是 `unknown`；空的复核结论视为 `unknown`）用 `cardex card show <id> --summary` 展开。待决问题（`pending_question_id` 非空，或状态 `needs_input`）用 `cardex --json question show <id>` 展开，这不代替 使用者（owner） 拍板。复核过期（复核结论不是 `unknown` 且 `review_head` 为 `unknown`，或 `review_state` 为 `stale`）用 `cardex card show <id> --summary` 和 `cardex verify <id>` 展开。证据缺失或状态无法确认（`verify_result` 为 `incomplete`、`acceptance_state` 为 `unknown`，或含 `snapshot_unavailable`）用 `cardex verify <id>` 展开。其余非空 `attention` 只对那一张卡展开 summary 或 verify。例行 receipt 分流不代替调查：为回答事实而派出的 research 卡，仍只读它的 `card show --summary` 和结果里的 `## 事实`。
 
 用 `--home <数据目录>` 或 `CARDEX_HOME` 指定数据目录。命令细节见 `cardex <命令> --help`。
 
@@ -73,7 +75,7 @@ cardex --home ~/.cardex card add --objective <目标> --kind dev --tier T2 \
 | `--kind` | 卡的种类，见下表；默认 `dev` | 不同种类有不同的默认等级和收尾方式，例如研究卡不合并 |
 | `--tier` | T3 查事实，T2 常规开发，T1 设计和复核；留空时入队自动分级 | 按难度用合适档位的模型，省下强模型的额度 |
 | `--claim` | 声明要改的文件，或者 `文件=符号` | 写域只锁这些符号，同一个文件里互不相干的改动可以并行。声明之外的顺带改动会在合并队列里检测冲突，有冲突时自动派变基卡，不会事先拒绝派发 |
-| `--acceptance` | 验收命令，可以写多条 | 按结果验收；不写时用项目的 `--test-cmd` |
+| `--acceptance` | 卡级验收命令，可以写多条 | 收割只跑写下的命令。留空不会改跑项目 `--test-cmd`，也不表示候选已经跑过项目测试 |
 | `--dep` | 依赖的卡 | 依赖关系构成 DAG，前置卡完成后这张卡才派 |
 | `--require` | 能力要求，例如 `web`（要能联网搜索）、`goal_mode`（走 Grok 原生 `/goal`）、`browser`（要跑浏览器测试，见第六节） | 路由只选具备这些能力的模型；`browser` 由 host 提供，不影响路由 |
 | `--base` | 起点 commit；默认是集成分支的 HEAD | 需要基于某个特定版本做的时候才填；填了不存在的 commit 会直接失败，不会静默改用别的起点 |
@@ -86,6 +88,7 @@ cardex --home ~/.cardex card add --objective <目标> --kind dev --tier T2 \
 写卡的原则：
 
 - 一张卡做一件能独立验收的事。可以并行的部分拆成多张卡，并分别声明写域。
+- 有明确影响范围的实施卡，验收覆盖改动模块和实际受影响的调用方，不要默认写成项目级全量测试。人工明确要求的全量、集成或跨模块检查必须保留，不要跳过。不要给每张局部卡重复填写同一条项目级全量命令，除非这张卡的风险或验收要求确实需要。
 - [批量派发](guide.md#批量导入卡)时只声明真实依赖。需要先读回再开跑时，先 `objective pause <id>`，全部读回后再 `objective resume <id>`。
 - 正文要写清楚“不要动什么”。这比写清楚“要做什么”更能防止改动越界。
 - 卡建好以后，可以 `cancel`、`retry`、`pause`、`resume`、`revive`，但卡本身的字段不能改。想换个做法，就取消旧卡再建一张新卡。
@@ -94,7 +97,7 @@ cardex --home ~/.cardex card add --objective <目标> --kind dev --tier T2 \
 
 - **路由**：按等级、能力和定位表，在同一档里优先选离额度刷新最近、而且还有余量的渠道。剩余额度低于红线的渠道不会被自动选中。路由只在派发前决定，运行中不会改道。想知道为什么选了某条渠道，用 `route explain <card>` 查。
 - **复核**：每张开发卡完成后按复核模式处理（规则见 [docs/review-policy.md](../review-policy.md)）：`off` 直接合并，`check` 派一张 T3 完成度检查卡，`review` 按改动大小和风险选 T3 到 T1 的复核卡。优先换模型族，没有别族时同族也可以。复核要求返工时，复核意见会带进下一次执行；复核方无法核实（`blocked`）转使用者，没把握（`escalate`）升一档重审，这两种不计返工。返工超过上限就升级处理。
-- **合并队列**：所有卡串行合并，合并后跑全量测试。遇到冲突或者测试变红，会自动派修复卡或变基卡。
+- **合并队列**：所有卡串行合并。合并时先跑卡上写下的验收命令，再追加项目的 `--test-cmd`（`project add` 未填写时仍是 `go test ./...`）。卡级验收留空不会取消这次追加，收割也不会因此改跑它。遇到冲突或者测试变红，会自动派修复卡或变基卡。
 - **熔断**：连续失败、同一个错误反复出现、测试变红或者没有进展时，停掉这条分支并上报。其他分支照常推进。
 - **额度和认证问题**：从这张卡自己的分支接着做。没有合适的渠道就等待或提问，不会悄悄换别的工具。
 - **代理**：在 `config.json` 里配一条 `proxy`，serve 和所有渠道的执行器就都走它；也可以给单个渠道设成直连或者单独覆盖。用 `cardex proxy show` 和 `cardex proxy check` 查看当前设置。

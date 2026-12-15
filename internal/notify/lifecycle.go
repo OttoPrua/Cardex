@@ -193,8 +193,14 @@ func lifecycleHermesHeader(payload string) string {
 	if json.Unmarshal([]byte(payload), &p) != nil || p.CardID == "" {
 		return ""
 	}
-	return fmt.Sprintf("card_id=%s attempt_id=%s question_id=%s next_command=%s", url.QueryEscape(p.CardID),
+	header := fmt.Sprintf("card_id=%s attempt_id=%s question_id=%s next_command=%s", url.QueryEscape(p.CardID),
 		url.QueryEscape(p.AttemptID), url.QueryEscape(p.QuestionID), url.QueryEscape(p.NextCommand))
+	if p.Status != "blocked" && p.Status != "decision_required" {
+		return header
+	}
+	return header + fmt.Sprintf(" candidate=%s category=%s blocker=%s requested_action=%s",
+		url.QueryEscape(p.Candidate), url.QueryEscape(p.Category),
+		url.QueryEscape(p.Blocker), url.QueryEscape(p.RequestedAction))
 }
 
 func waitLifecycleAck(ctx context.Context, root, sub, wakeID, digest string) bool {

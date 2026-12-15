@@ -6,10 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
@@ -283,16 +285,36 @@ func TestPrefacesRender(t *testing.T) {
 		"context.md", "key", "kind", "title", "body", "tier?", "claims?", "deps?", "acceptance?",
 		"骨架卡", "尚不存在的接口", "让这些开发卡依赖它",
 	}
+	scopedAcceptance := []string{
+		"有明确影响范围的实施卡",
+		"实际受影响的调用方",
+		"不要默认写成项目级全量测试",
+		"跨模块检查必须保留",
+		"不要跳过",
+		"不要给每张局部卡重复填写同一条项目级全量命令",
+		"留空不会在收割时改跑项目测试命令",
+	}
 	checks := map[model.CardKind][]string{
-		model.KindDesign:    append([]string{"## 结论", "## 开放问题", "## 设计问题", "## 可冻结"}, shared...),
-		model.KindPlan:      append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), planExtra...),
-		model.KindReplan:    append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), []string{"context.md", "同步维护", "不要只调整卡清单"}...),
-		model.KindResearch:  {"## 事实", "### Q<id>", "只回答卡里列出的问题", "不下设计结论", "不改代码", "结论", "证据", "文件:行号", "命令及输出片段", "URL", "把握", "高", "中", "低", "未能核实", "不确定时写明，不要猜"},
-		model.KindReview:    {"## 复核结论", "pass", "rework", "只检查是否达成卡的目标、是否越界", "不得提出新需求"},
-		model.KindSpike:     {"## 结论", "实做验证"},
-		model.KindSkeleton:  {"## 结论", "接口和桩"},
-		model.KindDev:       {"## 结论", "实现"},
-		model.KindRepair:    {"## 结论", "修测试变红"},
+		model.KindDesign:   append([]string{"## 结论", "## 开放问题", "## 设计问题", "## 可冻结"}, shared...),
+		model.KindPlan:     append(append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), planExtra...), scopedAcceptance...),
+		model.KindReplan:   append(append(append([]string{"## 结论", "## 开放问题", "## 新卡"}, shared...), []string{"context.md", "同步维护", "不要只调整卡清单", "验收命令跟着新的影响范围改", "已经写明的检查不要删"}...), scopedAcceptance...),
+		model.KindResearch: {"## 事实", "### Q<id>", "只回答卡里列出的问题", "不下设计结论", "不改代码", "结论", "证据", "文件:行号", "命令及输出片段", "URL", "把握", "高", "中", "低", "未能核实", "不确定时写明，不要猜"},
+		model.KindReview:   {"## 复核结论", "pass", "rework", "只检查是否达成卡的目标、是否越界", "不得提出新需求"},
+		model.KindSpike:    {"## 结论", "实做验证"},
+		model.KindSkeleton: {"## 结论", "接口和桩"},
+		model.KindDev: {
+			"## 结论", "实现",
+			"声明、入口、符号和验收命令", "先搜索再读相关片段", "不限于声明内文件",
+			"已读且未变化", "先跑定向测试", "全部验收",
+			"命令、退出状态和必要摘要", "失败用例", "真实退出状态",
+			"遮蔽退出码", "截断掩盖失败",
+		},
+		model.KindRepair: {
+			"## 结论", "修测试变红",
+			"失败阶段", "候选", "失败用例", "诊断坐标", "优先复现",
+			"证据缺失、失效或与当前候选不符", "再扩大调查", "不限于声明内文件",
+			"命令、退出状态和必要摘要", "真实退出状态", "遮蔽退出码", "截断掩盖失败",
+		},
 		model.KindRebase:    {"## 结论", "合并冲突"},
 		model.KindNormalize: {"## 结论", "提取结构", "## 可冻结"},
 		model.KindBacklog:   {"## backlog", "低风险积压"},
@@ -629,4 +651,281 @@ func TestBuildMeasuredStablePrefixCompatibilityAndFakeMarkers(t *testing.T) {
 	if outMiss != legacyMiss || mMiss.ContextBlob != "" || mMiss.GroupKey == mA.GroupKey {
 		t.Fatalf("missing context mismatch: %+v", mMiss)
 	}
+}
+
+const (
+	historicalReviewInstructions = "只对照当前任务、验收证据和冻结差异。用 git diff --no-ext-diff --no-textconv 比较 handoff.diff 的 base 和 candidate，不读作者会话、历史提示词或执行器输出日志。\n短证据包是复核消费的收割证据，未证实项单独列出。包缺失、损坏或未绑定候选时，verdict 坐标是 unknown，不要沿用旧结论，不要猜测，也不要读取作者会话。\nverdict 坐标：unknown\n"
+	syntheticOldReviewOpinion    = "SYNTHETIC-OLD-REVIEW-OPINION"
+)
+
+func TestReviewPromptReliableIncrementalScope(t *testing.T) {
+	repo, base, previous, head := linearReviewHistory(t)
+	cumulative := frozenPaths(t, repo, base, head)
+	incremental := frozenPaths(t, repo, previous, head)
+	if !slices.Equal(incremental, []string{"fix.txt"}) {
+		t.Fatalf("incremental paths %v", incremental)
+	}
+	if !slices.Contains(cumulative, "base-change.txt") || !slices.Contains(cumulative, "fix.txt") {
+		t.Fatalf("cumulative paths %v", cumulative)
+	}
+	stage := reviewHandoff(t, base, previous, head, cumulative, map[string]any{
+		"original_base":                base,
+		"previous_candidate":           previous,
+		"candidate":                    head,
+		"changed_paths_since_previous": incremental,
+	})
+	kept, line, err := presentIncrementalReviewScope(context.Background(), repo, stage, false)
+	if err != nil || string(kept) != string(stage) {
+		t.Fatalf("reliable scope rewrote the handoff: err=%v", err)
+	}
+	for _, want := range []string{
+		"优先看自上一候选以来的变更",
+		"累计范围仍是从原始 base 到当前候选",
+		"增量范围 " + previous + " " + head,
+		"累计范围 " + base + " " + head,
+		"- fix.txt",
+		"blocked 不能写成 pass",
+		"不要把旧 pass 移到新的提交",
+		"旧审核意见正文",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("guidance missing %q\n%s", want, line)
+		}
+	}
+	if strings.Contains(line, syntheticOldReviewOpinion) || strings.Contains(line, `"verdict"`) {
+		t.Fatalf("guidance copied an old verdict:\n%s", line)
+	}
+
+	out := buildReviewPrompt(t, repo, stage)
+	diffAt := strings.Index(out, "比较 handoff.diff 的 base 和 candidate")
+	priAt := strings.Index(out, "优先看自上一候选以来的变更")
+	incAt := strings.Index(out, "增量范围 "+previous+" "+head)
+	cumAt := strings.Index(out, "累计范围 "+base+" "+head)
+	shortAt := strings.Index(out, "短证据包是复核消费的收割证据")
+	if diffAt < 0 || priAt < diffAt || incAt < priAt || cumAt < incAt || shortAt < cumAt {
+		t.Fatalf("incremental guidance did not sit with the cumulative diff:\n%s", out)
+	}
+	for _, want := range []string{"base-change.txt", "fix.txt", "`blocked`", "`pass`", "handoff.diff"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("prompt missing %q", want)
+		}
+	}
+	if strings.Contains(out, syntheticOldReviewOpinion) || strings.Contains(out, `"verdict":"pass"`) {
+		t.Fatal("old opinion or pass was copied into the review prompt")
+	}
+
+	strict := mustBuild(t, context.Background(), Input{
+		Card:  model.Card{Kind: model.KindReview, Title: "review", Body: "Perform this review", ReworkNote: syntheticOldReviewOpinion},
+		Repo:  repo,
+		Stage: &StageContext{Data: stage, Review: true, StrictReviewObjects: true},
+	})
+	strictDiff := strings.Index(strict, "git --no-replace-objects diff --no-ext-diff --no-textconv")
+	strictPri := strings.Index(strict, "优先看自上一候选以来的变更")
+	if strictDiff < 0 || strictPri < strictDiff || !strings.Contains(strict, "累计范围 "+base+" "+head) || strings.Contains(strict, syntheticOldReviewOpinion) {
+		t.Fatal("strict review lost the cumulative command or the proven scope")
+	}
+
+	unavailable := mustBuild(t, context.Background(), Input{
+		Card:  model.Card{Kind: model.KindReview, Title: "review", Body: "Perform this review"},
+		Repo:  repo,
+		Stage: &StageContext{Data: stage, Review: true, ReviewUnavailable: true},
+	})
+	if strings.Contains(unavailable, "优先看自上一候选") || !strings.Contains(unavailable, "冻结差异和验收证据不可用") {
+		t.Fatal("unavailable review grew an incremental scope")
+	}
+}
+
+func TestReviewPromptWithoutIncrementalScopeUnchanged(t *testing.T) {
+	repo, base, previous, head := linearReviewHistory(t)
+	cumulative := frozenPaths(t, repo, base, head)
+	stage := reviewHandoff(t, base, "", head, cumulative, nil)
+	assertReviewPromptUnchanged(t, repo, stage)
+	out := buildReviewPrompt(t, repo, stage)
+	if strings.Contains(out, previous) || strings.Contains(out, "previous_candidate") || strings.Contains(out, "增量范围 ") {
+		t.Fatal("missing scope invented a previous candidate")
+	}
+	preface, err := Preface(model.KindReview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(preface, "优先看自上一候选") || strings.Contains(preface, "cardex-incremental-review-scope") {
+		t.Fatal("historical review preface includes the incremental section")
+	}
+	for _, verdict := range []string{"`pass`", "`rework`", "`blocked`", "`escalate`"} {
+		if !strings.Contains(preface, verdict) {
+			t.Errorf("preface lost %s", verdict)
+		}
+	}
+
+	withNull := reviewHandoff(t, base, "", head, cumulative, nil)
+	var doc map[string]any
+	if err := json.Unmarshal(withNull, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []any{nil, map[string]any{}, map[string]any{"opinion": syntheticOldReviewOpinion}} {
+		doc["review_scope"] = scope
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertReviewPromptUnchanged(t, repo, raw)
+		out := buildReviewPrompt(t, repo, raw)
+		end := strings.Index(out, "<!-- /cardex-stage-handoff -->")
+		if end < 0 || strings.Contains(out[end:], syntheticOldReviewOpinion) {
+			t.Fatal("old opinion was written into the new review instructions")
+		}
+	}
+}
+
+func TestReviewPromptSwitchOffDoesNotInventScope(t *testing.T) {
+	repo, base, previous, head := linearReviewHistory(t)
+	if previous == "" || previous == head {
+		t.Fatal("fixture has no previous candidate")
+	}
+	cumulative := frozenPaths(t, repo, base, head)
+	// A closed or empty incremental_review_scope switch never attaches review_scope.
+	// The prompt must not derive that range from git on its own.
+	stage := reviewHandoff(t, base, previous, head, cumulative, nil)
+	assertReviewPromptUnchanged(t, repo, stage)
+	out := buildReviewPrompt(t, repo, stage)
+	if strings.Contains(out, "previous_candidate") || strings.Contains(out, "changed_paths_since_previous") ||
+		strings.Contains(out, "优先看自上一候选") || strings.Contains(out, "增量范围 ") {
+		t.Fatal("switch-off prompt invented an incremental range")
+	}
+	if !strings.Contains(out, base) || !strings.Contains(out, head) || !strings.Contains(out, "base-change.txt") || !strings.Contains(out, "fix.txt") {
+		t.Fatal("switch-off prompt lost the cumulative range")
+	}
+}
+
+func TestReviewPromptRebaseFallsBack(t *testing.T) {
+	repo := initPromptRepo(t)
+	base := commitPromptFile(t, repo, "readme.txt", "base\n")
+	previous := commitPromptFile(t, repo, "fix.txt", "old\n")
+	commitPromptFile(t, repo, "more.txt", "more\n")
+	git(t, repo, "checkout", "-b", "rewritten", base)
+	rewritten := commitPromptFile(t, repo, "fix.txt", "rewritten\n")
+	git(t, repo, "checkout", "main")
+	git(t, repo, "-c", "core.editor=true", "-c", "sequence.editor=true", "rebase", "--onto", rewritten, previous, "main")
+	head := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	if reviewAncestorHolds(t, repo, previous, head) {
+		t.Fatal("rebase left the old candidate as an ancestor of HEAD")
+	}
+	if !reviewAncestorHolds(t, repo, base, head) {
+		t.Fatal("rebase lost the original base")
+	}
+	cumulative := frozenPaths(t, repo, base, head)
+	stage := reviewHandoff(t, base, previous, head, cumulative, map[string]any{
+		"original_base":                base,
+		"previous_candidate":           previous,
+		"candidate":                    head,
+		"changed_paths_since_previous": []string{"fix.txt"},
+	})
+	assertReviewPromptUnchanged(t, repo, stage)
+	out := buildReviewPrompt(t, repo, stage)
+	if strings.Contains(out, "优先看自上一候选") || strings.Contains(out, "增量范围 "+previous) {
+		t.Fatal("rebased scope was used as an incremental range")
+	}
+	if !strings.Contains(out, base) || !strings.Contains(out, head) || strings.Contains(out, syntheticOldReviewOpinion) {
+		t.Fatal("rebase fallback dropped the cumulative range or copied an old opinion")
+	}
+
+	// The chain is real, but the recorded paths are not the git diff.
+	repo, base, previous, head = linearReviewHistory(t)
+	cumulative = frozenPaths(t, repo, base, head)
+	mismatched := reviewHandoff(t, base, previous, head, cumulative, map[string]any{
+		"original_base":                base,
+		"previous_candidate":           previous,
+		"candidate":                    head,
+		"changed_paths_since_previous": []string{"not-the-fix.txt"},
+	})
+	assertReviewPromptUnchanged(t, repo, mismatched)
+}
+
+func assertReviewPromptUnchanged(t *testing.T, repo string, stage json.RawMessage) {
+	t.Helper()
+	kept, line, err := presentIncrementalReviewScope(context.Background(), repo, stage, false)
+	if err != nil || line != "" || string(kept) != string(stage) {
+		t.Fatalf("unreliable scope changed the handoff: line=%q err=%v", line, err)
+	}
+	out := buildReviewPrompt(t, repo, stage)
+	if !strings.Contains(out, historicalReviewInstructions) || strings.Contains(out, "优先看自上一候选") {
+		t.Fatalf("review prompt diverged from the current instructions:\n%s", out)
+	}
+}
+
+func linearReviewHistory(t *testing.T) (repo, base, previous, head string) {
+	t.Helper()
+	repo = initPromptRepo(t)
+	base = commitPromptFile(t, repo, "readme.txt", "base\n")
+	previous = commitPromptFile(t, repo, "base-change.txt", "first\n")
+	head = commitPromptFile(t, repo, "fix.txt", "fix\n")
+	return repo, base, previous, head
+}
+
+func initPromptRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	git(t, repo, "init", "-b", "main")
+	git(t, repo, "config", "user.email", "prompt@example.com")
+	git(t, repo, "config", "user.name", "prompt")
+	return repo
+}
+
+func commitPromptFile(t *testing.T, repo, name, body string) string {
+	t.Helper()
+	writeRepoFile(t, repo, name, body)
+	git(t, repo, "add", name)
+	git(t, repo, "commit", "-m", name)
+	return strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+}
+
+func frozenPaths(t *testing.T, repo, base, head string) []string {
+	t.Helper()
+	paths, err := harvest.FrozenStagePaths(context.Background(), repo, base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
+func reviewHandoff(t *testing.T, base, previous, head string, cumulative []string, scope any) json.RawMessage {
+	t.Helper()
+	sourceBase := base
+	if previous != "" {
+		sourceBase = previous
+	}
+	doc := map[string]any{
+		"version": 1,
+		"stage":   "independent_review",
+		"source": map[string]any{
+			"attempt": "att", "card": "dev", "base": sourceBase, "candidate": head, "kind": "dev",
+		},
+		"diff": map[string]any{"base": base, "candidate": head, "paths": cumulative},
+	}
+	if scope != nil {
+		doc["review_scope"] = scope
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func buildReviewPrompt(t *testing.T, repo string, stage json.RawMessage) string {
+	t.Helper()
+	return mustBuild(t, context.Background(), Input{
+		Card: model.Card{
+			Kind: model.KindReview, Title: "review", Body: "Perform this review",
+			ReworkNote: syntheticOldReviewOpinion,
+		},
+		Repo:  repo,
+		Stage: &StageContext{Data: stage, Review: true},
+	})
+}
+
+func reviewAncestorHolds(t *testing.T, repo, old, next string) bool {
+	t.Helper()
+	cmd := exec.Command("git", "-C", repo, "merge-base", "--is-ancestor", old, next)
+	return cmd.Run() == nil
 }

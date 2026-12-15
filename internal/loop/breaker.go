@@ -2,6 +2,7 @@
 package loop
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -21,21 +22,75 @@ const (
 // Config is the development-loop thresholds. Zero soft or hard objective
 // lines are unset and do not fire; those live on the objective, not here.
 type Config struct {
-	ReworkLimit        int
-	TransportRetries   int
-	RetryBackoff       time.Duration
-	BreakerConsecutive int
-	BreakerSameError   int
-	BreakerRepair      int
-	BreakerStall       time.Duration
-	BreakerSpend       int64
-	Budgets            map[model.CardKind]model.Budget
-	NotifyFallback     string
-	Warnings           []string
+	ReworkLimit      int
+	TransportRetries int
+	RetryBackoff     time.Duration
+	// ObjectiveAcceptanceBackoff is the wait after a deterministic objective
+	// acceptance failure. Zero, the default, runs that acceptance on every tick.
+	// It does not change RetryBackoff or the transport retry counter.
+	ObjectiveAcceptanceBackoff time.Duration
+	BreakerConsecutive         int
+	BreakerSameError           int
+	BreakerRepair              int
+	BreakerStall               time.Duration
+	BreakerSpend               int64
+	Budgets                    map[model.CardKind]model.Budget
+	NotifyFallback             string
+	Warnings                   []string
+	// DeduplicateAppendedTest omits one automatically appended project test
+	// at merge time when it repeats the last card acceptance command.
+	// Empty config leaves it false, so merge checks stay as they are.
+	DeduplicateAppendedTest bool
+	// BlockedReviewRecovery records which frozen-diff fact is missing and
+	// can open a new review after that evidence is restored. Empty config
+	// leaves it false, so review handoff and merge stay as they are.
+	BlockedReviewRecovery bool
+	// RetryHandoff is a direction whitelist for cold-start redispatch
+	// summaries. An empty list leaves prompts and launch behavior unchanged.
+	RetryHandoff RetryHandoffConfig
 
 	SubscriptionRouting SubscriptionRoutingConfig
 	ScheduledJobs       ScheduledJobsConfig
 }
+
+// RetryHandoffDirection is one allowed cold-start redispatch, from the
+// previous attempt's configured runner to the next attempt's runner.
+// Identifiers are channel runner names, not model names.
+type RetryHandoffDirection struct {
+	From string
+	To   string
+}
+
+// RetryHandoffConfig lists the only runner pairs that may receive a summary.
+// There is no global enable. A zero config injects nothing.
+type RetryHandoffConfig struct {
+	Directions []RetryHandoffDirection
+}
+
+// Allows reports whether a summary may move from one configured runner to another.
+// The match is exact and directional. The reverse pair is a different direction.
+func (c RetryHandoffConfig) Allows(from, to string) bool {
+	if from == "" || to == "" {
+		return false
+	}
+	for _, direction := range c.Directions {
+		if direction.From == from && direction.To == to {
+			return true
+		}
+	}
+	return false
+}
+
+// Frozen-diff gap names recorded on a blocked review. They are data, not verdicts.
+const (
+	FrozenDiffCandidateHeadEmpty      = "candidate_head_empty"
+	FrozenDiffCandidateHeadInvalid    = "candidate_head_invalid"
+	FrozenDiffCandidateHeadMismatch   = "candidate_head_mismatch"
+	FrozenDiffRecordedBaseEmpty       = "recorded_base_empty"
+	FrozenDiffRecordedBaseInvalid     = "recorded_base_invalid"
+	FrozenDiffRecordedBaseNotAncestor = "recorded_base_not_ancestor"
+	FrozenDiffRecordedBaseMismatch    = "recorded_base_mismatch"
+)
 
 // DefaultConfig returns the design defaults. Research is one quarter of design.
 func DefaultConfig() Config {
@@ -111,6 +166,8 @@ func LoadConfig(home string) Config {
 	}
 	applyNotify(&cfg, top)
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
+	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
+	applyBlockedReviewRecovery(&cfg, top["blocked_review_recovery"])
 	applyScheduledJobs(&cfg, top["scheduled_jobs"])
 	raw, ok := top["loop"]
 	if !ok {
@@ -123,14 +180,17 @@ func LoadConfig(home string) Config {
 	}
 	known := map[string]bool{
 		"rework_limit": true, "transport_retries": true, "retry_backoff_seconds": true,
-		"breaker_consecutive": true, "breaker_same_error": true, "breaker_repair": true,
+		"objective_acceptance_backoff_seconds": true,
+		"breaker_consecutive":                  true, "breaker_same_error": true, "breaker_repair": true,
 		"breaker_stall_hours": true, "breaker_spend_tokens": true, "budgets": true,
+		"retry_handoff": true,
 	}
 	for key := range loop {
 		if !known[key] {
 			cfg.Warnings = append(cfg.Warnings, "unknown loop key "+key)
 		}
 	}
+	applyRetryHandoff(&cfg, loop["retry_handoff"])
 	if n, ok := intFrom(loop, "rework_limit"); ok && n > 0 {
 		cfg.ReworkLimit = n
 	}
@@ -139,6 +199,9 @@ func LoadConfig(home string) Config {
 	}
 	if n, ok := intFrom(loop, "retry_backoff_seconds"); ok && n >= 0 {
 		cfg.RetryBackoff = time.Duration(n) * time.Second
+	}
+	if n, ok := intFrom(loop, "objective_acceptance_backoff_seconds"); ok && n >= 0 {
+		cfg.ObjectiveAcceptanceBackoff = time.Duration(n) * time.Second
 	}
 	if n, ok := intFrom(loop, "breaker_consecutive"); ok && n > 0 {
 		cfg.BreakerConsecutive = n
@@ -222,9 +285,89 @@ func applyNotify(cfg *Config, top map[string]json.RawMessage) {
 	cfg.NotifyFallback = strings.TrimSpace(dest)
 }
 
+// applyDeduplicateAppendedTest reads the home-level equivalent of a project
+// opt-in. A projects-table column would be a schema migration for one bool,
+// so the switch lives in the existing config.json loader. Absent, empty, or
+// unparsable values stay off.
+func applyDeduplicateAppendedTest(cfg *Config, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var enabled bool
+	if err := json.Unmarshal(raw, &enabled); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "deduplicate_appended_test unparsable")
+		return
+	}
+	cfg.DeduplicateAppendedTest = enabled
+}
+
+// applyRetryHandoff accepts only an explicit direction list. Absent, empty,
+// null, and every other shape leave the whitelist empty. A boolean or a
+// global "on" does not enable every pair.
+func applyRetryHandoff(cfg *Config, raw json.RawMessage) {
+	raw = bytesTrim(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var doc struct {
+		Directions []json.RawMessage `json:"directions"`
+	}
+	if err := dec.Decode(&doc); err != nil || dec.More() {
+		cfg.Warnings = append(cfg.Warnings, "retry_handoff invalid")
+		return
+	}
+	if doc.Directions == nil {
+		return
+	}
+	directions := make([]RetryHandoffDirection, 0, len(doc.Directions))
+	for _, item := range doc.Directions {
+		itemDec := json.NewDecoder(bytes.NewReader(item))
+		itemDec.DisallowUnknownFields()
+		var direction struct {
+			From string `json:"from"`
+			To   string `json:"to"`
+		}
+		if err := itemDec.Decode(&direction); err != nil || itemDec.More() || !retryRunnerID(direction.From) || !retryRunnerID(direction.To) {
+			cfg.Warnings = append(cfg.Warnings, "retry_handoff invalid")
+			return
+		}
+		directions = append(directions, RetryHandoffDirection{From: direction.From, To: direction.To})
+	}
+	cfg.RetryHandoff.Directions = directions
+}
+
+func retryRunnerID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// applyBlockedReviewRecovery enables the recovery path only for the exact
+// string "on". Absent, empty, and every other value leave review and merge
+// behavior unchanged.
+func applyBlockedReviewRecovery(cfg *Config, raw json.RawMessage) {
+	if len(bytesTrim(raw)) == 0 || string(bytesTrim(raw)) == "null" {
+		return
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "blocked_review_recovery unparsable")
+		return
+	}
+	cfg.BlockedReviewRecovery = value == "on"
+}
+
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "scheduled_jobs":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs":
 		return true
 	default:
 		return false

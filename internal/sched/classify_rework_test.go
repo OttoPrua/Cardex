@@ -2,13 +2,21 @@ package sched
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/classify"
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -157,7 +165,20 @@ func TestClassifyNonzeroExitUsesKindDefault(t *testing.T) {
 	}
 }
 
+func TestClassifyTimeoutProductionConstant(t *testing.T) {
+	if classify.ClassifyTimeout != 30*time.Second {
+		t.Fatalf("ClassifyTimeout = %s, want 30s", classify.ClassifyTimeout)
+	}
+}
+
 func TestClassifyTimeoutThenNextTick(t *testing.T) {
+	if classify.ClassifyTimeout != 30*time.Second {
+		t.Fatalf("ClassifyTimeout = %s, want 30s", classify.ClassifyTimeout)
+	}
+	// The sleep outlasts both the short test deadline and the production 30s
+	// timeout, so a still-running child is what the deadline stops. The test
+	// does not wait for either interval: the injected call cancels once the
+	// executor has written a tier.
 	script := `#!/bin/sh
 prompt=$(cat)
 case "$prompt" in
@@ -171,11 +192,18 @@ exit 0
 	home := classifyCLIHome(t, model.RunnerClaude, script)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	runner := New(home)
+	production := runner.Classify
+	runner.Classify = cancelClassifyAfterAnswer(production, home)
 	errCh := make(chan error, 1)
+	current := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 	go func() {
-		errCh <- serveWithFastHeartbeats(WithLog(ctx, ioDiscard{}), home)
+		errCh <- serveTicks(WithLog(ctx, io.Discard), runner, func() time.Time { return current }, func(waitCtx context.Context) bool {
+			current = current.Add(time.Minute)
+			return waitServeTick(waitCtx)
+		}, os.Stderr)
 	}()
-	deadline := time.Now().Add(50 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		raw, _ := readServeLog(home)
 		if strings.Count(string(raw), " heartbeat ") >= 2 {
@@ -219,11 +247,106 @@ exit 0
 	if item.Outcome == model.OutcomePassed {
 		t.Fatal("classify attempt was harvested as passed")
 	}
+	if item.ErrorClass != model.ErrorTimeout {
+		t.Fatalf("classify error class %q, want timeout", item.ErrorClass)
+	}
+	if item.StartedAt.IsZero() || item.EndedAt.Sub(item.StartedAt) >= 15*time.Second {
+		t.Fatalf("classify attempt took %s, want the short test deadline", item.EndedAt.Sub(item.StartedAt))
+	}
+	if stop := classifyHostStop(t, db, item.ID); stop != "hard_limit_timeout" {
+		t.Fatalf("classify host stop %q, want hard_limit_timeout", stop)
+	}
+	assertClassifierGroupGone(t, home, item.ID)
+	out, err := os.ReadFile(filepath.Join(roots.AttemptDirFor(home, item.ID), "output.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "TIER: T3") {
+		t.Fatalf("timed-out classifier output %q, want the discarded T3 result", out)
+	}
 }
 
-type ioDiscard struct{}
+// cancelClassifyAfterAnswer wraps the production classifier so this test can
+// trip the same host cancellation as classify.ClassifyTimeout without waiting
+// out that 30s deadline. The parent context still carries the production
+// deadline; the child fires when the executor has written a tier, or after
+// five seconds.
+func cancelClassifyAfterAnswer(production classify.Call, home string) classify.Call {
+	return func(ctx context.Context, channelID, prompt string) (string, error) {
+		callCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		go stopClassifyOnceAnswered(callCtx, stop, home)
+		return production(callCtx, channelID, prompt)
+	}
+}
 
-func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
+func stopClassifyOnceAnswered(ctx context.Context, stop context.CancelFunc, home string) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	pattern := filepath.Join(roots.Load(home).AttemptsDir, "*", "output.log")
+	for {
+		if classifyOutputHasTier(pattern) {
+			stop()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func classifyOutputHasTier(pattern string) bool {
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return false
+	}
+	for _, name := range matches {
+		body, err := os.ReadFile(name)
+		if err == nil && strings.Contains(string(body), "TIER: T3") {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyHostStop(t *testing.T, db *store.Store, attemptID string) string {
+	t.Helper()
+	events, err := db.ListEvents(context.Background(), "attempt:"+attemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type != "host_finish" {
+			continue
+		}
+		var body struct {
+			Stop string `json:"stop"`
+		}
+		if err := json.Unmarshal(event.Data, &body); err != nil {
+			t.Fatalf("host_finish: %v", err)
+		}
+		return body.Stop
+	}
+	return ""
+}
+
+func assertClassifierGroupGone(t *testing.T, home, attemptID string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(roots.AttemptDirFor(home, attemptID), "executor.pgid"))
+	if err != nil {
+		t.Fatalf("executor pgid: %v", err)
+	}
+	pgid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pgid <= 1 {
+		t.Fatalf("executor pgid %q", raw)
+	}
+	err = host.SignalGroup(pgid, 0)
+	if err == nil || errors.Is(err, syscall.EPERM) {
+		t.Fatalf("classifier process group %d still running", pgid)
+	}
+}
 
 func classifyCLIHome(t *testing.T, runner model.RunnerName, script string) string {
 	t.Helper()

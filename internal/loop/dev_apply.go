@@ -97,6 +97,12 @@ func (st *step) decideHarvest(card model.Card, attempt model.Attempt) error {
 	if err := st.apply(card, attempt); err != nil {
 		return err
 	}
+	if saved, ok := st.snap.card(card.ID); ok {
+		card = saved
+	}
+	if err := st.recordHarvestedDesignIssue(card, attempt); err != nil {
+		return err
+	}
 	if !designKind(card.Kind) || !designFailureOutcome(attempt.Outcome) {
 		return nil
 	}
@@ -109,6 +115,24 @@ func (st *step) decideHarvest(card model.Card, attempt model.Attempt) error {
 	}
 	st.snap.putCard(current)
 	return nil
+}
+
+// recordHarvestedDesignIssue applies ## 设计问题 from the current dev or review
+// harvest. Dispose binds ResultText; a non-empty payload wins over the attempt
+// file. An empty payload uses this attempt's own result file.
+func (st *step) recordHarvestedDesignIssue(card model.Card, attempt model.Attempt) error {
+	if card.Kind != model.KindDev && card.Kind != model.KindReview || st.db == nil {
+		return nil
+	}
+	d := Deps{Store: st.db}
+	return d.recordDesignIssue(st.ctx, st.snap.obj, card, attempt.ID, st.designIssueResult(attempt), attempt.Outcome)
+}
+
+func (st *step) designIssueResult(attempt model.Attempt) string {
+	if text, ok := boundDesignIssue(st.ctx); ok && strings.TrimSpace(text) != "" {
+		return text
+	}
+	return readResult(attempt)
 }
 
 func (st *step) apply(card model.Card, attempt model.Attempt) error {
@@ -348,6 +372,16 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 	if hasPrior {
 		body = AppendReviewHold(body, plan.Tier, holdChannel, holdModel)
 	}
+	admission, err := st.postFixReviewAdmission(card, attempt, plan)
+	if err != nil {
+		return err
+	}
+	if admission.Mode == reviewAdmissionIncremental {
+		if !strings.HasSuffix(body, "\n") {
+			body += "\n"
+		}
+		body += admission.Note
+	}
 	review := model.Card{
 		Objective:    card.Objective,
 		Node:         card.Node,
@@ -367,7 +401,12 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 		return err
 	}
 	wire, _ := model.TranslateLegacyTier(plan.Tier)
-	return st.event("card:"+card.ID, "review_planned", map[string]string{"card": card.ID, "review": created.ID, "mode": string(plan.Mode), "tier": string(wire), "tier_convention": model.LegacyTierWire, "reason": plan.Why})
+	fields := map[string]string{"card": card.ID, "review": created.ID, "mode": string(plan.Mode), "tier": string(wire), "tier_convention": model.LegacyTierWire, "reason": plan.Why}
+	if admission.Mode == reviewAdmissionIncremental || admission.Mode == reviewAdmissionFull {
+		fields["admission"] = admission.Mode
+		fields["admission_reason"] = admission.Reason
+	}
+	return st.event("card:"+card.ID, "review_planned", fields)
 }
 
 // priorReview is the latest finished review of cardID. Canceled and unanswered reviews do not set the floor.
@@ -2382,23 +2421,7 @@ func (st *step) complete() error {
 		}
 		return st.openComparisonCandidate(pin, excluded, custody)
 	}
-	ok, err := acceptancePasses(st.ctx, st.snap.project.RepoPath, obj.IntegrationBranch, obj.Acceptance.Commands, roots.Load(st.home).EffectiveScratch(st.snap.project.ScratchDir))
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-	st.snap.obj.Status = model.ObjectiveDoneCandidate
-	if err := st.saveObjective(); err != nil {
-		return err
-	}
-	text := "objective is a done candidate; approve to merge the integration branch locally"
-	if obj.Mode == model.ModeAuto {
-		text += st.doneReport()
-	}
-	_, err = st.openQuestion(model.QuestionDone, obj.ID, "objective", text, true)
-	return err
+	return st.finishOrdinaryAcceptance(obj)
 }
 
 func (st *step) allFrozen() bool {

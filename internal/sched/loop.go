@@ -252,6 +252,7 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 	if err != nil {
 		return err
 	}
+	resumeOn := harvest.ResumePendingEnabled(r.Home)
 	var first error
 	for i := range attempts {
 		attempt := attempts[i]
@@ -351,12 +352,45 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		if attempt.Exit != nil {
 			exitCode = *attempt.Exit
 		}
-		res, err := harvest.Harvest(ctx, r.harvestInput(ctx, db, card, attempt, exitCode, output))
-		if err != nil {
-			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
-				return err
+		var res harvest.Result
+		usedCache := false
+		if resumeOn {
+			res, usedCache, err = r.cachedAcceptancePass(ctx, db, attempt)
+			if err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
 			}
-			continue
+		}
+		deliverCtx := ctx
+		var releaseResume context.CancelFunc
+		if !usedCache {
+			res, err = harvest.Harvest(ctx, r.harvestInput(ctx, db, card, attempt, exitCode, output))
+			if err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if resumeOn {
+				rctx, cancel := harvest.ResumeContext(ctx)
+				next, applied, rerr := r.resumeAcceptance(rctx, db, attempt, res)
+				if rerr != nil {
+					cancel()
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, rerr, &first); err != nil {
+						return err
+					}
+					continue
+				}
+				if applied {
+					res = next
+					deliverCtx = rctx
+					releaseResume = cancel
+				} else {
+					cancel()
+				}
+			}
 		}
 		if fam := r.attemptFamilyOf(ctx, db, attempt); fam != "" && card.AuthorFamily == "" {
 			card.AuthorFamily = fam
@@ -371,11 +405,17 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		if len(kept) > 0 {
 			card.Claims = kept
 		}
-		if err := r.deliver(ctx, db, &card, &attempt, res); err != nil {
+		if err := r.deliver(deliverCtx, db, &card, &attempt, res); err != nil {
+			if releaseResume != nil {
+				releaseResume()
+			}
 			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 				return err
 			}
 			continue
+		}
+		if releaseResume != nil {
+			releaseResume()
 		}
 		if res.EvidenceErr != nil {
 			_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, res.EvidenceErr)
@@ -481,6 +521,11 @@ func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card,
 	}
 	if err := db.UpdateAttempt(ctx, attempt); err != nil {
 		return err
+	}
+	if card != nil {
+		// Acceptance coordinates only. Integration failures stay on the merge
+		// path, which this card does not edit.
+		r.recordFailureLocators(ctx, db, *card, *attempt)
 	}
 	reportServeEvent(ctx, "transition state=attempt_harvested")
 	return nil
@@ -1435,6 +1480,14 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		return err
 	}
 	in.Stage = stage
+	if raw, bound, ok := r.repairLocatorsForPrompt(ctx, db, card, *attempt); ok {
+		in.FailureLocators = raw
+		in.FailureBound = bound
+	}
+	retryDoc, err := r.retryHandoffForPrompt(ctx, db, card, *attempt, stage, stageFallback)
+	if err != nil {
+		return err
+	}
 	var (
 		text     string
 		metrics  prompt.Measurement
@@ -1461,6 +1514,7 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		}
 		metrics.StageFallback = stageFallback
 	}
+	text = prompt.AppendRetryHandoff(text, retryDoc)
 	promptPath := filepath.Join(dir, "prompt.txt")
 	if err := os.WriteFile(promptPath, []byte(text), 0o644); err != nil {
 		return err

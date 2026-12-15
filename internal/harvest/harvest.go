@@ -25,6 +25,43 @@ import (
 
 const defaultAcceptanceTimeout = 10 * time.Minute
 
+type acceptanceBudgetKey struct{}
+
+// WithAcceptanceBudget bounds the host acceptance deadline for this context.
+// A missing or non-positive value keeps the ten-minute default. A parent
+// deadline still wins when it is sooner. Production ticks do not set it.
+func WithAcceptanceBudget(ctx context.Context, d time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, acceptanceBudgetKey{}, d)
+}
+
+func acceptanceBudget(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if d, ok := ctx.Value(acceptanceBudgetKey{}).(time.Duration); ok && d > 0 {
+			return d
+		}
+	}
+	return defaultAcceptanceTimeout
+}
+
+// ResumeContext is the context for one acceptance resume. A parent whose
+// deadline already fired does not poison the resume; cancellation still does.
+// A live parent is returned unchanged.
+func ResumeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != context.DeadlineExceeded {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), acceptanceBudget(ctx))
+}
+
 // Harvest reads the exit code, the event stream, the diff, acceptance, and the result file.
 func Harvest(ctx context.Context, in Input) (Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -126,14 +163,16 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		Class:        in.ErrorClass,
 		Exit:         in.Exit,
 	})
+	// Source is recorded beside the outcome. decide still chooses the retry.
+	timeoutSource := recordedTimeoutSource(in.ErrorClass == model.ErrorTimeout, acc == acceptTimeout, outcome)
 	res := Result{
-		Outcome:    outcome,
-		ErrorClass: in.ErrorClass,
-		Excerpt:    excerptFor(outcome, acc, accOut, in.Output),
-		Claims:     mergeClaims(in.Card.ID, in.Card.Claims, changed),
-		ResultText: raw,
-		Evidence: fmt.Sprintf("exit=%d events=%d truncated=%t changes=%t acceptance=%s result=%s class=%s",
-			in.Exit, events, truncated, len(changed) > 0, acceptLabel(acc), resultLabel(result), in.ErrorClass),
+		Outcome:       outcome,
+		ErrorClass:    in.ErrorClass,
+		TimeoutSource: timeoutSource,
+		Excerpt:       excerptFor(outcome, acc, accOut, in.Output),
+		Claims:        mergeClaims(in.Card.ID, in.Card.Claims, changed),
+		ResultText:    raw,
+		Evidence:      evidenceLine(in.Exit, events, truncated, len(changed) > 0, acceptLabel(acc), resultLabel(result), in.ErrorClass, timeoutSource),
 	}
 	if complete != nil && in.Exit == 0 && outcome == model.OutcomePassed {
 		res.StrongResult = complete
@@ -149,6 +188,7 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 	}
 	acceptance := acceptanceResults(ctx, in.Home, dir, base, runs, env, scratchRoot)
 	sum := buildSummary(ctx, in, dir, base, acceptance, raw, result != resultMissing)
+	sum.TimeoutSource = timeoutSource
 	sum.CleanReviewCheckout = cleanReviewCheckout
 	if werr := writeSummary(in.Home, in.Attempt, sum); werr != nil {
 		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
@@ -164,6 +204,9 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 				res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
 			}
 		}
+	}
+	if werr := recordAcceptancePending(ctx, in, dir, frozenCandidate, runs, res, acc); werr != nil {
+		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
 	}
 	return res, nil
 }
@@ -228,7 +271,7 @@ func runAcceptance(ctx context.Context, dir string, commands []string, env []str
 	if len(cmds) == 0 {
 		return acceptOK, "", nil, nil, nil
 	}
-	timeout := defaultAcceptanceTimeout
+	timeout := acceptanceBudget(ctx)
 	if dl, ok := ctx.Deadline(); ok {
 		if remain := time.Until(dl); remain < timeout {
 			timeout = remain
@@ -245,12 +288,21 @@ func runAcceptance(ctx context.Context, dir string, commands []string, env []str
 	state := acceptOK
 	for _, command := range cmds {
 		run, err := runAcceptanceCommand(actx, dir, command, env)
+		// A process that exits, including one that prints its own timeout, is
+		// not a host deadline. Only the acceptance context's deadline is.
+		if err != nil && actx.Err() == context.DeadlineExceeded {
+			run.Stop = acceptanceDeadlineStop
+		}
 		runs = append(runs, run)
 		// A later header starts on its own line. The separator is not part of the raw output.
 		if log.Len() > 0 && log.Bytes()[log.Len()-1] != '\n' {
 			log.WriteByte('\n')
 		}
-		fmt.Fprintf(&log, "command=%s exit=%d duration=%s\n", strconv.Quote(command), run.Exit, run.Duration)
+		fmt.Fprintf(&log, "command=%s exit=%d duration=%s", strconv.Quote(command), run.Exit, run.Duration)
+		if run.Stop != "" {
+			fmt.Fprintf(&log, " stop=%s", run.Stop)
+		}
+		log.WriteByte('\n')
 		log.Write(run.Output)
 		if state == acceptOK || err != nil {
 			all.Write(run.Output)

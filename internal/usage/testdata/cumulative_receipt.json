@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "source": "codex",
+  "scope": "cumulative_thread_last",
+  "input_semantics": "includes_cache_read",
+  "coverage": "complete",
+  "total": 265,
+  "input": 140,
+  "output": 15,
+  "cache_read": 100,
+  "cache_write": null,
+  "reasoning": null,
+  "provider_turns": 2,
+  "tool_calls": 7,
+  "terminal": true,
+  "disagreement": false,
+  "tool_result_bytes": 500000
+}

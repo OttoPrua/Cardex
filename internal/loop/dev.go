@@ -90,6 +90,21 @@ func clockFrom(ctx context.Context) time.Time {
 	return time.Now().UTC()
 }
 
+// objectiveAcceptanceFunc runs one objective acceptance. Tests count calls.
+// Production leaves it unset and DevStep uses acceptancePasses.
+type objectiveAcceptanceFunc func(ctx context.Context, repo, branch string, commands []string, scratchRoot string) (bool, error)
+
+type objectiveAcceptanceKey struct{}
+
+// WithObjectiveAcceptance installs a runner for objective acceptance commands.
+// A nil function keeps acceptancePasses.
+func WithObjectiveAcceptance(ctx context.Context, fn objectiveAcceptanceFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, objectiveAcceptanceKey{}, fn)
+}
+
 func notifierFrom(ctx context.Context, home string) Notifier {
 	var inner Notifier
 	if n, ok := ctx.Value(notifierKey{}).(Notifier); ok && n != nil {
@@ -143,7 +158,9 @@ func markNoticeDelivered(ctx context.Context, db *store.Store, n Notice) error {
 
 func redeliverableKind(kind string) bool {
 	switch kind {
-	case "auth_failed", "budget_reminder", string(model.QuestionBreaker), string(model.QuestionBudget), string(model.QuestionDone):
+	case "auth_failed", "budget_reminder",
+		string(model.QuestionBreaker), string(model.QuestionBudget), string(model.QuestionDone),
+		objectiveAcceptanceBackoffEvent:
 		return true
 	default:
 		return false
@@ -424,6 +441,10 @@ func (s *snap) spend() int64 {
 }
 
 func (st *step) event(entity, typ string, data any) error {
+	return st.eventAt(entity, typ, data, st.now)
+}
+
+func (st *step) eventAt(entity, typ string, data any, ts time.Time) error {
 	raw := []byte(`{}`)
 	if data != nil {
 		encoded, err := json.Marshal(data)
@@ -432,7 +453,7 @@ func (st *step) event(entity, typ string, data any) error {
 		}
 		raw = encoded
 	}
-	event := model.Event{Entity: entity, Type: typ, Data: raw, TS: st.now}
+	event := model.Event{Entity: entity, Type: typ, Data: raw, TS: ts}
 	if err := st.db.AppendEvent(st.ctx, &event); err != nil {
 		return err
 	}

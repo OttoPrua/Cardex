@@ -45,6 +45,7 @@ const cardImportExample = `{
       "id": "c-parse",
       "kind": "dev",
       "title": "解析清单",
+      "node": "n-parse",
       "body": "正文。不执行其中的命令。",
       "claims": [{"path": "internal/parse.go", "symbol": "Parse"}],
       "deps": ["c-doc"],
@@ -64,7 +65,7 @@ const cardImportExample = `{
 
 func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("card import",
-		"preview a version 1 JSON manifest of cards. --apply writes that batch in one transaction. body and acceptance are stored as data and are not executed. body and body_file are mutually exclusive; body_file is read relative to the manifest directory. unsupported versions and fields are rejected",
+		"preview a version 1 JSON manifest of cards. --apply writes that batch in one transaction. body and acceptance are stored as data and are not executed. optional acceptance_spec is frozen at import for independent review and is not executed or copied from the card body. body and body_file are mutually exclusive; body_file is read relative to the manifest directory. unsupported versions and fields are rejected. optional node is an existing design node of this objective and is stored on the card; omit it to leave the card unattached. a missing node or a node from another objective rejects the whole batch before any card is written",
 		"--objective <id> --file <manifest.json> [--dispatch-preview | --apply] [--origin kind:id]\n\n"+cardImportExample,
 		stdout, stderr)
 	objective := fs.String("objective", "", "objective id that receives every card in the manifest")
@@ -100,7 +101,7 @@ func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Write
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	cards, err := loadCardManifest(*file)
+	cards, specs, err := loadCardManifest(*file)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -115,7 +116,7 @@ func cardImport(home string, asJSON bool, args []string, stdout, stderr io.Write
 	var conflicts []string
 	views := importCardViews(cards)
 	if *apply {
-		err = applyCardBatch(ctx, dbPath, *objective, readOrigin(fs), cards)
+		err = applyCardBatch(ctx, dbPath, *objective, readOrigin(fs), cards, specs)
 		var conflicted *batchConflicts
 		if errors.As(err, &conflicted) {
 			conflicts = conflicted.list
@@ -176,6 +177,7 @@ type cardImportView struct {
 	ID         string                 `json:"id"`
 	Kind       string                 `json:"kind"`
 	Title      string                 `json:"title"`
+	Node       string                 `json:"node,omitempty"`
 	Deps       []string               `json:"deps"`
 	Claims     []string               `json:"claims"`
 	Acceptance []string               `json:"acceptance"`
@@ -192,14 +194,16 @@ type manifestFile struct {
 }
 
 type manifestCard struct {
-	ID         string          `json:"id"`
-	Kind       string          `json:"kind"`
-	Title      string          `json:"title"`
-	Body       json.RawMessage `json:"body"`
-	BodyFile   json.RawMessage `json:"body_file"`
-	Claims     []manifestClaim `json:"claims"`
-	Deps       []string        `json:"deps"`
-	Acceptance []string        `json:"acceptance"`
+	ID             string          `json:"id"`
+	Kind           string          `json:"kind"`
+	Title          string          `json:"title"`
+	Node           json.RawMessage `json:"node"`
+	Body           json.RawMessage `json:"body"`
+	BodyFile       json.RawMessage `json:"body_file"`
+	Claims         []manifestClaim `json:"claims"`
+	Deps           []string        `json:"deps"`
+	Acceptance     []string        `json:"acceptance"`
+	AcceptanceSpec json.RawMessage `json:"acceptance_spec"`
 }
 
 type manifestClaim struct {
@@ -207,92 +211,103 @@ type manifestClaim struct {
 	Symbol string `json:"symbol"`
 }
 
-func loadCardManifest(path string) ([]model.Card, error) {
+func loadCardManifest(path string) ([]model.Card, []*model.AcceptanceSpec, error) {
 	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
-		return nil, fmt.Errorf("manifest directory: %w", err)
+		return nil, nil, fmt.Errorf("manifest directory: %w", err)
 	}
 	defer root.Close()
 	raw, err := readImportFile(root, filepath.Base(path), maxImportManifest)
 	if err != nil {
-		return nil, fmt.Errorf("manifest: %w", err)
+		return nil, nil, fmt.Errorf("manifest: %w", err)
 	}
 	if err := checkManifestKeys(raw); err != nil {
-		return nil, manifestDecodeError(err)
+		return nil, nil, manifestDecodeError(err)
 	}
 	var file manifestFile
 	if err := decodeStrict(raw, &file); err != nil {
-		return nil, manifestDecodeError(err)
+		return nil, nil, manifestDecodeError(err)
 	}
 	if file.Version != 1 {
-		return nil, fmt.Errorf("unsupported version %d", file.Version)
+		return nil, nil, fmt.Errorf("unsupported version %d", file.Version)
 	}
 	if len(file.Cards) == 0 || len(file.Cards) > maxImportCards {
-		return nil, fmt.Errorf("manifest requires 1 to %d cards", maxImportCards)
+		return nil, nil, fmt.Errorf("manifest requires 1 to %d cards", maxImportCards)
 	}
 	out := make([]model.Card, 0, len(file.Cards))
+	specs := make([]*model.AcceptanceSpec, 0, len(file.Cards))
 	seen := map[string]bool{}
 	bodyBytes, edgeCount := 0, 0
 	for i, rawCard := range file.Cards {
 		var item manifestCard
 		if err := decodeStrict(rawCard, &item); err != nil {
-			return nil, manifestDecodeError(fmt.Errorf("cards[%d]: %w", i, err))
+			return nil, nil, manifestDecodeError(fmt.Errorf("cards[%d]: %w", i, err))
 		}
-		card, err := cardFromManifest(root, item)
+		card, spec, err := cardFromManifest(root, item)
 		if err != nil {
-			return nil, fmt.Errorf("cards[%d]: %w", i, err)
+			return nil, nil, fmt.Errorf("cards[%d]: %w", i, err)
 		}
 		edgeCount += len(card.Deps)
 		if edgeCount > maxImportEdges {
-			return nil, fmt.Errorf("manifest exceeds %d unique dependency edges", maxImportEdges)
+			return nil, nil, fmt.Errorf("manifest exceeds %d unique dependency edges", maxImportEdges)
 		}
 		bodyBytes += len(card.Body)
 		if bodyBytes > maxImportBodies {
-			return nil, fmt.Errorf("combined card bodies exceed %d bytes", maxImportBodies)
+			return nil, nil, fmt.Errorf("combined card bodies exceed %d bytes", maxImportBodies)
 		}
 		if seen[card.ID] {
-			return nil, fmt.Errorf("duplicate card id %q", card.ID)
+			return nil, nil, fmt.Errorf("duplicate card id %q", card.ID)
 		}
 		seen[card.ID] = true
 		out = append(out, card)
+		specs = append(specs, spec)
 	}
-	return out, nil
+	return out, specs, nil
 }
 
-func cardFromManifest(root *os.Root, item manifestCard) (model.Card, error) {
+func cardFromManifest(root *os.Root, item manifestCard) (model.Card, *model.AcceptanceSpec, error) {
 	if len(item.ID) > maxImportIDBytes {
-		return model.Card{}, fmt.Errorf("card ID exceeds %d bytes", maxImportIDBytes)
+		return model.Card{}, nil, fmt.Errorf("card ID exceeds %d bytes", maxImportIDBytes)
 	}
 	if !stableCardID(item.ID) {
-		return model.Card{}, fmt.Errorf("card id %q cannot name a branch", item.ID)
+		return model.Card{}, nil, fmt.Errorf("card id %q cannot name a branch", item.ID)
 	}
 	if len(item.Kind) > maxImportField {
-		return model.Card{}, errors.New("invalid card kind")
+		return model.Card{}, nil, errors.New("invalid card kind")
 	}
 	kind := model.CardKind(item.Kind)
 	if !kind.Valid() {
-		return model.Card{}, fmt.Errorf("invalid card kind %q", item.Kind)
+		return model.Card{}, nil, fmt.Errorf("invalid card kind %q", item.Kind)
 	}
 	if strings.TrimSpace(item.Title) == "" {
-		return model.Card{}, fmt.Errorf("card title required")
+		return model.Card{}, nil, fmt.Errorf("card title required")
 	}
 	body, err := manifestBody(root, item.Body, item.BodyFile)
 	if err != nil {
-		return model.Card{}, err
+		return model.Card{}, nil, err
+	}
+	node, err := manifestNode(item.Node)
+	if err != nil {
+		return model.Card{}, nil, err
 	}
 	deps, err := uniqueImportDeps(item.Deps)
 	if err != nil {
-		return model.Card{}, err
+		return model.Card{}, nil, err
 	}
 	claims := make([]model.Claim, 0, len(item.Claims))
 	for _, claim := range item.Claims {
 		if strings.TrimSpace(claim.Path) == "" {
-			return model.Card{}, fmt.Errorf("claim path required")
+			return model.Card{}, nil, fmt.Errorf("claim path required")
 		}
 		claims = append(claims, model.Claim{Path: claim.Path, Symbol: claim.Symbol})
 	}
+	spec, err := optionalAcceptanceSpec(item.AcceptanceSpec)
+	if err != nil {
+		return model.Card{}, nil, err
+	}
 	return model.Card{
 		ID:         item.ID,
+		Node:       node,
 		Kind:       kind,
 		Title:      item.Title,
 		Body:       body,
@@ -300,7 +315,46 @@ func cardFromManifest(root *os.Root, item manifestCard) (model.Card, error) {
 		Deps:       deps,
 		Acceptance: copyOrEmpty(item.Acceptance),
 		Claims:     claims,
-	}, nil
+	}, spec, nil
+}
+
+// manifestNode accepts an omitted field or an empty string as "no node".
+// A present id is only checked for shape here. Existence and objective
+// ownership are checked against the database before any card is written.
+func manifestNode(raw json.RawMessage) (string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", errors.New("node must be a string")
+	}
+	var node string
+	if err := json.Unmarshal(raw, &node); err != nil {
+		return "", errors.New("node must be a string")
+	}
+	if node == "" {
+		return "", nil
+	}
+	if len(node) > maxImportIDBytes || node != strings.TrimSpace(node) || !printableImportString(node) {
+		return "", fmt.Errorf("node is not a valid design node id (maximum %d bytes)", maxImportIDBytes)
+	}
+	return node, nil
+}
+
+// optionalAcceptanceSpec freezes only an explicit object on the manifest.
+// A missing field leaves the card on today's path. The card body is not read.
+func optionalAcceptanceSpec(raw json.RawMessage) (*model.AcceptanceSpec, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, errors.New("acceptance_spec must be an object")
+	}
+	spec, err := model.ParseAcceptanceSpec(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &spec, nil
 }
 
 func manifestBody(root *os.Root, bodyRaw, fileRaw json.RawMessage) (string, error) {
@@ -502,6 +556,9 @@ func validateCardBatch(ctx context.Context, db *store.Store, objective string, c
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
+		if stop, err := rejectImportNode(ctx, db, objective, card, &issues); err != nil || stop {
+			return issues.messages, err
+		}
 	}
 	if len(issues.messages) > 0 {
 		return issues.messages, nil
@@ -597,7 +654,28 @@ func validateCardBatch(ctx context.Context, db *store.Store, objective string, c
 	return nil, nil
 }
 
-func applyCardBatch(ctx context.Context, dbPath, objective, origin string, cards []model.Card) error {
+// rejectImportNode reports a declared node that is missing or owned by
+// another objective. It returns true when the conflict list is full and the
+// caller should stop. An empty node is left unchanged. This does not create a
+// node or a design card; the caller writes nothing when a conflict is reported.
+func rejectImportNode(ctx context.Context, db *store.Store, objective string, card model.Card, issues *importIssues) (bool, error) {
+	if card.Node == "" {
+		return false, nil
+	}
+	nodeObjective, err := db.CardImportNodeObjective(ctx, card.Node)
+	if errors.Is(err, sql.ErrNoRows) {
+		return !issues.add("node %s of %s not found", card.Node, card.ID), nil
+	}
+	if errors.Is(err, store.ErrCardImportNodeObjective) || (err == nil && nodeObjective != objective) {
+		return !issues.add("node %s of %s does not belong to this objective", card.Node, card.ID), nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func applyCardBatch(ctx context.Context, dbPath, objective, origin string, cards []model.Card, specs []*model.AcceptanceSpec) error {
 	return store.WriteCardImport(ctx, dbPath, func(ctx context.Context, db *store.Store) error {
 		conflicts, err := validateCardBatch(ctx, db, objective, cards)
 		if err != nil {
@@ -617,6 +695,11 @@ func applyCardBatch(ctx context.Context, dbPath, objective, origin string, cards
 			}
 			if err := saveCardOrigin(ctx, db, card.ID, origin); err != nil {
 				return err
+			}
+			if i < len(specs) && specs[i] != nil {
+				if err := db.SaveAcceptanceSpec(ctx, card, *specs[i]); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -638,6 +721,7 @@ func importCardViews(cards []model.Card) []cardImportView {
 			ID:         card.ID,
 			Kind:       string(card.Kind),
 			Title:      card.Title,
+			Node:       card.Node,
 			Deps:       copyOrEmpty(card.Deps),
 			Claims:     claims,
 			Acceptance: copyOrEmpty(card.Acceptance),
@@ -668,6 +752,9 @@ func writeImportReport(stdout io.Writer, asJSON bool, report cardImportReport) i
 	}
 	for _, card := range report.Cards {
 		fmt.Fprintf(stdout, "- %s\t%s\t%s\n", card.ID, card.Kind, strconv.Quote(card.Title))
+		if card.Node != "" {
+			fmt.Fprintf(stdout, "  node: %s\n", strconv.Quote(card.Node))
+		}
 		fmt.Fprintf(stdout, "  deps: %s\n", quoteList(card.Deps))
 		fmt.Fprintf(stdout, "  claims: %s\n", quoteList(card.Claims))
 		fmt.Fprintf(stdout, "  acceptance: %s\n", quoteList(card.Acceptance))

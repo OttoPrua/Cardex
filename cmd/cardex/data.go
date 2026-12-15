@@ -654,7 +654,7 @@ func cardList(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 }
 
 func cardShow(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("card show", "show one stored card, including the origin recorded for it", "<id> --origin --json --brief --claims --attempts all --summary --review-progress\n  <id>... --receipt --json", stdout, stderr)
+	fs := newFlagSet("card show", "show one stored card, including the origin recorded for it", "<id> --origin --json --brief --claims --attempts all --summary --review-progress\n  <id> --retry-handoff-preview --json\n  <id>... --receipt --json\n  <id>... --receipt --evidence --json", stdout, stderr)
 	brief := fs.Bool("brief", false, "short status: id, objective, status, wait reason, tier, rework count, current attempt, latest event, pending question, commit")
 	showClaims := fs.Bool("claims", false, "with --brief, include the claim list; the default brief prints claims_count only")
 	attemptsMode := fs.String("attempts", "", "with --brief, pass all to list every attempt; the default brief keeps the latest 3")
@@ -662,15 +662,28 @@ func cardShow(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	summaryOnly := fs.Bool("summary", false, "print only the structured result summary")
 	reviewOnly := fs.Bool("review-progress", false, "print only the current review projection")
 	receipt := fs.Bool("receipt", false, "print compact JSON receipts in input order")
+	evidence := fs.Bool("evidence", false, "with --receipt, add the newest attempt, candidate, acceptance, verify result, review freshness, and attention")
+	retryPreview := fs.Bool("retry-handoff-preview", false, "read-only re-dispatch summary; does not write tasks, events, card state, or the next prompt")
 	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
 		return code
+	}
+	if *retryPreview {
+		if !asJSON || fs.NArg() != 1 || *brief || *summaryOnly || *reviewOnly || *receipt || *evidence || *showClaims || *attemptsMode != "" {
+			fmt.Fprintln(stderr, "card show <id> --retry-handoff-preview --json")
+			return 2
+		}
+		return showRetryHandoffPreview(home, fs.Arg(0), stdout, stderr)
 	}
 	if *receipt {
 		if !asJSON || fs.NArg() == 0 || *brief || *summaryOnly || *reviewOnly || *showClaims || *attemptsMode != "" {
 			fmt.Fprintln(stderr, "card show <id>... --receipt --json (without other output selectors)")
 			return 2
 		}
-		return showCardReceipts(home, fs.Args(), stdout, stderr)
+		return showCardReceipts(home, fs.Args(), *evidence, stdout, stderr)
+	}
+	if *evidence {
+		fmt.Fprintln(stderr, "card show <id>... --receipt --evidence --json")
+		return 2
 	}
 	if *brief && *summaryOnly {
 		fmt.Fprintln(stderr, "--brief and --summary select different output formats")

@@ -132,6 +132,27 @@ func (s *Store) checkImportSchema(ctx context.Context) error {
 	return nil
 }
 
+// ErrCardImportNodeObjective means the design node exists, but its objective
+// id is not a bounded value this command can compare or report.
+var ErrCardImportNodeObjective = errors.New("design node objective is malformed or too large")
+
+// CardImportNodeObjective reads only the objective id of a design node.
+// A missing node is sql.ErrNoRows. An objective id longer than 128 bytes is
+// ErrCardImportNodeObjective and is not returned. The node document and its
+// open questions are not loaded, and this lookup does not create a node.
+func (s *Store) CardImportNodeObjective(ctx context.Context, id string) (string, error) {
+	const maxObjective = 128
+	var objective sql.NullString
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(objective_id AS BLOB)) <= ? THEN objective_id END FROM design_nodes WHERE id=?`, maxObjective, id).Scan(&objective)
+	if err != nil {
+		return "", err
+	}
+	if !objective.Valid {
+		return "", ErrCardImportNodeObjective
+	}
+	return objective.String, nil
+}
+
 // CardImportDependencies loads only the bounded dependency field, not the
 // stored body or claims. Do not include malformed stored data in diagnostics.
 func (s *Store) CardImportDependencies(ctx context.Context, id string) ([]string, error) {

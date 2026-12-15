@@ -656,12 +656,9 @@ func seedRepo(t *testing.T, db *store.Store, repo, testCmd string) (string, stri
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	git(t, repo, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("base\n"), 0o644); err != nil {
+	if err := prepareSeedRepo(repo); err != nil {
 		t.Fatal(err)
 	}
-	git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "add", "a.txt")
-	git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base")
 	proj := model.Project{
 		ID: "p", RepoPath: repo, WorktreeRoot: filepath.Join(filepath.Dir(repo), "wt"),
 		TestCmd: testCmd, DesignDir: "docs/design/",

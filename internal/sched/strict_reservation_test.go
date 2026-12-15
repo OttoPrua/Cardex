@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -273,14 +275,11 @@ func TestStrictNeverSpawnRetryReleasesExactPriorCheckout(t *testing.T) {
 		t.Skip("requires a Unix synthetic non-starting executable")
 	}
 	ctx := t.Context()
+	// Config homes are redirected before any checkout or host work, so a
+	// mistaken lookup cannot read the operator's executor configuration.
+	isolateExecutorConfig(t)
 	home, db, card, _ := seedStrictAdmission(t)
-	bin := t.TempDir()
-	// The runner resolves only this fixture. Its invalid interpreter means
-	// Start must fail without running our file or a real installed CLI.
-	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!"+filepath.Join(bin, "missing-interpreter")+"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fixture, executorDirs, sentinelLog := installIsolatedCodexFixture(t)
 	card.Channel, card.Sandbox = "cha", "off"
 	if err := db.UpdateCard(ctx, &card); err != nil {
 		t.Fatal(err)
@@ -301,6 +300,11 @@ func TestStrictNeverSpawnRetryReleasesExactPriorCheckout(t *testing.T) {
 	var firstErr error
 	r.Launch = func(ctx context.Context, home, id string) (int, error) {
 		launches++
+		// The host resolves codex through the process PATH. Enter it only
+		// when that lookup is the non-starting fixture.
+		if err := requireIsolatedCodex(t, fixture, executorDirs); err != nil {
+			t.Fatal(err)
+		}
 		err := host.Run(host.WithWorkspace(ctx, workspace.Git{}), home, id)
 		if launches == 1 {
 			firstErr = err
@@ -324,10 +328,9 @@ func TestStrictNeverSpawnRetryReleasesExactPriorCheckout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range events {
-		if e.Type == "executor_pgid" || e.Type == "workspace_commit" {
-			t.Fatalf("fixture unexpectedly started executor or committed: %+v", e)
-		}
+	assertExactNeverStartProof(t, prior, events)
+	if started := readSentinelLog(t, sentinelLog); started != "" {
+		t.Fatalf("executor search fell back to the sentinel: %s", started)
 	}
 	ch.Runner = model.RunnerFake
 	if err := db.UpdateChannel(ctx, &ch); err != nil {
@@ -343,6 +346,175 @@ func TestStrictNeverSpawnRetryReleasesExactPriorCheckout(t *testing.T) {
 	if gitOutput(t, prior.Worktree, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD" {
 		t.Fatal("previous checkout was not detached safely")
 	}
+	settled, err := db.GetAttempt(ctx, prior.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settledEvents, err := db.ListEvents(ctx, "attempt:"+prior.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strictNoExecutorCompletion(settled, settledEvents) {
+		t.Fatalf("retry released a checkout without the exact never-start receipt: %+v", settled)
+	}
+	if started := readSentinelLog(t, sentinelLog); started != "" {
+		t.Fatalf("executor search fell back to the sentinel: %s", started)
+	}
+}
+
+func assertExactNeverStartProof(t *testing.T, attempt model.Attempt, events []model.Event) {
+	t.Helper()
+	found := 0
+	for _, e := range events {
+		switch e.Type {
+		case "executor_pgid", "workspace_commit":
+			t.Fatalf("fixture unexpectedly started executor or committed: %+v", e)
+		case model.StrictNoExecutorEvent:
+			found++
+			var proof struct {
+				CheckoutID string `json:"checkout_id"`
+			}
+			if json.Unmarshal(e.Data, &proof) != nil || proof.CheckoutID != attempt.StrictCheckoutID() ||
+				e.Entity != "attempt:"+attempt.ID || e.TS.Before(attempt.EndedAt) {
+				t.Fatalf("never-start proof is not this checkout: %s want %s event=%+v", e.Data, attempt.StrictCheckoutID(), e)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("never-start proof count=%d", found)
+	}
+}
+
+// isolateExecutorConfig points executor configuration homes at an empty
+// temporary directory. It does not change production config handling.
+func isolateExecutorConfig(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, key := range []string{"CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"} {
+		dir := filepath.Join(home, key)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(key, dir)
+	}
+}
+
+// installIsolatedCodexFixture builds a test-only executor search path.
+// The first candidate cannot be started. The second is a harmless sentinel
+// that records a fallback. Git is linked inside the same tree so later
+// checkout commands keep working without inheriting the caller's PATH.
+func installIsolatedCodexFixture(t *testing.T) (fixture string, executorDirs []string, sentinelLog string) {
+	t.Helper()
+	root := t.TempDir()
+	fixtureDir := filepath.Join(root, "fixture")
+	sentinelDir := filepath.Join(root, "sentinel")
+	toolDir := filepath.Join(root, "tools")
+	for _, dir := range []string{fixtureDir, sentinelDir, toolDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture = filepath.Join(fixtureDir, "codex")
+	// An interpreter that does not exist makes the kernel reject execve
+	// before a process exists. A program that starts and exits 127 is not
+	// this failure.
+	if err := os.WriteFile(fixture, []byte("#!"+filepath.Join(fixtureDir, "missing-interpreter")+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinelLog = filepath.Join(root, "sentinel.log")
+	sentinel := "#!/bin/sh\nprintf '%s\\n' fallback >> " + shellSingle(sentinelLog) + "\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(sentinelDir, "codex"), []byte(sentinel), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitBin, err = filepath.Abs(gitBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(gitBin, filepath.Join(toolDir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	executorDirs = []string{fixtureDir, sentinelDir}
+	search, err := isolatedExecutorSearchPath(append(append([]string{}, executorDirs...), toolDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", search)
+	if got := filepath.SplitList(os.Getenv("PATH")); len(got) != 3 || got[0] != fixtureDir || got[1] != sentinelDir || got[2] != toolDir {
+		t.Fatalf("executor PATH escaped isolation: %q", os.Getenv("PATH"))
+	}
+	return fixture, executorDirs, sentinelLog
+}
+
+// isolatedExecutorPath resolves name from dirs only. It does not read the
+// process PATH, and it rejects any directory that could widen the search.
+func isolatedExecutorPath(name string, dirs []string) (string, error) {
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, `\`) || strings.ContainsRune(name, os.PathSeparator) {
+		return "", fmt.Errorf("executor name %q is not a single file name", name)
+	}
+	if len(dirs) == 0 {
+		return "", errors.New("isolated executor search path is empty")
+	}
+	for _, dir := range dirs {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return "", fmt.Errorf("isolated executor directory %q is not absolute", dir)
+		}
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return "", err
+		}
+		if info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		return candidate, nil
+	}
+	return "", fmt.Errorf("executor %q not found in isolated search path", name)
+}
+
+func isolatedExecutorSearchPath(dirs []string) (string, error) {
+	if len(dirs) == 0 {
+		return "", errors.New("isolated executor search path is empty")
+	}
+	for _, dir := range dirs {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return "", fmt.Errorf("isolated executor directory %q is not absolute", dir)
+		}
+	}
+	return strings.Join(dirs, string(os.PathListSeparator)), nil
+}
+
+func requireIsolatedCodex(t *testing.T, fixture string, dirs []string) error {
+	t.Helper()
+	resolved, err := isolatedExecutorPath("codex", dirs)
+	found, lookErr := exec.LookPath("codex")
+	if err != nil || lookErr != nil || resolved != fixture || found != fixture {
+		return fmt.Errorf("refusing to start host: isolated=%q (%v) process=%q (%v) fixture=%q", resolved, err, found, lookErr, fixture)
+	}
+	return nil
+}
+
+func readSentinelLog(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func shellSingle(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func TestStrictNoExecutorCompletionRequiresExactProvenReceipt(t *testing.T) {

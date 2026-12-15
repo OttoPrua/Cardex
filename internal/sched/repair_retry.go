@@ -67,6 +67,16 @@ func (r *Runner) lockAutoRouteRestart(ctx context.Context, db *store.Store, card
 	return err
 }
 
+// repairLocatorsForPrompt is the repair card's trusted coordinate field.
+// A closed switch, a missing record, or a candidate that no longer matches
+// returns ok=false and the prompt stays on the existing failure summary.
+func (r *Runner) repairLocatorsForPrompt(ctx context.Context, db *store.Store, card model.Card, attempt model.Attempt) ([]byte, model.FailureLocateBound, bool) {
+	if r == nil {
+		return nil, model.FailureLocateBound{}, false
+	}
+	return loadRepairLocators(ctx, db, r.Home, card, attempt)
+}
+
 func repairHint(ctx context.Context, db *store.Store, card model.Card) (model.RepairHint, error) {
 	if card.Kind != model.KindRepair && card.Kind != model.KindRebase {
 		return "", nil

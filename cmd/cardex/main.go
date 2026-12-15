@@ -117,6 +117,11 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if readOnlyObjectiveBrief(rest) {
 		return cmdObjective(home, asJSON, rest[1:], stdout, stderr)
 	}
+	// The retry handoff preview only reads. Skip proxy setup, which resolves
+	// the home through MkdirAll before a command can refuse a missing database.
+	if isRetryHandoffPreview(rest) {
+		return cmdCard(home, asJSON, rest[1:], stdout, stderr)
+	}
 	if isCardReceipt(rest) {
 		return cmdCard(home, asJSON, rest[1:], stdout, stderr)
 	}

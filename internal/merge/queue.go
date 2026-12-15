@@ -99,6 +99,16 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
 		return fmt.Errorf("merge: objective %s has no repo or integration branch", obj.ID)
 	}
+	cfg := loop.LoadConfig(q.DB.Home())
+	if cfg.BlockedReviewRecovery {
+		held, err := q.holdBlockedReview(ctx, card)
+		if err != nil {
+			return err
+		}
+		if held {
+			return nil
+		}
+	}
 	root, err := q.rootID(ctx, card)
 	if err != nil {
 		return err
@@ -154,7 +164,10 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		}
 		return fmt.Errorf("merge %s: %w: %s", card.ID, mergeErr, strings.TrimSpace(string(mergeOut)))
 	}
-	if out, failed := runChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch); failed {
+	// deduplicate_appended_test is off unless config.json sets it. An old or
+	// empty config keeps the appended project test.
+	dedup := cfg.DeduplicateAppendedTest
+	if out, failed := runMergeChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch, dedup); failed {
 		return q.failCard(ctx, card, model.KindRepair, "rp-", out)
 	}
 	newHead, err := gitOut(ctx, wt, "rev-parse", "HEAD")
@@ -779,17 +792,12 @@ func conflictHunks(body string) string {
 }
 
 func runChecks(ctx context.Context, dir string, acceptance []string, testCmd, scratch string) (string, bool) {
-	var all []string
-	all = append(all, acceptance...)
-	if strings.TrimSpace(testCmd) != "" {
-		all = append(all, testCmd)
-	}
+	return runMergeChecks(ctx, dir, acceptance, testCmd, scratch, false)
+}
+
+func runMergeChecks(ctx context.Context, dir string, acceptance []string, testCmd, scratch string, dedup bool) (string, bool) {
 	var buf bytes.Buffer
-	for _, command := range all {
-		command = strings.TrimSpace(command)
-		if command == "" {
-			continue
-		}
+	for _, command := range effectiveMergeChecks(acceptance, testCmd, dedup) {
 		cmd := proc.Shell(ctx, command)
 		cmd.Dir = dir
 		cmd.Env = append(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, os.Environ())), "GIT_TERMINAL_PROMPT=0")

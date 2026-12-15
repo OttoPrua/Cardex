@@ -21,6 +21,11 @@ type Input struct {
 	DesignDir    string               // 设计文档目录；空则 docs/design/。
 	RepairHint   model.RepairHint     // controlled producer hint; never raw diagnostics.
 	Stage        *StageContext        // Verified bounded evidence or nil.
+	// FailureLocators is a coordinate document already checked against FailureBound.
+	// Empty, or a document that no longer matches that bound, leaves the repair
+	// summary exactly as it is. Review prompts ignore both fields.
+	FailureLocators []byte
+	FailureBound    model.FailureLocateBound
 }
 
 // StageContext replaces the broad context pack with scoped evidence and Git references.

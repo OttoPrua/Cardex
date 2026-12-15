@@ -443,6 +443,8 @@ func run(ctx context.Context, home, attemptID string) error {
 		return failStart(ctx, db, &attempt, err)
 	}
 	defer capture.Close()
+	// An empty config or a closed switch keeps capture itself as the sink.
+	sink, progress := executorOutput(capture, cfg, ctx, db, attempt)
 	var logRead, logWrite *os.File
 	var copied chan struct{}
 	if !needPTY {
@@ -471,9 +473,9 @@ func run(ctx context.Context, home, attemptID string) error {
 				// Do not retain arbitrary executor stdout/stderr as answers.
 				_, _ = io.Copy(io.Discard, logRead)
 			} else if relay != nil {
-				relay.CopyOutput(capture, logRead)
+				relay.CopyOutput(sink, logRead)
 			} else {
-				_, _ = io.Copy(capture, logRead)
+				_, _ = io.Copy(sink, logRead)
 			}
 		}()
 	}
@@ -592,7 +594,7 @@ func run(ctx context.Context, home, attemptID string) error {
 			for {
 				n, rerr := session.Master.Read(tmp)
 				if n > 0 {
-					_, _ = capture.Write(tmp[:n])
+					_, _ = sink.Write(tmp[:n])
 					if forward {
 						if _, werr := pw.Write(tmp[:n]); werr != nil {
 							// Drive stopped reading. Keep draining the master
@@ -681,6 +683,9 @@ func run(ctx context.Context, home, attemptID string) error {
 	timedOut := fired != nil && fired.Load()
 	if driveErr != nil && timedOut && (errors.Is(driveErr, context.Canceled) || errors.Is(driveErr, io.ErrClosedPipe) || errors.Is(driveErr, os.ErrClosed)) {
 		driveErr = nil
+	}
+	if progress != nil {
+		progress.flush()
 	}
 	output := capture.Bytes()
 	if strict {

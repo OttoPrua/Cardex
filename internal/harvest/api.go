@@ -31,14 +31,18 @@ type Input struct {
 
 // Result is the outcome and the evidence behind it.
 type Result struct {
-	Outcome      model.Outcome         // 由工作区证据决定的结果。
-	ErrorClass   model.ErrorClass      // 错误类。
-	Excerpt      string                // 错误或失败摘录。
-	Claims       []model.Claim         // 按实际改动更新后的声明；超出声明不算失败。
-	Evidence     string                // 判定依据。
-	ResultText   string                // 宽松解析前的结果文件原文。
-	StrongResult *strongcustody.Result // Present only for complete, valid, successful opted-in results.
-	EvidenceErr  error                 // acceptance.log 或 result.md 写失败。outcome 不变。
+	Outcome    model.Outcome    // 由工作区证据决定的结果。
+	ErrorClass model.ErrorClass // 错误类。
+	// TimeoutSource records executor, acceptance, both, or unknown.
+	// Empty means harvest recorded no source. An older result omits it and
+	// keeps the current retry decision, which still reads Outcome.
+	TimeoutSource string
+	Excerpt       string                // 错误或失败摘录。
+	Claims        []model.Claim         // 按实际改动更新后的声明；超出声明不算失败。
+	Evidence      string                // 判定依据。
+	ResultText    string                // 宽松解析前的结果文件原文。
+	StrongResult  *strongcustody.Result // Present only for complete, valid, successful opted-in results.
+	EvidenceErr   error                 // acceptance.log 或 result.md 写失败。outcome 不变。
 }
 
 // Harvest reads the exit code, the event stream, the diff, acceptance, and the result file.

@@ -429,8 +429,10 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			}
 			delete(req.AvoidChannels, probe.Channel)
 			req.Card.Channel, req.Card.Model = "", ""
-			// The stored automatic target is not a user pin. Objective
-			// release, when applicable, was already handled above.
+			if pin, replaced := route.ReleasedPinForReplacement(card, events); replaced &&
+				pin == (model.Route{Channel: req.Objective.Channel, Model: req.Objective.Model}) {
+				req.Objective.Channel, req.Objective.Model = "", ""
+			}
 		}
 	}
 	if rel.released && rel.channel == card.Channel {

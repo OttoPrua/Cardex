@@ -231,6 +231,58 @@ func TestExhaustionPoolBlocksReleasedPinReplacement(t *testing.T) {
 	}
 }
 
+func TestExhaustionPoolDoesNotReviveReleasedObjectivePin(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "original", modelName: "shared", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "spent", modelName: "shared", pref: 2})
+	addPinChannel(t, db, pinChannel{id: "alternate", modelName: "shared", pref: 3})
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Channel = "original"
+	card := model.Card{ID: "replacement", Objective: objID, Kind: model.KindDev, Tier: model.TierT1,
+		Status: model.CardReady, Channel: "spent", Model: "shared"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendPinRelease(ctx, db, *now, card.ID, pinRelease{released: true, channel: obj.Channel, reason: route.ReasonBlocked},
+		model.Route{Channel: card.Channel, Model: card.Model}); err != nil {
+		t.Fatal(err)
+	}
+	ledger := quota.New()
+	ledger.SetClock(func() time.Time { return *now })
+	for _, ch := range channels {
+		ledger.Configure(ch)
+		if ch.ID == card.Channel {
+			if err := quota.ObserveRuntimeExhaustion(r.Home, quota.PoolForChannel(r.Home, ch), card.Model, *now, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := ledger.ObserveLimit(ctx, obj.Channel, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, _, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, rows, nil, ledger, "")
+	if err != nil || got.Channel != "alternate" {
+		t.Fatalf("want alternate instead of blocked original, got %+v, %v", got, err)
+	}
+	obj.Channel = "spent"
+	got, _, _, _, err = r.chooseLaunchRoute(ctx, db, card, obj, channels, rows, nil, ledger, "")
+	if err != nil || got.Channel != "spent" {
+		t.Fatalf("new objective pin should still override the pool, got %+v, %v", got, err)
+	}
+}
+
 func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
 	for _, release := range []string{"expiry", "off", "clear", "recovery"} {
 		t.Run(release, func(t *testing.T) {

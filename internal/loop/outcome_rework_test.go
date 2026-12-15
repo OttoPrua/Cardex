@@ -942,6 +942,41 @@ func TestExhaustionPoolRetryWaitsForChannelQuotaReset(t *testing.T) {
 	retry(quotaReset, model.CardReady)
 }
 
+func TestExhaustionPoolRetryWaitsWhenQuotaBlockIsMaskedByConcurrency(t *testing.T) {
+	f := newFx(t, model.ModeManual)
+	ch := f.channel("only", "only")
+	now := time.Now().UTC()
+	poolReset, quotaReset := now.Add(time.Minute), now.Add(time.Hour)
+	if err := quota.ObserveRuntimeExhaustion(f.home, quota.PoolForChannel(f.home, ch), "", now, poolReset); err != nil {
+		t.Fatal(err)
+	}
+	card := f.card(model.Card{ID: "c", Status: model.CardHarvesting})
+	f.attempt(card, 0, model.OutcomeQuotaHit, ch.ID, "quota reset "+quotaReset.Format(time.RFC3339Nano))
+	f.stepAt(now)
+	busy := f.card(model.Card{ID: "busy", Channel: ch.ID, Status: model.CardRunning})
+	card = f.mustCard(card.ID)
+	if !strings.HasPrefix(card.WaitReason, poolRetryPrefix) {
+		t.Fatalf("expected initial pool wait: %+v", card)
+	}
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, poolReset); err != nil {
+		t.Fatal(err)
+	}
+	card = f.mustCard(card.ID)
+	if !strings.HasPrefix(card.WaitReason, poolRetryPrefix) || len(f.questions()) != 0 {
+		t.Fatalf("concurrency hid the quota block and interrupted wait: %+v", card)
+	}
+	busy.Status = model.CardPaused
+	if err := f.db.UpdateCard(f.ctx, &busy); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, quotaReset); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(card.ID); got.Status != model.CardReady {
+		t.Fatalf("quota reset did not requeue card: %+v", got)
+	}
+}
+
 func noticeFile(t *testing.T, dir, kind string) string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

@@ -131,3 +131,33 @@ func TestExhaustionPoolUsesSnapshotResetForUndatedRuntimeHold(t *testing.T) {
 		t.Fatal("pool must block until the snapshot's reset and release at that reset")
 	}
 }
+
+func TestExhaustionPoolAntigravityFiveHourWindow(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "agy", Runner: model.RunnerAGY}
+	if _, err := SaveMappingConfirmation(home, ch, "antigravity", now); err != nil {
+		t.Fatal(err)
+	}
+	pool := PoolForChannel(home, ch)
+	if err := ObserveRuntimeExhaustion(home, pool, "gemini-3", now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	reset := now.Add(time.Hour)
+	positive, zero := .8, 0.
+	snapshot := Subscription{Provider: "antigravity", Source: "cli", CapturedAt: now.Add(time.Second),
+		Windows: []SubscriptionWindow{
+			{ID: "antigravity-quota-summary-gemini-weekly", Remaining: &positive, ResetAt: now.Add(24 * time.Hour)},
+			{ID: "antigravity-quota-summary-gemini-5h limit", Remaining: &zero, ResetAt: reset},
+		}}
+	if err := ObserveSnapshotExhaustion(home, ch, snapshot, snapshot.CapturedAt, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	scopes := ActiveExhaustion(home, pool, snapshot.CapturedAt)
+	if !scopes.Blocks(pool, "gemini-3") || scopes.Blocks(pool, "claude-sonnet") {
+		t.Fatalf("unexpected scopes: %v", scopes)
+	}
+	if ActiveExhaustion(home, pool, reset).Blocks(pool, "gemini-3") {
+		t.Fatal("positive weekly window should not extend the five-hour hold")
+	}
+}

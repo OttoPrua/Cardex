@@ -92,13 +92,20 @@ func windowExhaustionScope(pool ExhaustionPool, id string) (string, bool) {
 		return "*", true
 	}
 	switch id {
-	case "antigravity-quota-summary-gemini-weekly", "primary":
+	case "antigravity-quota-summary-gemini-weekly", "antigravity-quota-summary-gemini-5h limit", "antigravity-quota-summary-gemini-5h", "primary":
 		return "gemini", true
-	case "antigravity-quota-summary-3p-weekly", "secondary":
+	case "antigravity-quota-summary-3p-weekly", "antigravity-quota-summary-3p-5h", "secondary":
 		return "3p", true
 	default:
 		return "", false
 	}
+}
+
+func agyWindowPoolKey(scope string, w SubscriptionWindow) string {
+	if w.Period == "5h" || w.WindowMinutes == 300 || strings.Contains(w.ID, "-5h") {
+		return scope + ":5h"
+	}
+	return scope
 }
 
 func putPoolObservation(records map[string]exhaustionObservation, id string, observation exhaustionObservation) bool {
@@ -163,7 +170,7 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		for _, w := range snapshot.Windows {
 			scope, ok := windowExhaustionScope(pool, w.ID)
 			if ok && strings.HasPrefix(w.ID, "antigravity-quota-summary-") && knownWindow(w, now) {
-				canonical[scope] = true
+				canonical[agyWindowPoolKey(scope, w)] = true
 			}
 		}
 	}
@@ -174,10 +181,10 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		}
 		id := w.ID
 		if pool.Provider == "antigravity" {
-			if canonical[scope] && !strings.HasPrefix(w.ID, "antigravity-quota-summary-") {
+			id = agyWindowPoolKey(scope, w)
+			if canonical[id] && !strings.HasPrefix(w.ID, "antigravity-quota-summary-") {
 				continue
 			}
-			id = scope
 		}
 		if !snapshot.CapturedAt.After(records["runtime:"+scope].At) {
 			continue

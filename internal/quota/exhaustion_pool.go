@@ -124,7 +124,7 @@ func ObserveRuntimeExhaustion(home string, pool ExhaustionPool, name string, at,
 
 func ObserveSnapshotExhaustion(home string, ch model.Channel, snapshot Subscription, now time.Time, maxAge time.Duration) error {
 	pool := PoolForChannel(home, ch)
-	snapshot = snapshot.currentWithAge(now, maxAge)
+	snapshot = snapshot.currentWithAge(now, effectiveSignalMaxAge(maxAge))
 	if pool.Mapping == "" || pool.Provider != snapshot.Provider || snapshot.State != "known" {
 		return nil
 	}
@@ -141,7 +141,8 @@ func ObserveSnapshotExhaustion(home string, ch model.Channel, snapshot Subscript
 func ObserveGrokBillingExhaustion(home string, ch model.Channel, snapshot Subscription, now time.Time, maxAge time.Duration) error {
 	pool := PoolForChannel(home, ch)
 	if pool.Mapping == "" || pool.Provider != "grok" || snapshot.Provider != pool.Provider ||
-		snapshot.CapturedAt.After(now.Add(time.Minute)) || now.Sub(snapshot.CapturedAt) > effectiveSignalMaxAge(maxAge) {
+		!subscriptionSource(snapshot.Provider, snapshot.Source) ||
+		!subscriptionFresh(snapshot.CapturedAt, now, effectiveSignalMaxAge(maxAge)) {
 		return nil
 	}
 	var reset time.Time
@@ -177,6 +178,9 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 			}
 			id = scope
 		}
+		if !snapshot.CapturedAt.After(records["runtime:"+scope].At) {
+			continue
+		}
 		empty := *w.Remaining == 0
 		if prior, seen := healthy[scope]; !seen || prior {
 			healthy[scope] = !empty
@@ -209,26 +213,6 @@ type ExhaustionScopes map[string]bool
 
 func ActiveExhaustion(home string, pool ExhaustionPool, now time.Time) ExhaustionScopes {
 	records, _ := readPool(home, pool)
-	return activePoolScopes(records, now)
-}
-
-func ActiveChannelExhaustion(home string, ch model.Channel, pool ExhaustionPool, now time.Time, maxAge time.Duration) ExhaustionScopes {
-	records, err := readPool(home, pool)
-	if err != nil {
-		return nil
-	}
-	snapshot, _ := ReadSubscriptionWithAge(home, ch.SourceGroup, ch.ID, now, maxAge)
-	if pool.Mapping != "" && snapshot != nil && snapshot.Provider == pool.Provider && snapshot.State == "known" {
-		// A snapshot already saved by an older binary can clear a runtime
-		// hold but never creates a new persistent lock on read.
-		prior := make(map[string]exhaustionObservation, len(records))
-		applyPoolSnapshot(prior, pool, *snapshot, now)
-		for id, o := range prior {
-			if !o.Empty && records[id].Empty {
-				putPoolObservation(records, id, o)
-			}
-		}
-	}
 	return activePoolScopes(records, now)
 }
 

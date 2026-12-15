@@ -60,6 +60,7 @@ func TestExhaustionPoolScopesAndRecovery(t *testing.T) {
 	snapshot.Windows[0].Remaining = &positive
 	save()
 	check(now, false)
+	check(now.Add(2*time.Hour), false)
 	if err := ObserveRuntimeExhaustion(home, p, "gemini-3", now.Add(3*time.Second), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
@@ -79,5 +80,30 @@ func TestExhaustionPoolScopesAndRecovery(t *testing.T) {
 	}
 	if _, err := SaveMappingConfirmation(home, a, "antigravity", now.Add(time.Minute)); err != nil || p == PoolForChannel(home, a) {
 		t.Fatalf("revoked mapping identity was reused: %v", err)
+	}
+}
+
+func TestExhaustionPoolRejectsSnapshotNotNewerThanLock(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "codex", Runner: model.RunnerCodex}
+	if _, err := SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	pool := PoolForChannel(home, ch)
+	reset := now.Add(time.Minute)
+	if err := ObserveRuntimeExhaustion(home, pool, "", now, reset); err != nil {
+		t.Fatal(err)
+	}
+	empty := 0.
+	for _, at := range []time.Time{now.Add(-time.Second), now} {
+		s := Subscription{Provider: "codex", Source: "codex-cli", CapturedAt: at,
+			Windows: []SubscriptionWindow{{ID: "primary", Remaining: &empty}}}
+		if err := ObserveSnapshotExhaustion(home, ch, s, now, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ActiveExhaustion(home, pool, reset).Blocks(pool, "") {
+		t.Fatal("stale snapshot extended a newer lock beyond its trusted reset")
 	}
 }

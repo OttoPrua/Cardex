@@ -110,13 +110,6 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if _, inSet := channelByID(channels, saved.Channel); !inSet {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
-	used := 0
-	if inUse != nil {
-		used = inUse[saved.Channel]
-	}
-	if ch.Concurrency > 0 && used >= ch.Concurrency {
-		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
-	}
 	modelName := saved.Model
 	if modelName == "" && len(ch.Models) > 0 {
 		modelName = ch.Models[0]
@@ -129,6 +122,9 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 			err = subscriptionRefusal(reason, card, classified)
 		}
 		return chosen, reason, rel, settled, err
+	}
+	if ch.Concurrency > 0 && inUse[saved.Channel] >= ch.Concurrency {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
 	tier := model.TierNone
 	if card.Kind == model.KindReview {
@@ -337,7 +333,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 	req := launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now())
 	req.Objective.Channel, req.Objective.Model = "", ""
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
-	if len(req.SubscriptionPolicyPoolBlocks()) > 0 {
+	if req.SubscriptionPolicy != nil && len(req.SubscriptionPolicy.PoolBlocks) > 0 {
 		events, err := db.ListEvents(ctx, "card:"+card.ID)
 		if err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
@@ -420,25 +416,21 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	req := launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now())
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	var poolFiltered []model.FilteredCandidate
-	if probe.Channel != "" && len(req.SubscriptionPolicyPoolBlocks()) > 0 {
+	if probe.Channel != "" && req.SubscriptionPolicy.PoolBlocked(probe.Channel, pinnedModel(routed, probe.Channel, probe.Model)) {
 		events, err := db.ListEvents(ctx, "card:"+card.ID)
 		if err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 		if internalPoolPin(card, events) {
-			check := req
-			check.CheckPinnedPool = true
-			_, rejected, _ := route.Select(ctx, check)
-			poolFiltered = rejected.Filtered
-			if len(poolFiltered) > 0 {
-				req.AvoidChannels, rel.failoverOrigin, err = loop.AutomaticFallbackExclusions(ctx, db, card)
-				if err != nil {
-					return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-				}
-				delete(req.AvoidChannels, probe.Channel)
-				req.Card.Channel, req.Card.Model = "", ""
-				req.Objective.Channel, req.Objective.Model = "", ""
+			poolFiltered = poolRefusal(probe.Channel, pinnedModel(routed, probe.Channel, probe.Model)).Filtered
+			req.AvoidChannels, rel.failoverOrigin, err = loop.AutomaticFallbackExclusions(ctx, db, card)
+			if err != nil {
+				return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 			}
+			delete(req.AvoidChannels, probe.Channel)
+			req.Card.Channel, req.Card.Model = "", ""
+			// The stored automatic target is not a user pin. Objective
+			// release, when applicable, was already handled above.
 		}
 	}
 	if rel.released && rel.channel == card.Channel {
@@ -448,7 +440,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	if !rel.released && card.Channel != "" && card.Model == "" && req.SubscriptionPolicy != nil {
+	if len(poolFiltered) == 0 && !rel.released && card.Channel != "" && card.Model == "" && req.SubscriptionPolicy != nil {
 		if ch, found := channelByID(routed, card.Channel); found && len(ch.Models) > 0 &&
 			slices.ContainsFunc(req.SubscriptionPolicy.RuleHits[ch.ID][route.SubscriptionModelName(ch.Models[0], ch.ID)], func(h model.SubscriptionRuleHit) bool {
 				return h.Mode == "on" && h.Action == route.RuleExclude
@@ -467,7 +459,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	}
 	rt, reason, err := chooseRoute(ctx, req)
 	if len(poolFiltered) > 0 {
-		if !slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool { return f == poolFiltered[0] }) {
+		if !slices.Contains(reason.Filtered, poolFiltered[0]) {
 			reason.Filtered = append(reason.Filtered, poolFiltered...)
 		}
 	}

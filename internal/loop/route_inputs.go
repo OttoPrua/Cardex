@@ -81,7 +81,7 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 			pool := quota.PoolForChannel(home, ch)
 			scopes, read := pools[pool]
 			if !read {
-				scopes = quota.ActiveChannelExhaustion(home, ch, pool, now, c.MaxAge)
+				scopes = quota.ActiveExhaustion(home, pool, now)
 				pools[pool] = scopes
 			}
 			if len(scopes) != 0 {

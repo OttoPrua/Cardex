@@ -1342,6 +1342,11 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 	if chErr == nil && ch.CompatibleRuntimeHeld() {
 		return "", db.HoldPreparedCompatibleAttempt(ctx, card, *attempt, &obj, r.now())
 	}
+	if chErr == nil {
+		if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); err != nil {
+			return "", err
+		}
+	}
 	project, err := db.GetProject(ctx, obj.Project)
 	if err != nil {
 		return "", err

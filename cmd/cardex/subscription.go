@@ -57,12 +57,11 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		return 1
 	}
 	defer db.Close()
-	ch, err := db.GetChannel(context.Background(), *id)
-	if err != nil {
-		fmt.Fprintln(stderr, "target channel not found")
-		return 1
-	}
-	err = db.WithWriteTx(context.Background(), func(context.Context) error {
+	err = db.WithWriteTx(context.Background(), func(ctx context.Context) error {
+		ch, err := db.GetChannel(ctx, *id)
+		if err != nil {
+			return fmt.Errorf("target channel not found: %w", err)
+		}
 		now := time.Now()
 		saved, err := quota.SaveCollectedSubscription(dir, ch.SourceGroup, ch.ID, s, now, maxAge)
 		if err != nil {
@@ -80,10 +79,10 @@ func channelImportUsage(home string, asJSON bool, args []string, stdout, stderr 
 		return err
 	})
 	if err != nil {
-		fmt.Fprintln(stderr, "cannot save subscription usage")
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	return emit(stdout, asJSON, s, fmt.Sprintf("%s\t%s\t%s", ch.ID, s.Provider, s.State))
+	return emit(stdout, asJSON, s, fmt.Sprintf("%s\t%s\t%s", *id, s.Provider, s.State))
 }
 
 const confirmUsageParams = "--id <channel> --provider <provider> | --id <channel> --revoke | --list [--json]"
@@ -216,49 +215,53 @@ func channelConfirmUsage(home string, asJSON bool, args []string, stdout, stderr
 		return 1
 	}
 	var channels []model.Channel
-	var ch model.Channel
 	var readErr error
 	ctx := context.Background()
-	err = store.Inspect(filepath.Join(dir, "cardex.db"), func(db *store.Store) {
-		if *list {
-			channels, readErr = db.ListChannels(ctx)
-		} else {
-			ch, readErr = db.GetChannel(ctx, *id)
-		}
-	})
-	if err != nil && !os.IsNotExist(err) {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
 	if *list {
+		err = store.Inspect(filepath.Join(dir, "cardex.db"), func(db *store.Store) {
+			channels, readErr = db.ListChannels(ctx)
+		})
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 		if readErr != nil {
 			fmt.Fprintln(stderr, readErr)
 			return 1
 		}
 		return listUsageConfirmations(dir, channels, asJSON, stdout, stderr)
 	}
-	if ch.ID == "" || readErr != nil {
-		fmt.Fprintln(stderr, "target channel not found")
-		return 1
-	}
-	if *revoke {
-		if err := quota.RevokeMappingConfirmation(dir, ch); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
-		return emit(stdout, asJSON, map[string]string{"key": key, "status": "revoked"}, key+"\trevoked")
-	}
-	now := time.Now().UTC()
-	snapshot, err := quota.ReadSubscription(dir, ch.SourceGroup, ch.ID, now)
-	if err != nil || snapshot == nil || snapshot.Provider != *provider {
-		fmt.Fprintln(stderr, "no readable snapshot for the requested provider; run channel import-usage first")
-		return 1
-	}
-	m, err := quota.SaveMappingConfirmation(dir, ch, *provider, now)
+	db, err := openStore(home)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	defer db.Close()
+	var m quota.MappingConfirmation
+	var key string
+	err = db.WithWriteTx(ctx, func(tx context.Context) error {
+		ch, err := db.GetChannel(tx, *id)
+		if err != nil {
+			return fmt.Errorf("target channel not found: %w", err)
+		}
+		key = quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+		if *revoke {
+			return quota.RevokeMappingConfirmation(dir, ch)
+		}
+		now := time.Now().UTC()
+		snapshot, err := quota.ReadSubscription(dir, ch.SourceGroup, ch.ID, now)
+		if err != nil || snapshot == nil || snapshot.Provider != *provider {
+			return errors.New("no readable snapshot for the requested provider; run channel import-usage first")
+		}
+		m, err = quota.SaveMappingConfirmation(dir, ch, *provider, now)
+		return err
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if *revoke {
+		return emit(stdout, asJSON, map[string]string{"key": key, "status": "revoked"}, key+"\trevoked")
 	}
 	return emit(stdout, asJSON, m, m.Key+"\t"+m.Provider+"\t"+m.ConfirmedAt.Format(time.RFC3339Nano))
 }

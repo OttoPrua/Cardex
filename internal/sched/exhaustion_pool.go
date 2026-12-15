@@ -59,6 +59,33 @@ func poolRefusal(channel, name string) model.RouteReason {
 	return model.RouteReason{Filtered: []model.FilteredCandidate{{Channel: channel, Model: name, Reason: route.ReasonExhaustionPool}}}
 }
 
+func pinnedModel(channels []model.Channel, channel, name string) string {
+	if name == "" {
+		if ch, ok := channelByID(channels, channel); ok && len(ch.Models) != 0 {
+			return ch.Models[0]
+		}
+	}
+	return name
+}
+
+func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, ch model.Channel, name string) error {
+	pool := quota.PoolForChannel(r.Home, ch)
+	if !quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, route.SubscriptionModelName(name, ch.ID)) {
+		return nil
+	}
+	events, err := db.ListEvents(ctx, "card:"+card.ID)
+	if err != nil {
+		return err
+	}
+	if !internalPoolPin(card, events) {
+		pinChannel, pinModel := route.EffectivePin(launchRequest(card, obj, []model.Channel{ch}, nil, nil, nil, "", r.now()))
+		if pinChannel == ch.ID || (pinChannel == "" && pinModel != "" && pinModel == name) {
+			return nil
+		}
+	}
+	return subscriptionRefusal(poolRefusal(ch.ID, name), card, "")
+}
+
 func internalPoolPin(card model.Card, events []model.Event) bool {
 	if _, approved := route.RecoveryPin(card, events); approved {
 		return false

@@ -40,13 +40,6 @@ type Quotas interface {
 	Remaining(ctx context.Context, channelID string) (quota.Estimate, error)
 }
 
-func (r Request) SubscriptionPolicyPoolBlocks() map[string]PoolBlock {
-	if r.SubscriptionPolicy == nil {
-		return nil
-	}
-	return r.SubscriptionPolicy.PoolBlocks
-}
-
 // Request is one routing decision.
 type Request struct {
 	Card          model.Card          // 待派发的卡，含 tier、requires 和显式渠道。

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/host"
-	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
@@ -49,11 +48,7 @@ func (r *Runner) productionClassify(ctx context.Context, channelID, prompt strin
 		return "", errors.New(model.CompatibleRuntimeHold)
 	}
 	pool := quota.PoolForChannel(r.Home, ch)
-	name := ""
-	if len(ch.Models) > 0 {
-		name = ch.Models[0]
-	}
-	if quota.ActiveChannelExhaustion(r.Home, ch, pool, r.now(), loop.LoadConfig(r.Home).SubscriptionRouting.MaxAge).Blocks(pool, name) {
+	if quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, pinnedModel([]model.Channel{ch}, ch.ID, "")) {
 		return "", errors.New(route.ReasonExhaustionPool)
 	}
 	if _, ok := runner.Lookup(string(ch.Runner)); !ok {

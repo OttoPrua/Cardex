@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -62,16 +63,12 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		return out, err
 	}
 	_, recovery := route.RecoveryPin(card, events)
-	_, _, _, held := loop.ReviewHold(card)
+	_, heldChannel, heldModel, held := loop.ReviewHold(card)
 	internal := internalPoolPin(card, events)
 	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
 	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
 	addRefusal := func(ch, name string) {
-		if name == "" {
-			if carrier, found := channelByID(channels, ch); found && len(carrier.Models) > 0 {
-				name = carrier.Models[0]
-			}
-		}
+		name = pinnedModel(channels, ch, name)
 		if poolPolicy.PoolBlocked(ch, name) {
 			out.PoolRefusals = append(out.PoolRefusals, poolRefusal(ch, name).Filtered...)
 		}
@@ -84,7 +81,15 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	case held:
 		out.Path = "held_review"
 		if internal {
-			addRefusal(pinCh, pinModel)
+			if heldChannel != "" {
+				addRefusal(heldChannel, heldModel)
+			} else {
+				for _, ch := range channels {
+					if slices.Contains(ch.Models, heldModel) {
+						addRefusal(ch.ID, heldModel)
+					}
+				}
+			}
 		}
 	case recovery:
 		out.Path = "approved_recovery_pin"

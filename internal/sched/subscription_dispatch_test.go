@@ -166,6 +166,44 @@ func TestExhaustionPoolDispatchPaths(t *testing.T) {
 	}
 }
 
+func TestExhaustionPoolBlocksPreparedAutomaticResume(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "spent", modelName: "shared", pref: 1})
+	ch, err := db.GetChannel(ctx, "spent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := quota.PoolForChannel(r.Home, ch)
+	if err := quota.ObserveRuntimeExhaustion(r.Home, p, "shared", *now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "prepared", Objective: objID, Kind: model.KindDev, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{Route: model.Route{Channel: ch.ID, Model: "shared"}}
+	_, err = r.resumeAttempt(ctx, db, card, obj, &attempt)
+	var refusal subscriptionNoCandidate
+	if !errors.As(err, &refusal) || len(refusal.reason.Filtered) != 1 || refusal.reason.Filtered[0].Reason != route.ReasonExhaustionPool {
+		t.Fatalf("prepared automatic attempt was not stopped: %v", err)
+	}
+	card.Channel = ch.ID
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); err != nil {
+		t.Fatalf("explicit pin refused: %v", err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: "retry_backoff", Data: json.RawMessage(`{"channel":"spent","pin":""}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("internal retry escaped: %v", err)
+	}
+}
+
 func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
 	for _, release := range []string{"expiry", "off", "clear", "recovery"} {
 		t.Run(release, func(t *testing.T) {

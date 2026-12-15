@@ -213,7 +213,7 @@ func exhaustionRecheck(home string, targets []usageTarget, cfg loop.Config, prov
 	}
 	ch := targets[0].channel
 	pool := quota.PoolForChannel(home, ch)
-	return len(quota.ActiveChannelExhaustion(home, ch, pool, now, cfg.SubscriptionRouting.MaxAge)) > 0
+	return len(quota.ActiveExhaustion(home, pool, now)) > 0
 }
 
 func runUsageImport(ctx context.Context, home string, db *store.Store, channels []model.Channel, cfg loop.Config, previous NativeReport, now time.Time, force bool) ([]JobResult, error) {

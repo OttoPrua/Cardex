@@ -204,6 +204,33 @@ func TestExhaustionPoolBlocksPreparedAutomaticResume(t *testing.T) {
 	}
 }
 
+func TestExhaustionPoolBlocksReleasedPinReplacement(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "spent", modelName: "shared", pref: 1})
+	ch, err := db.GetChannel(ctx, "spent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "replacement", Objective: objID, Kind: model.KindDev, Status: model.CardReady, Channel: ch.ID, Model: "shared"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendPinRelease(ctx, db, *now, card.ID, pinRelease{released: true, channel: "unavailable"}, model.Route{Channel: card.Channel, Model: card.Model}); err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.ObserveRuntimeExhaustion(r.Home, quota.PoolForChannel(r.Home, ch), card.Model, *now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, nil, nil, nil, ""); !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("scheduler-written replacement bypassed its pool: %v", err)
+	}
+}
+
 func TestSubscriptionDispatchHoldLifecycle(t *testing.T) {
 	for _, release := range []string{"expiry", "off", "clear", "recovery"} {
 		t.Run(release, func(t *testing.T) {

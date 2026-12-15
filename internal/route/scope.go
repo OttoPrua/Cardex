@@ -15,6 +15,24 @@ func CardUserChannel(card model.Card, events []model.Event) string {
 	if channel, pin, ok := latestAutoRoute(events, card.ID); ok && card.Channel == channel {
 		return pin
 	}
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event.Type != "pin_released" || event.Entity != "card:"+card.ID {
+			continue
+		}
+		var data struct {
+			PinChannel string `json:"pin_channel"`
+			model.Route
+		}
+		if json.Unmarshal(event.Data, &data) != nil {
+			continue
+		}
+		if data.PinChannel != "" && data.Channel != "" && data.PinChannel != data.Channel &&
+			data.Route == (model.Route{Channel: card.Channel, Model: card.Model}) {
+			return ""
+		}
+		break
+	}
 	if pin, ok := retryUserPin(events, card.ID, card.Channel); ok {
 		return pin
 	}

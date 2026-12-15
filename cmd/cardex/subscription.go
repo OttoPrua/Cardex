@@ -239,6 +239,7 @@ func channelConfirmUsage(home string, asJSON bool, args []string, stdout, stderr
 	defer db.Close()
 	var m quota.MappingConfirmation
 	var key string
+	maxAge := loop.LoadConfig(dir).SubscriptionRouting.MaxAge
 	err = db.WithWriteTx(ctx, func(tx context.Context) error {
 		ch, err := db.GetChannel(tx, *id)
 		if err != nil {
@@ -249,12 +250,15 @@ func channelConfirmUsage(home string, asJSON bool, args []string, stdout, stderr
 			return quota.RevokeMappingConfirmation(dir, ch)
 		}
 		now := time.Now().UTC()
-		snapshot, err := quota.ReadSubscription(dir, ch.SourceGroup, ch.ID, now)
+		snapshot, err := quota.ReadSubscriptionWithAge(dir, ch.SourceGroup, ch.ID, now, maxAge)
 		if err != nil || snapshot == nil || snapshot.Provider != *provider {
 			return errors.New("no readable snapshot for the requested provider; run channel import-usage first")
 		}
 		m, err = quota.SaveMappingConfirmation(dir, ch, *provider, now)
-		return err
+		if err != nil {
+			return err
+		}
+		return quota.ObserveSnapshotExhaustion(dir, ch, *snapshot, now, maxAge)
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)

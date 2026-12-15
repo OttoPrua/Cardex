@@ -913,6 +913,35 @@ func TestSubscriptionFallbackWaitsForHeldOrBusyChannel(t *testing.T) {
 	}
 }
 
+func TestExhaustionPoolRetryWaitsForChannelQuotaReset(t *testing.T) {
+	f := newFx(t, model.ModeManual)
+	ch := f.channel("only", "only")
+	now := time.Now().UTC()
+	poolReset, quotaReset := now.Add(time.Minute), now.Add(time.Hour)
+	pool := quota.PoolForChannel(f.home, ch)
+	if err := quota.ObserveRuntimeExhaustion(f.home, pool, "", now, poolReset); err != nil {
+		t.Fatal(err)
+	}
+	card := f.card(model.Card{ID: "c", Status: model.CardHarvesting})
+	f.attempt(card, 0, model.OutcomeQuotaHit, ch.ID, "quota reset "+quotaReset.Format(time.RFC3339Nano))
+	f.stepAt(now)
+	retry := func(at time.Time, want model.CardStatus) {
+		t.Helper()
+		card = f.mustCard(card.ID)
+		if !strings.HasPrefix(card.WaitReason, poolRetryPrefix) {
+			t.Fatalf("expected pool wait before retry at %v: %+v", at, card)
+		}
+		if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, at); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.mustCard(card.ID); got.Status != want || len(f.questions()) != 0 {
+			t.Fatalf("retry at %v: got %+v, want %v without a question", at, got, want)
+		}
+	}
+	retry(poolReset, model.CardWaiting)
+	retry(quotaReset, model.CardReady)
+}
+
 func noticeFile(t *testing.T, dir, kind string) string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

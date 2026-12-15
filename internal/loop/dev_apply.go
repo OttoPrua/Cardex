@@ -749,7 +749,10 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 		return picked.Channel, surfaceModel(picked.Model), "", nil
 	}
 	if errors.Is(err, route.ErrNoCandidate) && (req.SubscriptionPolicy.PoolBlocked(previous.Channel, previous.Model) ||
-		slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool { return f.Reason == route.ReasonExhaustionPool })) {
+		slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
+			return f.Reason == route.ReasonExhaustionPool ||
+				waitingForPool && f.Channel == previous.Channel && f.Reason == route.ReasonBlocked
+		})) {
 		return "", "", poolRetryPrefix, nil
 	}
 	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions())

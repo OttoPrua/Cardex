@@ -238,11 +238,32 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 						state = "mapping_changed"
 					} else if snapshot != nil {
 						saved := false
-						err := db.WithWriteTx(ctx, func(context.Context) error {
+						err := db.WithWriteTx(ctx, func(tx context.Context) error {
+							channels, err := db.ListChannels(tx)
+							if err != nil {
+								return err
+							}
+							current, err := usageTargets(home, channels)
+							if err != nil {
+								return err
+							}
+							if len(current[provider]) != 1 || current[provider][0].mapping != target.mapping {
+								state = "mapping_changed"
+								return nil
+							}
 							var saveErr error
 							saved, saveErr = quota.SaveCollectedSubscription(home, target.channel.SourceGroup, target.channel.ID, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge)
-							if saveErr != nil || !saved || status != quota.GrokBalanceExhausted {
+							if saveErr != nil || !saved {
 								return saveErr
+							}
+							if err := quota.ObserveSnapshotExhaustion(home, target.channel, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge); err != nil {
+								return err
+							}
+							if status != quota.GrokBalanceExhausted {
+								return nil
+							}
+							if err := quota.ObserveGrokBillingExhaustion(home, target.channel, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge); err != nil {
+								return err
 							}
 							for _, ch := range channels {
 								if quota.SubscriptionKey(ch.SourceGroup, ch.ID) == target.mapping.Key &&
@@ -256,7 +277,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 						})
 						if err != nil {
 							state = "save_failed"
-						} else if !saved {
+						} else if !saved && state != "mapping_changed" {
 							state = "older_snapshot"
 						}
 					}

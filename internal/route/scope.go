@@ -15,10 +15,37 @@ func CardUserChannel(card model.Card, events []model.Event) string {
 	if channel, pin, ok := latestAutoRoute(events, card.ID); ok && card.Channel == channel {
 		return pin
 	}
+	if _, replaced := ReleasedPinForReplacement(card, events); replaced {
+		return ""
+	}
 	if pin, ok := retryUserPin(events, card.ID, card.Channel); ok {
 		return pin
 	}
 	return card.Channel
+}
+
+// ReleasedPinForReplacement returns the pin replaced by the stored automatic route.
+func ReleasedPinForReplacement(card model.Card, events []model.Event) (model.Route, bool) {
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event.Type != "pin_released" || event.Entity != "card:"+card.ID {
+			continue
+		}
+		var data struct {
+			PinChannel string `json:"pin_channel"`
+			PinModel   string `json:"pin_model"`
+			model.Route
+		}
+		if json.Unmarshal(event.Data, &data) != nil {
+			continue
+		}
+		if data.PinChannel != "" && data.Channel != "" && data.PinChannel != data.Channel &&
+			data.Route == (model.Route{Channel: card.Channel, Model: card.Model}) {
+			return model.Route{Channel: data.PinChannel, Model: data.PinModel}, true
+		}
+		break
+	}
+	return model.Route{}, false
 }
 
 // ChannelScope is the one channel a retry may not leave.

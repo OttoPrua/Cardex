@@ -74,15 +74,37 @@ func loadSubscriptionPolicy(home string, channels []model.Channel, now time.Time
 }
 
 func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time, c SubscriptionRoutingConfig) *route.SubscriptionPolicy {
+	var blocks map[string]route.PoolBlock
+	if home != "" {
+		pools := make(map[quota.ExhaustionPool]quota.ExhaustionScopes)
+		for _, ch := range channels {
+			pool := quota.PoolForChannel(home, ch)
+			scopes, read := pools[pool]
+			if !read {
+				scopes = quota.ActiveExhaustion(home, pool, now)
+				pools[pool] = scopes
+			}
+			if len(scopes) != 0 {
+				if blocks == nil {
+					blocks = make(map[string]route.PoolBlock)
+				}
+				blocks[ch.ID] = route.PoolBlock{Pool: pool, Scopes: scopes}
+			}
+		}
+	}
 	legacy := c.Mode != "off" || c.RedlineMode != "off" || c.ResetBoostMode != "off"
 	if !legacy && len(c.Rules) == 0 {
-		return nil
+		if len(blocks) == 0 {
+			return nil
+		}
+		return &route.SubscriptionPolicy{PoolBlocks: blocks}
 	}
 	groups := c.Groups
 	if len(groups) == 0 && (c.RedlineMode != "off" || c.ResetBoostMode != "off") {
 		groups = map[string]bool{"*": true}
 	}
 	p := &route.SubscriptionPolicy{
+		PoolBlocks:     blocks,
 		EnforceRedline: c.RedlineMode == "enforce", ShadowRedline: c.RedlineMode == "shadow",
 		ApplySoftAvoid: c.Mode == "soft", ShadowSoftAvoid: c.Mode != "off",
 		ApplyResetBoost: c.ResetBoostMode == "on", ShadowResetBoost: c.ResetBoostMode == "shadow",

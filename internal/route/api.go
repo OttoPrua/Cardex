@@ -22,6 +22,7 @@ const (
 	ReasonFamily            = "family"        // 复核卡优先换族：本档有别族可用时，同族候选被滤掉。
 
 	ReasonSubscriptionRedline = "subscription_redline"
+	ReasonExhaustionPool      = "subscription_pool_exhausted"
 )
 
 // ErrPinnedUnavailable means the explicit channel is missing or not healthy.
@@ -54,4 +55,5 @@ type Request struct {
 	Now           time.Time           // 判断封锁和 Pace 的时刻；零值用 time.Now。
 
 	SubscriptionPolicy *SubscriptionPolicy
+	CheckPinnedPool    bool
 }

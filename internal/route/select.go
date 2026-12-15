@@ -273,8 +273,8 @@ func findPinTarget(channels []model.Channel, channelID, modelName string) (model
 				continue
 			}
 			chosen := modelName
-			if chosen == "" && len(ch.Models) > 0 {
-				chosen = ch.Models[0]
+			if chosen == "" {
+				chosen = ch.FirstUsableModel()
 			}
 			return ch, chosen, true
 		}

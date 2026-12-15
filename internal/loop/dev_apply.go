@@ -801,7 +801,7 @@ func (st *step) blockQuota(ch model.Channel, excerpt string) error {
 		ch.QuotaWindows[i].ResetAt = reset
 		ch.QuotaWindows[i].Remaining = 0
 	}
-	ch.LastError = "quota blocked until " + reset.Format(time.RFC3339Nano)
+	ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked until "+reset.Format(time.RFC3339Nano))
 	if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
 		return err
 	}
@@ -829,7 +829,7 @@ func resetTime(excerpt string, ch model.Channel, now time.Time) time.Time {
 func (st *step) markAuth(ch model.Channel, excerpt, attemptID string) error {
 	ch.Health = model.HealthAuthFailed
 	if excerpt != "" {
-		ch.LastError = excerpt
+		ch.LastError = model.PreserveHealthScope(ch.LastError, excerpt)
 	}
 	if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
 		return err
@@ -873,8 +873,27 @@ func (st *step) markUnavailable(ch model.Channel, attempt model.Attempt) error {
 	}); err != nil {
 		return err
 	}
-	ch.LastError = lastError
-	if strikes+1 < unavailableStrikeLimit {
+	reachedLimit := strikes+1 >= unavailableStrikeLimit
+	// Keep model quarantines out of the diagnostic text, so a sibling's first
+	// strike or a quota write cannot drop an earlier failed model. A manual
+	// whole-channel degradation stays channel-wide.
+	scope, scoped, diagnostic := model.SplitHealthScope(ch.LastError)
+	named := scoped
+	if len(named) == 0 {
+		named = model.UnavailableModels(diagnostic)
+	}
+	if ch.Health == model.HealthDegraded {
+		if scope == "manual" || (scope == "" && len(named) == 0) {
+			// Manual degradation stays channel-wide.
+		} else if reachedLimit {
+			ch.LastError = model.MarkModelQuarantine(ch.LastError, append(named, attempt.Route.Model), lastError)
+		}
+	} else if reachedLimit {
+		ch.LastError = model.MarkModelQuarantine("", []string{attempt.Route.Model}, lastError)
+	} else {
+		ch.LastError = model.PreserveHealthScope(ch.LastError, lastError)
+	}
+	if !reachedLimit {
 		if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
 			return err
 		}

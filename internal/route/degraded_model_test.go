@@ -66,3 +66,42 @@ func TestDegradedChannelKeepsOtherModels(t *testing.T) {
 		}
 	}
 }
+
+func TestObjectiveChannelPinChecksReplacementModel(t *testing.T) {
+	channels := []model.Channel{
+		{
+			ID:          "agy",
+			Runner:      model.RunnerAGY,
+			Family:      "gemini",
+			Models:      []string{"carbon", "neon"},
+			Concurrency: 6,
+			Health:      model.HealthDegraded,
+			LastError:   "unavailable: model carbon: invalid model selection",
+		},
+		{
+			ID:          "web",
+			Runner:      model.RunnerGrok,
+			Family:      "grok",
+			Models:      []string{"web-m"},
+			Concurrency: 6,
+			Health:      model.HealthOK,
+		},
+	}
+	pos := []model.Positioning{
+		{ID: "carbon", Model: "carbon", Family: "gemini", Tiers: []model.Tier{model.TierT2}, Preference: 1, Capabilities: []string{"web"}},
+		{ID: "neon", Model: "neon", Family: "gemini", Tiers: []model.Tier{model.TierT2}, Preference: 2},
+		{ID: "web", Model: "web-m", Family: "grok", Tiers: []model.Tier{model.TierT2}, Preference: 3, Capabilities: []string{"web"}},
+	}
+	rt, reason, err := Select(context.Background(), Request{
+		Card:        model.Card{Kind: model.KindResearch, Tier: model.TierT2, Requires: []string{"web"}},
+		Objective:   model.Objective{Channel: "agy"},
+		Channels:    channels,
+		Positioning: pos,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.Channel != "web" || rt.Model != "web-m" {
+		t.Fatalf("route %s/%s, want web/web-m; filtered=%+v", rt.Channel, rt.Model, reason.Filtered)
+	}
+}

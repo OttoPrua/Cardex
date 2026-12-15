@@ -54,3 +54,53 @@ func TestHealthBlocksModel(t *testing.T) {
 		t.Fatal("ok channel should not exclude a model because of an old last error")
 	}
 }
+
+func TestUnavailableModelsKeepsEveryNamedModel(t *testing.T) {
+	got := UnavailableModels("unavailable: model gemini-4-carbon-high, gemini-4-neon-high: later failure")
+	if len(got) != 2 || got[0] != "gemini-4-carbon-high" || got[1] != "gemini-4-neon-high" {
+		t.Fatalf("models %v", got)
+	}
+	ch := Channel{
+		ID:        "agy",
+		Models:    []string{"gemini-4-carbon-high", "gemini-4-neon-high", "gemini-pro-orchestrator-neon"},
+		Health:    HealthDegraded,
+		LastError: RecordUnavailableModels([]string{"gemini-4-carbon-high", "gemini-4-neon-high"}, "later failure"),
+	}
+	if !ch.HealthBlocksModel("gemini-4-carbon-high") || !ch.HealthBlocksModel("gemini-4-neon-high") {
+		t.Fatalf("named models should stay excluded: %s", ch.LastError)
+	}
+	if ch.HealthBlocksModel("gemini-pro-orchestrator-neon") {
+		t.Fatal("unnamed healthy model should stay eligible")
+	}
+}
+
+func TestHealthScopeSurvivesDiagnosticOverwrite(t *testing.T) {
+	quarantined := MarkModelQuarantine("", []string{"gemini-4-carbon-high"}, "unavailable: model gemini-4-carbon-high: invalid")
+	afterQuota := PreserveHealthScope(quarantined, "quota blocked until 2026-12-15T12:00:00Z")
+	ch := Channel{
+		ID:        "agy",
+		Models:    []string{"gemini-4-carbon-high", "gemini-4-neon-high"},
+		Health:    HealthDegraded,
+		LastError: afterQuota,
+	}
+	if !ch.HealthBlocksModel("gemini-4-carbon-high") {
+		t.Fatalf("quota overwrite dropped the quarantined model: %s", ch.LastError)
+	}
+	if ch.HealthBlocksModel("gemini-4-neon-high") {
+		t.Fatalf("quota overwrite blocked a healthy sibling: %s", ch.LastError)
+	}
+
+	manual := Channel{
+		ID:        "agy",
+		Models:    []string{"gemini-4-carbon-high", "gemini-4-neon-high"},
+		Health:    HealthDegraded,
+		LastError: MarkManualDegraded("unavailable: model gemini-4-carbon-high: invalid"),
+	}
+	if !manual.HealthBlocksModel("gemini-4-neon-high") || !manual.HealthBlocksModel("gemini-4-carbon-high") {
+		t.Fatalf("manual degradation should exclude every model: %s", manual.LastError)
+	}
+	cleared := ClearHealthScope(manual.LastError)
+	if cleared != "unavailable: model gemini-4-carbon-high: invalid" {
+		t.Fatalf("clear scope kept %q", cleared)
+	}
+}

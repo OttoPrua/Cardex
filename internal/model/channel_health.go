@@ -4,35 +4,185 @@ import "strings"
 
 const unavailableModelPrefix = "unavailable: model "
 
-// UnavailableModel returns the model named by an automatic unavailable record.
+const (
+	healthScopePrefix = "[health-scope:"
+	healthScopeManual = "manual"
+	healthScopeModels = "models="
+)
+
+// SplitHealthScope separates a persisted routing scope from the diagnostic
+// last error. The scope survives later diagnostic writes such as quota blocks.
+// scope is "manual", "models", or empty. models lists quarantined model names.
+func SplitHealthScope(lastError string) (scope string, models []string, diagnostic string) {
+	s := strings.TrimSpace(lastError)
+	if !strings.HasPrefix(s, healthScopePrefix) {
+		return "", nil, s
+	}
+	end := strings.Index(s, "]")
+	if end < 0 {
+		return "", nil, s
+	}
+	body := s[len(healthScopePrefix):end]
+	diagnostic = strings.TrimSpace(s[end+1:])
+	switch {
+	case body == healthScopeManual:
+		return healthScopeManual, nil, diagnostic
+	case strings.HasPrefix(body, healthScopeModels):
+		for _, part := range strings.Split(body[len(healthScopeModels):], ",") {
+			name := strings.TrimSpace(part)
+			if name != "" && !containsModel(models, name) {
+				models = append(models, name)
+			}
+		}
+		if len(models) == 0 {
+			return "", nil, diagnostic
+		}
+		return "models", models, diagnostic
+	default:
+		return "", nil, s
+	}
+}
+
+// JoinHealthScope stores scope in front of diagnostic. An empty scope returns diagnostic.
+func JoinHealthScope(scope string, models []string, diagnostic string) string {
+	diagnostic = strings.TrimSpace(diagnostic)
+	var prefix string
+	switch scope {
+	case healthScopeManual:
+		prefix = healthScopePrefix + healthScopeManual + "]"
+	case "models":
+		clean := make([]string, 0, len(models))
+		for _, name := range models {
+			name = strings.TrimSpace(name)
+			if name != "" && !containsModel(clean, name) {
+				clean = append(clean, name)
+			}
+		}
+		if len(clean) == 0 {
+			return diagnostic
+		}
+		prefix = healthScopePrefix + healthScopeModels + strings.Join(clean, ", ") + "]"
+	default:
+		return diagnostic
+	}
+	if diagnostic == "" {
+		return prefix
+	}
+	return prefix + " " + diagnostic
+}
+
+// MarkManualDegraded records that an operator took the whole channel out.
+func MarkManualDegraded(lastError string) string {
+	_, _, diagnostic := SplitHealthScope(lastError)
+	return JoinHealthScope(healthScopeManual, nil, diagnostic)
+}
+
+// ClearHealthScope drops a persisted routing scope and keeps the diagnostic.
+func ClearHealthScope(lastError string) string {
+	_, _, diagnostic := SplitHealthScope(lastError)
+	return diagnostic
+}
+
+// PreserveHealthScope copies the routing scope from previous onto a new diagnostic.
+func PreserveHealthScope(previous, diagnostic string) string {
+	scope, models, _ := SplitHealthScope(previous)
+	return JoinHealthScope(scope, models, diagnostic)
+}
+
+// MarkModelQuarantine records models excluded by automatic unavailable strikes.
+func MarkModelQuarantine(previous string, models []string, diagnostic string) string {
+	scope, _, _ := SplitHealthScope(previous)
+	if scope == healthScopeManual {
+		_, _, oldDiagnostic := SplitHealthScope(previous)
+		if diagnostic == "" {
+			diagnostic = oldDiagnostic
+		}
+		return JoinHealthScope(healthScopeManual, nil, diagnostic)
+	}
+	return JoinHealthScope("models", models, diagnostic)
+}
+
+// UnavailableModel returns the first model named by an automatic unavailable record.
 // markUnavailable writes "unavailable: model <model>" and, when the CLI left
-// an excerpt, ": <excerpt>". An empty result means the record does not name
-// one model.
+// an excerpt, ": <excerpt>". Several models that each reached the strike
+// limit are stored as "unavailable: model <a>, <b>". An empty result means
+// the record does not name a model.
 func UnavailableModel(lastError string) string {
+	models := UnavailableModels(lastError)
+	if len(models) == 0 {
+		return ""
+	}
+	return models[0]
+}
+
+// UnavailableModels returns every model named by an automatic unavailable record.
+func UnavailableModels(lastError string) []string {
+	_, _, lastError = SplitHealthScope(lastError)
 	s := strings.TrimSpace(lastError)
 	if !strings.HasPrefix(s, unavailableModelPrefix) {
-		return ""
+		return nil
 	}
 	rest := strings.TrimSpace(s[len(unavailableModelPrefix):])
 	if rest == "" {
-		return ""
+		return nil
 	}
 	if i := strings.IndexAny(rest, ":\n"); i >= 0 {
 		rest = rest[:i]
 	}
-	return strings.TrimSpace(rest)
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(rest, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+// RecordUnavailableModels writes the last-error text for models excluded by
+// automatic unavailable strikes. One model keeps the existing single-model form.
+func RecordUnavailableModels(models []string, excerpt string) string {
+	clean := make([]string, 0, len(models))
+	seen := map[string]bool{}
+	for _, name := range models {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		clean = append(clean, name)
+	}
+	text := unavailableModelPrefix + strings.Join(clean, ", ")
+	excerpt = strings.TrimSpace(excerpt)
+	if excerpt != "" {
+		text += ": " + excerpt
+	}
+	return text
+}
+
+func containsModel(names []string, modelName string) bool {
+	for _, name := range names {
+		if name == modelName {
+			return true
+		}
+	}
+	return false
 }
 
 // HealthBlocksModel reports whether this channel's health excludes modelName
 // from routing.
 //
-// auth_failed, and a degraded channel whose last error does not name one
+// auth_failed, and a degraded channel whose last error does not name a
 // model, still exclude every model. That keeps a manual
 // "channel set -health degraded" as a way to take the whole channel out.
 // A degraded channel whose last error is "unavailable: model <model>"
-// excludes only that model, so the other models on the channel stay eligible.
-// An empty modelName asks about the channel as a whole: it is blocked only
-// when every listed model is blocked, or when the channel lists no models.
+// excludes only the named models, so the other models on the channel stay
+// eligible. An empty modelName asks about the channel as a whole: it is
+// blocked only when every listed model is blocked, or when the channel
+// lists no models.
 func (ch Channel) HealthBlocksModel(modelName string) bool {
 	if ch.Health == "" || ch.Health == HealthOK {
 		return false
@@ -40,18 +190,25 @@ func (ch Channel) HealthBlocksModel(modelName string) bool {
 	if ch.Health != HealthDegraded {
 		return true
 	}
-	failed := UnavailableModel(ch.LastError)
-	if failed == "" {
+	scope, scoped, diagnostic := SplitHealthScope(ch.LastError)
+	if scope == healthScopeManual {
+		return true
+	}
+	failed := scoped
+	if len(failed) == 0 {
+		failed = UnavailableModels(diagnostic)
+	}
+	if len(failed) == 0 {
 		return true
 	}
 	if modelName != "" {
-		return modelName == failed
+		return containsModel(failed, modelName)
 	}
 	if len(ch.Models) == 0 {
 		return true
 	}
 	for _, name := range ch.Models {
-		if name != failed {
+		if !containsModel(failed, name) {
 			return false
 		}
 	}

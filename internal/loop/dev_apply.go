@@ -746,6 +746,15 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 	}
 	picked, reason, err := route.Select(st.ctx, req)
 	if usableFallback(picked, failed, err) {
+		if waitingForPool && picked.Channel == previous.Channel &&
+			req.SubscriptionPolicy.PoolBlocked(previous.Channel, previous.Model) {
+			req.Card, req.Objective = card, st.snap.obj
+			pinChannel, pinModel := route.EffectivePin(req)
+			if (pinChannel == "" || pinChannel == previous.Channel) &&
+				(pinModel == previous.Model || pinChannel != "" && pinModel == "") {
+				return "", "", poolRetryPrefix, nil
+			}
+		}
 		return picked.Channel, surfaceModel(picked.Model), "", nil
 	}
 	if errors.Is(err, route.ErrNoCandidate) && (req.SubscriptionPolicy.PoolBlocked(previous.Channel, previous.Model) ||

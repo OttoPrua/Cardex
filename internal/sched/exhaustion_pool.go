@@ -23,7 +23,11 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 		return nil
 	}
 	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
-	cursorExhausted := a.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != ""
+	cursorExhausted := false
+	if a.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
+		prompt, err := os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+		cursorExhausted = err == nil && runner.CursorUsageExhaustion(output, string(prompt)) != ""
+	}
 	confirmed := runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output)
 	if !cursorExhausted && !confirmed {
 		return nil

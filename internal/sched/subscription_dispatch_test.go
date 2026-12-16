@@ -93,8 +93,27 @@ func TestCursorExhaustionPoolOnlyBlocksFailedAutomaticModel(t *testing.T) {
 		Family: ch.Family, Tiers: []model.Tier{model.TierT1}, Preference: 2}); err != nil {
 		t.Fatal(err)
 	}
-	a := model.Attempt{Route: model.Route{Channel: ch.ID, Model: ch.Models[0]}, EndedAt: *now,
-		ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."}
+	const diagnostic = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."
+	dir := t.TempDir()
+	promptPath, outputPath := filepath.Join(dir, "prompt.txt"), filepath.Join(dir, "output.log")
+	if err := os.WriteFile(promptPath, []byte("Task:\n"+diagnostic), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outputPath, []byte("/goal Task:\n"+diagnostic+"\nHTTP 429: Too Many Requests"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: filepath.Base(dir), Route: model.Route{Channel: ch.ID, Model: ch.Models[0]}, EndedAt: *now,
+		PromptPath: promptPath, ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: diagnostic}
+	if err := r.observePoolFailure(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	if quota.ActiveExhaustion(r.Home, pool, *now).Blocks(pool, a.Route.Model) {
+		t.Fatal("prompt echo and HTTP 429 exhausted the model")
+	}
+	if err := os.WriteFile(outputPath, []byte(diagnostic), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.observePoolFailure(ctx, db, a); err != nil {
 		t.Fatal(err)
 	}

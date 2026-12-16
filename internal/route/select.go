@@ -60,10 +60,12 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		cand := model.RouteCandidate{
 			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
 		}
+		pinned := true
 		return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
-			Candidates: []model.RouteCandidate{cand},
-			Filtered:   reason.Filtered,
-			Scores:     []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
+			PinSelected: &pinned,
+			Candidates:  []model.RouteCandidate{cand},
+			Filtered:    reason.Filtered,
+			Scores:      []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
 		}, nil
 	}
 

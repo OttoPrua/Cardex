@@ -972,8 +972,17 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		if recheckExclusions[rt] {
 			return "", subscriptionRefusal(poolRefusal(rt.Channel, rt.Model), card, classified)
 		}
+		pinned := false
+		if reason.PinSelected != nil && *reason.PinSelected {
+			events, err := db.ListEvents(ctx, "card:"+card.ID)
+			if err != nil {
+				return "", err
+			}
+			pinned = !internalPoolPin(card, events)
+		}
+		reason.PinSelected = &pinned
 		var allowed bool
-		allowed, releaseRecheck, err = r.reservePoolRecheck(ctx, db, model.Attempt{ID: attemptID, Card: card.ID, Route: rt})
+		allowed, releaseRecheck, err = r.reservePoolRecheck(ctx, db, model.Attempt{ID: attemptID, Card: card.ID, Route: rt, RouteReason: reason})
 		if err != nil {
 			return "", err
 		}
@@ -1381,7 +1390,7 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 		return "", db.HoldPreparedCompatibleAttempt(ctx, card, *attempt, &obj, r.now())
 	}
 	if chErr == nil {
-		if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model, attempt.ID); err != nil {
+		if err := r.preparedPoolRefusal(ctx, db, card, ch, *attempt); err != nil {
 			return "", err
 		}
 	}

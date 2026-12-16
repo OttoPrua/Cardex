@@ -156,6 +156,7 @@ type RouteScore struct {
 
 // RouteReason is the structured explanation stored on an attempt.
 type RouteReason struct {
+	PinSelected       *bool                  `json:"pin_selected,omitempty"`
 	Candidates        []RouteCandidate       `json:"candidates"` // 候选列表。
 	Filtered          []FilteredCandidate    `json:"filtered"`   // 被过滤的候选和原因。
 	Scores            []RouteScore           `json:"scores"`     // 最终分数。

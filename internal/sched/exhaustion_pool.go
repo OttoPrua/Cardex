@@ -89,45 +89,42 @@ func pinnedModel(channels []model.Channel, channel, name string) string {
 	return name
 }
 
-func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, ch model.Channel, name, attempt string) error {
+func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card model.Card, ch model.Channel, a model.Attempt) error {
 	pool := quota.PoolForChannel(r.Home, ch)
-	modelName := route.SubscriptionModelName(name, ch.ID)
+	modelName := route.SubscriptionModelName(a.Route.Model, ch.ID)
 	if !quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, modelName) &&
 		(!quota.SuspectedExhaustionBlocks(r.Home, pool, r.now(), true).Blocks(pool, modelName) ||
-			quota.OwnsSuspectedExhaustionRecheck(r.Home, pool, modelName, attempt, r.now())) {
+			quota.OwnsSuspectedExhaustionRecheck(r.Home, pool, modelName, a.ID, r.now())) {
 		return nil
 	}
-	pinned, err := r.explicitPoolPin(ctx, db, card, obj, ch, name)
+	pinned, err := adoptedPoolPin(ctx, db, a, ch)
 	if err != nil || pinned {
 		return err
 	}
-	return subscriptionRefusal(poolRefusal(ch.ID, name), card, "")
+	return subscriptionRefusal(poolRefusal(ch.ID, a.Route.Model), card, "")
 }
 
-func (r *Runner) explicitPoolPin(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, ch model.Channel, name string) (bool, error) {
+func adoptedPoolPin(ctx context.Context, db *store.Store, a model.Attempt, ch model.Channel) (bool, error) {
+	if a.RouteReason.PinSelected != nil {
+		return *a.RouteReason.PinSelected, nil
+	}
+	card, err := db.GetCard(ctx, a.Card)
+	if err != nil {
+		return false, err
+	}
+	if card.Channel == "" && card.Model == "" || card.Channel != "" && card.Channel != ch.ID {
+		return false, nil
+	}
 	events, err := db.ListEvents(ctx, "card:"+card.ID)
 	if err != nil || internalPoolPin(card, events) {
 		return false, err
 	}
-	var pos []model.Positioning
-	channels := []model.Channel{ch}
-	if card.Channel == "" && card.Model == "" && (obj.Channel != "" || obj.Model != "") {
-		pos, err = db.ListPositioning(ctx)
-		if err != nil {
-			return false, err
-		}
-		channels, err = db.ListChannels(ctx)
-		if err != nil {
-			return false, err
-		}
+	name := card.Model
+	if name == "" {
+		name = ch.FirstUsableModel()
 	}
-	req := launchRequest(card, obj, channels, pos, nil, nil, "", r.now())
-	if pin, modelPin := route.EffectivePin(req); pin == "" && modelPin == "" {
-		return false, nil
-	}
-	target, _, err := route.Select(ctx, req)
-	return err == nil && target.Channel == ch.ID &&
-		route.SubscriptionModelName(target.Model, ch.ID) == route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, name), ch.ID), nil
+	return route.SubscriptionModelName(name, ch.ID) ==
+		route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID), nil
 }
 
 func internalPoolPin(card model.Card, events []model.Event) bool {
@@ -236,15 +233,7 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 			allowed = true
 			return nil
 		}
-		card, err := db.GetCard(tx, a.Card)
-		if err != nil {
-			return err
-		}
-		obj, err := db.GetObjective(tx, card.Objective)
-		if err != nil {
-			return err
-		}
-		allowed, err = r.explicitPoolPin(tx, db, card, obj, ch, a.Route.Model)
+		allowed, err = adoptedPoolPin(tx, db, a, ch)
 		if err != nil || allowed {
 			return err
 		}

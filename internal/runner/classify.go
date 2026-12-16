@@ -19,6 +19,17 @@ func ConfirmedSubscriptionExhaustion(class model.ErrorClass, excerpt string, out
 		(subscriptionEmptyRe.MatchString(excerpt) || subscriptionEmptyRe.MatchString(errorScan(output, "")))
 }
 
+func SuspectedSubscriptionExhaustion(output []byte, prompt string) bool {
+	text := errorScan(output, prompt)
+	if text == "" && prompt == "" {
+		text, _ = structuredDiagnostic(output)
+	}
+	text = rateClassRe.ReplaceAllString(text, " ")
+	return quotaClassRe.MatchString(text) || localizedQuotaRe.MatchString(text)
+}
+
+var localizedQuotaRe = regexp.MustCompile(`额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
+
 // Patterns are ported from v1 failure_class.go and wait_error_fact.go.
 // input_too_long, executor_crash, in_flight, unknown, and cancellation have
 // no v2 ErrorClass and stay unclassified.

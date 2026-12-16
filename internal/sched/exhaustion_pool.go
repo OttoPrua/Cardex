@@ -86,7 +86,9 @@ func pinnedModel(channels []model.Channel, channel, name string) string {
 
 func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, ch model.Channel, name string) error {
 	pool := quota.PoolForChannel(r.Home, ch)
-	if !quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, route.SubscriptionModelName(name, ch.ID)) {
+	modelName := route.SubscriptionModelName(name, ch.ID)
+	if !quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, modelName) &&
+		!quota.SuspectedExhaustionBlocks(r.Home, pool, r.now(), true).Blocks(pool, modelName) {
 		return nil
 	}
 	events, err := db.ListEvents(ctx, "card:"+card.ID)
@@ -122,4 +124,94 @@ func (r *Runner) poolPolicy(ctx context.Context, channels []model.Channel) *rout
 		return p
 	}
 	return loop.SubscriptionPolicyFor(r.Home, channels, r.now(), loop.LoadConfig(r.Home).SubscriptionRouting)
+}
+
+func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store, a model.Attempt) error {
+	if a.EndedAt.IsZero() || a.Route.Channel == "" || a.StrictComparison() {
+		return nil
+	}
+	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
+	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		ch, err := db.GetChannel(tx, a.Route.Channel)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		pool := quota.PoolForChannel(r.Home, ch)
+		if d := a.RouteReason.Dispatch; d != nil &&
+			(d.Runner != "" && d.Runner != ch.Runner || d.ExhaustionPoolID != "" && d.ExhaustionPoolID != pool.Identity()) {
+			return nil
+		}
+		name := route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
+		suspect := false
+		if a.Outcome == model.OutcomeQuotaHit && a.ErrorClass == model.ErrorQuotaHit {
+			dir := roots.AttemptDir(r.Home, a.ID, a.PromptPath)
+			output, _ := os.ReadFile(filepath.Join(dir, "output.log"))
+			prompt, _ := os.ReadFile(a.PromptPath)
+			suspect = !(ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion(output, string(prompt)) != "") &&
+				!runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output) &&
+				runner.SuspectedSubscriptionExhaustion(output, string(prompt))
+		}
+		return quota.ObserveSuspectedExhaustion(r.Home, pool, name, a.ID, a.EndedAt, suspect,
+			a.Outcome == model.OutcomePassed, cfg.SuspectedFailures, cfg.SuspectedRecheck)
+	})
+	if err == nil {
+		loop.InvalidateSubscriptionTick(ctx)
+	}
+	return err
+}
+
+func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, error) {
+	allowed := false
+	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		ch, err := db.GetChannel(tx, a.Route.Channel)
+		if errors.Is(err, sql.ErrNoRows) {
+			allowed = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		pool := quota.PoolForChannel(r.Home, ch)
+		if len(quota.SuspectedExhaustions(r.Home, pool)) == 0 {
+			allowed = true
+			return nil
+		}
+		card, err := db.GetCard(tx, a.Card)
+		if err != nil {
+			return err
+		}
+		obj, err := db.GetObjective(tx, card.Objective)
+		if err != nil {
+			return err
+		}
+		events, err := db.ListEvents(tx, "card:"+card.ID)
+		if err != nil {
+			return err
+		}
+		pin, modelPin := route.EffectivePin(launchRequest(card, obj, []model.Channel{ch}, nil, nil, nil, "", r.now()))
+		if !internalPoolPin(card, events) && (pin == ch.ID || pin == "" && modelPin != "" && modelPin == route.SubscriptionModelName(a.Route.Model, ch.ID)) {
+			allowed = true
+			return nil
+		}
+		cfg := loop.LoadConfig(r.Home)
+		native := false
+		if cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
+			channels, err := db.ListChannels(tx)
+			if err != nil {
+				return err
+			}
+			targets, err := usageTargets(r.Home, channels)
+			if err != nil {
+				return err
+			}
+			native = len(targets[pool.Provider]) == 1
+		}
+		name := route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
+		allowed, err = quota.ClaimSuspectedExhaustion(r.Home, pool, name, a.ID, r.now(), 2*time.Hour, !native)
+		return err
+	})
+	return allowed, err
 }

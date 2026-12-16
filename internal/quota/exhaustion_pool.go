@@ -21,10 +21,11 @@ type ExhaustionPool struct {
 }
 
 type exhaustionObservation struct {
-	Scope string    `json:"scope"`
-	At    time.Time `json:"at"`
-	Reset time.Time `json:"reset,omitempty"`
-	Empty bool      `json:"empty"`
+	Scope   string               `json:"scope"`
+	At      time.Time            `json:"at"`
+	Reset   time.Time            `json:"reset,omitempty"`
+	Empty   bool                 `json:"empty"`
+	Suspect *suspectedExhaustion `json:"suspect,omitempty"`
 }
 
 func PoolForChannel(home string, ch model.Channel) ExhaustionPool {
@@ -134,7 +135,7 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 	if err != nil {
 		return err
 	}
-	if !putPoolObservation(records, "runtime:"+scope, exhaustionObservation{scope, at, reset, true}) {
+	if !putPoolObservation(records, "runtime:"+scope, exhaustionObservation{Scope: scope, At: at, Reset: reset, Empty: true}) {
 		return nil
 	}
 	return writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
@@ -204,7 +205,7 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		if prior, seen := healthy[scope]; !seen || prior {
 			healthy[scope] = !empty
 		}
-		if putPoolObservation(records, "window:"+id, exhaustionObservation{scope, snapshot.CapturedAt, w.ResetAt, empty}) {
+		if putPoolObservation(records, "window:"+id, exhaustionObservation{Scope: scope, At: snapshot.CapturedAt, Reset: w.ResetAt, Empty: empty}) {
 			changed = true
 			if empty && !w.ResetAt.IsZero() {
 				datedEmpty[scope] = true
@@ -215,6 +216,13 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		id := "runtime:" + scope
 		if positive || (datedEmpty[scope] && records[id].Empty && records[id].Reset.IsZero()) {
 			changed = putPoolObservation(records, id, exhaustionObservation{Scope: scope, At: snapshot.CapturedAt}) || changed
+		}
+	}
+	for id, observation := range records {
+		s := observation.Suspect
+		if s != nil && healthy[modelExhaustionScope(pool, s.Model)] && snapshot.CapturedAt.After(observation.At) {
+			records[id] = exhaustionObservation{At: snapshot.CapturedAt}
+			changed = true
 		}
 	}
 	return changed

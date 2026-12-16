@@ -997,12 +997,13 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 
 type routeExplanation struct {
 	model.RouteReason
-	Comparison          *model.ComparisonResult     `json:"comparison_result,omitempty"`
-	Metering            *apiusage.View              `json:"api_metering,omitempty"`
-	Current             []quota.SubscriptionStatus  `json:"current_subscription,omitempty"`
-	RedlineMode         string                      `json:"subscription_redline_mode,omitempty"`
-	CurrentRuleHits     []model.SubscriptionRuleHit `json:"current_subscription_rule_hits,omitempty"`
-	CurrentPoolRefusals []model.FilteredCandidate   `json:"current_pool_refusals,omitempty"`
+	Comparison          *model.ComparisonResult                      `json:"comparison_result,omitempty"`
+	Metering            *apiusage.View                               `json:"api_metering,omitempty"`
+	Current             []quota.SubscriptionStatus                   `json:"current_subscription,omitempty"`
+	RedlineMode         string                                       `json:"subscription_redline_mode,omitempty"`
+	CurrentRuleHits     []model.SubscriptionRuleHit                  `json:"current_subscription_rule_hits,omitempty"`
+	CurrentPoolRefusals []model.FilteredCandidate                    `json:"current_pool_refusals,omitempty"`
+	SuspectedPools      map[string][]quota.SuspectedExhaustionStatus `json:"suspected_exhaustion_by_channel,omitempty"`
 	note                string
 }
 
@@ -1045,6 +1046,14 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 	}
 	cfg := loop.LoadConfig(home).SubscriptionRouting
 	out.Current = quota.SubscriptionStatuses(home, channels, time.Now(), cfg.MaxAge, cfg.DefaultRedline)
+	for _, ch := range channels {
+		if states := quota.SuspectedExhaustions(home, quota.PoolForChannel(home, ch)); len(states) > 0 {
+			if out.SuspectedPools == nil {
+				out.SuspectedPools = make(map[string][]quota.SuspectedExhaustionStatus)
+			}
+			out.SuspectedPools[ch.ID] = states
+		}
+	}
 	simulation, simErr := (&sched.Runner{Home: home}).SimulateRoute(ctx, db, cardID, "current")
 	if simErr == nil {
 		out.CurrentPoolRefusals = simulation.PoolRefusals

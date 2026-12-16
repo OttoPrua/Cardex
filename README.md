@@ -153,6 +153,8 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 
 完整配置示例见[按模型和额度窗口试行](docs/v2/channel-setup.md#按模型和额度窗口试行)。
 
+可信的明确耗尽诊断会立即写入公共池；Cursor 提示可切到 Auto 时只标记报错的模型。未达到一次确认标准的额度报错，默认同池同模型连续 2 次标记，12 小时后复查。可用 `subscription_routing.suspected_failures` 和 `subscription_routing.suspected_recheck`（如 `"24h"`）调整。裸 429、网络错误、超时及未分类失败不计。到期后优先用已启用且映射唯一的原生采集，否则仅放行一个正常任务；复查失败则重新等待，成功或新鲜正余额则清除。明确耗尽仍使用原有的 `exhaustion_every`。显式 pin 不受此自动限制；用 `cardex route explain <card>` 查看计数和复查时间，或用 `cardex channel clear-exhaustion-pool --id <channel>` 清除。
+
 快照必须有供应商采集时间，**默认 15 分钟内有效**，可用 `subscription_routing.max_age` 调整（例如 `"15m"`）；未来超出 1 分钟、已过重置时间、缺失比例、超出 0–100、非有限数、synthetic placeholder、`usageKnown: false` 或显式 `estimated`/`unknown` confidence 均显示 unknown。合法 0% 剩余仍显示 0%，不解释为缺测。兼容 CodexBar 省略 confidence 的原生响应，但仍严格校验来源、百分比和时间。采集失败的标准 error payload 会覆盖旧快照为 unknown；无效 JSON 被拒绝，已有快照仅在其原有效期内保留，并始终显示采集时间。页面的 5 秒刷新只重读本地快照，**不代表重新采集**。导入不修改渠道健康、本地 quota ledger 或路由权重。
 
 #### 内置额度导入和每周模型核对

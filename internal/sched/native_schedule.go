@@ -202,13 +202,7 @@ func exhaustionRecheck(home string, targets []usageTarget, cfg loop.Config, prov
 	if len(targets) != 1 {
 		return false
 	}
-	jobs := cfg.ScheduledJobs
-	enabled := map[string]bool{
-		"minimax": jobs.NativeMiniMax.Enabled, "kimi": jobs.NativeKimi.Enabled,
-		"codex": jobs.NativeCodex.Enabled, "grok": jobs.NativeGrok.Enabled,
-		"antigravity": jobs.NativeAntigravity.Enabled,
-	}
-	if !enabled[provider] {
+	if !cfg.ScheduledJobs.NativeUsageEnabled(provider) {
 		return false
 	}
 	ch := targets[0].channel
@@ -233,11 +227,34 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 	results := []JobResult{}
 	for _, provider := range providers {
 		recheck := !force && exhaustionRecheck(home, targets[provider], cfg, provider, now)
+		var marked bool
+		var models []string
+		var pool quota.ExhaustionPool
+		probe := "native:" + now.UTC().Format(time.RFC3339Nano)
+		if len(targets[provider]) == 1 {
+			pool = quota.PoolForChannel(home, targets[provider][0].channel)
+			marked = len(quota.SuspectedExhaustionBlocks(home, pool, now, false)) != 0
+		}
+		if !force && marked && cfg.ScheduledJobs.NativeUsageEnabled(provider) {
+			err := db.WithWriteTx(ctx, func(tx context.Context) error {
+				var err error
+				models, err = quota.ClaimNativeSuspectedExhaustion(home, pool, probe, now, time.Minute)
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		probing := len(models) != 0
 		every := cfg.ScheduledJobs.UsageEvery(provider)
 		if recheck && cfg.ScheduledJobs.ExhaustionEvery > 0 {
 			every = cfg.ScheduledJobs.ExhaustionEvery
 		}
-		if !force && len(last[provider]) > 0 && !usageDue(now, last[provider][0].At, every) {
+		if !force && marked && !probing && !recheck {
+			results = append(results, last[provider]...)
+			continue
+		}
+		if !force && !probing && len(last[provider]) > 0 && !usageDue(now, last[provider][0].At, every) {
 			results = append(results, last[provider]...)
 			continue
 		}
@@ -247,19 +264,19 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 		}
 		var snapshot *quota.Subscription
 		var status, fallback string
-		if recheck {
+		if recheck || probing {
 			snapshot, status = collectNativeUsage(ctx, cfg, provider)
 		} else {
 			snapshot, status, fallback = collectUsage(ctx, cfg, provider)
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, errors.Join(ctx.Err(), finishNativePoolProbe(ctx, home, db, cfg, pool, models, probe, now))
 		}
 		if status != "collector_missing" {
 			if channels, readErr := db.ListChannels(ctx); readErr == nil {
 				current, targetErr := usageTargets(home, channels)
 				if targetErr != nil {
-					return nil, targetErr
+					return nil, errors.Join(targetErr, finishNativePoolProbe(ctx, home, db, cfg, pool, models, probe, now))
 				}
 				for _, target := range targets[provider] {
 					state := status
@@ -312,6 +329,9 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 					}
 					results = append(results, JobResult{Provider: provider, Channel: target.channel.ID, Status: state, FallbackReason: fallback, At: now})
 				}
+				if err := finishNativePoolProbe(ctx, home, db, cfg, pool, models, probe, now); err != nil {
+					return nil, err
+				}
 				continue
 			}
 		}
@@ -319,8 +339,26 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 			status = "channel_read_failed"
 		}
 		results = append(results, JobResult{Provider: provider, Status: status, FallbackReason: fallback, At: now})
+		if err := finishNativePoolProbe(ctx, home, db, cfg, pool, models, probe, now); err != nil {
+			return nil, err
+		}
 	}
 	return results, nil
+}
+
+func finishNativePoolProbe(ctx context.Context, home string, db *store.Store, cfg loop.Config, pool quota.ExhaustionPool, models []string, probe string, now time.Time) error {
+	if len(models) == 0 {
+		return nil
+	}
+	return db.WithWriteTx(context.WithoutCancel(ctx), func(tx context.Context) error {
+		for _, name := range models {
+			if err := quota.ObserveSuspectedExhaustion(home, pool, name, probe, now, false, false,
+				cfg.SubscriptionRouting.SuspectedFailures, cfg.SubscriptionRouting.SuspectedRecheck); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func collectUsage(ctx context.Context, cfg loop.Config, provider string) (*quota.Subscription, string, string) {

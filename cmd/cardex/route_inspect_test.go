@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -53,6 +54,43 @@ func TestRouteExplainAndSimulateSubscriptionRules(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &sim); err != nil || sim.Current == nil || sim.Full == nil || !sim.Diverged ||
 		sim.Current.Route.Channel != ch.ID || sim.Full.Route.Channel != "" || len(sim.Full.Reason.SubscriptionRules) != 1 {
 		t.Fatalf("wrong simulation: %s (%v)", raw, err)
+	}
+}
+
+func TestRouteExplainAndClearSuspectedExhaustion(t *testing.T) {
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "objective")
+	mustHome(t, home, "card", "add", "--id", "work", "--objective", "o1", "--title", "work")
+	db := openBriefDB(t, home)
+	ctx := t.Context()
+	ch := model.Channel{ID: "cursor", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"limited"}}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute)
+	pool := quota.PoolForChannel(home, ch)
+	if err := db.WithWriteTx(ctx, func(ctx context.Context) error {
+		return quota.ObserveSuspectedExhaustion(home, pool, "limited", "failed", now, true, false, 1, time.Hour)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	explain := func() routeExplanation {
+		t.Helper()
+		var result routeExplanation
+		raw := mustHome(t, home, "route", "explain", "work", "--json")
+		if err := json.Unmarshal([]byte(raw), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if states := explain().SuspectedPools[ch.ID]; len(states) != 1 || states[0].Count != 1 ||
+		states[0].Model != "limited" || states[0].RecheckAt == nil || !states[0].RecheckAt.Equal(now.Add(time.Hour)) {
+		t.Fatalf("suspect missing in explain: %+v", states)
+	}
+	mustHome(t, home, "channel", "clear-exhaustion-pool", "--id", ch.ID)
+	if states := explain().SuspectedPools; len(states) != 0 {
+		t.Fatalf("clear left suspected state: %+v", states)
 	}
 }
 

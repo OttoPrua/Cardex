@@ -1,0 +1,129 @@
+package sched
+
+import (
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/roots"
+	"github.com/OttoPrua/Cardex/internal/store"
+)
+
+func TestSuspectedQuotaMarksAndClaimsOneTask(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "cursor", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"limited", "auto"}}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	record := func(id, output string, class model.ErrorClass, outcome model.Outcome) {
+		t.Helper()
+		dir := roots.AttemptDirFor(r.Home, id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "prompt.txt")
+		if err := os.WriteFile(filepath.Join(dir, "output.log"), []byte(output), 0600); err != nil {
+			t.Fatal(err)
+		}
+		a := model.Attempt{ID: id, PromptPath: path, Route: model.Route{Channel: ch.ID, Model: "limited"}, EndedAt: *now, ErrorClass: class, Outcome: outcome}
+		if err := r.observeSuspectedPoolResult(ctx, db, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		class   model.ErrorClass
+		outcome model.Outcome
+		output  string
+	}{
+		{model.ErrorQuotaHit, model.OutcomeQuotaHit, "429"},
+		{model.ErrorTransport, model.OutcomeTransport, "usage limit"},
+		{model.ErrorTimeout, model.OutcomeTimeout, "usage limit"},
+		{model.ErrorQuotaHit, model.OutcomeNoOutput, "usage limit"},
+		{"", model.OutcomeQuotaHit, "usage limit"},
+	} {
+		record("ignored", c.output, c.class, c.outcome)
+		if states := quota.SuspectedExhaustions(r.Home, pool); len(states) != 0 {
+			t.Fatalf("unqualified result counted: %+v", states)
+		}
+	}
+	record("first", "usage limit", model.ErrorQuotaHit, model.OutcomeQuotaHit)
+	record("first", "usage limit", model.ErrorQuotaHit, model.OutcomeQuotaHit)
+	if states := quota.SuspectedExhaustions(r.Home, pool); len(states) != 1 || states[0].Count != 1 || states[0].RecheckAt != nil {
+		t.Fatalf("first observation: %+v", states)
+	}
+	*now = now.Add(time.Second)
+	record("interrupted", "usage limit", model.ErrorTransport, model.OutcomeTransport)
+	if states := quota.SuspectedExhaustions(r.Home, pool); len(states) != 0 {
+		t.Fatalf("non-quota failure did not break the streak: %+v", states)
+	}
+	*now = now.Add(time.Second)
+	record("restart", "usage limit", model.ErrorQuotaHit, model.OutcomeQuotaHit)
+	*now = now.Add(time.Second)
+	record("second", "usage limit", model.ErrorQuotaHit, model.OutcomeQuotaHit)
+	policy := r.poolPolicy(ctx, []model.Channel{ch})
+	if !policy.PoolBlocked(ch.ID, "limited") || policy.PoolBlocked(ch.ID, "auto") {
+		t.Fatal("incorrect model hold")
+	}
+	other, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	card := model.Card{ID: "probe-card", Objective: obj, Kind: model.KindDev, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{ID: "probe-a", Card: card.ID, Route: model.Route{Channel: ch.ID, Model: "limited"}}
+	if ok, err := r.claimPoolRecheck(ctx, db, attempt); err != nil || ok {
+		t.Fatalf("early claim = %v, %v", ok, err)
+	}
+	*now = now.Add(12 * time.Hour)
+	var wg sync.WaitGroup
+	winners := make(chan string, 2)
+	for i, conn := range []*store.Store{db, other} {
+		a := attempt
+		if i == 1 {
+			a.ID = "probe-b"
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := r.claimPoolRecheck(ctx, conn, a)
+			if err != nil {
+				t.Error(err)
+			} else if ok {
+				winners <- a.ID
+			}
+		}()
+	}
+	wg.Wait()
+	close(winners)
+	if len(winners) != 1 {
+		t.Fatalf("claims=%d, want 1", len(winners))
+	}
+	*now = now.Add(time.Minute)
+	record(<-winners, "", model.ErrorTimeout, model.OutcomeTimeout)
+	states := quota.SuspectedExhaustions(r.Home, pool)
+	if len(states) != 1 || states[0].RecheckAt == nil || !states[0].RecheckAt.Equal(now.Add(12*time.Hour)) {
+		t.Fatalf("failed probe did not rearm: %+v", states)
+	}
+	card.Channel = ch.ID
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.claimPoolRecheck(ctx, db, attempt); err != nil || !ok {
+		t.Fatalf("explicit pin claim = %v, %v", ok, err)
+	}
+	if err := quota.ClearExhaustionPool(r.Home, pool, *now); err != nil {
+		t.Fatal(err)
+	}
+	if states := quota.SuspectedExhaustions(r.Home, pool); len(states) != 0 {
+		t.Fatalf("clear left states: %+v", states)
+	}
+}

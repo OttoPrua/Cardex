@@ -82,6 +82,12 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 			scopes, read := pools[pool]
 			if !read {
 				scopes = quota.ActiveExhaustion(home, pool, now)
+				for scope := range quota.SuspectedExhaustionBlocks(home, pool, now, true) {
+					if scopes == nil {
+						scopes = make(quota.ExhaustionScopes)
+					}
+					scopes[scope] = true
+				}
 				pools[pool] = scopes
 			}
 			if len(scopes) != 0 {

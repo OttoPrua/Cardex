@@ -13,12 +13,15 @@ type SubscriptionRoutingConfig struct {
 	Groups                            map[string]bool
 	Floor, DefaultRedline             float64
 	MaxAge, ResetGrace                time.Duration
+	SuspectedFailures                 int
+	SuspectedRecheck                  time.Duration
 	Rules                             []SubscriptionRuleConfig
 }
 
 func defaultSubscriptionRouting() SubscriptionRoutingConfig {
 	return SubscriptionRoutingConfig{Mode: "off", RedlineMode: "off", ResetBoostMode: "off",
-		Floor: .15, MaxAge: quota.SubscriptionMaxAge, ResetGrace: 20 * time.Minute}
+		Floor: .15, MaxAge: quota.SubscriptionMaxAge, ResetGrace: 20 * time.Minute,
+		SuspectedFailures: 2, SuspectedRecheck: 12 * time.Hour}
 }
 
 func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
@@ -27,17 +30,20 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 	}
 	c := defaultSubscriptionRouting()
 	body := struct {
-		Mode        string            `json:"mode"`
-		RedlineMode string            `json:"redline_mode"`
-		ResetBoost  string            `json:"reset_boost_mode"`
-		Groups      []string          `json:"groups"`
-		Floor       float64           `json:"floor"`
-		Redline     float64           `json:"default_redline"`
-		MaxAge      string            `json:"max_age"`
-		ResetGrace  string            `json:"reset_grace"`
-		Rules       []json.RawMessage `json:"rules"`
+		Mode              string            `json:"mode"`
+		RedlineMode       string            `json:"redline_mode"`
+		ResetBoost        string            `json:"reset_boost_mode"`
+		Groups            []string          `json:"groups"`
+		Floor             float64           `json:"floor"`
+		Redline           float64           `json:"default_redline"`
+		MaxAge            string            `json:"max_age"`
+		ResetGrace        string            `json:"reset_grace"`
+		SuspectedFailures int               `json:"suspected_failures"`
+		SuspectedRecheck  string            `json:"suspected_recheck"`
+		Rules             []json.RawMessage `json:"rules"`
 	}{Mode: c.Mode, RedlineMode: c.RedlineMode, ResetBoost: c.ResetBoostMode, Floor: c.Floor,
-		MaxAge: c.MaxAge.String(), ResetGrace: c.ResetGrace.String()}
+		MaxAge: c.MaxAge.String(), ResetGrace: c.ResetGrace.String(),
+		SuspectedFailures: c.SuspectedFailures, SuspectedRecheck: c.SuspectedRecheck.String()}
 	if err := json.Unmarshal(raw, &body); err != nil || string(raw) == "null" {
 		cfg.Warnings = append(cfg.Warnings, "subscription_routing config unparsable")
 		return
@@ -77,5 +83,15 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 		c.Groups[key] = true
 	}
 	c.Rules = parseSubscriptionRules(body.Rules, &cfg.Warnings)
+	if body.SuspectedFailures > 0 {
+		c.SuspectedFailures = body.SuspectedFailures
+	} else {
+		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.suspected_failures")
+	}
+	if interval, err := time.ParseDuration(body.SuspectedRecheck); err == nil && interval > 0 {
+		c.SuspectedRecheck = interval
+	} else {
+		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.suspected_recheck")
+	}
 	cfg.SubscriptionRouting = c
 }

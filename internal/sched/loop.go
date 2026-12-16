@@ -511,6 +511,14 @@ func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card,
 	if r == nil || r.Dispose == nil {
 		return fmt.Errorf("sched: harvest disposition is not installed")
 	}
+	observation := *attempt
+	observation.Outcome = res.Outcome
+	if res.ErrorClass != "" {
+		observation.ErrorClass = res.ErrorClass
+	}
+	if err := r.observeSuspectedPoolResult(ctx, db, observation); err != nil {
+		return err
+	}
 	var receipt loop.DispositionReceipt
 	ctx = loop.WithDispositionReceipt(loop.WithStore(loop.WithAttempt(ctx, attempt.ID), db), &receipt)
 	if err := r.Dispose(ctx, card, res); err != nil {
@@ -1624,6 +1632,11 @@ func (r *Runner) nativeLaunchPending(attempt string) bool {
 }
 
 func (r *Runner) startAttempt(ctx context.Context, db *store.Store, attempt *model.Attempt, strict bool) (bool, error) {
+	if !attempt.StrictComparison() {
+		if allowed, err := r.claimPoolRecheck(ctx, db, *attempt); err != nil || !allowed {
+			return false, err
+		}
+	}
 	var pid int
 	var exited <-chan struct{}
 	var err error

@@ -142,6 +142,52 @@ func TestCursorExhaustionPoolOnlyBlocksFailedAutomaticModel(t *testing.T) {
 	}
 }
 
+func TestSuspectedPoolPreservesCapableObjectivePin(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "cursor", modelName: "limited", pref: 1})
+	ch, err := db.GetChannel(ctx, "cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Channel, obj.Model = ch.ID, "limited"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	pos, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos[0].Capabilities = []string{"web"}
+	if err := db.UpdatePositioning(ctx, &pos[0]); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	if err := quota.ObserveSuspectedExhaustion(r.Home, pool, "limited", "failed", *now, true, false, 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "objective-pin", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, Requires: []string{"web"}}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	target := model.Route{Channel: ch.ID, Model: "limited"}
+	picked, _, err := route.Select(ctx, launchRequest(card, obj, []model.Channel{ch}, pos, nil, nil, "", *now))
+	if err != nil || picked != target {
+		t.Fatalf("selector rejected the objective pin: %+v, %v", picked, err)
+	}
+	a := model.Attempt{ID: "objective-pin-attempt", Card: card.ID, Route: target}
+	if ok, err := r.claimPoolRecheck(ctx, db, a); err != nil || !ok {
+		t.Fatalf("claim rejected the objective pin: %v, %v", ok, err)
+	}
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, target.Model); err != nil {
+		t.Fatalf("resume rejected the objective pin: %v", err)
+	}
+}
+
 func TestExhaustionPoolDispatchPaths(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()

@@ -91,17 +91,27 @@ func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card 
 		!quota.SuspectedExhaustionBlocks(r.Home, pool, r.now(), true).Blocks(pool, modelName) {
 		return nil
 	}
-	events, err := db.ListEvents(ctx, "card:"+card.ID)
-	if err != nil {
+	pinned, err := r.explicitPoolPin(ctx, db, card, obj, ch, name)
+	if err != nil || pinned {
 		return err
 	}
-	if !internalPoolPin(card, events) {
-		pinChannel, pinModel := route.EffectivePin(launchRequest(card, obj, []model.Channel{ch}, nil, nil, nil, "", r.now()))
-		if pinChannel == ch.ID || (pinChannel == "" && pinModel != "" && pinModel == name) {
-			return nil
+	return subscriptionRefusal(poolRefusal(ch.ID, name), card, "")
+}
+
+func (r *Runner) explicitPoolPin(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, ch model.Channel, name string) (bool, error) {
+	events, err := db.ListEvents(ctx, "card:"+card.ID)
+	if err != nil || internalPoolPin(card, events) {
+		return false, err
+	}
+	var pos []model.Positioning
+	if card.Channel == "" && card.Model == "" && (obj.Channel != "" || obj.Model != "") {
+		pos, err = db.ListPositioning(ctx)
+		if err != nil {
+			return false, err
 		}
 	}
-	return subscriptionRefusal(poolRefusal(ch.ID, name), card, "")
+	pin, modelPin := route.EffectivePin(launchRequest(card, obj, []model.Channel{ch}, pos, nil, nil, "", r.now()))
+	return pin == ch.ID || pin == "" && modelPin != "" && modelPin == route.SubscriptionModelName(name, ch.ID), nil
 }
 
 func internalPoolPin(card model.Card, events []model.Event) bool {
@@ -187,14 +197,9 @@ func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.
 		if err != nil {
 			return err
 		}
-		events, err := db.ListEvents(tx, "card:"+card.ID)
-		if err != nil {
+		allowed, err = r.explicitPoolPin(tx, db, card, obj, ch, a.Route.Model)
+		if err != nil || allowed {
 			return err
-		}
-		pin, modelPin := route.EffectivePin(launchRequest(card, obj, []model.Channel{ch}, nil, nil, nil, "", r.now()))
-		if !internalPoolPin(card, events) && (pin == ch.ID || pin == "" && modelPin != "" && modelPin == route.SubscriptionModelName(a.Route.Model, ch.ID)) {
-			allowed = true
-			return nil
 		}
 		cfg := loop.LoadConfig(r.Home)
 		native := false

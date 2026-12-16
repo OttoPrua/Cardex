@@ -408,7 +408,7 @@ func TestDevStepOutcomeRows(t *testing.T) {
 		b := f.channel("ch-b", "b")
 		f.position("fake", "a", model.TierT2)
 		card := f.card(model.Card{ID: "dev", Channel: a.ID, Base: "main"})
-		attempt := f.attempt(card, 0, model.OutcomeQuotaHit, a.ID, reset.Format(time.RFC3339Nano))
+		attempt := f.attempt(card, 0, model.OutcomeQuotaHit, a.ID, "reset at "+reset.Format(time.RFC3339Nano))
 		f.step()
 		got := f.mustCard("dev")
 		routed := latestAuto(f, "dev")

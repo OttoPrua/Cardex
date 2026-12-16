@@ -121,7 +121,7 @@ func adoptedPoolPin(ctx context.Context, db *store.Store, a model.Attempt, ch mo
 	}
 	name := card.Model
 	if name == "" {
-		name = ch.FirstUsableModel()
+		return card.Channel == ch.ID, nil
 	}
 	return route.SubscriptionModelName(name, ch.ID) ==
 		route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID), nil

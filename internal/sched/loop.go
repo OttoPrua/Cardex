@@ -1015,6 +1015,11 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 		}
 	}
+	if !rel.released &&
+		(card.Channel == rt.Channel && card.Model == "" ||
+			card.Channel == "" && card.Model == "" && obj.Channel == "" && obj.Model == "") {
+		reason.PinSelected = nil
+	}
 	reason.Dispatch = &d
 	// A script-less fake exits before it can write a design result, and §5
 	// then opens a question. Injected Launch stubs still start.

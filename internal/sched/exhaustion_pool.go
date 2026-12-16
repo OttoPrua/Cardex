@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -22,7 +23,9 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 		return nil
 	}
 	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
-	if !runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output) {
+	cursorExhausted := a.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != ""
+	confirmed := runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output)
+	if !cursorExhausted && !confirmed {
 		return nil
 	}
 	reset, ok := quotaReset(r.Home, a)
@@ -46,6 +49,15 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 				// A running attempt cannot report against a newly selected account.
 				return nil
 			}
+		}
+		if ch.Runner == model.RunnerCursor && cursorExhausted {
+			if name := strings.TrimSpace(a.Route.Model); name == "" || strings.EqualFold(name, "auto") {
+				return nil
+			}
+			return quota.ObserveModelExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
+		}
+		if !confirmed {
+			return nil
 		}
 		return quota.ObserveRuntimeExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
 	})

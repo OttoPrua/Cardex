@@ -21,6 +21,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/route"
+	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
@@ -208,8 +209,10 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		if !ok {
 			return fmt.Errorf("quota_hit channel %s missing", attempt.Route.Channel)
 		}
-		if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
-			return err
+		if ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "" {
+			if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
+				return err
+			}
 		}
 		if err := st.reschedule(card, attempt, dec); err != nil {
 			return err

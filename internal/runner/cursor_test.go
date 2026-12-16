@@ -80,6 +80,28 @@ func TestCursorClassifyAndUsage(t *testing.T) {
 	}
 }
 
+func TestCursorUsageExhaustionDiagnostic(t *testing.T) {
+	const diagnostic = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."
+	for _, tt := range []struct {
+		output string
+		class  model.ErrorClass
+		spent  bool
+	}{
+		{diagnostic, model.ErrorQuotaHit, true},
+		{"429", model.ErrorQuotaHit, false},
+		{"The task quotes: " + diagnostic, "", false},
+		{`{"type":"assistant","message":"` + diagnostic + `"}`, "", false},
+	} {
+		cursor := runner.Cursor{}
+		if got := cursor.Classify(1, []byte(tt.output)); got != tt.class {
+			t.Errorf("class = %q, want %q for %q", got, tt.class, tt.output)
+		}
+		if got := runner.CursorUsageExhaustion([]byte(tt.output), "") != ""; got != tt.spent {
+			t.Errorf("exhaustion = %t, want %t for %q", got, tt.spent, tt.output)
+		}
+	}
+}
+
 func TestCursorWritablePathsAbsent(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

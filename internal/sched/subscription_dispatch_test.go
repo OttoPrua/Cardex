@@ -77,6 +77,52 @@ func subscriptionAttempt(t *testing.T, db *store.Store, id string) model.Attempt
 	return a[0]
 }
 
+func TestCursorExhaustionPoolOnlyBlocksFailedAutomaticModel(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "cursor", modelName: "grok-4.7-high", pref: 1})
+	ch, err := db.GetChannel(ctx, "cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Runner, ch.Models = model.RunnerCursor, append(ch.Models, "auto")
+	if err := db.UpdateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreatePositioning(ctx, &model.Positioning{ID: "cursor-auto", Model: "auto",
+		Family: ch.Family, Tiers: []model.Tier{model.TierT1}, Preference: 2}); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{Route: model.Route{Channel: ch.ID, Model: ch.Models[0]}, EndedAt: *now,
+		ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."}
+	if err := r.observePoolFailure(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "cursor-work", Objective: objID, Tier: model.TierT1, Kind: model.KindDev, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	got, reason, _, _, err := r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, "")
+	if err != nil || got.Model != "auto" || !slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
+		return f.Model == a.Route.Model && f.Reason == route.ReasonExhaustionPool
+	}) {
+		t.Fatalf("automatic route = %+v, reason = %+v, err = %v", got, reason, err)
+	}
+	card.Channel, card.Model = ch.ID, a.Route.Model
+	got, _, _, _, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, "")
+	if err != nil || got.Model != a.Route.Model {
+		t.Fatalf("explicit route = %+v, err = %v", got, err)
+	}
+}
+
 func TestExhaustionPoolDispatchPaths(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()

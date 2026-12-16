@@ -401,6 +401,23 @@ func TestDevStepOutcomeRows(t *testing.T) {
 		}
 	})
 
+	t.Run("cursor model exhaustion does not create a channel quota block", func(t *testing.T) {
+		f := newFx(t, model.ModeManual)
+		ch := f.channel("cursor", "cursor")
+		ch.Runner = model.RunnerCursor
+		if err := f.db.UpdateChannel(f.ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		card := f.card(model.Card{ID: "dev", Channel: ch.ID, Base: "main"})
+		f.attempt(card, 0, model.OutcomeQuotaHit, ch.ID, "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests.")
+		f.step()
+		for _, e := range f.events("channel:" + ch.ID) {
+			if e.Type == "quota_block" {
+				t.Fatalf("model failure created a channel quota block: %+v", e)
+			}
+		}
+	})
+
 	t.Run("quota_hit blocks the channel and continues on the next one", func(t *testing.T) {
 		f := newFx(t, model.ModeManual)
 		reset := time.Now().Add(3 * time.Hour).UTC().Truncate(time.Second)

@@ -7,6 +7,51 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
+func TestExhaustionPoolUsesCursorResetRegardlessOfObservationOrder(t *testing.T) {
+	const name = "limited"
+	at := time.Now().UTC()
+	undatedAt := at.Add(time.Minute)
+	reset := at.Add(time.Hour)
+	pool := ChannelExhaustionPool(model.Channel{ID: "cursor", Runner: model.RunnerCursor})
+	for _, tc := range []struct {
+		name         string
+		reset        time.Time
+		undatedFirst bool
+		wantRecheck  bool
+	}{
+		{name: "dated first", reset: reset},
+		{name: "undated first", reset: reset, undatedFirst: true},
+		{name: "reset predates undated failure", reset: undatedAt, undatedFirst: true, wantRecheck: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			dated := func() error { return ObserveModelExhaustion(home, pool, name, at, tc.reset) }
+			undated := func() error {
+				return ObserveModelExhaustionForRecheck(home, pool, name, "undated", undatedAt, 12*time.Hour)
+			}
+			first, second := dated, undated
+			if tc.undatedFirst {
+				first, second = undated, dated
+			}
+			if err := first(); err != nil {
+				t.Fatal(err)
+			}
+			if err := second(); err != nil {
+				t.Fatal(err)
+			}
+			if blocked := SuspectedExhaustionBlocks(home, pool, undatedAt, true).Blocks(pool, name); blocked != tc.wantRecheck {
+				t.Fatalf("fallback hold blocks = %v, want %v", blocked, tc.wantRecheck)
+			}
+			if !tc.wantRecheck && !ActiveExhaustion(home, pool, reset.Add(-time.Second)).Blocks(pool, name) {
+				t.Fatal("trusted reset was lost")
+			}
+			if ActiveExhaustion(home, pool, tc.reset).Blocks(pool, name) {
+				t.Fatal("dated hold did not expire at reset")
+			}
+		})
+	}
+}
+
 func TestExhaustionPoolScopesAndRecovery(t *testing.T) {
 	home := t.TempDir()
 	now := time.Now().UTC()

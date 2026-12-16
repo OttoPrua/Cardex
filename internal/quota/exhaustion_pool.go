@@ -136,8 +136,10 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 		return err
 	}
 	recheckKey := "suspect:" + scope
-	if replaceRecheck && at.Before(records[recheckKey].At) {
-		return nil
+	if prev := records[recheckKey]; replaceRecheck && at.Before(prev.At) {
+		if prev.Suspect == nil || !prev.Suspect.Confirmed || !reset.After(prev.At) {
+			return nil
+		}
 	}
 	if !putPoolObservation(records, "runtime:"+scope, exhaustionObservation{Scope: scope, At: at, Reset: reset, Empty: true}) {
 		return nil

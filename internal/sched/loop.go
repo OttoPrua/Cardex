@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -252,6 +253,9 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 	if err != nil {
 		return err
 	}
+	slices.SortStableFunc(attempts, func(a, b model.Attempt) int {
+		return a.EndedAt.Compare(b.EndedAt)
+	})
 	resumeOn := harvest.ResumePendingEnabled(r.Home)
 	var first error
 	for i := range attempts {

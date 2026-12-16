@@ -1,17 +1,63 @@
 package sched
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
+
+func TestSuspectedQuotaHarvestsInCompletionOrder(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := db.GetProject(ctx, obj.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := model.Channel{ID: "cursor", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"limited"}}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	r.Dispose = func(context.Context, *model.Card, harvest.Result) error { return nil }
+	exit := 1
+	for i, id := range []string{"z-first", "a-second"} {
+		card := model.Card{ID: id, Objective: objID, Kind: model.KindDev, Status: model.CardHarvesting}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		dir := roots.AttemptDirFor(r.Home, id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "output.log"), []byte("usage limit"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		a := model.Attempt{ID: id, Card: card.ID, Route: model.Route{Channel: ch.ID, Model: "limited"},
+			Worktree: project.RepoPath, Exit: &exit, ErrorClass: model.ErrorQuotaHit, EndedAt: now.Add(time.Duration(i) * time.Second)}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	states := quota.SuspectedExhaustions(r.Home, quota.PoolForChannel(r.Home, ch))
+	if len(states) != 1 || states[0].Count != 2 || states[0].RecheckAt == nil {
+		t.Fatalf("out-of-ID-order failures did not mark the pool: %+v", states)
+	}
+}
 
 func TestSuspectedQuotaMarksAndClaimsOneTask(t *testing.T) {
 	r, db, obj, now := subscriptionDispatch(t)

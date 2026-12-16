@@ -188,6 +188,50 @@ func TestSuspectedPoolPreservesCapableObjectivePin(t *testing.T) {
 	}
 }
 
+func TestSuspectedPoolDoesNotReviveDiscardedObjectiveModelPin(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	for _, id := range []string{"author", "reviewer"} {
+		ch := model.Channel{ID: id, Family: id, Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"shared"}}
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pos := model.Positioning{ID: "shared", Model: "shared", Tiers: []model.Tier{model.TierT2}}
+	if err := db.CreatePositioning(ctx, &pos); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Model = "shared"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "review-pin", Objective: objID, Kind: model.KindReview, Tier: model.TierT2, Status: model.CardReady, AuthorFamily: "author"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := model.Route{Channel: "reviewer", Model: "shared"}
+	got, _, _, _, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, []model.Positioning{pos}, nil, nil, "")
+	if err != nil || got != target {
+		t.Fatalf("expected automatic independent reviewer: %+v, %v", got, err)
+	}
+	ch, _ := channelByID(channels, target.Channel)
+	if err := quota.ObserveSuspectedExhaustion(r.Home, quota.PoolForChannel(r.Home, ch), target.Model, "failed", *now, true, false, 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: "automatic-review", Card: card.ID, Route: target}
+	if allowed, err := r.claimPoolRecheck(ctx, db, a); err != nil || allowed {
+		t.Fatalf("discarded objective model exempted the automatic reviewer: %v, %v", allowed, err)
+	}
+}
+
 func TestExhaustionPoolDispatchPaths(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()

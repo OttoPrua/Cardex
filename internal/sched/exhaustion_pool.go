@@ -104,14 +104,24 @@ func (r *Runner) explicitPoolPin(ctx context.Context, db *store.Store, card mode
 		return false, err
 	}
 	var pos []model.Positioning
+	channels := []model.Channel{ch}
 	if card.Channel == "" && card.Model == "" && (obj.Channel != "" || obj.Model != "") {
 		pos, err = db.ListPositioning(ctx)
 		if err != nil {
 			return false, err
 		}
+		channels, err = db.ListChannels(ctx)
+		if err != nil {
+			return false, err
+		}
 	}
-	pin, modelPin := route.EffectivePin(launchRequest(card, obj, []model.Channel{ch}, pos, nil, nil, "", r.now()))
-	return pin == ch.ID || pin == "" && modelPin != "" && modelPin == route.SubscriptionModelName(name, ch.ID), nil
+	req := launchRequest(card, obj, channels, pos, nil, nil, "", r.now())
+	if pin, modelPin := route.EffectivePin(req); pin == "" && modelPin == "" {
+		return false, nil
+	}
+	target, _, err := route.Select(ctx, req)
+	return err == nil && target.Channel == ch.ID &&
+		route.SubscriptionModelName(target.Model, ch.ID) == route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, name), ch.ID), nil
 }
 
 func internalPoolPin(card model.Card, events []model.Event) bool {

@@ -972,6 +972,28 @@ func TestCursorPoolRetryWakesAutomaticReplacement(t *testing.T) {
 	}
 }
 
+func TestCursorPoolRetryWakesChannelPinWithAutoDefault(t *testing.T) {
+	f, card, now, _ := cursorPoolRetryFixture(t)
+	ch, err := f.db.GetChannel(f.ctx, card.Channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Models = []string{"auto", "fake"}
+	if err := f.db.UpdateChannel(f.ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	card.Model = ""
+	if err := f.db.UpdateCard(f.ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Channel != ch.ID || got.Model != "" {
+		t.Fatalf("available default did not wake the channel pin: %+v", got)
+	}
+}
+
 func cursorPoolRetryFixture(t *testing.T) (*fx, model.Card, time.Time, time.Time) {
 	t.Helper()
 	f := newFx(t, model.ModeManual)

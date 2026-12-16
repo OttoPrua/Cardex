@@ -112,16 +112,33 @@ func adoptedPoolPin(ctx context.Context, db *store.Store, a model.Attempt, ch mo
 	if err != nil {
 		return false, err
 	}
-	if card.Channel == "" && card.Model == "" || card.Channel != "" && card.Channel != ch.ID {
+	if card.Channel != "" && card.Channel != ch.ID {
 		return false, nil
 	}
 	events, err := db.ListEvents(ctx, "card:"+card.ID)
 	if err != nil || internalPoolPin(card, events) {
 		return false, err
 	}
-	name := card.Model
+	channel, name := card.Channel, card.Model
+	if channel == "" && name == "" {
+		d := a.RouteReason.Dispatch
+		if d == nil || d.Channel == "" && d.Model == "" {
+			return false, nil
+		}
+		obj, err := db.GetObjective(ctx, card.Objective)
+		if err != nil {
+			return false, err
+		}
+		if obj.Channel != d.Channel || obj.Model != d.Model {
+			return false, nil
+		}
+		channel, name = d.Channel, d.Model
+		if channel != "" && channel != ch.ID {
+			return false, nil
+		}
+	}
 	if name == "" {
-		return card.Channel == ch.ID, nil
+		return channel == ch.ID, nil
 	}
 	return route.SubscriptionModelName(name, ch.ID) ==
 		route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID), nil

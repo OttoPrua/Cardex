@@ -186,6 +186,28 @@ func TestSuspectedPoolPreservesCapableObjectivePin(t *testing.T) {
 	if err := r.preparedPoolRefusal(ctx, db, card, ch, a); err != nil {
 		t.Fatalf("resume rejected the objective pin: %v", err)
 	}
+	t.Run("legacy preparation", func(t *testing.T) {
+		d := dispatchExpectation(card, obj, "", []model.Channel{ch}, pos)
+		a.RouteReason.PinSelected, a.RouteReason.Dispatch = nil, &d
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := db.GetAttempt(ctx, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.preparedPoolRefusal(ctx, db, card, ch, prepared); err != nil {
+			t.Fatalf("resume refused a prepared legacy objective pin: %v", err)
+		}
+		if allowed, err := r.claimPoolRecheck(ctx, db, prepared); err != nil || !allowed {
+			t.Fatalf("claim refused a prepared legacy objective pin: %v, %v", allowed, err)
+		}
+		notPinned := false
+		prepared.RouteReason.PinSelected = &notPinned
+		if err := r.preparedPoolRefusal(ctx, db, card, ch, prepared); !errors.Is(err, route.ErrNoCandidate) {
+			t.Fatalf("legacy expectation overrode a recorded automatic selection: %v", err)
+		}
+	})
 }
 
 func TestSuspectedPoolDoesNotReviveDiscardedObjectiveModelPin(t *testing.T) {

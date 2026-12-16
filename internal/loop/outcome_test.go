@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
@@ -409,8 +410,11 @@ func TestDevStepOutcomeRows(t *testing.T) {
 			t.Fatal(err)
 		}
 		card := f.card(model.Card{ID: "dev", Channel: ch.ID, Base: "main"})
-		f.attempt(card, 0, model.OutcomeQuotaHit, ch.ID, "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests.")
-		f.step()
+		a := f.attempt(card, 0, model.OutcomeQuotaHit, ch.ID, "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests.")
+		ctx := WithStore(WithAttempt(f.ctx, a.ID), f.db)
+		if err := Dispose(ctx, &card, harvest.Result{Outcome: model.OutcomeQuotaHit, ErrorClass: model.ErrorQuotaHit, Excerpt: "later output overwrites the harvest tail"}); err != nil {
+			t.Fatal(err)
+		}
 		for _, e := range f.events("channel:" + ch.ID) {
 			if e.Type == "quota_block" {
 				t.Fatalf("model failure created a channel quota block: %+v", e)

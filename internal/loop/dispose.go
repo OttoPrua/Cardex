@@ -525,7 +525,8 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 	if res.ErrorClass != "" {
 		attempt.ErrorClass = res.ErrorClass
 	}
-	if strings.TrimSpace(res.Excerpt) != "" {
+	if strings.TrimSpace(res.Excerpt) != "" &&
+		!(attempt.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") != "") {
 		attempt.ErrorExcerpt = res.Excerpt
 	}
 	putAttempt(st.snap, attempt)

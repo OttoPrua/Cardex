@@ -126,6 +126,8 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if ch.Concurrency > 0 && inUse[saved.Channel] >= ch.Concurrency {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
+	_, pinModel := route.EffectivePin(launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	pinned := pinModel != "" && pinModel == rt.Model
 	tier := model.TierNone
 	if card.Kind == model.KindReview {
 		// Recover the tier of the retained model, including a borrowed tier.
@@ -137,6 +139,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		}
 	}
 	return rt, model.RouteReason{
+		PinSelected: &pinned,
 		Candidates: []model.RouteCandidate{{
 			Channel: rt.Channel, Model: rt.Model, Family: ch.Family, Tier: tier,
 		}},

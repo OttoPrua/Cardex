@@ -48,7 +48,9 @@ func (r *Runner) productionClassify(ctx context.Context, channelID, prompt strin
 		return "", errors.New(model.CompatibleRuntimeHold)
 	}
 	pool := quota.PoolForChannel(r.Home, ch)
-	if quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, pinnedModel([]model.Channel{ch}, ch.ID, "")) {
+	name := pinnedModel([]model.Channel{ch}, ch.ID, "")
+	if quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, name) ||
+		quota.SuspectedExhaustionBlocks(r.Home, pool, r.now(), false).Blocks(pool, name) {
 		return "", errors.New(route.ReasonExhaustionPool)
 	}
 	if _, ok := runner.Lookup(string(ch.Runner)); !ok {

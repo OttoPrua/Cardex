@@ -28,6 +28,23 @@ type ScheduledJobsConfig struct {
 	NativeAntigravity       AntigravityCollectorConfig
 }
 
+func (c ScheduledJobsConfig) NativeUsageEnabled(provider string) bool {
+	switch provider {
+	case "minimax":
+		return c.NativeMiniMax.Enabled
+	case "kimi":
+		return c.NativeKimi.Enabled
+	case "codex":
+		return c.NativeCodex.Enabled
+	case "grok":
+		return c.NativeGrok.Enabled
+	case "antigravity":
+		return c.NativeAntigravity.Enabled
+	default:
+		return false
+	}
+}
+
 type AntigravityCollectorConfig struct {
 	Enabled bool `json:"enabled"`
 }

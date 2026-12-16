@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -252,6 +253,9 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 	if err != nil {
 		return err
 	}
+	slices.SortStableFunc(attempts, func(a, b model.Attempt) int {
+		return a.EndedAt.Compare(b.EndedAt)
+	})
 	resumeOn := harvest.ResumePendingEnabled(r.Home)
 	var first error
 	for i := range attempts {
@@ -510,6 +514,14 @@ func noteEvidenceWriteFailed(ctx context.Context, db *store.Store, home string, 
 func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt, res harvest.Result) error {
 	if r == nil || r.Dispose == nil {
 		return fmt.Errorf("sched: harvest disposition is not installed")
+	}
+	observation := *attempt
+	observation.Outcome = res.Outcome
+	if res.ErrorClass != "" {
+		observation.ErrorClass = res.ErrorClass
+	}
+	if err := r.observeSuspectedPoolResult(ctx, db, observation); err != nil {
+		return err
 	}
 	var receipt loop.DispositionReceipt
 	ctx = loop.WithDispositionReceipt(loop.WithStore(loop.WithAttempt(ctx, attempt.ID), db), &receipt)
@@ -935,18 +947,56 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	// A stored channel that is missing, not ok, or blocked until a future reset
 	// is released on this request only. The objective row is not written.
 	// A route saved on launch_failed is reused here for both callers.
-	rt, reason, rel, settled, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+	attemptID, err := newID("a")
 	if err != nil {
 		return "", err
 	}
-	if settled {
-		return "", nil
-	}
-	if recovery.Channel != "" && (rt.Channel != recovery.Channel || (recovery.Model != "" && rt.Model != recovery.Model)) {
-		if err := r.lockAutoRouteRestart(ctx, db, &card); err != nil {
+	var rt model.Route
+	var reason model.RouteReason
+	var rel pinRelease
+	var releaseRecheck func()
+	recheckExclusions := map[model.Route]bool{}
+	resolveCtx := context.WithValue(ctx, recheckExclusionsKey{}, recheckExclusions)
+	for {
+		var settled bool
+		rt, reason, rel, settled, err = r.resolveLaunchRoute(resolveCtx, db, card, obj, channels, pos, inUse, quotas, classified)
+		if err != nil || settled {
 			return "", err
 		}
-		return "", nil
+		if recovery.Channel != "" && (rt.Channel != recovery.Channel || (recovery.Model != "" && rt.Model != recovery.Model)) {
+			return "", r.lockAutoRouteRestart(ctx, db, &card)
+		}
+		if card.StrictComparison() {
+			break
+		}
+		if recheckExclusions[rt] {
+			return "", subscriptionRefusal(poolRefusal(rt.Channel, rt.Model), card, classified)
+		}
+		pinned := false
+		if reason.PinSelected != nil && *reason.PinSelected {
+			events, err := db.ListEvents(ctx, "card:"+card.ID)
+			if err != nil {
+				return "", err
+			}
+			pinned = !internalPoolPin(card, events)
+		}
+		reason.PinSelected = &pinned
+		var allowed bool
+		allowed, releaseRecheck, err = r.reservePoolRecheck(ctx, db, model.Attempt{ID: attemptID, Card: card.ID, Route: rt, RouteReason: reason})
+		if err != nil {
+			return "", err
+		}
+		if allowed {
+			break
+		}
+		recheckExclusions[rt] = true
+	}
+	if releaseRecheck != nil {
+		defer func() {
+			if releaseRecheck != nil {
+				releaseRecheck()
+			}
+		}()
 	}
 	d := dispatchExpectation(card, obj, classified, channels, pos)
 	if ch, ok := channelByID(channels, rt.Channel); ok {
@@ -965,6 +1015,11 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 		}
 	}
+	if !rel.released &&
+		(card.Channel == rt.Channel && card.Model == "" ||
+			card.Channel == "" && card.Model == "" && obj.Channel == "" && obj.Model == "") {
+		reason.PinSelected = nil
+	}
 	reason.Dispatch = &d
 	// A script-less fake exits before it can write a design result, and §5
 	// then opens a question. Injected Launch stubs still start.
@@ -975,10 +1030,6 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if rel.released && !card.StrictDeps {
 		card.Channel = rt.Channel
 		card.Model = rt.Model
-	}
-	attemptID, err := newID("a")
-	if err != nil {
-		return "", err
 	}
 	wsCard, wsObj, cont, readOnly, pin, err := r.workspaceTarget(ctx, db, card, obj.ID)
 	if err != nil {
@@ -1247,6 +1298,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			return r.failLaunch(ctx, db, &strictView.card, nil, launchStepPrompt, err, rt, scratch)
 		}
 	}
+	releaseRecheck = nil
 	prepared := attempt
 	if err := r.writePrompt(ctx, db, card, obj, project, &attempt); err != nil {
 		if errors.Is(err, errStrictAdmissionChanged) {
@@ -1343,7 +1395,7 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 		return "", db.HoldPreparedCompatibleAttempt(ctx, card, *attempt, &obj, r.now())
 	}
 	if chErr == nil {
-		if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); err != nil {
+		if err := r.preparedPoolRefusal(ctx, db, card, ch, *attempt); err != nil {
 			return "", err
 		}
 	}
@@ -1446,6 +1498,9 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 		}
 	}
 	if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
+		return "", err
+	}
+	if allowed, err := r.claimPoolRecheck(ctx, db, *attempt); err != nil || !allowed {
 		return "", err
 	}
 	if started, err := r.startAttempt(ctx, db, attempt, card.StrictDeps); err != nil {

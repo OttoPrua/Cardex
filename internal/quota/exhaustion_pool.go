@@ -21,10 +21,11 @@ type ExhaustionPool struct {
 }
 
 type exhaustionObservation struct {
-	Scope string    `json:"scope"`
-	At    time.Time `json:"at"`
-	Reset time.Time `json:"reset,omitempty"`
-	Empty bool      `json:"empty"`
+	Scope   string               `json:"scope"`
+	At      time.Time            `json:"at"`
+	Reset   time.Time            `json:"reset,omitempty"`
+	Empty   bool                 `json:"empty"`
+	Suspect *suspectedExhaustion `json:"suspect,omitempty"`
 }
 
 func PoolForChannel(home string, ch model.Channel) ExhaustionPool {
@@ -118,24 +119,33 @@ func putPoolObservation(records map[string]exhaustionObservation, id string, obs
 
 // Pool writers must hold the store's write transaction across read and rename.
 func ObserveRuntimeExhaustion(home string, pool ExhaustionPool, name string, at, reset time.Time) error {
-	return observeRuntimeExhaustion(home, pool, modelExhaustionScope(pool, name), at, reset)
+	return observeRuntimeExhaustion(home, pool, modelExhaustionScope(pool, name), at, reset, false)
 }
 
 func ObserveModelExhaustion(home string, pool ExhaustionPool, name string, at, reset time.Time) error {
-	return observeRuntimeExhaustion(home, pool, modelScope(name), at, reset)
+	return observeRuntimeExhaustion(home, pool, modelScope(name), at, reset, !reset.IsZero())
 }
 
 func modelScope(name string) string {
 	return "model:" + strings.ToLower(strings.TrimSpace(name))
 }
 
-func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at, reset time.Time) error {
+func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at, reset time.Time, replaceRecheck bool) error {
 	records, err := readPool(home, pool)
 	if err != nil {
 		return err
 	}
-	if !putPoolObservation(records, "runtime:"+scope, exhaustionObservation{scope, at, reset, true}) {
+	recheckKey := "suspect:" + scope
+	if prev := records[recheckKey]; replaceRecheck && at.Before(prev.At) {
+		if prev.Suspect == nil || !prev.Suspect.Confirmed || !reset.After(prev.At) {
+			return nil
+		}
+	}
+	if !putPoolObservation(records, "runtime:"+scope, exhaustionObservation{Scope: scope, At: at, Reset: reset, Empty: true}) {
 		return nil
+	}
+	if replaceRecheck {
+		delete(records, recheckKey)
 	}
 	return writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
 }
@@ -204,7 +214,7 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		if prior, seen := healthy[scope]; !seen || prior {
 			healthy[scope] = !empty
 		}
-		if putPoolObservation(records, "window:"+id, exhaustionObservation{scope, snapshot.CapturedAt, w.ResetAt, empty}) {
+		if putPoolObservation(records, "window:"+id, exhaustionObservation{Scope: scope, At: snapshot.CapturedAt, Reset: w.ResetAt, Empty: empty}) {
 			changed = true
 			if empty && !w.ResetAt.IsZero() {
 				datedEmpty[scope] = true
@@ -215,6 +225,13 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		id := "runtime:" + scope
 		if positive || (datedEmpty[scope] && records[id].Empty && records[id].Reset.IsZero()) {
 			changed = putPoolObservation(records, id, exhaustionObservation{Scope: scope, At: snapshot.CapturedAt}) || changed
+		}
+	}
+	for id, observation := range records {
+		s := observation.Suspect
+		if s != nil && !s.Confirmed && healthy[modelExhaustionScope(pool, s.Model)] && snapshot.CapturedAt.After(observation.At) {
+			records[id] = exhaustionObservation{At: snapshot.CapturedAt}
+			changed = true
 		}
 	}
 	return changed

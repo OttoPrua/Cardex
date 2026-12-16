@@ -749,6 +749,9 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 		if waitingForPool && picked.Channel == previous.Channel &&
 			req.SubscriptionPolicy.PoolBlocked(previous.Channel, previous.Model) {
 			req.Card, req.Objective = card, st.snap.obj
+			if card.Channel != "" && route.CardUserChannel(card, st.snap.events) != card.Channel {
+				return picked.Channel, surfaceModel(picked.Model), "", nil
+			}
 			pinChannel, pinModel := route.EffectivePin(req)
 			if (pinChannel == "" || pinChannel == previous.Channel) &&
 				(pinModel == previous.Model || pinChannel != "" && pinModel == "") {

@@ -943,6 +943,37 @@ func TestExhaustionPoolRetryWaitsForChannelQuotaReset(t *testing.T) {
 }
 
 func TestCursorPoolRetryDoesNotWakeUnchangedModelPin(t *testing.T) {
+	f, card, now, reset := cursorPoolRetryFixture(t)
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(card.ID); got.Status != model.CardWaiting || got.Model != card.Model {
+		t.Fatalf("Auto woke a card still pinned to the exhausted model: %+v", got)
+	}
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, reset); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Model != card.Model {
+		t.Fatalf("reset did not wake the original pin: %+v", got)
+	}
+}
+
+func TestCursorPoolRetryWakesAutomaticReplacement(t *testing.T) {
+	f, card, now, _ := cursorPoolRetryFixture(t)
+	if err := f.db.AppendEvent(f.ctx, &model.Event{TS: now, Entity: "card:" + card.ID, Type: "pin_released",
+		Data: []byte(`{"pin_channel":"old","pin_model":"original","channel":"cursor","model":"fake"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(card.ID); got.Status != model.CardReady {
+		t.Fatalf("automatic replacement did not wake for Auto: %+v", got)
+	}
+}
+
+func cursorPoolRetryFixture(t *testing.T) (*fx, model.Card, time.Time, time.Time) {
+	t.Helper()
 	f := newFx(t, model.ModeManual)
 	ch := f.channel("cursor", "cursor", "fake", "auto")
 	ch.Runner = model.RunnerCursor
@@ -963,18 +994,7 @@ func TestCursorPoolRetryDoesNotWakeUnchangedModelPin(t *testing.T) {
 	if err := f.db.UpdateCard(f.ctx, &card); err != nil {
 		t.Fatal(err)
 	}
-	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, now); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.mustCard(card.ID); got.Status != model.CardWaiting || got.Model != card.Model {
-		t.Fatalf("Auto woke a card still pinned to the exhausted model: %+v", got)
-	}
-	if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, reset); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Model != card.Model {
-		t.Fatalf("reset did not wake the original pin: %+v", got)
-	}
+	return f, card, now, reset
 }
 
 func TestExhaustionPoolRetryWaitsWhenQuotaBlockIsMaskedByConcurrency(t *testing.T) {

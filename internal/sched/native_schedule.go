@@ -230,12 +230,13 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 		var marked bool
 		var models []string
 		var pool quota.ExhaustionPool
+		native := cfg.ScheduledJobs.NativeUsageEnabled(provider)
 		probe := "native:" + now.UTC().Format(time.RFC3339Nano)
 		if len(targets[provider]) == 1 {
 			pool = quota.PoolForChannel(home, targets[provider][0].channel)
-			marked = len(quota.SuspectedExhaustionBlocks(home, pool, now, false)) != 0
+			marked = len(quota.SuspectedExhaustionBlocks(home, pool, now, !native)) != 0
 		}
-		if !force && marked && cfg.ScheduledJobs.NativeUsageEnabled(provider) {
+		if !force && marked && native {
 			err := db.WithWriteTx(ctx, func(tx context.Context) error {
 				var err error
 				models, err = quota.ClaimNativeSuspectedExhaustion(home, pool, probe, now, time.Minute)

@@ -193,6 +193,43 @@ func TestNativeSuspectedRecheckWaitsAndReschedules(t *testing.T) {
 	}
 }
 
+func TestExternalUsageResumesWhenSuspectedRecheckIsDue(t *testing.T) {
+	home, db, _ := newHome(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"limited"}}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quota.SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(home, ch)
+	cfg := loop.DefaultConfig()
+	cfg.ScheduledJobs.CollectorFile = filepath.Join(home, "external.json")
+	due := cfg.SubscriptionRouting.SuspectedRecheck
+	failedAt := now.Add(-due)
+	if err := quota.ObserveSuspectedExhaustion(home, pool, "limited", "failed", failedAt, true, false, 1, due); err != nil {
+		t.Fatal(err)
+	}
+	payload := fmt.Sprintf(`[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":%q,"primary":{"usedPercent":20}}}]`, now.Format(time.RFC3339Nano))
+	if err := os.WriteFile(cfg.ScheduledJobs.CollectorFile, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	channels := []model.Channel{ch}
+	before, err := runUsageImport(ctx, home, db, channels, cfg, NativeReport{}, now.Add(-time.Second), false)
+	if err != nil || len(before) != 0 {
+		t.Fatalf("collector ran before due: %+v, %v", before, err)
+	}
+	got, err := runUsageImport(ctx, home, db, channels, cfg, NativeReport{}, now, false)
+	if err != nil || len(got) != 1 || got[0].Status != "known" {
+		t.Fatalf("collector did not resume: %+v, %v", got, err)
+	}
+	if states := quota.SuspectedExhaustions(home, pool); len(states) != 0 {
+		t.Fatalf("fresh positive snapshot did not clear mark: %+v", states)
+	}
+}
+
 func TestNativeModelCheckOnlyReports(t *testing.T) {
 	home, db, _ := newHome(t)
 	ctx := t.Context()

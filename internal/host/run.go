@@ -933,6 +933,11 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	attempt.Usage = r.ParseUsage(output)
 	attempt.ErrorClass = r.Classify(code, output)
 	attempt.ErrorExcerpt = excerpt(output, attempt.ErrorClass)
+	if cursor, ok := r.(runner.Cursor); ok && attempt.ErrorClass == model.ErrorQuotaHit {
+		if diagnostic := runner.CursorUsageExhaustion(output, cursor.Prompt); diagnostic != "" {
+			attempt.ErrorExcerpt = trimExcerpt(diagnostic)
+		}
+	}
 	// A goal terminal already observed is host cleanup when the reaper follows
 	// up. That signal must not be stored as the hard-limit timeout.
 	if timedOut && goalStatus == "" {

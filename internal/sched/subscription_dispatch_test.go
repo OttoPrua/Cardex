@@ -77,6 +77,71 @@ func subscriptionAttempt(t *testing.T, db *store.Store, id string) model.Attempt
 	return a[0]
 }
 
+func TestCursorExhaustionPoolOnlyBlocksFailedAutomaticModel(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "cursor", modelName: "grok-4.7-high", pref: 1})
+	ch, err := db.GetChannel(ctx, "cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Runner, ch.Models = model.RunnerCursor, append(ch.Models, "auto")
+	if err := db.UpdateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreatePositioning(ctx, &model.Positioning{ID: "cursor-auto", Model: "auto",
+		Family: ch.Family, Tiers: []model.Tier{model.TierT1}, Preference: 2}); err != nil {
+		t.Fatal(err)
+	}
+	const diagnostic = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."
+	dir := t.TempDir()
+	promptPath, outputPath := filepath.Join(dir, "prompt.txt"), filepath.Join(dir, "output.log")
+	if err := os.WriteFile(promptPath, []byte("Task:\n"+diagnostic), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outputPath, []byte("/goal Task:\n"+diagnostic+"\nHTTP 429: Too Many Requests"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: filepath.Base(dir), Route: model.Route{Channel: ch.ID, Model: ch.Models[0]}, EndedAt: *now,
+		PromptPath: promptPath, ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: diagnostic}
+	if err := r.observePoolFailure(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	if quota.ActiveExhaustion(r.Home, pool, *now).Blocks(pool, a.Route.Model) {
+		t.Fatal("prompt echo and HTTP 429 exhausted the model")
+	}
+	if err := os.WriteFile(outputPath, []byte(diagnostic), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.observePoolFailure(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "cursor-work", Objective: objID, Tier: model.TierT1, Kind: model.KindDev, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	got, reason, _, _, err := r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, "")
+	if err != nil || got.Model != "auto" || !slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
+		return f.Model == a.Route.Model && f.Reason == route.ReasonExhaustionPool
+	}) {
+		t.Fatalf("automatic route = %+v, reason = %+v, err = %v", got, reason, err)
+	}
+	card.Channel, card.Model = ch.ID, a.Route.Model
+	got, _, _, _, err = r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, "")
+	if err != nil || got.Model != a.Route.Model {
+		t.Fatalf("explicit route = %+v, err = %v", got, err)
+	}
+}
+
 func TestExhaustionPoolDispatchPaths(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()

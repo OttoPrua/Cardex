@@ -2,6 +2,8 @@ package runner
 
 import (
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 )
@@ -81,8 +83,19 @@ func cursorPrivilegeFlag(arg string) bool {
 	}
 }
 
-func (Cursor) Classify(_ int, output []byte) model.ErrorClass {
-	return classifyScanned(output, "", cursorQuotaRe, func(text string) model.ErrorClass {
+var cursorUsageExhaustion = regexp.MustCompile(`(?i)^ActionRequiredError:\s+Increase limits for faster responses\s+You're out of usage\.\s+Switch to Auto(?:\b[^\r\n]*)?$`)
+
+func CursorUsageExhaustion(output []byte, prompt string) string {
+	for _, line := range strings.Split(errorScan(output, prompt), "\n") {
+		if cursorUsageExhaustion.MatchString(line) {
+			return line
+		}
+	}
+	return ""
+}
+
+func (c Cursor) Classify(_ int, output []byte) model.ErrorClass {
+	return classifyScanned(output, c.Prompt, cursorQuotaRe, func(text string) model.ErrorClass {
 		if cursorPolicyRe.MatchString(text) {
 			return model.ErrorPermissionDenied
 		}

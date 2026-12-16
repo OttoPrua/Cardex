@@ -2741,6 +2741,9 @@ func (r *Runner) seedChannel(ctx context.Context, led *quota.Ledger, ch model.Ch
 		if a.Outcome != model.OutcomeQuotaHit && a.ErrorClass != model.ErrorQuotaHit {
 			continue
 		}
+		if ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
+			continue
+		}
 		reset, ok := quotaReset(r.Home, a)
 		if !ok {
 			continue

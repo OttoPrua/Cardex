@@ -829,6 +829,8 @@ func plainDiagnostic(line string) bool {
 	switch {
 	case grokBalanceExhausted.MatchString(line), plainQuotaLine.MatchString(line), plainTransportLine.MatchString(line), plainTimeoutLine.MatchString(line):
 		return true
+	case cursorUsageExhaustion.MatchString(line):
+		return true
 	case line == acceptedBootstrapBeforeProviderRefusal:
 		return true
 	case labeledDiagnostic(line, authClassRe), labeledDiagnostic(line, permissionClassRe), labeledDiagnostic(line, cursorPolicyRe):

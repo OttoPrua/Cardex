@@ -119,24 +119,31 @@ func putPoolObservation(records map[string]exhaustionObservation, id string, obs
 
 // Pool writers must hold the store's write transaction across read and rename.
 func ObserveRuntimeExhaustion(home string, pool ExhaustionPool, name string, at, reset time.Time) error {
-	return observeRuntimeExhaustion(home, pool, modelExhaustionScope(pool, name), at, reset)
+	return observeRuntimeExhaustion(home, pool, modelExhaustionScope(pool, name), at, reset, false)
 }
 
 func ObserveModelExhaustion(home string, pool ExhaustionPool, name string, at, reset time.Time) error {
-	return observeRuntimeExhaustion(home, pool, modelScope(name), at, reset)
+	return observeRuntimeExhaustion(home, pool, modelScope(name), at, reset, !reset.IsZero())
 }
 
 func modelScope(name string) string {
 	return "model:" + strings.ToLower(strings.TrimSpace(name))
 }
 
-func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at, reset time.Time) error {
+func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at, reset time.Time, replaceRecheck bool) error {
 	records, err := readPool(home, pool)
 	if err != nil {
 		return err
 	}
+	recheckKey := "suspect:" + scope
+	if replaceRecheck && at.Before(records[recheckKey].At) {
+		return nil
+	}
 	if !putPoolObservation(records, "runtime:"+scope, exhaustionObservation{Scope: scope, At: at, Reset: reset, Empty: true}) {
 		return nil
+	}
+	if replaceRecheck {
+		delete(records, recheckKey)
 	}
 	return writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
 }

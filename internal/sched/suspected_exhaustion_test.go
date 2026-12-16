@@ -159,6 +159,58 @@ func TestCursorUndatedExhaustionRechecksOnlyOneTaskAndClearsOnPass(t *testing.T)
 	}
 }
 
+func TestCursorRecheckUsesReportedResetInsteadOfRearming(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "cursor", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"limited", "auto"}}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "cursor-reset", Objective: objID, Kind: model.KindDev, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	const interval = 12 * time.Hour
+	if err := quota.ObserveModelExhaustionForRecheck(r.Home, pool, "limited", "initial", now.Add(-interval), interval); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: "dated-probe", Card: card.ID, Route: model.Route{Channel: ch.ID, Model: "limited"}}
+	if ok, err := r.claimPoolRecheck(ctx, db, a); err != nil || !ok {
+		t.Fatalf("due probe claim = %v, %v", ok, err)
+	}
+	a.EndedAt, a.Outcome, a.ErrorClass = now.Add(time.Minute), model.OutcomeQuotaHit, model.ErrorQuotaHit
+	reset := a.EndedAt.Add(time.Hour)
+	a.ErrorExcerpt = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests. Resets at " + reset.Format(time.RFC3339)
+	dir := roots.AttemptDirFor(r.Home, a.ID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a.PromptPath = filepath.Join(dir, "prompt.txt")
+	for path, content := range map[string]string{a.PromptPath: "normal task", filepath.Join(dir, "output.log"): a.ErrorExcerpt} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.observePoolFailure(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.observeSuspectedPoolResult(ctx, db, a); err != nil {
+		t.Fatal(err)
+	}
+	if states := quota.SuspectedExhaustions(r.Home, pool); len(states) != 0 {
+		t.Fatalf("dated probe rearmed the old hold: %+v", states)
+	}
+	*now = reset.Add(-time.Second)
+	if p := r.poolPolicy(ctx, []model.Channel{ch}); !p.PoolBlocked(ch.ID, "limited") || p.PoolBlocked(ch.ID, "auto") {
+		t.Fatal("only the failed model should be held until its reset")
+	}
+	*now = reset
+	if r.poolPolicy(ctx, []model.Channel{ch}).PoolBlocked(ch.ID, "limited") {
+		t.Fatal("dated hold remained in effect at reset")
+	}
+}
+
 func TestSuspectedQuotaHarvestsInCompletionOrder(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()

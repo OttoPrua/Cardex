@@ -24,7 +24,9 @@ func ObserveModelExhaustionForRecheck(home string, pool ExhaustionPool, model, a
 	scope := modelScope(model)
 	key := "suspect:" + scope
 	prev := records[key]
-	if !at.After(records["clear"].At) || !at.After(prev.At) || !at.After(records["runtime:"+scope].At) {
+	runtime := records["runtime:"+scope]
+	if !at.After(records["clear"].At) || !at.After(prev.At) || !at.After(runtime.At) ||
+		runtime.Empty && runtime.Reset.After(at) {
 		return nil
 	}
 	s := suspectedExhaustion{Model: model, Count: 1, Last: attempt, Due: at.Add(interval), Confirmed: true}
@@ -79,7 +81,11 @@ func ObserveSuspectedExhaustion(home string, pool ExhaustionPool, model, attempt
 	if err != nil {
 		return err
 	}
-	key := "suspect:" + modelScope(model)
+	scope := modelScope(model)
+	key := "suspect:" + scope
+	if runtime := records["runtime:"+scope]; runtime.Empty && runtime.Reset.After(at) {
+		return nil
+	}
 	prev := records[key]
 	if strings.HasPrefix(attempt, "native:") && (prev.Suspect == nil || prev.Suspect.Probe != attempt) {
 		return nil

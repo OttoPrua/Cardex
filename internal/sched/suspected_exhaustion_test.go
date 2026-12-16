@@ -12,8 +12,69 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
+
+func TestSuspectedRecheckLoserSelectsAlternateBeforePreparation(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	addPinChannel(t, db, pinChannel{id: "preferred", modelName: "limited", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "alternate", modelName: "other", pref: 2})
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := channelByID(channels, "preferred")
+	pool := quota.PoolForChannel(r.Home, ch)
+	if err := quota.ObserveSuspectedExhaustion(r.Home, pool, "limited", "failed", now.Add(-time.Hour), true, false, 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "race-loser", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	original := chooseRoute
+	t.Cleanup(func() { chooseRoute = original })
+	raced := false
+	chooseRoute = func(ctx context.Context, req route.Request) (model.Route, model.RouteReason, error) {
+		rt, reason, err := original(ctx, req)
+		if err == nil && rt.Channel == ch.ID && !raced {
+			raced = true
+			if err := other.WithWriteTx(ctx, func(context.Context) error {
+				ok, err := quota.ClaimSuspectedExhaustion(r.Home, pool, rt.Model, "competing-attempt", *now, time.Hour, true)
+				if err != nil || !ok {
+					t.Fatalf("competing claim = %v, %v", ok, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rt, reason, err
+	}
+	started, err := r.launchCard(ctx, db, card, obj, channels, pos, map[string]int{}, nil)
+	if !raced || err != nil || started != "alternate" {
+		t.Fatalf("lost claim did not start alternate: raced=%v started=%q err=%v", raced, started, err)
+	}
+	attempts, err := db.ListAttempts(ctx, card.ID)
+	if err != nil || len(attempts) != 1 || attempts[0].Route.Channel != "alternate" || attempts[0].PID == 0 {
+		t.Fatalf("denied route left a preparation: attempts=%+v err=%v", attempts, err)
+	}
+}
 
 func TestCursorUndatedExhaustionRechecksOnlyOneTaskAndClearsOnPass(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)

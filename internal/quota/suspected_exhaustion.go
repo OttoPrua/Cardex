@@ -131,11 +131,33 @@ func ClaimSuspectedExhaustion(home string, pool ExhaustionPool, model, attempt s
 	if s == nil || s.Due.IsZero() {
 		return true, nil
 	}
+	if s.Probe == attempt && now.Before(s.Lease) {
+		return true, nil
+	}
 	if !allowDue || now.Before(s.Due) || now.Before(s.Lease) {
 		return false, nil
 	}
 	s.Probe, s.Lease = attempt, now.Add(hold)
 	return true, writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
+}
+
+func OwnsSuspectedExhaustionRecheck(home string, pool ExhaustionPool, model, attempt string, now time.Time) bool {
+	records, _ := readPool(home, pool)
+	s := records["suspect:"+modelScope(model)].Suspect
+	return s != nil && s.Probe == attempt && now.Before(s.Lease)
+}
+
+func ReleaseSuspectedExhaustionRecheck(home string, pool ExhaustionPool, model, attempt string) error {
+	records, err := readPool(home, pool)
+	if err != nil {
+		return err
+	}
+	s := records["suspect:"+modelScope(model)].Suspect
+	if s == nil || s.Probe != attempt {
+		return nil
+	}
+	s.Probe, s.Lease = "", time.Time{}
+	return writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
 }
 
 func ClaimNativeSuspectedExhaustion(home string, pool ExhaustionPool, probe string, now time.Time, hold time.Duration) ([]string, error) {

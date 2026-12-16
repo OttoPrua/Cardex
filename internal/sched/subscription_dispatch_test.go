@@ -183,7 +183,7 @@ func TestSuspectedPoolPreservesCapableObjectivePin(t *testing.T) {
 	if ok, err := r.claimPoolRecheck(ctx, db, a); err != nil || !ok {
 		t.Fatalf("claim rejected the objective pin: %v, %v", ok, err)
 	}
-	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, target.Model); err != nil {
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, target.Model, a.ID); err != nil {
 		t.Fatalf("resume rejected the objective pin: %v", err)
 	}
 }
@@ -348,13 +348,13 @@ func TestExhaustionPoolBlocksPreparedAutomaticResume(t *testing.T) {
 		t.Fatalf("prepared automatic attempt was not stopped: %v", err)
 	}
 	card.Channel = ch.ID
-	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); err != nil {
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model, attempt.ID); err != nil {
 		t.Fatalf("explicit pin refused: %v", err)
 	}
 	if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: "retry_backoff", Data: json.RawMessage(`{"channel":"spent","pin":""}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model); !errors.Is(err, route.ErrNoCandidate) {
+	if err := r.preparedPoolRefusal(ctx, db, card, obj, ch, attempt.Route.Model, attempt.ID); !errors.Is(err, route.ErrNoCandidate) {
 		t.Fatalf("internal retry escaped: %v", err)
 	}
 }

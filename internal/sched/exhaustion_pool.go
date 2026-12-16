@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,11 +89,12 @@ func pinnedModel(channels []model.Channel, channel, name string) string {
 	return name
 }
 
-func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, ch model.Channel, name string) error {
+func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, ch model.Channel, name, attempt string) error {
 	pool := quota.PoolForChannel(r.Home, ch)
 	modelName := route.SubscriptionModelName(name, ch.ID)
 	if !quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, modelName) &&
-		!quota.SuspectedExhaustionBlocks(r.Home, pool, r.now(), true).Blocks(pool, modelName) {
+		(!quota.SuspectedExhaustionBlocks(r.Home, pool, r.now(), true).Blocks(pool, modelName) ||
+			quota.OwnsSuspectedExhaustionRecheck(r.Home, pool, modelName, attempt, r.now())) {
 		return nil
 	}
 	pinned, err := r.explicitPoolPin(ctx, db, card, obj, ch, name)
@@ -140,14 +142,39 @@ func internalPoolPin(card model.Card, events []model.Event) bool {
 	return card.Channel != "" && route.CardUserChannel(card, events) != card.Channel
 }
 
+type recheckExclusionsKey struct{}
+
 func (r *Runner) poolPolicy(ctx context.Context, channels []model.Channel) *route.SubscriptionPolicy {
 	if r.Home == "" {
 		return nil
 	}
-	if p := loop.TickSubscriptionPolicy(ctx); p != nil {
+	p := loop.TickSubscriptionPolicy(ctx)
+	if p == nil {
+		p = loop.SubscriptionPolicyFor(r.Home, channels, r.now(), loop.LoadConfig(r.Home).SubscriptionRouting)
+	}
+	excluded, _ := ctx.Value(recheckExclusionsKey{}).(map[model.Route]bool)
+	if len(excluded) == 0 {
 		return p
 	}
-	return loop.SubscriptionPolicyFor(r.Home, channels, r.now(), loop.LoadConfig(r.Home).SubscriptionRouting)
+	policy := route.SubscriptionPolicy{}
+	if p != nil {
+		policy = *p
+		policy.PoolBlocks = maps.Clone(p.PoolBlocks)
+	}
+	if policy.PoolBlocks == nil {
+		policy.PoolBlocks = make(map[string]route.PoolBlock)
+	}
+	for rt := range excluded {
+		block := policy.PoolBlocks[rt.Channel]
+		block.Scopes = maps.Clone(block.Scopes)
+		if block.Scopes == nil {
+			block.Scopes = make(quota.ExhaustionScopes)
+		}
+		name := route.SubscriptionModelName(rt.Model, rt.Channel)
+		block.Scopes["model:"+strings.ToLower(strings.TrimSpace(name))] = true
+		policy.PoolBlocks[rt.Channel] = block
+	}
+	return &policy
 }
 
 func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store, a model.Attempt) error {
@@ -188,7 +215,13 @@ func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store
 }
 
 func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, error) {
+	allowed, _, err := r.reservePoolRecheck(ctx, db, a)
+	return allowed, err
+}
+
+func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, func(), error) {
 	allowed := false
+	var release func()
 	err := db.WithWriteTx(ctx, func(tx context.Context) error {
 		ch, err := db.GetChannel(tx, a.Route.Channel)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -230,7 +263,18 @@ func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.
 		}
 		name := route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
 		allowed, err = quota.ClaimSuspectedExhaustion(r.Home, pool, name, a.ID, r.now(), 2*time.Hour, !native)
+		if err == nil && allowed {
+			release = func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if err := db.WithWriteTx(cleanup, func(tx context.Context) error {
+					return quota.ReleaseSuspectedExhaustionRecheck(r.Home, pool, name, a.ID)
+				}); err != nil {
+					r.noteTickError(cleanup, db, "subscription_routing", "attempt", a.ID, err)
+				}
+			}
+		}
 		return err
 	})
-	return allowed, err
+	return allowed, release, err
 }

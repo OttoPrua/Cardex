@@ -58,6 +58,10 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 			if name := strings.TrimSpace(a.Route.Model); name == "" || strings.EqualFold(name, "auto") {
 				return nil
 			}
+			if reset.IsZero() {
+				interval := loop.LoadConfig(r.Home).SubscriptionRouting.SuspectedRecheck
+				return quota.ObserveModelExhaustionForRecheck(r.Home, pool, a.Route.Model, a.ID, a.EndedAt, interval)
+			}
 			return quota.ObserveModelExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
 		}
 		if !confirmed {
@@ -213,7 +217,7 @@ func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.
 		}
 		cfg := loop.LoadConfig(r.Home)
 		native := false
-		if cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
+		if ch.Runner != model.RunnerCursor && cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
 			channels, err := db.ListChannels(tx)
 			if err != nil {
 				return err

@@ -15,6 +15,89 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
+func TestCursorUndatedExhaustionRechecksOnlyOneTaskAndClearsOnPass(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "cursor", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"limited", "auto"}}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "cursor-recheck", Objective: objID, Kind: model.KindDev, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	dir := roots.AttemptDirFor(r.Home, "cursor-empty")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const diagnostic = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."
+	promptPath := filepath.Join(dir, "prompt.txt")
+	for path, content := range map[string]string{promptPath: "normal task", filepath.Join(dir, "output.log"): diagnostic} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := model.Route{Channel: ch.ID, Model: "limited"}
+	failure := model.Attempt{ID: "cursor-empty", Card: card.ID, Route: target, PromptPath: promptPath,
+		EndedAt: *now, Outcome: model.OutcomeQuotaHit, ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: diagnostic}
+	if err := r.observePoolFailure(ctx, db, failure); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.observeSuspectedPoolResult(ctx, db, failure); err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(r.Home, ch)
+	const interval = 12 * time.Hour
+	assertDue := func(want time.Time) {
+		t.Helper()
+		states := quota.SuspectedExhaustions(r.Home, pool)
+		if len(states) != 1 || states[0].RecheckAt == nil || !states[0].RecheckAt.Equal(want) {
+			t.Fatalf("recheck due = %+v, want %v", states, want)
+		}
+	}
+	assertDue(now.Add(interval))
+	early := r.poolPolicy(ctx, []model.Channel{ch})
+	if !early.PoolBlocked(ch.ID, target.Model) || early.PoolBlocked(ch.ID, "auto") {
+		t.Fatal("undated Cursor hold did not block only its model")
+	}
+	other, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	probe := model.Attempt{ID: "first-probe", Card: card.ID, Route: target}
+	*now = now.Add(interval)
+	if ok, err := r.claimPoolRecheck(ctx, db, probe); err != nil || !ok {
+		t.Fatalf("due probe claim = %v, %v", ok, err)
+	}
+	second := probe
+	second.ID = "second-probe"
+	if ok, err := r.claimPoolRecheck(ctx, other, second); err != nil || ok {
+		t.Fatalf("second connection got an active probe = %v, %v", ok, err)
+	}
+	*now = now.Add(time.Minute)
+	failure.ID, failure.EndedAt = probe.ID, *now
+	if err := r.observePoolFailure(ctx, db, failure); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.observeSuspectedPoolResult(ctx, db, failure); err != nil {
+		t.Fatal(err)
+	}
+	assertDue(now.Add(interval))
+	*now = now.Add(interval)
+	if ok, err := r.claimPoolRecheck(ctx, other, second); err != nil || !ok {
+		t.Fatalf("rearmed probe claim = %v, %v", ok, err)
+	}
+	second.EndedAt, second.Outcome = now.Add(time.Minute), model.OutcomePassed
+	if err := r.observeSuspectedPoolResult(ctx, other, second); err != nil {
+		t.Fatal(err)
+	}
+	if states := quota.SuspectedExhaustions(r.Home, pool); len(states) != 0 ||
+		r.poolPolicy(ctx, []model.Channel{ch}).PoolBlocked(ch.ID, target.Model) {
+		t.Fatalf("successful probe left the model held: %+v", states)
+	}
+}
+
 func TestSuspectedQuotaHarvestsInCompletionOrder(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()

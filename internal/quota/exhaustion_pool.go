@@ -220,7 +220,7 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 	}
 	for id, observation := range records {
 		s := observation.Suspect
-		if s != nil && healthy[modelExhaustionScope(pool, s.Model)] && snapshot.CapturedAt.After(observation.At) {
+		if s != nil && !s.Confirmed && healthy[modelExhaustionScope(pool, s.Model)] && snapshot.CapturedAt.After(observation.At) {
 			records[id] = exhaustionObservation{At: snapshot.CapturedAt}
 			changed = true
 		}

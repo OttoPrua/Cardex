@@ -7,12 +7,36 @@ import (
 )
 
 type suspectedExhaustion struct {
-	Model string    `json:"model"`
-	Count int       `json:"count"`
-	Last  string    `json:"last,omitempty"`
-	Due   time.Time `json:"due,omitempty"`
-	Probe string    `json:"probe,omitempty"`
-	Lease time.Time `json:"lease,omitempty"`
+	Model     string    `json:"model"`
+	Count     int       `json:"count"`
+	Last      string    `json:"last,omitempty"`
+	Due       time.Time `json:"due,omitempty"`
+	Probe     string    `json:"probe,omitempty"`
+	Lease     time.Time `json:"lease,omitempty"`
+	Confirmed bool      `json:"confirmed,omitempty"`
+}
+
+func ObserveModelExhaustionForRecheck(home string, pool ExhaustionPool, model, attempt string, at time.Time, interval time.Duration) error {
+	records, err := readPool(home, pool)
+	if err != nil {
+		return err
+	}
+	scope := modelScope(model)
+	key := "suspect:" + scope
+	prev := records[key]
+	if !at.After(records["clear"].At) || !at.After(prev.At) || !at.After(records["runtime:"+scope].At) {
+		return nil
+	}
+	s := suspectedExhaustion{Model: model, Count: 1, Last: attempt, Due: at.Add(interval), Confirmed: true}
+	if prev.Suspect != nil && prev.Suspect.Probe == attempt {
+		return nil
+	}
+	if prev.Suspect != nil && prev.Suspect.Confirmed {
+		return nil
+	}
+	delete(records, "runtime:"+scope)
+	records[key] = exhaustionObservation{At: at, Suspect: &s}
+	return writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
 }
 
 type SuspectedExhaustionStatus struct {
@@ -77,7 +101,7 @@ func ObserveSuspectedExhaustion(home string, pool ExhaustionPool, model, attempt
 			s.Due, s.Probe, s.Lease = at.Add(interval), "", time.Time{}
 		}
 	} else if !s.Due.IsZero() {
-		if !passed || s.Probe != "" {
+		if !passed || s.Probe != "" || s.Confirmed {
 			return nil
 		}
 		s = suspectedExhaustion{}
@@ -121,7 +145,7 @@ func ClaimNativeSuspectedExhaustion(home string, pool ExhaustionPool, probe stri
 	}
 	var models []string
 	for _, o := range records {
-		if s := o.Suspect; s != nil && !s.Due.IsZero() && !now.Before(s.Due) && !now.Before(s.Lease) {
+		if s := o.Suspect; s != nil && !s.Confirmed && !s.Due.IsZero() && !now.Before(s.Due) && !now.Before(s.Lease) {
 			s.Probe, s.Lease = probe, now.Add(hold)
 			models = append(models, s.Model)
 		}

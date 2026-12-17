@@ -127,3 +127,51 @@ func TestReviewModelSelectionRejectsEngineAlias(t *testing.T) {
 	ch.ID = "kimi-review"
 	assertRejectsAlias()
 }
+
+func TestHeldReviewWaitsForDifferentModel(t *testing.T) {
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	_, objID := seedRepo(t, db, repo, "true")
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"review_model_selection":{"default":"require_different"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dev := model.Card{ID: "dev", Objective: objID, Kind: model.KindDev, Title: "dev", Status: model.CardReviewing}
+	review := model.Card{
+		ID: "rv-dev", Objective: objID, Kind: model.KindReview, Title: "review",
+		Status: model.CardReady, Tier: model.TierT1, Deps: []string{dev.ID},
+		Body: loop.AppendReviewHold("held", model.TierT1, "", ""),
+	}
+	for _, card := range []*model.Card{&dev, &review} {
+		if err := db.CreateCard(ctx, card); err != nil {
+			t.Fatal(err)
+		}
+	}
+	author := model.Attempt{ID: "author", Card: dev.ID, Outcome: model.OutcomePassed, Route: model.Route{Channel: "a", Model: "author"}}
+	if err := db.CreateAttempt(ctx, &author); err != nil {
+		t.Fatal(err)
+	}
+	channels := []model.Channel{
+		{ID: "a", Models: []string{"author"}, Health: model.HealthOK},
+		{ID: "b", Models: []string{"reviewer"}, Health: model.HealthAuthFailed},
+	}
+	pos := []model.Positioning{
+		{Model: "author", Tiers: []model.Tier{model.TierT1}},
+		{Model: "reviewer", Tiers: []model.Tier{model.TierT1}},
+	}
+	r := New(home)
+	if rt, _, _, settled, err := r.resolveLaunchRoute(ctx, db, review, obj, channels, pos, nil, nil, model.TierNone); settled || !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("route=%v settled=%v err=%v; want retryable no candidate", rt, settled, err)
+	}
+	current, err := db.GetCard(ctx, review.ID)
+	if err != nil || current.Status != model.CardReady || !canDispatch(current) {
+		t.Fatalf("review=%+v err=%v; want review to remain dispatchable", current, err)
+	}
+	channels[1].Health = model.HealthOK
+	if rt, _, _, settled, err := r.resolveLaunchRoute(ctx, db, current, obj, channels, pos, nil, nil, model.TierNone); settled || err != nil || rt.Model != "reviewer" {
+		t.Fatalf("route=%v settled=%v err=%v; want reviewer after recovery", rt, settled, err)
+	}
+}

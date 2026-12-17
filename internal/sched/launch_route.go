@@ -382,6 +382,10 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 	if blocked := subscriptionRefusal(reason, probe, classified); errors.Is(err, route.ErrNoCandidate) && blocked != nil {
 		return model.Route{}, reason, pinRelease{}, false, blocked
 	}
+	if req.ReviewRouting.Mode == route.RequireDifferent && probe.Channel == "" && probe.Model == "" &&
+		errors.Is(err, route.ErrNoCandidate) {
+		return model.Route{}, reason, pinRelease{}, false, err
+	}
 	if len(inUse) > 0 {
 		req.InUse = nil
 		_, _, withoutOccupancy := selectHeldReviewRoute(ctx, req)

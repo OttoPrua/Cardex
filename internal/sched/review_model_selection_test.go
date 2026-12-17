@@ -175,3 +175,53 @@ func TestHeldReviewWaitsForDifferentModel(t *testing.T) {
 		t.Fatalf("route=%v settled=%v err=%v; want reviewer after recovery", rt, settled, err)
 	}
 }
+
+func TestReviewModelSelectionUsesHistoricalAuthor(t *testing.T) {
+	for _, tc := range []struct {
+		name, authorModel, candidate, family, rejection string
+	}{
+		{"family_only", "", "opus", "author-family", route.ReasonFamily},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			home, db, repo := newHome(t)
+			_, objID := seedRepo(t, db, repo, "true")
+			if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"review_model_selection":{"default":"require_different"},"engines":{"changed":{"base_url":"https://example.test","default_model":"new-model","models":{"sonnet":"new-model"}}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dev := model.Card{ID: "dev", Objective: objID, Kind: model.KindDev, Title: "dev", Status: model.CardDone}
+			if err := db.CreateCard(ctx, &dev); err != nil {
+				t.Fatal(err)
+			}
+			ch := model.Channel{ID: "author", Runner: model.RunnerClaude, Health: model.HealthOK}
+			if err := db.CreateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			author := model.Attempt{ID: "author", Card: dev.ID, Outcome: model.OutcomePassed, Route: model.Route{Channel: ch.ID, Model: tc.authorModel}}
+			if err := db.CreateAttempt(ctx, &author); err != nil {
+				t.Fatal(err)
+			}
+			review := model.Card{ID: "rv-dev", Objective: objID, Kind: model.KindReview, Tier: model.TierT1, AuthorFamily: "author-family", Deps: []string{dev.ID}}
+			review.Channel, review.Model = "reviewer", tc.candidate
+			channels := []model.Channel{{ID: "reviewer", Runner: model.RunnerClaude, Models: []string{tc.candidate}, Family: tc.family, Health: model.HealthOK}}
+			pos := []model.Positioning{{Model: tc.candidate, Tiers: []model.Tier{model.TierT1}}}
+			assertRejects := func() {
+				t.Helper()
+				policy, err := loop.LoadConfig(home).ReviewModelSelection.Routing(ctx, db, home, review)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rt, why, err := route.Select(ctx, route.Request{Card: review, Channels: channels, Positioning: pos, ReviewRouting: policy})
+				if !errors.Is(err, route.ErrNoCandidate) || len(why.Filtered) != 1 || why.Filtered[0].Reason != tc.rejection {
+					t.Fatalf("got %+v (%+v), author model=%q, err=%v; want %s", rt, why, policy.AuthorModel, err, tc.rejection)
+				}
+			}
+			assertRejects()
+			ch.EngineProfile = "changed"
+			if err := db.UpdateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			assertRejects()
+		})
+	}
+}

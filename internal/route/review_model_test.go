@@ -52,3 +52,26 @@ func TestReviewModelModes(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewModelChannelOnlyRetry(t *testing.T) {
+	req := Request{
+		Card: model.Card{Kind: model.KindReview, Tier: model.TierT1},
+		Channels: []model.Channel{
+			{ID: "preferred", Models: []string{"author", "reviewer"}, Health: model.HealthOK},
+		},
+		Positioning: []model.Positioning{
+			{Model: "author", Tiers: []model.Tier{model.TierT1}},
+			{Model: "reviewer", Tiers: []model.Tier{model.TierT1}, Preference: 1},
+		},
+		ReviewRouting: ReviewRouting{Mode: RequireDifferent, AuthorModel: "author"},
+	}
+	initial, _, err := Select(t.Context(), req)
+	if err != nil || initial.Model != "reviewer" {
+		t.Fatalf("initial route %v, err %v", initial, err)
+	}
+	req.Card.Channel = initial.Channel
+	got, why, err := Select(t.Context(), req)
+	if err != nil || got != initial || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonAuthorModel {
+		t.Fatalf("retry route %v, reason %+v, err %v; want %v", got, why, err, initial)
+	}
+}

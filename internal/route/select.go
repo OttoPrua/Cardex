@@ -31,7 +31,9 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
 		reason := emptyReason()
-		if req.CheckPinnedPool {
+		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
+		channelOnlyReview := strictReview && modelName == ""
+		if req.CheckPinnedPool && !channelOnlyReview {
 			channels := make([]model.Channel, 0, len(req.Channels))
 			for _, ch := range req.Channels {
 				if (channelID != "" && ch.ID != channelID) || (modelName != "" && channelID == "" && !offers(ch, modelName)) {
@@ -56,7 +58,13 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			}
 			return model.Route{}, emptyReason(), err
 		}
-		if req.ReviewRouting.Mode == RequireDifferent {
+		if channelOnlyReview {
+			var ok bool
+			chosen, ok = chooseReviewChannelModel(req, ch, chosen, &reason)
+			if !ok {
+				return model.Route{}, reason, ErrNoCandidate
+			}
+		} else if strictReview {
 			if conflict := ReviewAuthorConflict(req, ch, chosen); conflict != "" {
 				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: conflict})
 				return model.Route{}, reason, ErrNoCandidate
@@ -119,6 +127,27 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	}
 	win := kept[0]
 	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
+}
+
+func chooseReviewChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
+	names := ch.Models
+	if len(names) == 0 {
+		names = []string{first}
+	}
+	for _, name := range names {
+		if ch.HealthBlocksModel(name) {
+			continue
+		}
+		rejection := ReviewAuthorConflict(req, ch, name)
+		if req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+			rejection = ReasonExhaustionPool
+		}
+		if rejection == "" {
+			return name, true
+		}
+		reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: rejection})
+	}
+	return "", false
 }
 
 type ranked struct {

@@ -162,7 +162,7 @@ func reviewBody(plan reviewPlan, family string) string {
 		fmt.Fprintf(&b, "复核模式：review，档位 %s（%s）。\n", plan.Tier, plan.Why)
 	}
 	if family != "" {
-		fmt.Fprintf(&b, "作者模型族：%s。优先换族复核；没有别族可用时允许同族，最后才是同模型新会话。\n", family)
+		fmt.Fprintf(&b, "作者模型族：%s。\n", family)
 	}
 	return b.String()
 }

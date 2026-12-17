@@ -87,7 +87,7 @@ func explainNoCandidate(ctx context.Context, card model.Card, obj model.Objectiv
 		out.Hint = "approve the starter proposal: cardex positioning proposals, then cardex positioning approve <id> (or cardex positioning propose first)"
 		return out, true
 	}
-	_, why, err := route.Select(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, "", now))
+	_, why, err := route.Select(ctx, reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, "", now)))
 	if err == nil {
 		return out, false
 	}
@@ -127,6 +127,8 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 		}
 		var h string
 		switch f.Reason {
+		case route.ReasonAuthorModel, route.ReasonFamily:
+			h = "make a different reviewer available or change review_model_selection in config.json"
 		case route.ReasonHealth:
 			if health[f.Channel] == string(model.HealthAuthFailed) {
 				h = "channel " + f.Channel + " is not logged in: log in to its CLI, then cardex channel set -id " + f.Channel + " -health ok"
@@ -193,6 +195,11 @@ func (r *Runner) noteNoCandidate(ctx context.Context, db *store.Store, card mode
 	if errors.As(err, &refusal) {
 		ex, ok = describeFiltered(noCandidateExplanation{Card: card.ID, Tier: string(refusal.tier)}, channels, refusal.reason)
 	} else {
+		var readErr error
+		ctx, readErr = r.withReviewRouting(ctx, db, card)
+		if readErr != nil {
+			return
+		}
 		ex, ok = explainNoCandidate(ctx, card, obj, channels, pos, inUse, quotas, r.now())
 	}
 	if !ok {

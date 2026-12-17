@@ -442,7 +442,8 @@ func (st *step) priorReview(cardID string) (model.Card, bool) {
 	}
 	if d := bestAttempt.RouteReason.Dispatch; d != nil {
 		channel, modelName := d.Channel, d.Model
-		if best.Channel == "" && best.Model == "" {
+		if best.Channel == "" && best.Model == "" &&
+			((channel != "" && channel != bestAttempt.Route.Channel) || (modelName != "" && modelName != bestAttempt.Route.Model)) {
 			// Older attempts could record an objective pin that routing ignored.
 			channel, modelName = route.EffectivePin(route.Request{
 				Card: best, Objective: model.Objective{Channel: channel, Model: modelName},

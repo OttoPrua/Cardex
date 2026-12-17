@@ -33,6 +33,24 @@ type pinRelease struct {
 	failoverOrigin string
 }
 
+type reviewRoutingKey struct{}
+
+func (r *Runner) withReviewRouting(ctx context.Context, db *store.Store, card model.Card) (context.Context, error) {
+	if card.Kind != model.KindReview || ctx.Value(reviewRoutingKey{}) != nil {
+		return ctx, nil
+	}
+	policy, err := loop.LoadConfig(r.Home).ReviewModelSelection.Routing(ctx, db, card)
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, reviewRoutingKey{}, policy), nil
+}
+
+func reviewRequest(ctx context.Context, req route.Request) route.Request {
+	req.ReviewRouting, _ = ctx.Value(reviewRoutingKey{}).(route.ReviewRouting)
+	return req
+}
+
 // resolveLaunchRoute reuses the route recorded on the latest launch_failed
 // event since the last successful start when the effective spec is not an
 // explicit channel. Card channel or model is that spec; otherwise the
@@ -53,13 +71,17 @@ func (r *Runner) resolveLaunchRoute(ctx context.Context, db *store.Store, card m
 		}
 		return rt, reason, pinRelease{}, false, err
 	}
+	ctx, err := r.withReviewRouting(ctx, db, card)
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
 	if len(route.ExplicitCompatibleHold(launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))) != 0 {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, true, r.holdExplicitCompatibleCard(ctx, db, card, obj, card)
 	}
 	if _, _, _, held := loop.ReviewHold(card); held {
 		return r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
-	channel, modelName := route.EffectivePin(launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	channel, modelName := route.EffectivePin(reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now())))
 	if card.Channel == "" && card.Model == "" {
 		obj.Channel, obj.Model = channel, modelName
 	}
@@ -115,6 +137,13 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		modelName = ch.Models[0]
 	}
 	rt := model.Route{Channel: ch.ID, Model: modelName}
+	req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	if conflict := route.ReviewAuthorConflict(req, ch, modelName); conflict != "" {
+		_, pinModel := route.EffectivePin(req)
+		if req.ReviewRouting.Mode == route.RequireDifferent || conflict == route.ReasonAuthorModel && pinModel == "" {
+			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+		}
+	}
 	if r.poolPolicy(ctx, channels).PoolBlocked(rt.Channel, rt.Model) {
 		chosen, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 		reason.Filtered = append(reason.Filtered, poolRefusal(rt.Channel, rt.Model).Filtered...)
@@ -126,14 +155,14 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if ch.Concurrency > 0 && inUse[saved.Channel] >= ch.Concurrency {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
-	_, pinModel := route.EffectivePin(launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	_, pinModel := route.EffectivePin(req)
 	pinned := pinModel != "" && pinModel == rt.Model
 	tier := model.TierNone
 	if card.Kind == model.KindReview {
 		// Recover the tier of the retained model, including a borrowed tier.
 		tier = dispatchExpectation(card, obj, classified, channels, pos).Tier
 		ch.Models = []string{modelName}
-		_, proof, err := route.Select(ctx, launchRequest(card, obj, []model.Channel{ch}, pos, nil, nil, classified, r.now()))
+		_, proof, err := route.Select(ctx, reviewRequest(ctx, launchRequest(card, obj, []model.Channel{ch}, pos, nil, nil, classified, r.now())))
 		if err == nil && proof.SelectedTier(rt) != model.TierNone {
 			tier = proof.SelectedTier(rt)
 		}
@@ -303,7 +332,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 	if len(route.ExplicitCompatibleHold(launchRequest(probe, obj, channels, pos, inUse, quotas, classified, r.now()))) != 0 {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, true, r.holdExplicitCompatibleCard(ctx, db, card, obj, probe)
 	}
-	probe.Channel, probe.Model = route.EffectivePin(launchRequest(probe, obj, channels, pos, inUse, quotas, classified, r.now()))
+	probe.Channel, probe.Model = route.EffectivePin(reviewRequest(ctx, launchRequest(probe, obj, channels, pos, inUse, quotas, classified, r.now())))
 
 	routed := channels
 	if probe.Channel != "" || probe.Model != "" {
@@ -333,7 +362,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 	}
 
-	req := launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now())
+	req := reviewRequest(ctx, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now()))
 	req.Objective.Channel, req.Objective.Model = "", ""
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	if req.SubscriptionPolicy != nil && len(req.SubscriptionPolicy.PoolBlocks) > 0 {
@@ -416,7 +445,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	req := launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now())
+	req := reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now()))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	var poolFiltered []model.FilteredCandidate
 	if probe.Channel != "" && req.SubscriptionPolicy.PoolBlocked(probe.Channel, pinnedModel(routed, probe.Channel, probe.Model)) {
@@ -494,7 +523,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			probeObj.Channel, probeObj.Model = "", ""
 		}
 		var err2 error
-		req := launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now())
+		req := reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))
 		req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 		rt, reason, err2 = chooseRoute(ctx, req)
 		if err2 == nil {

@@ -369,6 +369,7 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 
 	if channel.Runner == model.RunnerClaude {
+		attempt.RouteReason.ResolvedModel = spec.Model
 		if profile, ok := runner.ParseEngineProfile(spec.Script); ok {
 			attempt.RouteReason.ResolvedModel = runner.MapEngineModel(profile, spec.Model)
 		}

@@ -95,7 +95,10 @@ func TestReviewModelSelectionRejectsEngineAlias(t *testing.T) {
 	if err := db.CreateChannel(ctx, &ch); err != nil {
 		t.Fatal(err)
 	}
-	author := model.Attempt{ID: "author", Card: dev.ID, Outcome: model.OutcomePassed, Route: model.Route{Channel: ch.ID, Model: "sonnet"}}
+	author := model.Attempt{
+		ID: "author", Card: dev.ID, Outcome: model.OutcomePassed, Route: model.Route{Channel: ch.ID, Model: "sonnet"},
+		RouteReason: model.RouteReason{ResolvedModel: "kimi-for-coding"},
+	}
 	if err := db.CreateAttempt(ctx, &author); err != nil {
 		t.Fatal(err)
 	}
@@ -115,10 +118,6 @@ func TestReviewModelSelectionRejectsEngineAlias(t *testing.T) {
 	assertRejectsAlias()
 
 	// The host snapshot takes precedence if the author's channel is later reconfigured.
-	author.RouteReason.ResolvedModel = "kimi-for-coding"
-	if err := db.UpdateAttempt(ctx, &author); err != nil {
-		t.Fatal(err)
-	}
 	changed := ch
 	changed.EngineProfile = "glm-cn"
 	if err := db.UpdateChannel(ctx, &changed); err != nil {
@@ -181,6 +180,7 @@ func TestReviewModelSelectionUsesHistoricalAuthor(t *testing.T) {
 		name, authorModel, candidate, family, rejection string
 	}{
 		{"family_only", "", "opus", "author-family", route.ReasonFamily},
+		{"named_model", "sonnet", "sonnet", "other-family", route.ReasonAuthorModel},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()

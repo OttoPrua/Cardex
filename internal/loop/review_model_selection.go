@@ -82,20 +82,8 @@ func (c ReviewModelSelectionConfig) Routing(ctx context.Context, db *store.Store
 	policy.AuthorModel = strings.TrimSpace(author.RouteReason.ResolvedModel)
 	if policy.AuthorModel == "" {
 		policy.AuthorModel = strings.TrimSpace(author.Route.Model)
-		if policy.AuthorModel == "" {
-			return policy, nil
-		}
-		policy.ResolveModel = reviewModelResolver(home)
-		if author.Route.Channel != "" {
-			ch, err := db.GetChannel(ctx, author.Route.Channel)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return route.ReviewRouting{}, err
-			}
-			if err == nil {
-				policy.AuthorModel = policy.ResolveModel(ch, policy.AuthorModel)
-			}
-		}
-	} else {
+	}
+	if policy.AuthorModel != "" {
 		policy.ResolveModel = reviewModelResolver(home)
 	}
 	return policy, nil

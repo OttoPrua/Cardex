@@ -122,7 +122,8 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: policy,
 	}, probe, now)
 	if card.Kind == model.KindReview {
-		req.ReviewRouting, err = LoadConfig(rankingDir(ctx)).ReviewModelSelection.Routing(ctx, db, card)
+		home := rankingDir(ctx)
+		req.ReviewRouting, err = LoadConfig(home).ReviewModelSelection.Routing(ctx, db, home, card)
 	}
 	return req, err
 }

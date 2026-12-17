@@ -75,3 +75,55 @@ func TestReviewModelSelectionBySubjectKind(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewModelSelectionRejectsEngineAlias(t *testing.T) {
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	_, objID := seedRepo(t, db, repo, "true")
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"review_model_selection":{"default":"require_different"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dev := model.Card{ID: "dev", Objective: objID, Kind: model.KindDev, Title: "dev", Status: model.CardDone}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	ch := model.Channel{ID: "kimi", Runner: model.RunnerClaude, EngineProfile: "kimi", Models: []string{"sonnet", "haiku", "opus"}, Health: model.HealthOK}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	author := model.Attempt{ID: "author", Card: dev.ID, Outcome: model.OutcomePassed, Route: model.Route{Channel: ch.ID, Model: "sonnet"}}
+	if err := db.CreateAttempt(ctx, &author); err != nil {
+		t.Fatal(err)
+	}
+	review := model.Card{ID: "rv-dev", Objective: objID, Kind: model.KindReview, Tier: model.TierT1, Deps: []string{dev.ID}}
+	pos := []model.Positioning{
+		{Model: "haiku", Tiers: []model.Tier{model.TierT1}},
+		{Model: "opus", Tiers: []model.Tier{model.TierT1}, Preference: 1},
+	}
+	r := New(home)
+	assertRejectsAlias := func() {
+		t.Helper()
+		rt, why, _, settled, err := r.resolveLaunchRoute(ctx, db, review, obj, []model.Channel{ch}, pos, nil, nil, model.TierNone)
+		if err != nil || settled || rt.Model != "opus" || len(why.Filtered) != 1 || why.Filtered[0].Reason != route.ReasonAuthorModel {
+			t.Fatalf("got %+v (%+v), settled=%v, err=%v; want opus and a same-model refusal for haiku", rt, why, settled, err)
+		}
+	}
+	assertRejectsAlias()
+
+	// The host snapshot takes precedence if the author's channel is later reconfigured.
+	author.RouteReason.ResolvedModel = "kimi-for-coding"
+	if err := db.UpdateAttempt(ctx, &author); err != nil {
+		t.Fatal(err)
+	}
+	changed := ch
+	changed.EngineProfile = "glm-cn"
+	if err := db.UpdateChannel(ctx, &changed); err != nil {
+		t.Fatal(err)
+	}
+	ch.ID = "kimi-review"
+	assertRejectsAlias()
+}

@@ -15,15 +15,19 @@ func (m ReviewModelMode) Valid() bool {
 }
 
 type ReviewRouting struct {
-	Mode        ReviewModelMode
-	AuthorModel string
+	Mode         ReviewModelMode
+	AuthorModel  string
+	ResolveModel func(model.Channel, string) string
 }
 
-func reviewAuthorReason(req Request, name, family string) string {
+func reviewAuthorReason(req Request, ch model.Channel, name, family string) string {
 	if req.Card.Kind != model.KindReview || req.ReviewRouting.Mode == AllowSame {
 		return ""
 	}
 	if author := req.ReviewRouting.AuthorModel; author != "" {
+		if resolve := req.ReviewRouting.ResolveModel; resolve != nil {
+			name = resolve(ch, name)
+		}
 		if name == author {
 			return ReasonAuthorModel
 		}
@@ -44,5 +48,5 @@ func ReviewAuthorConflict(req Request, ch model.Channel, name string) string {
 			break
 		}
 	}
-	return reviewAuthorReason(req, name, family)
+	return reviewAuthorReason(req, ch, name, family)
 }

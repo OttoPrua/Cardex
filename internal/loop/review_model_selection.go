@@ -9,6 +9,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/route"
+	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -39,7 +40,7 @@ func applyReviewModelSelection(cfg *Config, raw json.RawMessage) {
 	cfg.ReviewModelSelection = c
 }
 
-func (c ReviewModelSelectionConfig) Routing(ctx context.Context, db *store.Store, card model.Card) (route.ReviewRouting, error) {
+func (c ReviewModelSelectionConfig) Routing(ctx context.Context, db *store.Store, home string, card model.Card) (route.ReviewRouting, error) {
 	if card.Kind != model.KindReview {
 		return route.ReviewRouting{}, nil
 	}
@@ -75,6 +76,35 @@ func (c ReviewModelSelectionConfig) Routing(ctx context.Context, db *store.Store
 			author = a
 		}
 	}
-	policy.AuthorModel = strings.TrimSpace(author.Route.Model)
+	if author.ID == "" {
+		return policy, nil
+	}
+	policy.ResolveModel = reviewModelResolver(home)
+	policy.AuthorModel = strings.TrimSpace(author.RouteReason.ResolvedModel)
+	if policy.AuthorModel == "" {
+		policy.AuthorModel = strings.TrimSpace(author.Route.Model)
+		if author.Route.Channel != "" {
+			ch, err := db.GetChannel(ctx, author.Route.Channel)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return route.ReviewRouting{}, err
+			}
+			if err == nil {
+				policy.AuthorModel = policy.ResolveModel(ch, policy.AuthorModel)
+			}
+		}
+	}
 	return policy, nil
+}
+
+func reviewModelResolver(home string) func(model.Channel, string) string {
+	invalid, loaded, engines, _ := runner.LoadEngineConfig(home)
+	return func(ch model.Channel, name string) string {
+		if ch.Runner == model.RunnerClaude && ch.EngineProfile != "" {
+			raw, _ := runner.ResolveEngineJSON(invalid, loaded, engines, ch.EngineProfile)
+			if profile, ok := runner.ParseEngineProfile(raw); ok {
+				return runner.MapEngineModel(profile, name)
+			}
+		}
+		return name
+	}
 }

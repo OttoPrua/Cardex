@@ -300,7 +300,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	if !knownModel && found {
 		knownModel = true
 	}
-	if reviewAuthorReason(req, modelToUse, family) != "" {
+	if reviewAuthorReason(req, ch, modelToUse, family) != "" {
 		return true
 	}
 	if knownModel && !hasCaps(caps, req.Card.Requires) {
@@ -467,7 +467,7 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 			est, known := fetchEst(ctx, req.Quota, ch.ID)
 			cands = append(cands, cand{
 				ch: ch, modelName: row.Model, family: fam, tier: tier, pref: row.Preference, est: est, known: known,
-				authorConflict: reviewAuthorReason(req, row.Model, fam),
+				authorConflict: reviewAuthorReason(req, ch, row.Model, fam),
 			})
 		}
 	}

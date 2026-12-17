@@ -39,7 +39,7 @@ func (r *Runner) withReviewRouting(ctx context.Context, db *store.Store, card mo
 	if card.Kind != model.KindReview || ctx.Value(reviewRoutingKey{}) != nil {
 		return ctx, nil
 	}
-	policy, err := loop.LoadConfig(r.Home).ReviewModelSelection.Routing(ctx, db, card)
+	policy, err := loop.LoadConfig(r.Home).ReviewModelSelection.Routing(ctx, db, r.Home, card)
 	if err != nil {
 		return ctx, err
 	}

@@ -75,6 +75,18 @@ func assertDesignFailure(t *testing.T, kind model.CardKind, accept bool, class m
 	t.Helper()
 	ctx, home, db, repo, obj := dispositionHome(t)
 	seedRoutes(t, db)
+	if kind == model.KindSpike {
+		rows, err := db.ListPositioning(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			row.Capabilities = append(row.Capabilities, "exec")
+			if err := db.UpdatePositioning(ctx, &row); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	card := devCard(obj, "c")
 	card.Kind = kind
 	card.Tier = model.TierT1

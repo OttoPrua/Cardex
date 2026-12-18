@@ -32,8 +32,8 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
 		reason := emptyReason()
 		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
-		channelOnlyReview := strictReview && modelName == ""
-		if req.CheckPinnedPool && !channelOnlyReview {
+		choosePinnedModel := modelName == "" && (strictReview || needsExec(req.Card))
+		if req.CheckPinnedPool && !choosePinnedModel {
 			channels := make([]model.Channel, 0, len(req.Channels))
 			for _, ch := range req.Channels {
 				if (channelID != "" && ch.ID != channelID) || (modelName != "" && channelID == "" && !offers(ch, modelName)) {
@@ -58,11 +58,19 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			}
 			return model.Route{}, emptyReason(), err
 		}
-		if channelOnlyReview {
+		if choosePinnedModel {
 			var ok bool
-			chosen, ok = chooseReviewChannelModel(req, ch, chosen, &reason)
+			chosen, ok = chooseChannelModel(req, ch, chosen, &reason)
 			if !ok {
-				return model.Route{}, reason, ErrNoCandidate
+				for _, candidate := range reason.Filtered {
+					if candidate.Reason == ReasonExhaustionPool {
+						return model.Route{}, reason, ErrNoCandidate
+					}
+				}
+				if strictReview {
+					return model.Route{}, reason, ErrNoCandidate
+				}
+				return model.Route{}, reason, ErrPinnedUnavailable
 			}
 		} else if !ExecRequirementMet(req, chosen) {
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonCapability})
@@ -132,7 +140,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
 }
 
-func chooseReviewChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
+func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
 	names := ch.Models
 	if len(names) == 0 {
 		names = []string{first}
@@ -141,7 +149,10 @@ func chooseReviewChannelModel(req Request, ch model.Channel, first string, reaso
 		if ch.HealthBlocksModel(name) {
 			continue
 		}
-		rejection := ReviewAuthorConflict(req, ch, name)
+		rejection := ""
+		if req.ReviewRouting.Mode == RequireDifferent {
+			rejection = ReviewAuthorConflict(req, ch, name)
+		}
 		if req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
 			rejection = ReasonExhaustionPool
 		}

@@ -52,3 +52,25 @@ func TestSpikeRequiresExecutableRunner(t *testing.T) {
 		t.Fatalf("exec route not admitted: %+v %v", offer, err)
 	}
 }
+
+func TestSpikeSameChannelRetrySelectsExecutableModel(t *testing.T) {
+	req := Request{
+		Card: model.Card{Kind: model.KindSpike, Tier: model.TierT2, Requires: []string{"exec"}},
+		Channels: []model.Channel{{
+			ID: "shared", Models: []string{"chat-model", "exec-model"}, Health: model.HealthOK,
+		}},
+		Positioning: []model.Positioning{
+			{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
+			{Model: "exec-model", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}},
+		},
+	}
+	first, _, err := Select(t.Context(), req)
+	if err != nil || first.Model != "exec-model" {
+		t.Fatalf("initial route %+v: %v", first, err)
+	}
+	req.Card.Channel = first.Channel
+	retry, why, err := Select(t.Context(), req)
+	if err != nil || retry != first || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonCapability {
+		t.Fatalf("retry route %+v, reason %+v, err %v; want %+v", retry, why, err, first)
+	}
+}

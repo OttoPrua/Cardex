@@ -465,6 +465,9 @@ func TestDesignFileEntersIntegration(t *testing.T) {
 			if tc.kind == model.KindPlan || tc.kind == model.KindReplan {
 				text = "## 新卡\n```json\n[]\n```\n## 结论\nship the design\n"
 			}
+			if tc.kind == model.KindSpike {
+				text = "## 结论\nprobe returned the expected result\n## 执行依据\n命令：go test ./probe\n输出：ok probe\n"
+			}
 			if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte(text), 0o644); err != nil {
 				t.Fatal(err)
 			}

@@ -404,7 +404,11 @@ func loadNodes(ctx context.Context, in Input) (string, error) {
 			b.WriteString("当前开放问题：\n")
 			for _, q := range node.OpenQuestions {
 				if q.Status != model.OQAnswered {
-					fmt.Fprintf(&b, "- %s (%s / %s): %s\n", q.ID, q.Type, q.Status, q.Text)
+					text := q.Text
+					if q.Text != "" && strings.Contains(in.Card.Body, q.Text) {
+						text = "题面见卡片正文"
+					}
+					fmt.Fprintf(&b, "- %s (%s / %s): %s\n", q.ID, q.Type, q.Status, text)
 				}
 			}
 			if in.PreviousDesign != "" {

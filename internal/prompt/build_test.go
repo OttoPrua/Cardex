@@ -38,6 +38,11 @@ func TestDesignPromptNodeStateKeepsStablePrefix(t *testing.T) {
 	if before.StablePrefixDigest != after.StablePrefixDigest {
 		t.Fatalf("node state changed stable prefix: %s != %s", before.StablePrefixDigest, after.StablePrefixDigest)
 	}
+	in.Card.Body = "## 事实摘要\ncache size?\n"
+	out, err = Build(t.Context(), in)
+	if err != nil || strings.Count(out, "cache size?") != 1 || !strings.Contains(out, "- Q7 (fact / open): 题面见卡片正文") {
+		t.Fatalf("prompt did not link the QID without repeating the question: %v\n%s", err, out)
+	}
 }
 
 func TestBuildRevisionStableSegments(t *testing.T) {

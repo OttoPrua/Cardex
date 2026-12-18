@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -18,6 +19,15 @@ type manualPinRecord struct {
 func (s *Store) recordManualPin(ctx context.Context, c *model.Card) error {
 	if c == nil || (c.ManualChannel == "" && c.ManualModel == "") {
 		return nil
+	}
+	return s.SetManualPin(ctx, c)
+}
+
+// SetManualPin records the operator channel/model pin for an existing card.
+// Empty channel and model clear the pin so later loads do not revive an older one.
+func (s *Store) SetManualPin(ctx context.Context, c *model.Card) error {
+	if c == nil || c.ID == "" {
+		return fmt.Errorf("card id required")
 	}
 	raw, err := json.Marshal(manualPinRecord{Channel: c.ManualChannel, Model: c.ManualModel})
 	if err != nil {

@@ -117,10 +117,15 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 			omit = ""
 		}
 	}
-	return BuildRouteRequest(RouteInputs{
+	req := BuildRouteRequest(RouteInputs{
 		Objective: obj, Channels: withoutChannel(channels, omit), Positioning: rows, InUse: inUse,
 		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: policy,
-	}, probe, now), nil
+	}, probe, now)
+	if card.Kind == model.KindReview {
+		home := rankingDir(ctx)
+		req.ReviewRouting, err = LoadConfig(home).ReviewModelSelection.Routing(ctx, db, home, card)
+	}
+	return req, err
 }
 
 func restoreSubscriptionCarriers(excluded map[string]bool, card model.Card, channels []model.Channel,

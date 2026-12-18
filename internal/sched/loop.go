@@ -957,6 +957,12 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	var releaseRecheck func()
 	recheckExclusions := map[model.Route]bool{}
 	resolveCtx := context.WithValue(ctx, recheckExclusionsKey{}, recheckExclusions)
+	if !card.StrictComparison() {
+		resolveCtx, err = r.withReviewRouting(resolveCtx, db, card)
+		if err != nil {
+			return "", err
+		}
+	}
 	for {
 		var settled bool
 		rt, reason, rel, settled, err = r.resolveLaunchRoute(resolveCtx, db, card, obj, channels, pos, inUse, quotas, classified)
@@ -998,7 +1004,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 		}()
 	}
-	d := dispatchExpectation(card, obj, classified, channels, pos)
+	d := dispatchExpectationFor(reviewRequest(resolveCtx, routingRequest(card, obj, channels, pos)), classified)
 	if ch, ok := channelByID(channels, rt.Channel); ok {
 		d.Runner = ch.Runner
 		d.CompatibleBindingID = runner.CompatibleBindingID(ch.EngineProfile)
@@ -1351,6 +1357,11 @@ func routingRequest(card model.Card, obj model.Objective, channels []model.Chann
 }
 
 func dispatchExpectation(card model.Card, obj model.Objective, classified model.Tier, channels []model.Channel, pos []model.Positioning) model.RouteDispatch {
+	return dispatchExpectationFor(routingRequest(card, obj, channels, pos), classified)
+}
+
+func dispatchExpectationFor(req route.Request, classified model.Tier) model.RouteDispatch {
+	card := req.Card
 	if card.StrictComparison() {
 		_, digest := card.ComparisonInput()
 		return model.RouteDispatch{Channel: card.Channel, Model: card.Model, StrictComparison: true, ComparisonInputDigest: digest}
@@ -1376,7 +1387,8 @@ func dispatchExpectation(card model.Card, obj model.Objective, classified model.
 			}
 		}
 	}
-	d.Channel, d.Model = route.EffectivePin(routingRequest(card, obj, channels, pos))
+	req.Card = card
+	d.Channel, d.Model = route.EffectivePin(req)
 	return d
 }
 

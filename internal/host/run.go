@@ -368,6 +368,13 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 	}
 
+	if channel.Runner == model.RunnerClaude {
+		attempt.RouteReason.ResolvedModel = spec.Model
+		if profile, ok := runner.ParseEngineProfile(spec.Script); ok {
+			attempt.RouteReason.ResolvedModel = runner.MapEngineModel(profile, spec.Model)
+		}
+	}
+
 	// Legacy launch keeps its existing proxy behavior. API1 uses one
 	// attempt-scoped local transport and no configured/inherited proxy.
 	if !apiIsolated {

@@ -49,8 +49,43 @@ func (d Deps) dispatchResearch(ctx context.Context, obj model.Objective) error {
 		if unfinishedResearch(cards, node.ID) {
 			continue
 		}
+		reused := false
+		for i := range node.OpenQuestions {
+			q := &node.OpenQuestions[i]
+			if q.Type != model.OQFact || q.Status != model.OQOpen || q.Asks > 0 {
+				continue
+			}
+			fk := objectiveFactKey(node, q.Text)
+			if fk == "" {
+				continue
+			}
+			fact, found, err := d.Store.GetObjectiveFact(ctx, obj.ID, fk)
+			if err != nil {
+				return err
+			}
+			if !found {
+				continue
+			}
+			if fact.Status == "answered" && strings.TrimSpace(fact.Answer) != "" {
+				q.Answer = fact.Answer
+				q.Evidence = fact.Evidence
+				q.CitedPaths = append([]string{}, fact.CitedPaths...)
+				q.Confidence = fact.Confidence
+				q.Commit = fact.Commit
+				q.Status = model.OQAnswered
+				reused = true
+			} else if fact.Status == "researching" && hasActiveCard(cards, fact.SourceCardID) {
+				q.Status = model.OQResearching
+				reused = true
+			}
+		}
 		groups := groupFacts(node.OpenQuestions)
 		if len(groups) == 0 {
+			if reused {
+				if err := d.Store.UpdateNode(ctx, &node); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		for _, g := range groups {
@@ -76,6 +111,18 @@ func (d Deps) dispatchResearch(ctx context.Context, obj model.Objective) error {
 				for j := range node.OpenQuestions {
 					if node.OpenQuestions[j].ID == q.ID {
 						node.OpenQuestions[j].Status = model.OQResearching
+					}
+				}
+				if fk := objectiveFactKey(node, q.Text); fk != "" {
+					if err := d.Store.UpsertObjectiveFact(ctx, model.ObjectiveFact{
+						ObjectiveID:  obj.ID,
+						FactKey:      fk,
+						QuestionText: q.Text,
+						SourceNodeID: node.ID,
+						SourceCardID: card.ID,
+						Status:       "researching",
+					}); err != nil {
+						return err
 					}
 				}
 			}
@@ -108,6 +155,12 @@ func (d Deps) absorbResearch(ctx context.Context, obj model.Objective, card mode
 		return err
 	}
 	blocks := parseFactSection(splitSections(text)["事实"])
+	type sharedUpdate struct {
+		factKey  string
+		q        model.OpenQuestion
+		answered bool
+	}
+	var updates []sharedUpdate
 	for _, id := range ids {
 		b, ok := blocks[id]
 		if !ok {
@@ -118,10 +171,75 @@ func (d Deps) absorbResearch(ctx context.Context, obj model.Objective, card mode
 				continue
 			}
 			applyBlock(&node.OpenQuestions[i], b, base)
+			if fk := objectiveFactKey(node, node.OpenQuestions[i].Text); fk != "" {
+				answered := node.OpenQuestions[i].Status == model.OQAnswered && strings.TrimSpace(node.OpenQuestions[i].Answer) != ""
+				updates = append(updates, sharedUpdate{factKey: fk, q: node.OpenQuestions[i], answered: answered})
+			}
 		}
 	}
 	if err := d.Store.UpdateNode(ctx, &node); err != nil {
 		return err
+	}
+	if len(updates) > 0 {
+		siblings, err := d.Store.ListNodes(ctx, obj.ID)
+		if err != nil {
+			return err
+		}
+		for _, u := range updates {
+			if u.answered {
+				if err := d.Store.UpsertObjectiveFact(ctx, model.ObjectiveFact{
+					ObjectiveID:  obj.ID,
+					FactKey:      u.factKey,
+					QuestionText: u.q.Text,
+					Answer:       u.q.Answer,
+					Evidence:     u.q.Evidence,
+					CitedPaths:   append([]string{}, u.q.CitedPaths...),
+					Confidence:   u.q.Confidence,
+					Commit:       u.q.Commit,
+					SourceNodeID: node.ID,
+					SourceCardID: card.ID,
+					Status:       "answered",
+				}); err != nil {
+					return err
+				}
+			} else {
+				if err := d.Store.DeleteResearchingObjectiveFact(ctx, obj.ID, u.factKey, card.ID); err != nil {
+					return err
+				}
+			}
+			if !strings.HasPrefix(u.factKey, "obj:") {
+				continue
+			}
+			for _, sib := range siblings {
+				if sib.ID == node.ID {
+					continue
+				}
+				dirty := false
+				for j := range sib.OpenQuestions {
+					sq := &sib.OpenQuestions[j]
+					if sq.Type != model.OQFact || objectiveFactKey(sib, sq.Text) != u.factKey {
+						continue
+					}
+					if u.answered && (sq.Status == model.OQResearching || sq.Status == model.OQOpen) {
+						sq.Answer = u.q.Answer
+						sq.Evidence = u.q.Evidence
+						sq.CitedPaths = append([]string{}, u.q.CitedPaths...)
+						sq.Confidence = u.q.Confidence
+						sq.Commit = u.q.Commit
+						sq.Status = model.OQAnswered
+						dirty = true
+					} else if !u.answered && sq.Status == model.OQResearching {
+						sq.Status = model.OQOpen
+						dirty = true
+					}
+				}
+				if dirty {
+					if err := d.Store.UpdateNode(ctx, &sib); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 	fresh, err := d.Store.GetCard(ctx, card.ID)
 	if err != nil {
@@ -303,4 +421,40 @@ func normPath(p string) string {
 	p = filepath.ToSlash(strings.TrimSpace(p))
 	p = strings.TrimPrefix(p, "./")
 	return p
+}
+
+var relativeFactPronouns = []string{
+	"本模块", "该模块", "当前模块",
+	"本节点", "该节点", "当前节点",
+	"该接口", "本接口", "此接口",
+	"本文件", "该文件", "当前文件",
+	"本组件", "该组件", "当前组件",
+	"这里",
+	"this module", "current module", "this component", "this file", "this endpoint", "this node",
+}
+
+func objectiveFactKey(node model.DesignNode, text string) string {
+	norm := dedupKey(text)
+	if norm == "" {
+		return ""
+	}
+	low := strings.ToLower(norm)
+	for _, p := range relativeFactPronouns {
+		if strings.Contains(low, p) {
+			return "node:" + node.ID + ":" + norm
+		}
+	}
+	return "obj:" + norm
+}
+
+func hasActiveCard(cards []model.Card, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, c := range cards {
+		if c.ID == id {
+			return !terminalCard(c.Status)
+		}
+	}
+	return false
 }

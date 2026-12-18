@@ -768,17 +768,103 @@ func applyBlock(q *model.OpenQuestion, b factBlock, commit string) {
 	q.Status = model.OQAnswered
 }
 
-func nextQID(qs []model.OpenQuestion) string {
-	max := 0
-	for _, q := range qs {
-		if strings.HasPrefix(q.ID, "Q") {
-			n, err := strconv.Atoi(q.ID[1:])
-			if err == nil && n > max {
-				max = n
-			}
+const maxActiveOpenQuestions = 15
+
+func qidNum(id string) int {
+	if !strings.HasPrefix(id, "Q") {
+		return 0
+	}
+	n, err := strconv.Atoi(id[1:])
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func nextQID(n *model.DesignNode) string {
+	max := n.NextQIDSeq
+	for _, q := range n.OpenQuestions {
+		if num := qidNum(q.ID); num > max {
+			max = num
 		}
 	}
-	return "Q" + strconv.Itoa(max+1)
+	n.NextQIDSeq = max + 1
+	return "Q" + strconv.Itoa(n.NextQIDSeq)
+}
+
+func activeOpenQuestionCount(qs []model.OpenQuestion) int {
+	count := 0
+	for _, q := range qs {
+		if q.Status != model.OQAnswered {
+			count++
+		}
+	}
+	return count
+}
+
+func normalizeQuestionCompact(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(dedupKey(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func questionGrams(compact string) map[string]struct{} {
+	runes := []rune(compact)
+	out := make(map[string]struct{}, len(runes))
+	if len(runes) == 0 {
+		return out
+	}
+	if len(runes) == 1 {
+		out[string(runes)] = struct{}{}
+		return out
+	}
+	for i := 0; i < len(runes)-1; i++ {
+		out[string(runes[i:i+2])] = struct{}{}
+	}
+	return out
+}
+
+func nearDuplicateQuestion(a, b string) bool {
+	ka, kb := dedupKey(a), dedupKey(b)
+	if ka == "" || kb == "" {
+		return false
+	}
+	if ka == kb {
+		return true
+	}
+	ca, cb := normalizeQuestionCompact(ka), normalizeQuestionCompact(kb)
+	if ca == "" || cb == "" {
+		return false
+	}
+	if ca == cb {
+		return true
+	}
+	ra, rb := []rune(ca), []rune(cb)
+	minLen, maxLen := len(ra), len(rb)
+	if minLen > maxLen {
+		minLen, maxLen = maxLen, minLen
+	}
+	if minLen >= 10 && float64(minLen)/float64(maxLen) >= 0.70 {
+		if strings.Contains(ca, cb) || strings.Contains(cb, ca) {
+			return true
+		}
+	}
+	ga, gb := questionGrams(ca), questionGrams(cb)
+	if len(ga) == 0 || len(gb) == 0 {
+		return false
+	}
+	inter := 0
+	for g := range ga {
+		if _, ok := gb[g]; ok {
+			inter++
+		}
+	}
+	total := len(ga) + len(gb)
+	return total > 0 && float64(2*inter)/float64(total) >= 0.72
 }
 
 func addOpenQuestion(n *model.DesignNode, text string, typ model.OpenQuestionType) (model.OpenQuestion, bool) {
@@ -787,12 +873,12 @@ func addOpenQuestion(n *model.DesignNode, text string, typ model.OpenQuestionTyp
 		return model.OpenQuestion{}, false
 	}
 	for _, q := range n.OpenQuestions {
-		if dedupKey(q.Text) == key {
+		if nearDuplicateQuestion(q.Text, text) {
 			return q, false
 		}
 	}
 	q := model.OpenQuestion{
-		ID:         nextQID(n.OpenQuestions),
+		ID:         nextQID(n),
 		Text:       strings.TrimSpace(text),
 		Type:       typ,
 		Status:     model.OQOpen,
@@ -803,6 +889,9 @@ func addOpenQuestion(n *model.DesignNode, text string, typ model.OpenQuestionTyp
 }
 
 func dropOpenQuestion(n *model.DesignNode, id string) {
+	if num := qidNum(id); num > n.NextQIDSeq {
+		n.NextQIDSeq = num
+	}
 	out := make([]model.OpenQuestion, 0, len(n.OpenQuestions))
 	for _, q := range n.OpenQuestions {
 		if q.ID == id {

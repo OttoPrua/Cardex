@@ -60,6 +60,7 @@ type DesignNode struct {
 	Layer            Layer            `json:"layer"`     // direction、module 或 detail。
 	Title            string           `json:"title,omitempty"`
 	DesignHoldReason string           `json:"design_hold_reason,omitempty"`
+	NextQIDSeq       int              `json:"next_qid_seq,omitempty"`
 	DocPath          string           `json:"doc_path"`       // 集成分支上的节点文档路径。
 	OpenQuestions    OpenQuestionList `json:"open_questions"` // 尚未关闭的问题。旧数据可以是字符串数组。
 	Status           NodeStatus       `json:"status"`         // drafting、freezable、frozen、reopened。
@@ -170,6 +171,9 @@ type RouteReason struct {
 	Shadow            *SoftAvoidRecord       `json:"shadow,omitempty"`
 	ResetBoost        *ResetBoostRecord      `json:"reset_boost,omitempty"`
 	SubscriptionRules []SubscriptionRuleHit  `json:"subscription_rules,omitempty"`
+	RequestedTier     Tier                   `json:"requested_tier,omitempty"`
+	ActualTier        Tier                   `json:"actual_tier,omitempty"`
+	BorrowReason      string                 `json:"borrow_reason,omitempty"`
 }
 
 type SubscriptionRuleHit struct {
@@ -233,6 +237,9 @@ type RouteDispatch struct {
 func (r RouteReason) SelectedTier(selected Route) Tier {
 	if r.Dispatch != nil && r.Dispatch.Tier != TierNone {
 		return r.Dispatch.ActualTier
+	}
+	if r.ActualTier != TierNone {
+		return r.ActualTier
 	}
 	for _, cand := range r.Candidates {
 		if cand.Channel == selected.Channel && cand.Model == selected.Model && cand.Tier.Rank() > 0 {
@@ -412,4 +419,20 @@ type Event struct {
 	Entity string          `json:"entity"` // 相关实体，形如 card:<id>。
 	Type   string          `json:"type"`   // 事件类型。
 	Data   json.RawMessage `json:"data"`   // 事件数据。
+}
+
+// ObjectiveFact stores a shared Research fact at objective granularity.
+type ObjectiveFact struct {
+	ObjectiveID  string    `json:"objective_id"`
+	FactKey      string    `json:"fact_key"`
+	QuestionText string    `json:"question_text"`
+	Answer       string    `json:"answer,omitempty"`
+	Evidence     string    `json:"evidence,omitempty"`
+	CitedPaths   []string  `json:"cited_paths,omitempty"`
+	Confidence   string    `json:"confidence,omitempty"`
+	Commit       string    `json:"commit,omitempty"`
+	SourceNodeID string    `json:"source_node_id,omitempty"`
+	SourceCardID string    `json:"source_card_id,omitempty"`
+	Status       string    `json:"status"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }

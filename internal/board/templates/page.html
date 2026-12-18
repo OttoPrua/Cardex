@@ -1035,7 +1035,7 @@ a.ic-title:hover{text-decoration:underline}
 {{if .Attempts}}<ul class="rows">
 {{range .Attempts}}<li class="attempt"><span class="k">attempt {{.ID}}</span>
 <div class="attempt-head"><span class="pill t-{{if .Ended}}{{tone .Outcome}}{{else}}live{{end}}">{{if .Outcome}}{{label .Outcome}}{{else if .Ended}}已结束{{else}}进行中{{end}}</span><span class="id">{{.ID}}</span><span class="spacer"></span><a class="btn" href="{{.LogTailURL}}">output.log</a></div>
-<div class="meta" style="margin-top:8px">{{with .Exit}}<span>退出码 <b class="chip">{{.}}</b></span>{{end}}{{if .BaseCommit}}<span>基于 <span class="chip">{{short .BaseCommit}}</span></span>{{end}}{{if .HeadCommit}}<span>产出 <span class="chip">{{short .HeadCommit}}</span></span>{{end}}</div>
+<div class="meta" style="margin-top:8px">{{if .TierLabel}}<span>档位 <b class="chip">{{.TierLabel}}</b></span>{{end}}{{with .Exit}}<span>退出码 <b class="chip">{{.}}</b></span>{{end}}{{if .BaseCommit}}<span>基于 <span class="chip">{{short .BaseCommit}}</span></span>{{end}}{{if .HeadCommit}}<span>产出 <span class="chip">{{short .HeadCommit}}</span></span>{{end}}</div>
 <span class="k">outcome {{.Outcome}} excerpt {{.ErrorExcerpt}} ended {{.Ended}} {{with .Exit}}exit {{.}} {{end}}base {{.BaseCommit}} head {{.HeadCommit}}</span>
 {{if .ErrorExcerpt}}<div class="excerpt">{{.ErrorExcerpt}}</div>{{end}}
 {{if .Events}}<details><summary>{{len .Events}} 条事件</summary><div class="events">{{range .Events}}<div class="ev"><span class="chip">{{.Type}}</span><code>{{.DataText}}</code><span class="k">event {{.Type}} {{.DataText}}</span></div>{{end}}</div></details>{{end}}

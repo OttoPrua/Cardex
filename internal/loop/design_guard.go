@@ -19,6 +19,7 @@ const (
 	designRate       = "design_rate_limit"
 	designLimit      = "design_round_limit"
 	designStagnant   = "design_stagnant"
+	designQuestionsOverflow = "open_questions_overflow"
 	designWindow     = 10 * time.Minute
 )
 

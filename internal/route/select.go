@@ -97,11 +97,17 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
 	kept, filtered := rankTier(ctx, req, tier, now, &sub, false)
+	borrowReason := ""
 	if len(kept) == 0 || allSameFamily(kept) {
 		// Also retain the legacy family-only borrow when the author model is unknown.
 		if next, ok := upOne(tier); ok && (req.Card.Kind != model.KindResearch || next != model.TierT1) {
 			more, extra := rankTier(ctx, req, next, now, &sub, true)
 			if len(kept) == 0 || (len(more) > 0 && !allSameFamily(more)) {
+				if len(kept) == 0 {
+					borrowReason = "tier_unavailable"
+				} else {
+					borrowReason = "same_family"
+				}
 				for _, item := range kept {
 					filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: item.authorConflict})
 				}
@@ -122,6 +128,11 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrNoCandidate
 	}
 	kept = sub.order(kept, &reason)
+	if kept[0].tier != tier && borrowReason != "" {
+		reason.RequestedTier = tier
+		reason.ActualTier = kept[0].tier
+		reason.BorrowReason = borrowReason
+	}
 	for _, item := range kept {
 		reason.Candidates = append(reason.Candidates, model.RouteCandidate{
 			Channel:    item.ch.ID,

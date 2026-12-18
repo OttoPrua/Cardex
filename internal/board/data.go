@@ -342,7 +342,36 @@ type attemptView struct {
 	LogTailURL   string            `json:"log_tail_url"`
 	Ended        bool              `json:"ended"`
 	Evidence     []string          `json:"evidence"`
-	APIMetering  *apiusage.View    `json:"api_metering,omitempty"`
+	APIMetering   *apiusage.View    `json:"api_metering,omitempty"`
+	RequestedTier string            `json:"requested_tier,omitempty"`
+	ActualTier    string            `json:"actual_tier,omitempty"`
+	BorrowReason  string            `json:"borrow_reason,omitempty"`
+	TierLabel     string            `json:"tier_label,omitempty"`
+}
+
+func attemptTierLabel(r model.RouteReason, selected model.Route) (req, actual, borrow, label string) {
+	req = string(r.RequestedTier)
+	actual = string(r.ActualTier)
+	if actual == "" {
+		if t := r.SelectedTier(selected); t != model.TierNone {
+			actual = string(t)
+		}
+	}
+	borrow = r.BorrowReason
+	if req != "" && actual != "" && req != actual {
+		if borrow != "" {
+			label = req + "→" + actual + " (" + borrow + ")"
+		} else {
+			label = req + "→" + actual
+		}
+		return req, actual, borrow, label
+	}
+	if actual != "" {
+		label = actual
+	} else if req != "" {
+		label = req
+	}
+	return req, actual, borrow, label
 }
 
 // RouteReasonJSON is the route reason as HTML-escaped text in the card template.
@@ -820,10 +849,15 @@ func loadCardSnapshot(ctx context.Context, db *store.Store, id string) (*cardVie
 			v := e.View()
 			metering = &v
 		}
+		reqTier, actTier, borrowReason, tierLabel := attemptTierLabel(a.RouteReason, a.Route)
 		view.Attempts = append(view.Attempts, attemptView{
-			ID:           a.ID,
-			APIMetering:  metering,
-			RouteReason:  a.RouteReason,
+			ID:            a.ID,
+			APIMetering:   metering,
+			RouteReason:   a.RouteReason,
+			RequestedTier: reqTier,
+			ActualTier:    actTier,
+			BorrowReason:  borrowReason,
+			TierLabel:     tierLabel,
 			Outcome:      string(a.Outcome),
 			ErrorExcerpt: a.ErrorExcerpt,
 			Exit:         a.Exit,

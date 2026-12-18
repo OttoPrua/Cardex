@@ -43,7 +43,7 @@ func ParseSpikeResult(raw string) SpikeResult {
 					output = value
 				}
 			}
-			if spikeConcrete(command) && spikeConcrete(output) {
+			if spikeConcrete(command) && spikeValuePresent(spikeEvidenceToken(output)) {
 				result.Evidence = body
 			}
 		}
@@ -52,12 +52,24 @@ func ParseSpikeResult(raw string) SpikeResult {
 }
 
 func spikeConcrete(text string) bool {
-	text = strings.ToLower(strings.TrimFunc(text, func(r rune) bool {
-		return unicode.IsPunct(r) || unicode.IsSpace(r)
-	}))
+	text = spikeEvidenceToken(text)
 	switch text {
-	case "", "无", "暂无", "未运行", "未执行", "略", "none", "n/a", "todo", "待补", "通过", "验证通过", "成功", "pass", "passed":
+	case "通过", "验证通过", "成功", "pass", "passed":
+		return false
+	}
+	return spikeValuePresent(text)
+}
+
+func spikeValuePresent(token string) bool {
+	switch token {
+	case "", "无", "暂无", "未运行", "未执行", "略", "none", "n/a", "todo", "待补":
 		return false
 	}
 	return true
+}
+
+func spikeEvidenceToken(text string) string {
+	return strings.ToLower(strings.TrimFunc(text, func(r rune) bool {
+		return unicode.IsPunct(r) || unicode.IsSpace(r)
+	}))
 }

@@ -48,6 +48,9 @@ func TestSpikeResultWithoutCodeChanges(t *testing.T) {
 		excerpt      string
 	}{
 		{"valid negative result", valid, 0, model.OutcomePassed, ""},
+		{"literal PASS output", "## 结论\n探针确认缓存支持原子替换。\n## 执行依据\n命令：go test -run TestAtomicSwap\n输出：PASS\n", 0, model.OutcomePassed, ""},
+		{"generic conclusion", "## 结论\n通过\n## 执行依据\n命令：go test -run TestAtomicSwap\n输出：PASS\n", 0, model.OutcomeNoOutput, ""},
+		{"placeholder output", "## 结论\n探针确认缓存支持原子替换。\n## 执行依据\n命令：go test -run TestAtomicSwap\n输出：待补\n", 0, model.OutcomeNoOutput, ""},
 		{"empty shell", "## 结论\n验证通过\n", 0, model.OutcomeNoOutput, ""},
 		{"plan only", "## 结论\n计划验证缓存命中率\n", 0, model.OutcomeNoOutput, ""},
 		{"blocked", "## 执行状态\nenvironment_blocked\n", 0, model.OutcomePermissionDenied, "environment_blocked"},

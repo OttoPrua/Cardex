@@ -63,7 +63,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			chosen, ok = chooseChannelModel(req, ch, chosen, &reason)
 			if !ok {
 				for _, candidate := range reason.Filtered {
-					if candidate.Reason == ReasonExhaustionPool {
+					if candidate.Reason == ReasonExhaustionPool || candidate.Reason == ReasonSubscriptionRedline {
 						return model.Route{}, reason, ErrNoCandidate
 					}
 				}
@@ -87,10 +87,11 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		pinned := true
 		return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
-			PinSelected: &pinned,
-			Candidates:  []model.RouteCandidate{cand},
-			Filtered:    reason.Filtered,
-			Scores:      []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
+			PinSelected:       &pinned,
+			Candidates:        []model.RouteCandidate{cand},
+			Filtered:          reason.Filtered,
+			Scores:            []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
+			SubscriptionRules: reason.SubscriptionRules,
 		}, nil
 	}
 
@@ -141,6 +142,11 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 }
 
 func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
+	spike := req.Card.Kind == model.KindSpike
+	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
+	if reason != nil && spike {
+		defer func() { reason.SubscriptionRules = sub.ruleEvidence }()
+	}
 	names := ch.Models
 	if len(names) == 0 {
 		names = []string{first}
@@ -153,11 +159,19 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 		if req.ReviewRouting.Mode == RequireDifferent {
 			rejection = ReviewAuthorConflict(req, ch, name)
 		}
-		if req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+		if !spike && req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
 			rejection = ReasonExhaustionPool
 		}
 		if rejection == "" && !PinnedRequirementsMet(req, name) {
 			rejection = ReasonCapability
+		}
+		if rejection == "" && spike {
+			switch {
+			case req.SubscriptionPolicy.PoolBlocked(ch.ID, name):
+				rejection = ReasonExhaustionPool
+			case sub.evaluateRules(ch, name) == RuleExclude:
+				rejection = ReasonSubscriptionRedline
+			}
 		}
 		if rejection == "" {
 			return name, true

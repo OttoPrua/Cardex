@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
 func TestDesignTierBorrowLimit(t *testing.T) {
@@ -137,5 +138,29 @@ func TestPinnedSpikeRequiresAllCapabilities(t *testing.T) {
 	req.Card.Model = "exec-only"
 	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrPinnedUnavailable) {
 		t.Fatalf("exact pin bypassed web requirement: %v", err)
+	}
+}
+
+func TestPinnedSpikeFiltersEachModelBySubscription(t *testing.T) {
+	req := Request{
+		Card: model.Card{Kind: model.KindSpike, Channel: "shared"},
+		Channels: []model.Channel{{
+			ID: "shared", Models: []string{"chat", "exhausted", "excluded", "allowed"}, Health: model.HealthOK,
+		}},
+		Positioning: []model.Positioning{
+			{Model: "exhausted", Capabilities: []string{"exec"}},
+			{Model: "excluded", Capabilities: []string{"exec"}},
+			{Model: "allowed", Capabilities: []string{"exec"}},
+		},
+		SubscriptionPolicy: &SubscriptionPolicy{
+			PoolBlocks: map[string]PoolBlock{"shared": {Scopes: quota.ExhaustionScopes{"model:exhausted": true}}},
+			RuleHits:   map[string]map[string][]model.SubscriptionRuleHit{"shared": {"excluded": {{Mode: "on", Action: RuleExclude}}}},
+		},
+	}
+	got, why, err := Select(t.Context(), req)
+	if err != nil || got.Model != "allowed" || len(why.Filtered) != 3 ||
+		why.Filtered[0].Reason != ReasonCapability || why.Filtered[1].Reason != ReasonExhaustionPool ||
+		why.Filtered[2].Reason != ReasonSubscriptionRedline || len(why.SubscriptionRules) != 1 {
+		t.Fatalf("selected %+v, reason %+v: %v", got, why, err)
 	}
 }

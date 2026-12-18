@@ -118,3 +118,24 @@ func TestLegacySpikeRetainsObjectiveChannelWithExecutableModel(t *testing.T) {
 		t.Fatalf("objective pin lost: %+v %+v %v", rt, why, err)
 	}
 }
+
+func TestPinnedSpikeRequiresAllCapabilities(t *testing.T) {
+	req := Request{
+		Card: model.Card{Kind: model.KindSpike, Channel: "shared", Requires: []string{"web"}},
+		Channels: []model.Channel{{
+			ID: "shared", Models: []string{"exec-only", "exec-and-web"}, Health: model.HealthOK,
+		}},
+		Positioning: []model.Positioning{
+			{Model: "exec-only", Capabilities: []string{"exec"}},
+			{Model: "exec-and-web", Capabilities: []string{"exec", "web"}},
+		},
+	}
+	got, why, err := Select(t.Context(), req)
+	if err != nil || got.Model != "exec-and-web" || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonCapability {
+		t.Fatalf("channel pin selected %+v, reason %+v: %v", got, why, err)
+	}
+	req.Card.Model = "exec-only"
+	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrPinnedUnavailable) {
+		t.Fatalf("exact pin bypassed web requirement: %v", err)
+	}
+}

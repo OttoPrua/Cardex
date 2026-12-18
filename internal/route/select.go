@@ -72,7 +72,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 				}
 				return model.Route{}, reason, ErrPinnedUnavailable
 			}
-		} else if !ExecRequirementMet(req, chosen) {
+		} else if !PinnedRequirementsMet(req, chosen) {
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonCapability})
 			return model.Route{}, reason, ErrPinnedUnavailable
 		} else if strictReview {
@@ -156,7 +156,7 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 		if req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
 			rejection = ReasonExhaustionPool
 		}
-		if rejection == "" && !ExecRequirementMet(req, name) {
+		if rejection == "" && !PinnedRequirementsMet(req, name) {
 			rejection = ReasonCapability
 		}
 		if rejection == "" {
@@ -360,8 +360,11 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	if reviewAuthorReason(req, ch, modelToUse, family) != "" {
 		return true
 	}
-	if knownModel && !hasCardCaps(caps, req.Card) {
-		return true
+	if knownModel {
+		if req.Card.Kind == model.KindSpike {
+			return !PinnedRequirementsMet(req, modelToUse)
+		}
+		return !hasCaps(caps, req.Card.Requires)
 	}
 	return false
 }
@@ -553,16 +556,21 @@ func needsExec(card model.Card) bool {
 }
 
 func hasCardCaps(caps []string, card model.Card) bool {
-	return hasCaps(caps, card.Requires) && (!needsExec(card) || hasCaps(caps, []string{"exec"}))
+	return hasCaps(caps, card.Requires) && (card.Kind != model.KindSpike || hasCaps(caps, []string{"exec"}))
 }
 
-// ExecRequirementMet checks the explicit execution requirement on a selected model.
-func ExecRequirementMet(req Request, name string) bool {
+// PinnedRequirementsMet enforces execution admission on pinned or saved models,
+// including all declared capabilities for Spike.
+func PinnedRequirementsMet(req Request, name string) bool {
 	if !needsExec(req.Card) {
 		return true
 	}
 	for _, row := range req.Positioning {
-		if row.Model == name && kindListed(row.Kinds, req.Card.Kind) && hasCaps(row.Capabilities, []string{"exec"}) {
+		if row.Model != name || !kindListed(row.Kinds, req.Card.Kind) {
+			continue
+		}
+		if req.Card.Kind == model.KindSpike && hasCardCaps(row.Capabilities, req.Card) ||
+			req.Card.Kind != model.KindSpike && hasCaps(row.Capabilities, []string{"exec"}) {
 			return true
 		}
 	}

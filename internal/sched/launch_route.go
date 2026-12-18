@@ -138,7 +138,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	}
 	rt := model.Route{Channel: ch.ID, Model: modelName}
 	req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
-	if !route.ExecRequirementMet(req, rt.Model) {
+	if !route.PinnedRequirementsMet(req, rt.Model) {
 		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
 	if conflict := route.ReviewAuthorConflict(req, ch, modelName); conflict != "" {

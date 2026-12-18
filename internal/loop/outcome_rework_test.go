@@ -994,6 +994,46 @@ func TestCursorPoolRetryWakesChannelPinWithAutoDefault(t *testing.T) {
 	}
 }
 
+func TestSpikePoolRetryWakesChannelPinWithExhaustedDefault(t *testing.T) {
+	for _, objectivePin := range []bool{false, true} {
+		name := "card pin"
+		if objectivePin {
+			name = "objective pin"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, card, now, _ := cursorPoolRetryFixture(t)
+			channel := card.Channel
+			card.Kind, card.Model = model.KindSpike, ""
+			if objectivePin {
+				card.Channel = ""
+				f.obj.Channel = channel
+				if err := f.db.UpdateObjective(f.ctx, &f.obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.db.UpdateCard(f.ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := f.db.ListPositioning(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range rows {
+				row.Capabilities = append(row.Capabilities, "exec")
+				if err := f.db.UpdatePositioning(f.ctx, &row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, card, now); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.mustCard(card.ID); got.Status != model.CardReady || got.Channel != card.Channel || got.Model != "" {
+				t.Fatalf("alternate executable model did not wake the original channel pin: %+v", got)
+			}
+		})
+	}
+}
+
 func cursorPoolRetryFixture(t *testing.T) (*fx, model.Card, time.Time, time.Time) {
 	t.Helper()
 	f := newFx(t, model.ModeManual)

@@ -751,8 +751,15 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 			(card.Channel == "" || route.CardUserChannel(card, st.snap.events) == card.Channel) {
 			req.Card, req.Objective = card, st.snap.obj
 			if pinChannel, pinModel := route.EffectivePin(req); pinChannel != "" || pinModel != "" {
-				target, _, pinErr := route.Select(st.ctx, req)
-				if pinErr == nil && req.SubscriptionPolicy.PoolBlocked(target.Channel, target.Model) {
+				target, pinReason, pinErr := route.Select(st.ctx, req)
+				if card.Kind == model.KindSpike && pinChannel != "" && pinModel == "" {
+					if pinErr == nil && target.Channel == picked.Channel {
+						picked = target
+					} else if errors.Is(pinErr, route.ErrNoCandidate) && slices.ContainsFunc(pinReason.Filtered,
+						func(f model.FilteredCandidate) bool { return f.Reason == route.ReasonExhaustionPool }) {
+						return "", "", poolRetryPrefix, nil
+					}
+				} else if pinErr == nil && req.SubscriptionPolicy.PoolBlocked(target.Channel, target.Model) {
 					return "", "", poolRetryPrefix, nil
 				}
 			}

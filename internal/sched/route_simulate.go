@@ -56,7 +56,11 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
-	req := routingRequest(card, obj, channels, rows)
+	ctx, err = r.withReviewRouting(ctx, db, card)
+	if err != nil {
+		return out, err
+	}
+	req := reviewRequest(ctx, routingRequest(card, obj, channels, rows))
 	pinCh, pinModel := route.EffectivePin(req)
 	events, err := db.ListEvents(ctx, "card:"+id)
 	if err != nil {
@@ -132,7 +136,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	}
 	now := r.now()
 	out.Signals = quota.SubscriptionStatuses(r.Home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
-	req = BuildRouteRequest(RouteInputs{Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse}, card, now)
+	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse}, card, now))
 	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {
 		req.SubscriptionPolicy = loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
 		picked, reason, err := route.Select(ctx, req)

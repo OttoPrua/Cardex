@@ -162,6 +162,7 @@ type RouteReason struct {
 	Scores            []RouteScore           `json:"scores"`     // 最终分数。
 	Dispatch          *RouteDispatch         `json:"dispatch,omitempty"`
 	ProviderModel     *ProviderModelEvidence `json:"provider_model,omitempty"`
+	ResolvedModel     string                 `json:"resolved_model,omitempty"`
 	Subscription      []SubscriptionEvidence `json:"subscription,omitempty"`
 	Soft              *SoftAvoidRecord       `json:"soft,omitempty"`
 	Shadow            *SoftAvoidRecord       `json:"shadow,omitempty"`

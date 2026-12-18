@@ -573,6 +573,22 @@ func TestDriveBlockUnblockedByDeadlineOrCancel(t *testing.T) {
 	})
 }
 
+func TestUnprofiledClaudeRecordsLaunchModel(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	home, id, _ := seedPrepared(t, t.TempDir(), model.RunnerClaude, "", 1, nil)
+	if err := host.Run(t.Context(), home, id); err != nil {
+		t.Fatal(err)
+	}
+	attempt, _ := loadAttempt(t, home, id)
+	if attempt.RouteReason.ResolvedModel != attempt.Route.Model || attempt.Route.Model == "" {
+		t.Fatalf("snapshot=%q, route model=%q", attempt.RouteReason.ResolvedModel, attempt.Route.Model)
+	}
+}
+
 func TestUsableEngineProfileInjectsBaseURL(t *testing.T) {
 	bin := t.TempDir()
 	stub := "#!/bin/sh\nprintf 'BASE=%s\\n' \"$ANTHROPIC_BASE_URL\"\n"

@@ -49,8 +49,9 @@ type Config struct {
 	// summaries. An empty list leaves prompts and launch behavior unchanged.
 	RetryHandoff RetryHandoffConfig
 
-	SubscriptionRouting SubscriptionRoutingConfig
-	ScheduledJobs       ScheduledJobsConfig
+	SubscriptionRouting  SubscriptionRoutingConfig
+	ScheduledJobs        ScheduledJobsConfig
+	ReviewModelSelection ReviewModelSelectionConfig
 }
 
 // RetryHandoffDirection is one allowed cold-start redispatch, from the
@@ -166,6 +167,7 @@ func LoadConfig(home string) Config {
 	}
 	applyNotify(&cfg, top)
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
+	applyReviewModelSelection(&cfg, top["review_model_selection"])
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
 	applyBlockedReviewRecovery(&cfg, top["blocked_review_recovery"])
 	applyScheduledJobs(&cfg, top["scheduled_jobs"])
@@ -367,7 +369,7 @@ func applyBlockedReviewRecovery(cfg *Config, raw json.RawMessage) {
 
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection":
 		return true
 	default:
 		return false

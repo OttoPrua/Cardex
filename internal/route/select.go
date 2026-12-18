@@ -31,7 +31,9 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
 		reason := emptyReason()
-		if req.CheckPinnedPool {
+		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
+		channelOnlyReview := strictReview && modelName == ""
+		if req.CheckPinnedPool && !channelOnlyReview {
 			channels := make([]model.Channel, 0, len(req.Channels))
 			for _, ch := range req.Channels {
 				if (channelID != "" && ch.ID != channelID) || (modelName != "" && channelID == "" && !offers(ch, modelName)) {
@@ -56,6 +58,18 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			}
 			return model.Route{}, emptyReason(), err
 		}
+		if channelOnlyReview {
+			var ok bool
+			chosen, ok = chooseReviewChannelModel(req, ch, chosen, &reason)
+			if !ok {
+				return model.Route{}, reason, ErrNoCandidate
+			}
+		} else if strictReview {
+			if conflict := ReviewAuthorConflict(req, ch, chosen); conflict != "" {
+				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: conflict})
+				return model.Route{}, reason, ErrNoCandidate
+			}
+		}
 		est, _ := fetchEst(ctx, req.Quota, ch.ID)
 		cand := model.RouteCandidate{
 			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
@@ -72,14 +86,12 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
 	kept, filtered := rankTier(ctx, req, tier, now, &sub)
 	if len(kept) == 0 || allSameFamily(kept) {
-		// Borrow one tier up when this tier is unusable, and for a review
-		// whose tier only has the author's family when the next tier has
-		// another family. Otherwise the same-family fallback stays.
+		// Also retain the legacy family-only borrow when the author model is unknown.
 		if next, ok := upOne(tier); ok {
 			more, extra := rankTier(ctx, req, next, now, &sub)
 			if len(kept) == 0 || (len(more) > 0 && !allSameFamily(more)) {
 				for _, item := range kept {
-					filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: ReasonFamily})
+					filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: item.authorConflict})
 				}
 				filtered = append(filtered, extra...)
 				kept = more
@@ -117,6 +129,27 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
 }
 
+func chooseReviewChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
+	names := ch.Models
+	if len(names) == 0 {
+		names = []string{first}
+	}
+	for _, name := range names {
+		if ch.HealthBlocksModel(name) {
+			continue
+		}
+		rejection := ReviewAuthorConflict(req, ch, name)
+		if req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+			rejection = ReasonExhaustionPool
+		}
+		if rejection == "" {
+			return name, true
+		}
+		reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: rejection})
+	}
+	return "", false
+}
+
 type ranked struct {
 	cand
 	subscriptionRank
@@ -147,23 +180,39 @@ func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, 
 		}
 		kept = append(kept, item)
 	}
-	// Review policy: another family is preferred, not required. Same-family
-	// candidates stay filtered while any usable other-family candidate is
-	// left in this tier, and become the pool when none is.
 	cross := kept[:0:0]
 	var same []ranked
 	for _, item := range kept {
-		if item.sameFam {
+		if item.authorConflict != "" {
 			same = append(same, item)
 		} else {
 			cross = append(cross, item)
 		}
 	}
-	if len(cross) > 0 {
+	if len(cross) > 0 || req.ReviewRouting.Mode == RequireDifferent {
 		for _, item := range same {
-			filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: ReasonFamily})
+			filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: item.authorConflict})
 		}
 		kept = cross
+	}
+	if len(cross) > 0 && req.ReviewRouting.AuthorModel != "" &&
+		req.ReviewRouting.Mode != AllowSame && req.ReviewRouting.Mode != RequireDifferent {
+		if family := authorFamily(req); req.Card.Kind == model.KindReview && family != "" {
+			var otherFamily []ranked
+			for _, item := range kept {
+				if item.family != family {
+					otherFamily = append(otherFamily, item)
+				}
+			}
+			if len(otherFamily) > 0 {
+				for _, item := range kept {
+					if item.family == family {
+						filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: ReasonFamily})
+					}
+				}
+				kept = otherFamily
+			}
+		}
 	}
 	sortRanked(kept, false, false)
 	return kept, filtered
@@ -216,14 +265,14 @@ func sortRanked(kept []ranked, soft, boost bool) {
 }
 
 type cand struct {
-	ch        model.Channel
-	modelName string
-	family    string
-	tier      model.Tier
-	pref      int
-	est       quota.Estimate
-	known     bool
-	sameFam   bool // review card and the author's family: kept only as a fallback.
+	ch             model.Channel
+	modelName      string
+	family         string
+	tier           model.Tier
+	pref           int
+	est            quota.Estimate
+	known          bool
+	authorConflict string
 }
 
 // EffectivePin returns the pin used by selection, before checking availability.
@@ -239,8 +288,8 @@ func EffectivePin(req Request) (channelID, modelName string) {
 }
 
 // objectivePinConflicts is true only for an objective pin: the card names no
-// channel and no model, and either this review card's author family is the
-// pin's family, or the pinned selection does not satisfy Card.Requires.
+// channel and no model, and either the review policy prefers a different
+// model or the pinned selection does not satisfy Card.Requires.
 // A found pin with no model name has an empty capability set. A pin that
 // cannot be matched is not a conflict by itself.
 func objectivePinConflicts(req Request, channelID, modelName string) bool {
@@ -280,7 +329,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	if !knownModel && found {
 		knownModel = true
 	}
-	if req.Card.Kind == model.KindReview && family != "" && family == authorFamily(req) {
+	if reviewAuthorReason(req, ch, modelToUse, family) != "" {
 		return true
 	}
 	if knownModel && !hasCaps(caps, req.Card.Requires) {
@@ -426,8 +475,6 @@ func authorFamily(req Request) string {
 }
 
 func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model.FilteredCandidate) {
-	author := authorFamily(req)
-	review := req.Card.Kind == model.KindReview
 	var cands []cand
 	var filtered []model.FilteredCandidate
 	for _, row := range req.Positioning {
@@ -449,7 +496,7 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 			est, known := fetchEst(ctx, req.Quota, ch.ID)
 			cands = append(cands, cand{
 				ch: ch, modelName: row.Model, family: fam, tier: tier, pref: row.Preference, est: est, known: known,
-				sameFam: review && author != "" && fam == author,
+				authorConflict: reviewAuthorReason(req, ch, row.Model, fam),
 			})
 		}
 	}
@@ -642,7 +689,7 @@ func allSameFamily(items []ranked) bool {
 		return false
 	}
 	for _, item := range items {
-		if !item.sameFam {
+		if item.authorConflict != ReasonFamily {
 			return false
 		}
 	}

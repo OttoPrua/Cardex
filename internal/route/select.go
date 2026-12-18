@@ -162,7 +162,9 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 		if rejection == "" {
 			return name, true
 		}
-		reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: rejection})
+		if reason != nil {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: rejection})
+		}
 	}
 	return "", false
 }
@@ -318,6 +320,11 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 		return false
 	}
 	ch, chosen, found := findPinTarget(req.Channels, channelID, modelName)
+	if found && channelID != "" && modelName == "" && req.Card.Kind == model.KindSpike {
+		req.SubscriptionPolicy = nil
+		_, ok := chooseChannelModel(req, ch, chosen, nil)
+		return !ok
+	}
 	// A model-only pin with no healthy provider stays on the pin path.
 	// matchPinned returns ErrPinnedUnavailable instead of the candidate pool.
 	if channelID == "" && found && ch.HealthBlocksModel(modelName) {

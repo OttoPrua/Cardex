@@ -99,3 +99,22 @@ func TestLegacySpikeRequiresExecutableRunner(t *testing.T) {
 		t.Fatalf("legacy Spike pin bypassed exec requirement: %v", err)
 	}
 }
+
+func TestLegacySpikeRetainsObjectiveChannelWithExecutableModel(t *testing.T) {
+	req := Request{
+		Card:      model.Card{Kind: model.KindSpike, Tier: model.TierT2},
+		Objective: model.Objective{Channel: "shared"},
+		Channels: []model.Channel{{
+			ID: "shared", Models: []string{"chat-model", "exec-model"}, Health: model.HealthOK,
+		}},
+		Positioning: []model.Positioning{
+			{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
+			{Model: "exec-model", Tiers: []model.Tier{model.TierT3}, Capabilities: []string{"exec"}},
+		},
+	}
+	rt, why, err := Select(t.Context(), req)
+	if err != nil || rt != (model.Route{Channel: "shared", Model: "exec-model"}) ||
+		why.PinSelected == nil || !*why.PinSelected {
+		t.Fatalf("objective pin lost: %+v %+v %v", rt, why, err)
+	}
+}

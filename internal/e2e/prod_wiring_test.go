@@ -307,9 +307,9 @@ func prodScript(t *testing.T, h *Harness, card model.Card) []byte {
 		return resultScript(s25ResearchAnswer(card.Body))
 	case model.KindDesign:
 		switch {
-		case card.Title == "设计方向":
+		case strings.HasPrefix(card.Title, "设计方向 "):
 			return resultScript(s25FactQuestion)
-		case card.Title == "设计" || strings.HasPrefix(card.Title, "设计 module"):
+		case strings.HasPrefix(card.Title, "设计 "):
 			return resultScript(s25Freezable)
 		default:
 			return nil

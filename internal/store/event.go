@@ -54,6 +54,15 @@ func (s *Store) ListEvents(ctx context.Context, entity string) ([]model.Event, e
 		args = append(args, entity)
 	}
 	q += ` ORDER BY ts, id`
+	return s.listEvents(ctx, q, args...)
+}
+
+// EntityEventSequence reads a single entity's events in causal append order.
+func (s *Store) EntityEventSequence(ctx context.Context, entity string) ([]model.Event, error) {
+	return s.listEvents(ctx, `SELECT id, ts, entity, event_type, data FROM events WHERE entity=? ORDER BY rowid`, entity)
+}
+
+func (s *Store) listEvents(ctx context.Context, q string, args ...any) ([]model.Event, error) {
 	rows, err := s.q(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

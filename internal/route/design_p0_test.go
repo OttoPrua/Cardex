@@ -1,0 +1,54 @@
+package route
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+)
+
+func TestDesignTierBorrowLimit(t *testing.T) {
+	req := Request{
+		Card:               model.Card{Kind: model.KindDesign, Tier: model.TierT2},
+		Channels:           []model.Channel{{ID: "scarce", Models: []string{"test-model"}, Health: model.HealthOK}},
+		Positioning:        []model.Positioning{{Model: "test-model", Tiers: []model.Tier{model.TierT1}}},
+		SubscriptionPolicy: &SubscriptionPolicy{ProtectedChannels: map[string]bool{"scarce": true}},
+	}
+	_, why, err := Select(t.Context(), req)
+	if !errors.Is(err, ErrNoCandidate) || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonProtectedTier {
+		t.Fatalf("protected borrowed: %+v %v", why, err)
+	}
+	req.SubscriptionPolicy = nil
+	if offer, _, err := Select(t.Context(), req); err != nil || offer.Channel != "scarce" {
+		t.Fatalf("empty config changed borrowing: %+v %v", offer, err)
+	}
+	req.Card.Kind, req.Card.Tier = model.KindResearch, model.TierT1
+	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrNoCandidate) {
+		t.Fatalf("research exceeded T2: %v", err)
+	}
+	req.Positioning[0].Tiers = []model.Tier{model.TierT2}
+	req.Card.Tier = model.TierT3
+	if offer, why, err := Select(t.Context(), req); err != nil || offer.Channel != "scarce" || why.Candidates[0].Tier != model.TierT2 {
+		t.Fatalf("research could not borrow T2: %+v %+v %v", offer, why, err)
+	}
+}
+
+func TestSpikeRequiresExecutableRunner(t *testing.T) {
+	req := Request{
+		Card:        model.Card{Kind: model.KindSpike, Requires: []string{"exec"}},
+		Channels:    []model.Channel{{ID: "chat", Models: []string{"chat-model"}, Health: model.HealthOK}},
+		Positioning: []model.Positioning{{Model: "chat-model", Tiers: []model.Tier{model.TierT2}}},
+	}
+	_, why, err := Select(t.Context(), req)
+	if !errors.Is(err, ErrNoCandidate) || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonCapability {
+		t.Fatalf("non-executing route selected: %+v %v", why, err)
+	}
+	req.Card.Channel = "chat"
+	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrPinnedUnavailable) {
+		t.Fatalf("pin bypassed exec requirement: %v", err)
+	}
+	req.Positioning[0].Capabilities = []string{"exec"}
+	if offer, _, err := Select(t.Context(), req); err != nil || offer.Channel != "chat" {
+		t.Fatalf("exec route not admitted: %+v %v", offer, err)
+	}
+}

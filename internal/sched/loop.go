@@ -1543,6 +1543,27 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		Revision:     attempt.BaseCommit,
 		RepairHint:   hint,
 	}
+	if card.Node != "" && (card.Kind == model.KindDesign || card.Kind == model.KindReplan) {
+		node, err := db.GetNode(ctx, card.Node)
+		if err != nil {
+			return err
+		}
+		if node.Title == "" && node.Layer == model.LayerDirection {
+			node.Title = obj.Title
+		}
+		in.Nodes = []model.DesignNode{node}
+		in.DesignDir = project.DesignDir
+		in.PreviousDesign, err = loop.LatestDesignSummary(ctx, db, node.ID)
+		if err != nil {
+			return err
+		}
+		for _, q := range node.OpenQuestions {
+			if (q.Type == model.OQFact || q.Type == model.OQExperiment) &&
+				(q.Status == model.OQAnswered || q.Status == model.OQStale) {
+				in.Facts = append(in.Facts, q)
+			}
+		}
+	}
 	if card.Kind == model.KindRanking {
 		material, err := loop.RankingMaterial(r.Home)
 		if err != nil {

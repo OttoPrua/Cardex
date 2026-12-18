@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/question"
@@ -188,6 +190,7 @@ func (d Deps) applyDesign(ctx context.Context, obj model.Objective, card model.C
 		return err
 	}
 	secs := splitSections(result)
+	before := append(model.OpenQuestionList(nil), node.OpenQuestions...)
 	var fresh []model.OpenQuestion
 	for _, line := range parseQuestionLines(secs["开放问题"]) {
 		switch line.kind {
@@ -212,42 +215,58 @@ func (d Deps) applyDesign(ctx context.Context, obj model.Objective, card model.C
 			}
 		}
 	}
+	childCreated := false
 	for _, ch := range parseChildLines(secs["子节点"]) {
-		if err := d.createChild(ctx, obj, node, ch); err != nil {
+		created, err := d.createChild(ctx, obj, node, ch)
+		if err != nil {
 			return err
 		}
+		childCreated = childCreated || created
 	}
-	if judgeResultFreeze(result) == freezeYes {
+	proposesFreeze := judgeResultFreeze(result) == freezeYes
+	if proposesFreeze {
 		if err := d.noteFreezable(ctx, node.ID, card.ID, node.Status == model.NodeReopened); err != nil {
 			return err
 		}
 	}
+	if card.Kind == model.KindDesign || card.Kind == model.KindReplan {
+		designDir, err := d.designDir(ctx, obj)
+		if err != nil {
+			return err
+		}
+		progress := !reflect.DeepEqual(before, append(model.OpenQuestionList(nil), node.OpenQuestions...)) ||
+			childCreated || recordsDesignFile(card, node.DocPath, designDir+"/"+obj.ID+"/context.md") ||
+			(proposesFreeze && !nodeBlocked(node))
+		return d.recordDesignRound(ctx, node, card.ID, result, progress)
+	}
 	return nil
 }
 
-func (d Deps) absorbSpike(ctx context.Context, obj model.Objective, card model.Card, result string) error {
+func (d Deps) absorbSpike(ctx context.Context, card model.Card, result string) error {
+	report := harvest.ParseSpikeResult(result)
+	if report.Blocked != "" || report.Conclusion == "" || report.Evidence == "" {
+		return d.markAbsorbed(ctx, card.ID, nil)
+	}
 	if card.Node != "" {
-		id := spikeQuestionID(result)
+		id := spikeQuestionID(card.Body)
 		if id == "" {
-			id = spikeQuestionID(card.Body)
+			id = spikeQuestionID(result)
 		}
 		if id != "" {
-			conclusion := strings.TrimSpace(splitSections(result)["结论"])
-			if conclusion != "" {
-				node, err := d.Store.GetNode(ctx, card.Node)
-				if err != nil {
-					return err
+			node, err := d.Store.GetNode(ctx, card.Node)
+			if err != nil {
+				return err
+			}
+			for i := range node.OpenQuestions {
+				if node.OpenQuestions[i].ID != id || node.OpenQuestions[i].Type != model.OQExperiment {
+					continue
 				}
-				for i := range node.OpenQuestions {
-					if node.OpenQuestions[i].ID != id {
-						continue
-					}
-					node.OpenQuestions[i].Answer = conclusion
-					node.OpenQuestions[i].Status = model.OQAnswered
-				}
-				if err := d.Store.UpdateNode(ctx, &node); err != nil {
-					return err
-				}
+				node.OpenQuestions[i].Answer = report.Conclusion
+				node.OpenQuestions[i].Evidence = report.Evidence
+				node.OpenQuestions[i].Status = model.OQAnswered
+			}
+			if err := d.Store.UpdateNode(ctx, &node); err != nil {
+				return err
 			}
 		}
 	}
@@ -379,30 +398,34 @@ func (d Deps) createSpike(ctx context.Context, obj model.Objective, node model.D
 		Title:     "原型 " + q.ID,
 		Body:      q.ID + ": " + q.Text + "\n",
 		Tier:      model.TierT2,
+		Requires:  []string{"exec"},
 		Status:    model.CardReady,
 	})
 }
 
-func (d Deps) createChild(ctx context.Context, obj model.Objective, parent model.DesignNode, spec childSpec) error {
+func (d Deps) createChild(ctx context.Context, obj model.Objective, parent model.DesignNode, spec childSpec) (bool, error) {
 	if obj.Mode != model.ModeAuto {
-		return nil
+		return false, nil
 	}
 	nodes, err := d.Store.ListNodes(ctx, obj.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	cards, err := d.Store.ListCards(ctx, obj.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	title := "设计 " + string(spec.layer) + " " + spec.title
 	for _, n := range nodes {
 		if n.Parent != parent.ID || n.Layer != spec.layer {
 			continue
 		}
+		if n.Title == spec.title {
+			return false, nil
+		}
 		for _, c := range cards {
 			if c.Node == n.ID && c.Title == title {
-				return nil
+				return false, nil
 			}
 		}
 	}
@@ -410,16 +433,17 @@ func (d Deps) createChild(ctx context.Context, obj model.Objective, parent model
 		Objective:     obj.ID,
 		Parent:        parent.ID,
 		Layer:         spec.layer,
+		Title:         spec.title,
 		Status:        model.NodeDrafting,
 		OpenQuestions: model.OpenQuestionList{},
 	}
 	if err := d.Store.CreateNode(ctx, child); err != nil {
-		return err
+		return false, err
 	}
 	if err := d.assignDocPath(ctx, obj, child); err != nil {
-		return err
+		return false, err
 	}
-	return d.createWorkCard(ctx, obj, *child, model.KindDesign, title)
+	return true, d.createWorkCard(ctx, obj, *child, model.KindDesign, workTitle(model.KindDesign))
 }
 
 func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched map[string]bool) error {
@@ -436,6 +460,11 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 		return err
 	}
 	for _, node := range nodes {
+		if node.DesignHoldReason != "" {
+			if err := d.resumeDesign(ctx, &node, questions); err != nil {
+				return err
+			}
+		}
 		blocked, err := d.unmergedDesignFile(ctx, obj, node, cards)
 		if err != nil {
 			return err
@@ -456,7 +485,11 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 			}
 			continue
 		}
-		if !mayReceiveNext(node, cards, questions, researched[node.ID]) {
+		mayReceive, err := d.mayReceiveNext(ctx, node, cards, questions, researched[node.ID])
+		if err != nil {
+			return err
+		}
+		if !mayReceive {
 			continue
 		}
 		kind := followKind(node.Status)
@@ -471,18 +504,22 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 	return nil
 }
 
-func mayReceiveNext(node model.DesignNode, cards []model.Card, questions []model.Question, researched bool) bool {
-	if node.ID == "" || unfinishedResearch(cards, node.ID) || activeWork(cards, node.ID) || waitingHuman(questions, node.ID) {
-		return false
+func (d Deps) mayReceiveNext(ctx context.Context, node model.DesignNode, cards []model.Card, questions []model.Question, researched bool) (bool, error) {
+	if node.ID == "" || node.DesignHoldReason != "" || (node.Status != model.NodeReopened && pausedDesign(cards, node.ID)) ||
+		unfinishedResearch(cards, node.ID) || activeWork(cards, node.ID) || waitingHuman(questions, node.ID) {
+		return false, nil
+	}
+	if paused, err := d.designSystemPaused(ctx, cards, node.ID); paused || err != nil {
+		return false, err
 	}
 	if researched {
-		return true
+		return true, nil
 	}
 	switch node.Status {
 	case model.NodeDrafting, model.NodeReopened:
-		return true
+		return true, nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -698,7 +735,9 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 		}
 	}
 	if !inFlight {
-		if err := d.createWorkCard(ctx, obj, *node, model.KindReplan, "重规划"); err != nil {
+		if err := d.Store.WithWriteTx(ctx, func(ctx context.Context) error {
+			return d.createWorkCardTx(ctx, obj, *node, model.KindReplan, "重规划", true)
+		}); err != nil {
 			return err
 		}
 		updated, err := d.Store.ListCards(ctx, obj.ID)
@@ -799,6 +838,7 @@ func (d Deps) ensureDirection(ctx context.Context, obj model.Objective) error {
 	node := &model.DesignNode{
 		Objective:     obj.ID,
 		Layer:         model.LayerDirection,
+		Title:         obj.Title,
 		Status:        model.NodeDrafting,
 		OpenQuestions: model.OpenQuestionList{q0},
 	}
@@ -864,6 +904,12 @@ func (d Deps) inventoryQ0(ctx context.Context, cardID string) (model.OpenQuestio
 }
 
 func (d Deps) createWorkCard(ctx context.Context, obj model.Objective, node model.DesignNode, kind model.CardKind, title string) error {
+	return d.Store.WithWriteTx(ctx, func(ctx context.Context) error {
+		return d.createWorkCardTx(ctx, obj, node, kind, title, false)
+	})
+}
+
+func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node model.DesignNode, kind model.CardKind, title string, approvedReopen bool) error {
 	if obj.Mode != model.ModeAuto {
 		return nil
 	}
@@ -877,6 +923,21 @@ func (d Deps) createWorkCard(ctx context.Context, obj model.Objective, node mode
 	fresh, err := d.Store.GetNode(ctx, node.ID)
 	if err != nil {
 		return err
+	}
+	tier := model.DefaultTier(kind)
+	if kind == model.KindDesign || kind == model.KindReplan {
+		allow, err := d.designDispatchAllowed(ctx, obj, fresh, cards, kind, approvedReopen)
+		if err != nil || !allow {
+			return err
+		}
+		if kind == model.KindDesign {
+			title = designCardTitle(fresh, title)
+			if fresh.Layer != model.LayerDirection || hasKind(cards, node.ID, model.KindDesign) {
+				tier = model.TierT2
+			}
+		} else {
+			tier = model.TierT2
+		}
 	}
 	if err := d.markStale(ctx, obj, &fresh); err != nil {
 		return err
@@ -892,16 +953,20 @@ func (d Deps) createWorkCard(ctx context.Context, obj model.Objective, node mode
 	if err != nil {
 		return err
 	}
-	if err := d.addCard(ctx, obj, &model.Card{
+	card := &model.Card{
 		Objective: obj.ID,
 		Node:      node.ID,
 		Kind:      kind,
 		Title:     title,
 		Body:      body,
-		Tier:      model.DefaultTier(kind),
+		Tier:      tier,
 		Status:    model.CardReady,
-	}); err != nil {
+	}
+	if err := d.addCard(ctx, obj, card); err != nil {
 		return err
+	}
+	if kind == model.KindDesign || kind == model.KindReplan {
+		return d.Store.AppendEvent(ctx, &model.Event{Entity: "node:" + node.ID, Type: designDispatched, TS: clockFrom(ctx), Data: designEventCard(card.ID)})
 	}
 	if kind != model.KindPlan {
 		return nil
@@ -2314,7 +2379,7 @@ func (d Deps) absorbAttemptTx(ctx context.Context, obj model.Objective, card mod
 			return err
 		}
 	case model.KindSpike:
-		if err := d.absorbSpike(ctx, obj, card, text); err != nil {
+		if err := d.absorbSpike(ctx, card, text); err != nil {
 			return err
 		}
 	case model.KindDev, model.KindReview:

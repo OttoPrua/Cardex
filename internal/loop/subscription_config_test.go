@@ -13,6 +13,18 @@ import (
 	"github.com/OttoPrua/Cardex/internal/route"
 )
 
+func TestProtectedChannelsWorkWithSubscriptionModesOff(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"subscription_routing":{"protected_channels":["scarce"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := LoadConfig(home).SubscriptionRouting
+	policy := SubscriptionPolicyFor(home, nil, time.Now(), c)
+	if c.Mode != "off" || policy == nil || !policy.ProtectedChannels["scarce"] {
+		t.Fatalf("config=%+v policy=%+v", c, policy)
+	}
+}
+
 func TestSubscriptionRoutingConfig(t *testing.T) {
 	home := t.TempDir()
 	cfg := LoadConfig(home)

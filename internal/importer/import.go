@@ -339,6 +339,7 @@ func writeOwnerQuestion(ctx context.Context, db *store.Store, objective, cardID,
 		ID:        nodeID,
 		Objective: objective,
 		Layer:     model.LayerDirection,
+		Title:     text,
 		DocPath:   "docs/design/import.md",
 		Status:    model.NodeDrafting,
 		OpenQuestions: model.OpenQuestionList{{

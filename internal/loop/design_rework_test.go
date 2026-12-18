@@ -112,7 +112,7 @@ func TestAbsorbResultFileNotCardBody(t *testing.T) {
 		if err := st.UpdateCard(t.Context(), &spike); err != nil {
 			t.Fatal(err)
 		}
-		plantResult(t, st, spike.ID, task+"## 结论\n文件结论\n", "spike-base")
+		plantResult(t, st, spike.ID, task+"## 结论\n文件结论\n## 执行依据\n命令：go test ./cache\n输出：ok cache\n", "spike-base")
 		if err := loopStep(t, depsOf(st), obj.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +230,7 @@ func TestUnconvergedNodeKeepsMoving(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plantResult(t, st, spikeID, spike.Body+"## 结论\n能撑住\n", "spike-base")
+		plantResult(t, st, spikeID, spike.Body+"## 结论\n能撑住\n## 执行依据\n命令：go test ./cache\n输出：ok cache\n", "spike-base")
 		spike.Status = model.CardDone
 		if err := st.UpdateCard(t.Context(), &spike); err != nil {
 			t.Fatal(err)
@@ -271,15 +271,15 @@ func TestUnconvergedNodeKeepsMoving(t *testing.T) {
 			t.Fatal(err)
 		}
 		q := findQ(nodeOf(t, st, node.ID), "Q1")
-		if q.Type != model.OQDecision || q.Asks != 2 {
-			t.Fatalf("decision %+v", q)
+		if q.Type != model.OQFact || q.Status != model.OQUnanswered || q.Asks != 2 {
+			t.Fatalf("unanswered fact %+v", q)
 		}
 		if readyCount(t, st, obj.ID, node.ID, model.KindDesign) != 1 {
-			t.Fatal("no design after the question became a decision")
+			t.Fatal("no design after the fact reached its recheck limit")
 		}
 		for _, c := range cardsOf(t, st, obj.ID) {
 			if c.Kind == model.KindResearch && c.Node == node.ID && !terminalCard(c.Status) {
-				t.Fatalf("research after decision %+v", c)
+				t.Fatalf("research after recheck limit %+v", c)
 			}
 		}
 	})

@@ -26,7 +26,7 @@ func TestTierUpgradeCLIRequiresExplicitActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer legacy.Close()
-	if _, err := legacy.Exec("DELETE FROM schema_migrations WHERE version=?", store.TierConventionSchema); err != nil {
+	if _, err := legacy.Exec("DELETE FROM schema_migrations WHERE version>=?", store.TierConventionSchema); err != nil {
 		t.Fatal(err)
 	}
 	var out, messages bytes.Buffer

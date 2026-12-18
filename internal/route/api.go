@@ -23,6 +23,8 @@ const (
 
 	ReasonSubscriptionRedline = "subscription_redline"
 	ReasonExhaustionPool      = "subscription_pool_exhausted"
+	ReasonProtectedTier       = "tier_borrow_protected"
+	ReasonCapability          = "capability"
 )
 
 // ErrPinnedUnavailable means the explicit channel is missing or not healthy.

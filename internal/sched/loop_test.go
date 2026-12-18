@@ -17,6 +17,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/host"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/merge"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
@@ -24,6 +25,64 @@ import (
 	"github.com/OttoPrua/Cardex/internal/prompt"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
+
+func TestDesignPromptIncludesNodeState(t *testing.T) {
+	ctx := t.Context()
+	home, db, _ := newHome(t)
+	obj := model.Objective{ID: "design-prompt", Title: "parent goal", Mode: model.ModeAuto, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+	if err := db.CreateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	node := model.DesignNode{ID: "design-prompt-node", Objective: obj.ID, Layer: model.LayerModule, Title: "本地缓存",
+		Status: model.NodeDrafting, DocPath: "docs/design/cache.md", OpenQuestions: model.OpenQuestionList{
+			{ID: "Q1", Type: model.OQDecision, Status: model.OQOpen, Text: "pick eviction policy"},
+			{ID: "Q2", Type: model.OQExperiment, Status: model.OQAnswered, Text: "measure hit rate", Answer: "hit rate 45%"},
+		}}
+	if err := db.CreateNode(ctx, &node); err != nil {
+		t.Fatal(err)
+	}
+	first := model.Card{ID: "first-design", Objective: obj.ID, Node: node.ID, Title: "first", Kind: model.KindDesign, Tier: model.TierT2, Status: model.CardDone}
+	if err := db.CreateCard(ctx, &first); err != nil {
+		t.Fatal(err)
+	}
+	worktree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(worktree, ".cardex-result.md"), []byte("## 结论\nkeep local caching\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	firstAttempt := model.Attempt{Card: first.ID, Worktree: worktree, Outcome: model.OutcomePassed}
+	if err := db.CreateAttempt(ctx, &firstAttempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.New(db, nil, nil).Step(ctx, obj.ID); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := db.ListCards(ctx, obj.ID)
+	if err != nil || len(cards) != 2 {
+		t.Fatalf("cards %+v: %v", cards, err)
+	}
+	var next model.Card
+	for _, c := range cards {
+		if c.ID != first.ID {
+			next = c
+		}
+	}
+	attempt := model.Attempt{Card: next.ID, PromptPath: filepath.Join(t.TempDir(), "prompt.txt")}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(home).writePrompt(ctx, db, next, obj, model.Project{}, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(attempt.PromptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"<!-- cardex-nodes -->", "Node ID: " + node.ID, "Title: 本地缓存", "Q1", "pick eviction policy", "hit rate 45%", "keep local caching"} {
+		if !strings.Contains(string(body), part) {
+			t.Errorf("prompt missing %q", part)
+		}
+	}
+}
 
 func TestTickDispatchClaimsAndSecondTick(t *testing.T) {
 	ctx := context.Background()

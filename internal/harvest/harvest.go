@@ -163,6 +163,22 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		Class:        in.ErrorClass,
 		Exit:         in.Exit,
 	})
+	spikeDiagnostic := ""
+	if in.Card.Kind == model.KindSpike && (outcome == model.OutcomePassed || outcome == model.OutcomeResultUnparsable) {
+		report := ParseSpikeResult(raw)
+		switch {
+		case report.Blocked != "" && (in.Exit == 0 || in.ErrorClass == model.ErrorPermissionDenied):
+			outcome, spikeDiagnostic = model.OutcomePermissionDenied, report.Blocked
+		case in.Exit != 0 || runnerClass(in.ErrorClass):
+			if classified, ok := runnerOutcome(in.ErrorClass); ok {
+				outcome = classified
+			} else {
+				outcome = model.OutcomeNoOutput
+			}
+		case report.Conclusion == "" || report.Evidence == "":
+			outcome = model.OutcomeNoOutput
+		}
+	}
 	// Source is recorded beside the outcome. decide still chooses the retry.
 	timeoutSource := recordedTimeoutSource(in.ErrorClass == model.ErrorTimeout, acc == acceptTimeout, outcome)
 	res := Result{
@@ -173,6 +189,10 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		Claims:        mergeClaims(in.Card.ID, in.Card.Claims, changed),
 		ResultText:    raw,
 		Evidence:      evidenceLine(in.Exit, events, truncated, len(changed) > 0, acceptLabel(acc), resultLabel(result), in.ErrorClass, timeoutSource),
+	}
+	if spikeDiagnostic != "" {
+		res.Excerpt = spikeDiagnostic
+		res.ErrorClass = model.ErrorPermissionDenied
 	}
 	if complete != nil && in.Exit == 0 && outcome == model.OutcomePassed {
 		res.StrongResult = complete

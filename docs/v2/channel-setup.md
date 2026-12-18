@@ -82,6 +82,8 @@ cardex channel show cursor --json
 
 ### 按模型和额度窗口试行
 
+在 `subscription_routing.protected_channels` 列出稀缺渠道 ID（如 `["my-protected-channel"]`），可禁止仅因本档无候选而向上借用这些渠道；同档和显式 pin 不变。留空时不启用该限制。Spike 自动要求定位表为候选模型声明 `exec` 能力；只在渠道确实可执行命令时声明。
+
 把下面的 `rules` 合并到 `config.json` 的 `subscription_routing` 中；无需开启旧的渠道级模式。示例先只观察：确认导入的窗口和模型匹配后，再单独把试行规则的 `mode` 改为 `on`。
 
 ```json

@@ -115,6 +115,9 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		modelName = ch.Models[0]
 	}
 	rt := model.Route{Channel: ch.ID, Model: modelName}
+	if !route.ExecRequirementMet(launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()), rt.Model) {
+		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+	}
 	if r.poolPolicy(ctx, channels).PoolBlocked(rt.Channel, rt.Model) {
 		chosen, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 		reason.Filtered = append(reason.Filtered, poolRefusal(rt.Channel, rt.Model).Filtered...)

@@ -195,7 +195,7 @@ func assertDBFixturesIsolated(t *testing.T, template bool) {
 	})
 	for _, db := range []*store.Store{left, right} {
 		version, err := db.SchemaVersion(ctx)
-		if err != nil || version != store.TierConventionSchema {
+		if err != nil || version < store.TierConventionSchema {
 			t.Fatalf("schema %d %v", version, err)
 		}
 		projects, err := db.ListProjects(ctx)

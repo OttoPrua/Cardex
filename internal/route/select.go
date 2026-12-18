@@ -56,6 +56,10 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			}
 			return model.Route{}, emptyReason(), err
 		}
+		if !ExecRequirementMet(req, chosen) {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonCapability})
+			return model.Route{}, reason, ErrPinnedUnavailable
+		}
 		est, _ := fetchEst(ctx, req.Quota, ch.ID)
 		cand := model.RouteCandidate{
 			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
@@ -70,18 +74,18 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	}
 
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
-	kept, filtered := rankTier(ctx, req, tier, now, &sub)
+	kept, filtered := rankTier(ctx, req, tier, now, &sub, false)
 	if len(kept) == 0 || allSameFamily(kept) {
 		// Borrow one tier up when this tier is unusable, and for a review
 		// whose tier only has the author's family when the next tier has
 		// another family. Otherwise the same-family fallback stays.
-		if next, ok := upOne(tier); ok {
-			more, extra := rankTier(ctx, req, next, now, &sub)
+		if next, ok := upOne(tier); ok && (req.Card.Kind != model.KindResearch || next != model.TierT1) {
+			more, extra := rankTier(ctx, req, next, now, &sub, true)
+			filtered = append(filtered, extra...)
 			if len(kept) == 0 || (len(more) > 0 && !allSameFamily(more)) {
 				for _, item := range kept {
 					filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: ReasonFamily})
 				}
-				filtered = append(filtered, extra...)
 				kept = more
 			}
 		}
@@ -126,10 +130,14 @@ type ranked struct {
 
 // rankTier filters one tier and preserves the baseline order. Borrow looks at this
 // result, so a tier full of unusable candidates does not count as available.
-func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, sub *subscriptionSelection) ([]ranked, []model.FilteredCandidate) {
+func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, sub *subscriptionSelection, borrowed bool) ([]ranked, []model.FilteredCandidate) {
 	cands, filtered := collect(ctx, req, tier)
 	kept := make([]ranked, 0, len(cands))
 	for _, c := range cands {
+		if borrowed && req.SubscriptionPolicy != nil && req.SubscriptionPolicy.ProtectedChannels[c.ch.ID] {
+			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: ReasonProtectedTier})
+			continue
+		}
 		subRank := sub.evaluate(c.ch, now)
 		subRank.ruleAction = sub.evaluateRules(c.ch, c.modelName)
 		if req.SubscriptionPolicy.PoolBlocked(c.ch.ID, c.modelName) {
@@ -398,13 +406,16 @@ func matchPinned(channels []model.Channel, channelID, modelName string) (model.C
 }
 
 func resolveTier(req Request) model.Tier {
+	tier := model.DefaultTier(req.Card.Kind)
 	if req.Card.Tier.Valid() && req.Card.Tier != model.TierNone {
-		return req.Card.Tier
+		tier = req.Card.Tier
+	} else if req.Classified.Valid() && req.Classified != model.TierNone {
+		tier = req.Classified
 	}
-	if req.Classified.Valid() && req.Classified != model.TierNone {
-		return req.Classified
+	if req.Card.Kind == model.KindResearch && tier == model.TierT1 && !req.Card.StrictComparison() {
+		return model.TierT2
 	}
-	return model.DefaultTier(req.Card.Kind)
+	return tier
 }
 
 func upOne(t model.Tier) (model.Tier, bool) {
@@ -431,11 +442,17 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 	var cands []cand
 	var filtered []model.FilteredCandidate
 	for _, row := range req.Positioning {
-		if row.Model == "" || !tierListed(row.Tiers, tier) || !hasCaps(row.Capabilities, req.Card.Requires) || !kindListed(row.Kinds, req.Card.Kind) {
+		if row.Model == "" || !tierListed(row.Tiers, tier) || !kindListed(row.Kinds, req.Card.Kind) {
 			continue
 		}
 		for _, ch := range req.Channels {
 			if !offers(ch, row.Model) {
+				continue
+			}
+			if !hasCaps(row.Capabilities, req.Card.Requires) {
+				if needsExec(req.Card) {
+					filtered = append(filtered, model.FilteredCandidate{Channel: ch.ID, Model: row.Model, Reason: ReasonCapability})
+				}
 				continue
 			}
 			if ch.CompatibleRuntimeHeld() {
@@ -454,6 +471,28 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 		}
 	}
 	return dedupeCands(cands), filtered
+}
+
+func needsExec(card model.Card) bool {
+	for _, capability := range card.Requires {
+		if capability == "exec" {
+			return true
+		}
+	}
+	return false
+}
+
+// ExecRequirementMet checks the explicit execution requirement on a selected model.
+func ExecRequirementMet(req Request, name string) bool {
+	if !needsExec(req.Card) {
+		return true
+	}
+	for _, row := range req.Positioning {
+		if row.Model == name && kindListed(row.Kinds, req.Card.Kind) && hasCaps(row.Capabilities, []string{"exec"}) {
+			return true
+		}
+	}
+	return false
 }
 
 // kindListed reports whether a row applies to kind; an empty list applies to all.

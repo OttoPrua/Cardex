@@ -45,9 +45,10 @@ func TestSpikeRequiresExecutableRunner(t *testing.T) {
 		t.Fatalf("non-executing route selected: %+v %v", why, err)
 	}
 	req.Card.Channel = "chat"
-	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrPinnedUnavailable) {
-		t.Fatalf("pin bypassed exec requirement: %v", err)
+	if offer, _, err := Select(t.Context(), req); err != nil || offer.Channel != "chat" || offer.Model != "chat-model" {
+		t.Fatalf("manual pin did not keep the named channel: %+v %v", offer, err)
 	}
+	req.Card.Channel = ""
 	req.Positioning[0].Capabilities = []string{"exec"}
 	if offer, _, err := Select(t.Context(), req); err != nil || offer.Channel != "chat" {
 		t.Fatalf("exec route not admitted: %+v %v", offer, err)
@@ -71,8 +72,8 @@ func TestSpikeSameChannelRetrySelectsExecutableModel(t *testing.T) {
 	}
 	req.Card.Channel = first.Channel
 	retry, why, err := Select(t.Context(), req)
-	if err != nil || retry != first || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonCapability {
-		t.Fatalf("retry route %+v, reason %+v, err %v; want %+v", retry, why, err, first)
+	if err != nil || retry != (model.Route{Channel: "shared", Model: "chat-model"}) || len(why.Filtered) != 0 {
+		t.Fatalf("retry route %+v, reason %+v, err %v; want first usable model on the pinned channel", retry, why, err)
 	}
 }
 
@@ -96,8 +97,8 @@ func TestLegacySpikeRequiresExecutableRunner(t *testing.T) {
 		}
 	}
 	req.Card.Channel, req.Card.Model = "chat", "chat-model"
-	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrPinnedUnavailable) {
-		t.Fatalf("legacy Spike pin bypassed exec requirement: %v", err)
+	if got, _, err := Select(t.Context(), req); err != nil || got != (model.Route{Channel: "chat", Model: "chat-model"}) {
+		t.Fatalf("legacy Spike manual pin %+v: %v", got, err)
 	}
 }
 
@@ -132,12 +133,12 @@ func TestPinnedSpikeRequiresAllCapabilities(t *testing.T) {
 		},
 	}
 	got, why, err := Select(t.Context(), req)
-	if err != nil || got.Model != "exec-and-web" || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonCapability {
+	if err != nil || got.Model != "exec-only" || len(why.Filtered) != 0 {
 		t.Fatalf("channel pin selected %+v, reason %+v: %v", got, why, err)
 	}
 	req.Card.Model = "exec-only"
-	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrPinnedUnavailable) {
-		t.Fatalf("exact pin bypassed web requirement: %v", err)
+	if got, _, err := Select(t.Context(), req); err != nil || got.Model != "exec-only" {
+		t.Fatalf("exact pin %+v: %v", got, err)
 	}
 }
 
@@ -158,15 +159,12 @@ func TestPinnedSpikeFiltersEachModelBySubscription(t *testing.T) {
 		},
 	}
 	got, why, err := Select(t.Context(), req)
-	if err != nil || got.Model != "excluded" || len(why.Filtered) != 2 ||
-		why.Filtered[0].Reason != ReasonCapability || why.Filtered[1].Reason != ReasonExhaustionPool {
+	if err != nil || got.Model != "chat" || len(why.Filtered) != 0 {
 		t.Fatalf("explicit channel pin selected %+v, reason %+v: %v", got, why, err)
 	}
 	req.CheckPinnedPool = true
 	got, why, err = Select(t.Context(), req)
-	if err != nil || got.Model != "allowed" || len(why.Filtered) != 3 ||
-		why.Filtered[0].Reason != ReasonCapability || why.Filtered[1].Reason != ReasonExhaustionPool ||
-		why.Filtered[2].Reason != ReasonSubscriptionRedline || len(why.SubscriptionRules) != 1 {
+	if err != nil || got.Model != "chat" || len(why.Filtered) != 0 {
 		t.Fatalf("selected %+v, reason %+v: %v", got, why, err)
 	}
 }

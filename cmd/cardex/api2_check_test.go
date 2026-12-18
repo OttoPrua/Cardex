@@ -73,7 +73,6 @@ func TestAPI2StrictComparisonCLIRequiresExplicitPins(t *testing.T) {
 		{"--strict-comparison", "--channel", "synthetic"},
 		{"--strict-comparison", "--channel", "synthetic", "--model", "fixture-model", "--node", "n"},
 		{"--strict-comparison", "--channel", "synthetic", "--model", "fixture-model", "--require", "web"},
-		{"--channel", "synthetic", "--model", "fixture-model"},
 		{"--require", model.RequireStrictComparison},
 	} {
 		code, _, detail := callCLI(t, append([]string{"--home", home, "card", "add", "--objective", "o", "--title", "synthetic"}, flags...))

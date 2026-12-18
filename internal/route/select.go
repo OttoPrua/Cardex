@@ -30,6 +30,9 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrCompatibleRuntimeHeld
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
+		if manualCardPin(req) {
+			return selectManualCardPin(ctx, req, channelID, modelName, tier)
+		}
 		reason := emptyReason()
 		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
 		choosePinnedModel := modelName == "" && (strictReview || needsExec(req.Card))
@@ -321,6 +324,34 @@ type cand struct {
 	est            quota.Estimate
 	known          bool
 	authorConflict string
+}
+
+// manualCardPin is a card-level channel or model chosen by the operator.
+// Objective pins and unpinned cards keep the positioning and filter path.
+func manualCardPin(req Request) bool {
+	return (req.Card.Channel != "" || req.Card.Model != "") && !req.Card.StrictComparison()
+}
+
+// selectManualCardPin matches the named channel or model and skips review-family,
+// positioning admission, and pinned-pool interception.
+func selectManualCardPin(ctx context.Context, req Request, channelID, modelName string, tier model.Tier) (model.Route, model.RouteReason, error) {
+	ch, chosen, err := matchPinned(req.Channels, channelID, modelName)
+	if err != nil {
+		return model.Route{}, emptyReason(), err
+	}
+	if modelName != "" && len(ch.Models) > 0 && !offers(ch, chosen) {
+		return model.Route{}, emptyReason(), ErrPinnedUnavailable
+	}
+	est, _ := fetchEst(ctx, req.Quota, ch.ID)
+	pinned := true
+	return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
+		PinSelected: &pinned,
+		Candidates: []model.RouteCandidate{{
+			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
+		}},
+		Filtered: []model.FilteredCandidate{},
+		Scores:   []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
+	}, nil
 }
 
 // EffectivePin returns the pin used by selection, before checking availability.

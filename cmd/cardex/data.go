@@ -448,8 +448,8 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 	sandboxMode := fs.String("sandbox", "", "on or off; empty inherits the project default (on unless the project says off); fixed once the card exists")
 	cardReview := fs.String("review", "", "review mode after a passed dev card: auto, off, check, review; empty inherits objective then project")
 	strict := fs.Bool("strict-comparison", false, "run a standalone research comparison with no channel/model fallback")
-	compareChannel := fs.String("channel", "", "explicit compatible channel for a strict comparison")
-	compareModel := fs.String("model", "", "exact model for a strict comparison")
+	compareChannel := fs.String("channel", "", "explicit channel pin for this card")
+	compareModel := fs.String("model", "", "explicit model pin for this card")
 	status := fs.String("status", string(model.CardReady), "status")
 	originFlag := fs.String("origin", "", "origin session kind:id; a present flag wins over CARDEX_ORIGIN")
 	if code, ok := parseSet(fs, args); !ok {
@@ -464,7 +464,7 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, "--objective is required")
 		return 2
 	}
-	if slices.Contains(requires, model.RequireStrictComparison) || (!*strict && (flagSeen(fs, "channel") || flagSeen(fs, "model"))) {
+	if slices.Contains(requires, model.RequireStrictComparison) {
 		fmt.Fprintln(stderr, "use --strict-comparison --channel ID --model ID together for strict comparisons")
 		return 2
 	}

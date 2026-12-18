@@ -19,7 +19,7 @@ func TestReviewModelModes(t *testing.T) {
 		{name: "default falls back on the requested tier when a peer is busy", busy: true, want: "author"},
 		{name: "require different", mode: RequireDifferent, want: "other"},
 		{name: "require different can borrow", mode: RequireDifferent, busy: true, want: "up"},
-		{name: "require different rejects a model pin", mode: RequireDifferent, pin: "draft"},
+		{name: "require different keeps a model pin", mode: RequireDifferent, pin: "draft", want: "author"},
 		{name: "allow same uses normal ranking", mode: AllowSame, want: "author"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,8 +71,8 @@ func TestReviewModelChannelOnlyRetry(t *testing.T) {
 	}
 	req.Card.Channel = initial.Channel
 	got, why, err := Select(t.Context(), req)
-	if err != nil || got != initial || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonAuthorModel {
-		t.Fatalf("retry route %v, reason %+v, err %v; want %v", got, why, err, initial)
+	if err != nil || got != (model.Route{Channel: "preferred", Model: "author"}) || len(why.Filtered) != 0 {
+		t.Fatalf("retry route %v, reason %+v, err %v; want first usable model on the pinned channel", got, why, err)
 	}
 
 	req.Card.Requires = []string{"exec"}
@@ -81,8 +81,7 @@ func TestReviewModelChannelOnlyRetry(t *testing.T) {
 		Model: "exec-reviewer", Tiers: []model.Tier{model.TierT1}, Capabilities: []string{"exec"},
 	})
 	got, why, err = Select(t.Context(), req)
-	if err != nil || got.Channel != initial.Channel || got.Model != "exec-reviewer" ||
-		len(why.Filtered) != 2 || why.Filtered[0].Reason != ReasonAuthorModel || why.Filtered[1].Reason != ReasonCapability {
-		t.Fatalf("exec retry route %v, reason %+v, err %v; want exec-reviewer on %s", got, why, err, initial.Channel)
+	if err != nil || got.Channel != initial.Channel || got.Model != "author" || len(why.Filtered) != 0 {
+		t.Fatalf("exec retry route %v, reason %+v, err %v; want author on %s", got, why, err, initial.Channel)
 	}
 }

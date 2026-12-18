@@ -353,7 +353,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	if reviewAuthorReason(req, ch, modelToUse, family) != "" {
 		return true
 	}
-	if knownModel && !hasCaps(caps, req.Card.Requires) {
+	if knownModel && !hasCardCaps(caps, req.Card) {
 		return true
 	}
 	return false
@@ -509,7 +509,7 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 			if !offers(ch, row.Model) {
 				continue
 			}
-			if !hasCaps(row.Capabilities, req.Card.Requires) {
+			if !hasCardCaps(row.Capabilities, req.Card) {
 				if needsExec(req.Card) {
 					filtered = append(filtered, model.FilteredCandidate{Channel: ch.ID, Model: row.Model, Reason: ReasonCapability})
 				}
@@ -534,12 +534,19 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 }
 
 func needsExec(card model.Card) bool {
+	if card.Kind == model.KindSpike {
+		return true
+	}
 	for _, capability := range card.Requires {
 		if capability == "exec" {
 			return true
 		}
 	}
 	return false
+}
+
+func hasCardCaps(caps []string, card model.Card) bool {
+	return hasCaps(caps, card.Requires) && (!needsExec(card) || hasCaps(caps, []string{"exec"}))
 }
 
 // ExecRequirementMet checks the explicit execution requirement on a selected model.

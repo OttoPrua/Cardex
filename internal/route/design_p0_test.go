@@ -74,3 +74,28 @@ func TestSpikeSameChannelRetrySelectsExecutableModel(t *testing.T) {
 		t.Fatalf("retry route %+v, reason %+v, err %v; want %+v", retry, why, err, first)
 	}
 }
+
+func TestLegacySpikeRequiresExecutableRunner(t *testing.T) {
+	req := Request{
+		Card: model.Card{Kind: model.KindSpike, Tier: model.TierT2},
+		Channels: []model.Channel{
+			{ID: "chat", Models: []string{"chat-model"}, Health: model.HealthOK},
+			{ID: "exec", Models: []string{"exec-model"}, Health: model.HealthOK},
+		},
+		Positioning: []model.Positioning{
+			{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
+			{Model: "exec-model", Tiers: []model.Tier{model.TierT2}, Preference: 1, Capabilities: []string{"exec"}},
+		},
+	}
+	for _, objectiveChannel := range []string{"", "chat"} {
+		req.Objective.Channel = objectiveChannel
+		got, _, err := Select(t.Context(), req)
+		if err != nil || got.Channel != "exec" {
+			t.Fatalf("objective channel %q: legacy Spike selected %+v: %v", objectiveChannel, got, err)
+		}
+	}
+	req.Card.Channel, req.Card.Model = "chat", "chat-model"
+	if _, _, err := Select(t.Context(), req); !errors.Is(err, ErrPinnedUnavailable) {
+		t.Fatalf("legacy Spike pin bypassed exec requirement: %v", err)
+	}
+}

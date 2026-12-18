@@ -1941,7 +1941,7 @@ func (st *step) advance() error {
 		if split != "" {
 			triggers = append(triggers, replanTrigger{Kind: "split", Key: split})
 		}
-		if node.Status == model.NodeReopened {
+		if node.Status == model.NodeReopened && node.DesignHoldReason == "" {
 			key := st.reopenKey(node.ID)
 			if !st.triggerConsumed(node.ID, "reopen", key) {
 				triggers = append(triggers, replanTrigger{Kind: "reopen", Key: key})

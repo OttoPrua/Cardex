@@ -60,6 +60,19 @@ func TestPausedDesignDoesNotMultiply(t *testing.T) {
 	}
 }
 
+func TestDesignHoldBlocksAutomaticReopenReplan(t *testing.T) {
+	f := newFx(t, model.ModeAuto)
+	f.setNodeStatus(f.node.ID, model.NodeReopened)
+	node := nodeOf(t, f.db, f.node.ID)
+	if err := depsOf(f.db).holdDesign(f.ctx, &node, designStagnant); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	if replans := cardsKind(f, model.KindReplan); len(replans) != 0 {
+		t.Fatalf("unanswered design hold dispatched a replan: %+v", replans)
+	}
+}
+
 func TestDesignBreakerRunsBeforeCardCreation(t *testing.T) {
 	st := openLoop(t)
 	obj := seedObjective(t, st, "", model.ModeAuto, model.FreezeSafe)

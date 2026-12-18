@@ -145,9 +145,9 @@ func s25Script(h *Harness) func(model.Card) ([]byte, bool) {
 			return resultScript(s25ResearchAnswer(card.Body)), true
 		case model.KindDesign:
 			switch {
-			case card.Title == "设计方向":
+			case strings.HasPrefix(card.Title, "设计方向 "):
 				return resultScript(s25FactQuestion), true
-			case card.Title == "设计" || strings.HasPrefix(card.Title, "设计 module"):
+			case strings.HasPrefix(card.Title, "设计 "):
 				return resultScript(s25Freezable), true
 			default:
 				return nil, false
@@ -247,7 +247,7 @@ func factsLanded(cards []model.Card, nodes []model.DesignNode) bool {
 		if card.Kind != model.KindDesign && card.Kind != model.KindPlan {
 			continue
 		}
-		if card.Title == "设计方向" {
+		if strings.HasPrefix(card.Title, "设计方向 ") {
 			continue
 		}
 		section, ok := factSection(card.Body)

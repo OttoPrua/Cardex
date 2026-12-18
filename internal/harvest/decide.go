@@ -121,7 +121,7 @@ func runnerOutcome(class model.ErrorClass) (model.Outcome, bool) {
 func producesCode(kind model.CardKind) bool {
 	switch kind {
 	case model.KindDesign, model.KindResearch, model.KindPlan, model.KindReview,
-		model.KindReplan, model.KindNormalize, model.KindRanking:
+		model.KindReplan, model.KindNormalize, model.KindRanking, model.KindSpike:
 		return false
 	default:
 		return true

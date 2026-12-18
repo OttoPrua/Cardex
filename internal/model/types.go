@@ -54,13 +54,15 @@ type Objective struct {
 
 // DesignNode is one node in an objective's design tree.
 type DesignNode struct {
-	ID            string           `json:"id"`             // 节点标识。
-	Objective     string           `json:"objective"`      // 所属目标。
-	Parent        string           `json:"parent"`         // 父节点；方向层为空。
-	Layer         Layer            `json:"layer"`          // direction、module 或 detail。
-	DocPath       string           `json:"doc_path"`       // 集成分支上的节点文档路径。
-	OpenQuestions OpenQuestionList `json:"open_questions"` // 尚未关闭的问题。旧数据可以是字符串数组。
-	Status        NodeStatus       `json:"status"`         // drafting、freezable、frozen、reopened。
+	ID               string           `json:"id"`        // 节点标识。
+	Objective        string           `json:"objective"` // 所属目标。
+	Parent           string           `json:"parent"`    // 父节点；方向层为空。
+	Layer            Layer            `json:"layer"`     // direction、module 或 detail。
+	Title            string           `json:"title,omitempty"`
+	DesignHoldReason string           `json:"design_hold_reason,omitempty"`
+	DocPath          string           `json:"doc_path"`       // 集成分支上的节点文档路径。
+	OpenQuestions    OpenQuestionList `json:"open_questions"` // 尚未关闭的问题。旧数据可以是字符串数组。
+	Status           NodeStatus       `json:"status"`         // drafting、freezable、frozen、reopened。
 }
 
 // OpenQuestion is one design-node open question. Design §3 and §6.6.

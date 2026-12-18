@@ -11,6 +11,7 @@ import (
 type SubscriptionRoutingConfig struct {
 	Mode, RedlineMode, ResetBoostMode string
 	Groups                            map[string]bool
+	ProtectedChannels                 map[string]bool
 	Floor, DefaultRedline             float64
 	MaxAge, ResetGrace                time.Duration
 	SuspectedFailures                 int
@@ -34,6 +35,7 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 		RedlineMode       string            `json:"redline_mode"`
 		ResetBoost        string            `json:"reset_boost_mode"`
 		Groups            []string          `json:"groups"`
+		ProtectedChannels []string          `json:"protected_channels"`
 		Floor             float64           `json:"floor"`
 		Redline           float64           `json:"default_redline"`
 		MaxAge            string            `json:"max_age"`
@@ -81,6 +83,10 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 	c.Groups = make(map[string]bool, len(body.Groups))
 	for _, key := range body.Groups {
 		c.Groups[key] = true
+	}
+	c.ProtectedChannels = make(map[string]bool, len(body.ProtectedChannels))
+	for _, id := range body.ProtectedChannels {
+		c.ProtectedChannels[id] = true
 	}
 	c.Rules = parseSubscriptionRules(body.Rules, &cfg.Warnings)
 	if body.SuspectedFailures > 0 {

@@ -546,7 +546,7 @@ func successText(kind model.CardKind) string {
 	case model.KindResearch:
 		return "## 事实\n### Q1\n结论：8787\n证据：a.go:1\n把握：高\n"
 	case model.KindSpike:
-		return "## 结论\n能撑住\n"
+		return "## 结论\n能撑住\n## 执行依据\n命令：go test ./cache\n输出：ok cache\n"
 	case model.KindReview:
 		return "## 复核结论\npass\n"
 	default:

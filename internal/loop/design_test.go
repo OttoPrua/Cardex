@@ -530,13 +530,16 @@ func TestTagsSpikeAndReopen(t *testing.T) {
 	if spike == nil || spike.Status == model.CardMergeQueued {
 		t.Fatalf("spike %+v", spike)
 	}
+	if !containsReq(spike.Requires, "exec") {
+		t.Fatalf("spike has no exec capability: %+v", spike)
+	}
 	task := spike.Body
 	spike.Status = model.CardMergeQueued
 	spike.Body = task + "## 结论\n不能撑住\n"
 	if err := st.UpdateCard(t.Context(), spike); err != nil {
 		t.Fatal(err)
 	}
-	plantResult(t, st, spike.ID, task+"## 结论\n能撑住\n", "spike-base")
+	plantResult(t, st, spike.ID, task+"## 结论\n能撑住\n## 执行依据\n命令：go test ./cache\n输出：ok cache\n", "spike-base")
 	if err := designStep(t.Context(), depsOf(st), obj.ID); err != nil {
 		t.Fatal(err)
 	}

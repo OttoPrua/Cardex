@@ -32,8 +32,8 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
 		reason := emptyReason()
 		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
-		channelOnlyReview := strictReview && modelName == ""
-		if req.CheckPinnedPool && !channelOnlyReview {
+		choosePinnedModel := modelName == "" && (strictReview || needsExec(req.Card))
+		if req.CheckPinnedPool && !choosePinnedModel {
 			channels := make([]model.Channel, 0, len(req.Channels))
 			for _, ch := range req.Channels {
 				if (channelID != "" && ch.ID != channelID) || (modelName != "" && channelID == "" && !offers(ch, modelName)) {
@@ -58,12 +58,23 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			}
 			return model.Route{}, emptyReason(), err
 		}
-		if channelOnlyReview {
+		if choosePinnedModel {
 			var ok bool
-			chosen, ok = chooseReviewChannelModel(req, ch, chosen, &reason)
+			chosen, ok = chooseChannelModel(req, ch, chosen, &reason)
 			if !ok {
-				return model.Route{}, reason, ErrNoCandidate
+				for _, candidate := range reason.Filtered {
+					if candidate.Reason == ReasonExhaustionPool || candidate.Reason == ReasonSubscriptionRedline {
+						return model.Route{}, reason, ErrNoCandidate
+					}
+				}
+				if strictReview {
+					return model.Route{}, reason, ErrNoCandidate
+				}
+				return model.Route{}, reason, ErrPinnedUnavailable
 			}
+		} else if !PinnedRequirementsMet(req, chosen) {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonCapability})
+			return model.Route{}, reason, ErrPinnedUnavailable
 		} else if strictReview {
 			if conflict := ReviewAuthorConflict(req, ch, chosen); conflict != "" {
 				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: conflict})
@@ -76,19 +87,20 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		pinned := true
 		return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
-			PinSelected: &pinned,
-			Candidates:  []model.RouteCandidate{cand},
-			Filtered:    reason.Filtered,
-			Scores:      []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
+			PinSelected:       &pinned,
+			Candidates:        []model.RouteCandidate{cand},
+			Filtered:          reason.Filtered,
+			Scores:            []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
+			SubscriptionRules: reason.SubscriptionRules,
 		}, nil
 	}
 
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
-	kept, filtered := rankTier(ctx, req, tier, now, &sub)
+	kept, filtered := rankTier(ctx, req, tier, now, &sub, false)
 	if len(kept) == 0 || allSameFamily(kept) {
 		// Also retain the legacy family-only borrow when the author model is unknown.
-		if next, ok := upOne(tier); ok {
-			more, extra := rankTier(ctx, req, next, now, &sub)
+		if next, ok := upOne(tier); ok && (req.Card.Kind != model.KindResearch || next != model.TierT1) {
+			more, extra := rankTier(ctx, req, next, now, &sub, true)
 			if len(kept) == 0 || (len(more) > 0 && !allSameFamily(more)) {
 				for _, item := range kept {
 					filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: item.authorConflict})
@@ -129,7 +141,12 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
 }
 
-func chooseReviewChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
+func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
+	spike := req.Card.Kind == model.KindSpike
+	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
+	if reason != nil && spike && req.CheckPinnedPool {
+		defer func() { reason.SubscriptionRules = sub.ruleEvidence }()
+	}
 	names := ch.Models
 	if len(names) == 0 {
 		names = []string{first}
@@ -138,14 +155,30 @@ func chooseReviewChannelModel(req Request, ch model.Channel, first string, reaso
 		if ch.HealthBlocksModel(name) {
 			continue
 		}
-		rejection := ReviewAuthorConflict(req, ch, name)
-		if req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+		rejection := ""
+		if req.ReviewRouting.Mode == RequireDifferent {
+			rejection = ReviewAuthorConflict(req, ch, name)
+		}
+		if !spike && req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
 			rejection = ReasonExhaustionPool
+		}
+		if rejection == "" && !PinnedRequirementsMet(req, name) {
+			rejection = ReasonCapability
+		}
+		if rejection == "" && spike {
+			switch {
+			case req.SubscriptionPolicy.PoolBlocked(ch.ID, name):
+				rejection = ReasonExhaustionPool
+			case req.CheckPinnedPool && sub.evaluateRules(ch, name) == RuleExclude:
+				rejection = ReasonSubscriptionRedline
+			}
 		}
 		if rejection == "" {
 			return name, true
 		}
-		reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: rejection})
+		if reason != nil {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: rejection})
+		}
 	}
 	return "", false
 }
@@ -159,10 +192,14 @@ type ranked struct {
 
 // rankTier filters one tier and preserves the baseline order. Borrow looks at this
 // result, so a tier full of unusable candidates does not count as available.
-func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, sub *subscriptionSelection) ([]ranked, []model.FilteredCandidate) {
+func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, sub *subscriptionSelection, borrowed bool) ([]ranked, []model.FilteredCandidate) {
 	cands, filtered := collect(ctx, req, tier)
 	kept := make([]ranked, 0, len(cands))
 	for _, c := range cands {
+		if borrowed && req.SubscriptionPolicy != nil && req.SubscriptionPolicy.ProtectedChannels[c.ch.ID] {
+			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: ReasonProtectedTier})
+			continue
+		}
 		subRank := sub.evaluate(c.ch, now)
 		subRank.ruleAction = sub.evaluateRules(c.ch, c.modelName)
 		if req.SubscriptionPolicy.PoolBlocked(c.ch.ID, c.modelName) {
@@ -297,6 +334,11 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 		return false
 	}
 	ch, chosen, found := findPinTarget(req.Channels, channelID, modelName)
+	if found && channelID != "" && modelName == "" && req.Card.Kind == model.KindSpike {
+		req.SubscriptionPolicy = nil
+		_, ok := chooseChannelModel(req, ch, chosen, nil)
+		return !ok
+	}
 	// A model-only pin with no healthy provider stays on the pin path.
 	// matchPinned returns ErrPinnedUnavailable instead of the candidate pool.
 	if channelID == "" && found && ch.HealthBlocksModel(modelName) {
@@ -332,8 +374,11 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	if reviewAuthorReason(req, ch, modelToUse, family) != "" {
 		return true
 	}
-	if knownModel && !hasCaps(caps, req.Card.Requires) {
-		return true
+	if knownModel {
+		if req.Card.Kind == model.KindSpike {
+			return !PinnedRequirementsMet(req, modelToUse)
+		}
+		return !hasCaps(caps, req.Card.Requires)
 	}
 	return false
 }
@@ -447,13 +492,16 @@ func matchPinned(channels []model.Channel, channelID, modelName string) (model.C
 }
 
 func resolveTier(req Request) model.Tier {
+	tier := model.DefaultTier(req.Card.Kind)
 	if req.Card.Tier.Valid() && req.Card.Tier != model.TierNone {
-		return req.Card.Tier
+		tier = req.Card.Tier
+	} else if req.Classified.Valid() && req.Classified != model.TierNone {
+		tier = req.Classified
 	}
-	if req.Classified.Valid() && req.Classified != model.TierNone {
-		return req.Classified
+	if req.Card.Kind == model.KindResearch && tier == model.TierT1 && !req.Card.StrictComparison() {
+		return model.TierT2
 	}
-	return model.DefaultTier(req.Card.Kind)
+	return tier
 }
 
 func upOne(t model.Tier) (model.Tier, bool) {
@@ -478,11 +526,17 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 	var cands []cand
 	var filtered []model.FilteredCandidate
 	for _, row := range req.Positioning {
-		if row.Model == "" || !tierListed(row.Tiers, tier) || !hasCaps(row.Capabilities, req.Card.Requires) || !kindListed(row.Kinds, req.Card.Kind) {
+		if row.Model == "" || !tierListed(row.Tiers, tier) || !kindListed(row.Kinds, req.Card.Kind) {
 			continue
 		}
 		for _, ch := range req.Channels {
 			if !offers(ch, row.Model) {
+				continue
+			}
+			if !hasCardCaps(row.Capabilities, req.Card) {
+				if needsExec(req.Card) {
+					filtered = append(filtered, model.FilteredCandidate{Channel: ch.ID, Model: row.Model, Reason: ReasonCapability})
+				}
 				continue
 			}
 			if ch.CompatibleRuntimeHeld() {
@@ -501,6 +555,40 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 		}
 	}
 	return dedupeCands(cands), filtered
+}
+
+func needsExec(card model.Card) bool {
+	if card.Kind == model.KindSpike {
+		return true
+	}
+	for _, capability := range card.Requires {
+		if capability == "exec" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCardCaps(caps []string, card model.Card) bool {
+	return hasCaps(caps, card.Requires) && (card.Kind != model.KindSpike || hasCaps(caps, []string{"exec"}))
+}
+
+// PinnedRequirementsMet enforces execution admission on pinned or saved models,
+// including all declared capabilities for Spike.
+func PinnedRequirementsMet(req Request, name string) bool {
+	if !needsExec(req.Card) {
+		return true
+	}
+	for _, row := range req.Positioning {
+		if row.Model != name || !kindListed(row.Kinds, req.Card.Kind) {
+			continue
+		}
+		if req.Card.Kind == model.KindSpike && hasCardCaps(row.Capabilities, req.Card) ||
+			req.Card.Kind != model.KindSpike && hasCaps(row.Capabilities, []string{"exec"}) {
+			return true
+		}
+	}
+	return false
 }
 
 // kindListed reports whether a row applies to kind; an empty list applies to all.

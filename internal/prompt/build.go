@@ -82,16 +82,18 @@ func BuildMeasured(ctx context.Context, in Input) (string, Measurement, error) {
 			return "", Measurement{}, err
 		}
 		contextBlob = blobOID
-		nodeBytes, err := loadNodes(ctx, in)
-		if err != nil {
-			return "", Measurement{}, err
-		}
 		b.WriteString(contextStart)
 		b.WriteString(contextBytes)
 		b.WriteString(contextEnd)
-		b.WriteString(nodesStart)
-		b.WriteString(nodeBytes)
-		b.WriteString(nodesEnd)
+		if !hasLiveDesignNode(in) {
+			nodeBytes, err := loadNodes(ctx, in)
+			if err != nil {
+				return "", Measurement{}, err
+			}
+			b.WriteString(nodesStart)
+			b.WriteString(nodeBytes)
+			b.WriteString(nodesEnd)
+		}
 	} else {
 		usedStage = true
 		b.WriteString("<!-- cardex-stage-handoff -->\n")
@@ -150,6 +152,15 @@ func BuildMeasured(ctx context.Context, in Input) (string, Measurement, error) {
 	}
 
 	factsStartIdx := b.Len()
+	if hasLiveDesignNode(in) {
+		nodeBytes, err := loadNodes(ctx, in)
+		if err != nil {
+			return "", Measurement{}, err
+		}
+		b.WriteString(nodesStart)
+		b.WriteString(nodeBytes)
+		b.WriteString(nodesEnd)
+	}
 	if wantsFacts(in.Card.Kind) {
 		b.WriteString(factsStart)
 		b.WriteString(renderFacts(in.Facts))
@@ -387,7 +398,24 @@ func loadNodes(ctx context.Context, in Input) (string, error) {
 	var b strings.Builder
 	for _, node := range nodes {
 		docPath := strings.TrimSpace(node.DocPath)
-		if docPath == "" {
+		if hasLiveDesignNode(in) {
+			fmt.Fprintf(&b, "Node ID: %s\nLayer: %s\nTitle: %s\nParent: %s\nStatus: %s\nDocPath: %s\n",
+				node.ID, node.Layer, node.Title, node.Parent, node.Status, docPath)
+			b.WriteString("当前开放问题：\n")
+			for _, q := range node.OpenQuestions {
+				if q.Status != model.OQAnswered {
+					text := q.Text
+					if q.Text != "" && strings.Contains(in.Card.Body, q.Text) {
+						text = "题面见卡片正文"
+					}
+					fmt.Fprintf(&b, "- %s (%s / %s): %s\n", q.ID, q.Type, q.Status, text)
+				}
+			}
+			if in.PreviousDesign != "" {
+				fmt.Fprintf(&b, "上轮结论：\n%s\n", in.PreviousDesign)
+			}
+		}
+		if docPath == "" || strings.TrimSpace(in.Repo) == "" || strings.TrimSpace(in.Revision) == "" {
 			continue
 		}
 		body, err := readRevision(ctx, in.Repo, in.Revision, path.Clean(docPath))
@@ -397,8 +425,15 @@ func loadNodes(ctx context.Context, in Input) (string, error) {
 		b.WriteString(docPath)
 		b.WriteByte('\n')
 		b.WriteString(body)
+		if hasLiveDesignNode(in) && !strings.HasSuffix(body, "\n") {
+			b.WriteByte('\n')
+		}
 	}
 	return b.String(), nil
+}
+
+func hasLiveDesignNode(in Input) bool {
+	return len(in.Nodes) > 0 && (in.Card.Kind == model.KindDesign || in.Card.Kind == model.KindReplan)
 }
 
 // readRevision returns the blob at revision:path. A path missing from that

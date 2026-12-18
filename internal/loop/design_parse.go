@@ -55,13 +55,14 @@ type factBlock struct {
 }
 
 var (
-	recheckRE = regexp.MustCompile(`(?i)^\[fact(?:\s+web)?\]\s*Q([A-Za-z0-9_-]+)\s*复查[:：]\s*(.*)$`)
-	dropRE    = regexp.MustCompile(`(?i)^(?:删除|关闭|drop)\s+Q([A-Za-z0-9_-]+)$`)
-	tagRE     = regexp.MustCompile(`(?i)^\[(` + strings.Join(model.OpenQuestionTagNames(), "|") + `)\]\s*(.*)$`)
-	childRE   = regexp.MustCompile(`(?i)^(?:\[(module|detail)\]|(module|detail)\s*[:：])\s*(.+)$`)
-	qHeadRE   = regexp.MustCompile(`(?i)^###\s*Q([A-Za-z0-9_-]+)\s*$`)
-	pathRE    = regexp.MustCompile(`(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]+`)
-	qBodyRE   = regexp.MustCompile(`(?m)^Q([A-Za-z0-9_-]+)\s*:`)
+	recheckRE        = regexp.MustCompile(`(?i)^\[fact(?:\s+web)?\]\s*Q([A-Za-z0-9_-]+)\s*复查[:：]\s*(.*)$`)
+	dropRE           = regexp.MustCompile(`(?i)^(?:删除|关闭|drop)\s+Q([A-Za-z0-9_-]+)$`)
+	tagRE            = regexp.MustCompile(`(?i)^\[\s*(fact(?:[\s_-]+web)?|experiment|decision|owner|otto)\s*\]\s*[:：]?\s*(.*)$`)
+	questionPrefixRE = regexp.MustCompile(`(?i)^(?:\d+[.)、）]\s+|Q[A-Za-z0-9_-]+\s*[:：]\s*)`)
+	childRE          = regexp.MustCompile(`(?i)^(?:\[(module|detail)\]|(module|detail)\s*[:：])\s*(.+)$`)
+	qHeadRE          = regexp.MustCompile(`(?i)^###\s*Q([A-Za-z0-9_-]+)\s*$`)
+	pathRE           = regexp.MustCompile(`(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]+`)
+	qBodyRE          = regexp.MustCompile(`(?m)^Q([A-Za-z0-9_-]+)\s*:`)
 )
 
 func decideFreeze(layer model.Layer, mode model.FreezeMode) freezeKind {
@@ -100,27 +101,11 @@ func nodeBlocked(n model.DesignNode) bool {
 	return false
 }
 
-func bumpTier(t model.Tier) model.Tier {
-	switch t {
-	case model.TierNone, model.TierT3:
-		return model.TierT2
-	case model.TierT2:
-		return model.TierT1
-	default:
-		return model.TierT1
-	}
-}
-
 func researchTier(q model.OpenQuestion) model.Tier {
-	t := model.TierT3
-	n := q.Asks
-	if n < 0 {
-		n = 0
+	if q.Asks > 0 {
+		return model.TierT2
 	}
-	for i := 0; i < n; i++ {
-		t = bumpTier(t)
-	}
-	return t
+	return model.TierT3
 }
 
 func isWebText(text string) bool {
@@ -169,9 +154,21 @@ func cleanBullet(line string) string {
 func parseQuestionLines(body string) []parsedLine {
 	var out []parsedLine
 	for _, raw := range strings.Split(body, "\n") {
-		line := cleanBullet(raw)
-		if line == "" {
+		line := cleanQuestionLine(raw)
+		if noOpenQuestion(line) {
 			continue
+		}
+		var tag, content string
+		if m := tagRE.FindStringSubmatch(line); m != nil {
+			tag = strings.ToLower(m[1])
+			if tag != "fact" && strings.HasPrefix(tag, "fact") {
+				tag = "fact web"
+			}
+			content = cleanQuestionLine(m[2])
+			if noOpenQuestion(content) {
+				continue
+			}
+			line = "[" + tag + "] " + content
 		}
 		if m := recheckRE.FindStringSubmatch(line); m != nil {
 			out = append(out, parsedLine{kind: "recheck", id: "Q" + m[1], reason: strings.TrimSpace(m[2])})
@@ -181,13 +178,45 @@ func parseQuestionLines(body string) []parsedLine {
 			out = append(out, parsedLine{kind: "drop", id: "Q" + m[1]})
 			continue
 		}
-		if m := tagRE.FindStringSubmatch(line); m != nil {
-			out = append(out, parsedLine{kind: "add", text: line, qtype: tagType(m[1])})
+		if tag != "" {
+			out = append(out, parsedLine{kind: "add", text: line, qtype: tagType(tag)})
 			continue
 		}
 		out = append(out, parsedLine{kind: "add", text: line, qtype: model.OQDecision})
 	}
 	return out
+}
+
+func cleanQuestionLine(line string) string {
+	for {
+		old := line
+		line = strings.TrimSpace(strings.Trim(cleanBullet(line), "`*_~>"))
+		line = strings.TrimSpace(questionPrefixRE.ReplaceAllString(line, ""))
+		for _, marker := range []string{"[ ]", "[x]", "[X]"} {
+			line = strings.TrimSpace(strings.TrimPrefix(line, marker))
+		}
+		if strings.HasPrefix(line, "[") {
+			if end := strings.IndexByte(line, ']'); end >= 0 {
+				line = line[:end+1] + strings.TrimLeft(line[end+1:], "`*_~ ")
+			}
+		}
+		if line == old {
+			return line
+		}
+	}
+}
+
+func noOpenQuestion(line string) bool {
+	line = strings.ToLower(strings.Trim(strings.TrimSpace(line), " \"'“”‘’。.!！；;：:"))
+	switch line {
+	case "", "无", "暂无", "没有", "none", "n/a", "na", "nil", "不适用", "无开放问题", "暂无开放问题", "没有开放问题", "no open questions", "no outstanding questions":
+		return true
+	}
+	if strings.HasPrefix(line, "无。") || strings.HasPrefix(line, "暂无。") || strings.HasPrefix(line, "没有。") {
+		return true
+	}
+	return (strings.HasPrefix(line, "无影响") || strings.HasPrefix(line, "没有影响") || strings.HasPrefix(line, "暂无影响")) &&
+		strings.Contains(line, "冻结") && !strings.HasSuffix(line, "？") && !strings.HasSuffix(line, "?")
 }
 
 func tagType(tag string) model.OpenQuestionType {
@@ -789,15 +818,16 @@ func applyRecheck(n *model.DesignNode, id string) bool {
 		if q.ID != id {
 			continue
 		}
+		if q.Type != model.OQFact || q.Asks >= 2 {
+			return false
+		}
 		q.Asks++
 		q.Status = model.OQOpen
 		if q.Asks >= 2 {
-			q.Type = model.OQDecision
-		} else if q.Type != model.OQFact {
-			q.Type = model.OQFact
+			q.Status = model.OQUnanswered
 		}
 		n.OpenQuestions[i] = q
-		return q.Type == model.OQFact
+		return q.Status == model.OQOpen
 	}
 	return false
 }

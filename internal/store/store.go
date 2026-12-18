@@ -19,7 +19,8 @@ import (
 )
 
 // latestSchema is the migration applied by Open.
-const latestSchema = TierConventionSchema
+const designNodeSchema = 17
+const latestSchema = designNodeSchema
 
 // ErrAppendOnly is returned by event update and delete.
 var ErrAppendOnly = errors.New("event is append-only")
@@ -737,6 +738,22 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 			return fmt.Errorf("migration %d (tier convention): %w", TierConventionSchema, err)
 		}
 		if err := recordTierActivation(ctx, conn); err != nil {
+			return err
+		}
+	}
+	if current < designNodeSchema {
+		for _, column := range []string{"title", "design_hold_reason"} {
+			var exists bool
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('design_nodes') WHERE name=?)`, column).Scan(&exists); err != nil {
+				return fmt.Errorf("migration %d: %w", designNodeSchema, err)
+			}
+			if !exists {
+				if _, err := conn.ExecContext(ctx, `ALTER TABLE design_nodes ADD COLUMN `+column+` TEXT NOT NULL DEFAULT ''`); err != nil {
+					return fmt.Errorf("migration %d: %w", designNodeSchema, err)
+				}
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, designNodeSchema, formatTime(time.Now())); err != nil {
 			return err
 		}
 	}

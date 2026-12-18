@@ -313,7 +313,7 @@ func TestDesignPhaseDoesNotReadGitMetadata(t *testing.T) {
 	}
 }
 
-func TestRecheckThenDecision(t *testing.T) {
+func TestRecheckThenUnansweredFact(t *testing.T) {
 	st := openLoop(t)
 	obj := seedObjective(t, st, "", model.ModeAuto, model.FreezeSafe)
 	node := seedNode(t, st, obj.ID, "", model.LayerModule)
@@ -354,12 +354,12 @@ func TestRecheckThenDecision(t *testing.T) {
 	}
 	node = nodeOf(t, st, node.ID)
 	q := findQ(node, "Q1")
-	if q.Type != model.OQDecision || q.Asks != 2 {
+	if q.Type != model.OQFact || q.Status != model.OQUnanswered || q.Asks != 2 || nodeBlocked(node) {
 		t.Fatalf("second recheck %+v", q)
 	}
 	for _, c := range cardsOf(t, st, obj.ID) {
 		if c.Kind == model.KindResearch && c.Node == node.ID && !terminalCard(c.Status) {
-			t.Fatalf("research dispatched after decision %+v", c)
+			t.Fatalf("research dispatched after recheck limit %+v", c)
 		}
 	}
 }

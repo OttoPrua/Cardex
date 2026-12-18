@@ -45,6 +45,72 @@ func subscriptionConfig(t *testing.T, home, config string) {
 	}
 }
 
+func TestSpikeRetrySkipsPoolRecheckExclusion(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	ch := model.Channel{ID: "shared", Models: []string{"chat", "first-exec", "next-exec"}, Health: model.HealthOK}
+	card := model.Card{ID: "spike", Objective: objID, Kind: model.KindSpike, Channel: ch.ID, Tier: model.TierT2, Status: model.CardReady}
+	ctx := t.Context()
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []model.Positioning{
+		{Model: "first-exec", Capabilities: []string{"exec"}},
+		{Model: "next-exec", Capabilities: []string{"exec"}},
+	}
+	excluded := map[model.Route]bool{{Channel: ch.ID, Model: "first-exec"}: true}
+	ctx = context.WithValue(ctx, recheckExclusionsKey{}, excluded)
+	selectRetry := func(obj model.Objective, card model.Card) {
+		t.Helper()
+		rt, why, _, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, model.TierT2)
+		if err != nil || settled || rt != (model.Route{Channel: ch.ID, Model: "next-exec"}) ||
+			len(why.Filtered) != 2 || why.Filtered[1].Reason != route.ReasonExhaustionPool {
+			t.Fatalf("retry chose %+v, reason %+v, settled %t: %v", rt, why, settled, err)
+		}
+	}
+	selectRetry(obj, card)
+	if err := db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID, Type: "retry_backoff",
+		Data: json.RawMessage(`{"channel":"shared","pin":""}`)}); err != nil {
+		t.Fatal(err)
+	}
+	pinnedObjective := obj
+	pinnedObjective.Channel = ch.ID
+	selectRetry(pinnedObjective, card)
+	rt, why, _, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, model.TierT2)
+	if err != nil || settled || rt != (model.Route{Channel: ch.ID, Model: "next-exec"}) ||
+		len(why.Filtered) != 2 || why.Filtered[1].Reason != route.ReasonExhaustionPool {
+		t.Fatalf("retry chose %+v, reason %+v, settled %t: %v", rt, why, settled, err)
+	}
+	excluded[rt] = true
+	other := model.Channel{ID: "other", Models: []string{"fallback"}, Health: model.HealthOK}
+	rows = append(rows, model.Positioning{Model: "fallback", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}})
+	rt, why, _, settled, err = r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch, other}, rows, nil, nil, model.TierT2)
+	if err != nil || settled || rt != (model.Route{Channel: other.ID, Model: "fallback"}) {
+		t.Fatalf("automatic retry with no eligible model on original channel chose %+v, reason %+v, settled %t: %v", rt, why, settled, err)
+	}
+
+	failed := model.Channel{ID: "failed", Models: []string{"failed-exec"}, Health: model.HealthOK}
+	prior := model.Attempt{ID: "prior", Card: card.ID, Route: model.Route{Channel: failed.ID, Model: failed.Models[0]},
+		Outcome: model.OutcomeQuotaHit, EndedAt: now.Add(-time.Second)}
+	if err := db.CreateAttempt(ctx, &prior); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID, Type: "auto_route",
+		Data: json.RawMessage(`{"channel":"shared","exclude":"failed","attempt":"prior"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	obj.Channel = failed.ID
+	rows = append(rows, model.Positioning{Model: failed.Models[0], Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}})
+	rt, why, _, settled, err = r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch, failed, other}, rows, nil, nil, model.TierT2)
+	if err != nil || settled || rt != (model.Route{Channel: other.ID, Model: "fallback"}) ||
+		!slices.Contains(why.Filtered, model.FilteredCandidate{Channel: failed.ID, Model: failed.Models[0], Reason: route.ReasonPriorFailure}) {
+		t.Fatalf("automatic fallback restored excluded objective route: %+v, reason %+v, settled %t: %v", rt, why, settled, err)
+	}
+}
+
 func writeSubscription(t *testing.T, home string, db *store.Store, id string, captured, reset time.Time, remaining float64) {
 	t.Helper()
 	ch, err := db.GetChannel(t.Context(), id)

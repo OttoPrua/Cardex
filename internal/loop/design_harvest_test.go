@@ -67,7 +67,7 @@ func TestAbsorbDisposedHarvest(t *testing.T) {
 		{name: "plan", kind: model.KindPlan, body: "任务\n", result: "## 开放问题\n- 拆卡收割的问题\n", want: "拆卡收割的问题"},
 		{name: "replan", kind: model.KindReplan, body: "任务\n", result: "## 开放问题\n- 重规划收割的问题\n", want: "重规划收割的问题"},
 		{name: "research", kind: model.KindResearch, body: "Q1: 端口是多少\n", result: "## 事实\n### Q1\n结论：来自收割\n证据：a.go:1\n把握：高\n", want: "来自收割"},
-		{name: "spike", kind: model.KindSpike, body: "Q1: 缓存能不能撑住\n", result: "## 结论\n能撑住\n", want: "能撑住"},
+		{name: "spike", kind: model.KindSpike, body: "Q1: 缓存能不能撑住\n", result: "## 结论\n能撑住\n## 执行依据\n命令：go test ./cache\n输出：ok cache\n", want: "能撑住"},
 		{name: "dev", kind: model.KindDev, body: "实现\n", result: "## 设计问题\n接口不一致\n", want: "接口不一致"},
 		{name: "review", kind: model.KindReview, body: "复核\n", result: "## 设计问题\n复核发现的问题\n", want: "复核发现的问题"},
 	}

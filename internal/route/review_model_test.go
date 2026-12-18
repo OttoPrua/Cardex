@@ -74,4 +74,15 @@ func TestReviewModelChannelOnlyRetry(t *testing.T) {
 	if err != nil || got != initial || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonAuthorModel {
 		t.Fatalf("retry route %v, reason %+v, err %v; want %v", got, why, err, initial)
 	}
+
+	req.Card.Requires = []string{"exec"}
+	req.Channels[0].Models = append(req.Channels[0].Models, "exec-reviewer")
+	req.Positioning = append(req.Positioning, model.Positioning{
+		Model: "exec-reviewer", Tiers: []model.Tier{model.TierT1}, Capabilities: []string{"exec"},
+	})
+	got, why, err = Select(t.Context(), req)
+	if err != nil || got.Channel != initial.Channel || got.Model != "exec-reviewer" ||
+		len(why.Filtered) != 2 || why.Filtered[0].Reason != ReasonAuthorModel || why.Filtered[1].Reason != ReasonCapability {
+		t.Fatalf("exec retry route %v, reason %+v, err %v; want exec-reviewer on %s", got, why, err, initial.Channel)
+	}
 }

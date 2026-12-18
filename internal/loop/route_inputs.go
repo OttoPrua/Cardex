@@ -100,17 +100,17 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 	}
 	legacy := c.Mode != "off" || c.RedlineMode != "off" || c.ResetBoostMode != "off"
 	if !legacy && len(c.Rules) == 0 {
-		if len(blocks) == 0 {
+		if len(blocks) == 0 && len(c.ProtectedChannels) == 0 {
 			return nil
 		}
-		return &route.SubscriptionPolicy{PoolBlocks: blocks}
+		return &route.SubscriptionPolicy{PoolBlocks: blocks, ProtectedChannels: c.ProtectedChannels}
 	}
 	groups := c.Groups
 	if len(groups) == 0 && (c.RedlineMode != "off" || c.ResetBoostMode != "off") {
 		groups = map[string]bool{"*": true}
 	}
 	p := &route.SubscriptionPolicy{
-		PoolBlocks:     blocks,
+		PoolBlocks: blocks, ProtectedChannels: c.ProtectedChannels,
 		EnforceRedline: c.RedlineMode == "enforce", ShadowRedline: c.RedlineMode == "shadow",
 		ApplySoftAvoid: c.Mode == "soft", ShadowSoftAvoid: c.Mode != "off",
 		ApplyResetBoost: c.ResetBoostMode == "on", ShadowResetBoost: c.ResetBoostMode == "shadow",

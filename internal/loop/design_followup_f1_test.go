@@ -149,7 +149,7 @@ func TestFreezeWording(t *testing.T) {
 			t.Fatal(err)
 		}
 		card := seedCard(t, st, obj.ID, node.ID, model.KindSpike, model.CardRunning, "Q1: 缓存能不能撑住\n")
-		absorbText(t, st, card.ID, 0, model.OutcomePassed, "## 结论\n能撑住\n")
+		absorbText(t, st, card.ID, 0, model.OutcomePassed, "## 结论\n能撑住\n## 执行依据\n命令：go test ./cache\n输出：ok cache\n")
 		got := nodeOf(t, st, node.ID)
 		if !questionText(got, "缓存能不能撑住") {
 			t.Fatalf("questions %+v", got.OpenQuestions)

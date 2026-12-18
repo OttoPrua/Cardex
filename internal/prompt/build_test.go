@@ -15,6 +15,36 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
+func TestDesignPromptNodeStateKeepsStablePrefix(t *testing.T) {
+	in := Input{
+		Card:  model.Card{Kind: model.KindDesign},
+		Nodes: []model.DesignNode{{ID: "node-1", Layer: model.LayerModule, Title: "cache", Parent: "root", Status: model.NodeDrafting, DocPath: "missing.md"}},
+	}
+	_, before, err := BuildMeasured(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.PreviousDesign = "keep the cache"
+	in.Nodes[0].OpenQuestions = model.OpenQuestionList{{ID: "Q7", Type: model.OQFact, Status: model.OQOpen, Text: "cache size?"}}
+	out, after, err := BuildMeasured(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"<!-- cardex-nodes -->", "Node ID: node-1", "Layer: module", "Title: cache", "Parent: root", "Status: drafting", "DocPath: missing.md", "Q7", "keep the cache"} {
+		if !strings.Contains(out, part) {
+			t.Errorf("missing %q in %q", part, out)
+		}
+	}
+	if before.StablePrefixDigest != after.StablePrefixDigest {
+		t.Fatalf("node state changed stable prefix: %s != %s", before.StablePrefixDigest, after.StablePrefixDigest)
+	}
+	in.Card.Body = "## 事实摘要\ncache size?\n"
+	out, err = Build(t.Context(), in)
+	if err != nil || strings.Count(out, "cache size?") != 1 || !strings.Contains(out, "- Q7 (fact / open): 题面见卡片正文") {
+		t.Fatalf("prompt did not link the QID without repeating the question: %v\n%s", err, out)
+	}
+}
+
 func TestBuildRevisionStableSegments(t *testing.T) {
 	repo := t.TempDir()
 	const (

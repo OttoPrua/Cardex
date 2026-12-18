@@ -66,9 +66,9 @@ var strongWorkflowPrototypeDDL = []string{
 func (s *Store) InstallStrongWorkflowPrototype(ctx context.Context) error {
 	return s.WithWriteTx(ctx, func(ctx context.Context) error {
 		// Installing the isolated prototype is never a shortcut for T1.
-		// It deliberately leaves the global database version at typed v15.
+		// It deliberately leaves the global database version unchanged.
 		var version int
-		if err := s.q(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&version); err != nil || version != strongWorkflowPrototypeVersion-1 {
+		if err := s.q(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&version); err != nil || version < TierConventionSchema || version > latestSchema || version == strongWorkflowPrototypeVersion {
 			return model.ErrStrongPlan
 		}
 		active, err := s.TierConventionActive(ctx)

@@ -10,6 +10,7 @@ import (
 )
 
 type SubscriptionPolicy struct {
+	ProtectedChannels                 map[string]bool
 	PoolBlocks                        map[string]PoolBlock
 	Exhausted                         map[string]bool
 	RecoveredExhaustion               []string

@@ -39,6 +39,35 @@ func TestHarvestTolerantResult(t *testing.T) {
 	}
 }
 
+func TestSpikeResultWithoutCodeChanges(t *testing.T) {
+	valid := "## 结论\n缓存命中率不足 50%，不采用。\n## 执行依据\n命令：go test ./cache -run TestHitRate\n输出：hit rate = 45% (100 samples)\n"
+	for _, tc := range []struct {
+		name, report string
+		exit         int
+		want         model.Outcome
+		excerpt      string
+	}{
+		{"valid negative result", valid, 0, model.OutcomePassed, ""},
+		{"literal PASS output", "## 结论\n探针确认缓存支持原子替换。\n## 执行依据\n命令：go test -run TestAtomicSwap\n输出：PASS\n", 0, model.OutcomePassed, ""},
+		{"generic conclusion", "## 结论\n通过\n## 执行依据\n命令：go test -run TestAtomicSwap\n输出：PASS\n", 0, model.OutcomeNoOutput, ""},
+		{"placeholder output", "## 结论\n探针确认缓存支持原子替换。\n## 执行依据\n命令：go test -run TestAtomicSwap\n输出：待补\n", 0, model.OutcomeNoOutput, ""},
+		{"empty shell", "## 结论\n验证通过\n", 0, model.OutcomeNoOutput, ""},
+		{"plan only", "## 结论\n计划验证缓存命中率\n", 0, model.OutcomeNoOutput, ""},
+		{"blocked", "## 执行状态\nenvironment_blocked\n", 0, model.OutcomePermissionDenied, "environment_blocked"},
+		{"missing tool", "## 执行状态\ncapability_missing\n", 0, model.OutcomePermissionDenied, "capability_missing"},
+		{"crashed", valid, 1, model.OutcomeNoOutput, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, head := newRepo(t)
+			write(t, dir, ".cardex-result.md", tc.report)
+			res, err := Harvest(t.Context(), harvestInput(dir, head, model.Card{ID: "spike", Kind: model.KindSpike}, tc.exit, nil, ""))
+			if err != nil || res.Outcome != tc.want || (tc.excerpt != "" && res.Excerpt != tc.excerpt) {
+				t.Fatalf("outcome=%s diagnostic=%q evidence=%s err=%v", res.Outcome, res.Excerpt, res.Evidence, err)
+			}
+		})
+	}
+}
+
 func TestHarvestMalformedResults(t *testing.T) {
 	samples := []string{
 		"",

@@ -175,7 +175,7 @@ func TestS26(t *testing.T) {
 		t.Fatalf("Q0 %+v", q0)
 	}
 	designs := e2eReady(t, h, obj.ID, direction.ID, model.KindDesign)
-	if len(designs) != 1 || designs[0].Title != "设计方向" {
+	if len(designs) != 1 || !strings.HasPrefix(designs[0].Title, "设计方向 ") || !strings.Contains(designs[0].Title, direction.ID) {
 		t.Fatalf("direction design %+v", designs)
 	}
 	if !strings.Contains(designs[0].Body, "## 事实摘要") || !strings.Contains(designs[0].Body, "仓库里有 answer.go") {

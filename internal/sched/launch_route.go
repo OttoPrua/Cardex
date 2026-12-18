@@ -473,8 +473,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		req.AvoidChannels, rel.failoverOrigin = avoid, origin
 		req.Card.Channel, req.Card.Model = "", ""
 		req.CheckPinnedPool = false
-		if pin, replaced := route.ReleasedPinForReplacement(card, events); replaced &&
-			pin == (model.Route{Channel: req.Objective.Channel, Model: req.Objective.Model}) {
+		objectivePin := model.Route{Channel: req.Objective.Channel, Model: req.Objective.Model}
+		if pin, replaced := route.ReleasedPinForReplacement(card, events); avoid[objectivePin.Channel] ||
+			(replaced && pin == objectivePin) {
 			req.Objective.Channel, req.Objective.Model = "", ""
 		}
 		return nil

@@ -355,6 +355,7 @@ func TestReviewCardManualRecoverAndAnswerPin(t *testing.T) {
 			f.card.Kind = model.KindReview
 			f.card.Channel = "held-channel"
 			f.card.Model = "held-model"
+			f.q.Answer = "approve"
 			f.offer.Reason = ""
 		})
 		code, out, errText := runMain(t, "--home", home, "card", "recover", retryCardID, "--channel", "alt-channel", "--model", "alt-model")
@@ -371,6 +372,7 @@ func TestReviewCardManualRecoverAndAnswerPin(t *testing.T) {
 	t.Run("question answer retry accepts review cards", func(t *testing.T) {
 		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
 			f.card.Kind = model.KindReview
+			f.offer.Reason = ""
 		})
 		code, out, errText := runMain(t, "--home", home, "question", "answer", retryQuestionID, "approve", "--retry")
 		if code != 0 || errText != "" || !strings.HasSuffix(out, "\tready\n") {
@@ -378,6 +380,115 @@ func TestReviewCardManualRecoverAndAnswerPin(t *testing.T) {
 		}
 		if got := mustGetCard(t, db, retryCardID); got.Status != model.CardReady || got.WaitQuestionID != "" {
 			t.Fatalf("review retry: %+v", got)
+		}
+	})
+}
+
+func TestManualPinRecoverAndAnswerRefuseUnsafeStates(t *testing.T) {
+	t.Run("recover with pin refuses unanswered question", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.card.Kind = model.KindReview
+			f.offer.Reason = ""
+		})
+		code, out, errText := runMain(t, "--home", home, "card", "recover", retryCardID, "--channel", "alt-channel")
+		if code != 1 || out != "" || !strings.Contains(errText, "has not been approved") {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		c := mustGetCard(t, db, retryCardID)
+		q, err := db.GetQuestion(t.Context(), retryQuestionID)
+		if err != nil || c.Status != model.CardNeedsInput || c.WaitQuestionID != retryQuestionID || q.Answer != "" {
+			t.Fatalf("unanswered recover mutated card=%+v answer=%q err=%v", c, q.Answer, err)
+		}
+	})
+	for _, kind := range []model.CardKind{model.KindDesign, model.KindRanking} {
+		t.Run("recover with pin refuses "+string(kind), func(t *testing.T) {
+			home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+				f.card.Kind = kind
+				f.q.Answer = "approve"
+				f.offer.Reason = ""
+			})
+			code, out, errText := runMain(t, "--home", home, "card", "recover", retryCardID, "--channel", "alt-channel")
+			if code != 1 || out != "" || !strings.Contains(errText, "current retry blocker") {
+				t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+			}
+			if got := mustGetCard(t, db, retryCardID); got.Status != model.CardNeedsInput || got.WaitQuestionID != retryQuestionID {
+				t.Fatalf("%s recover mutated: %+v", kind, got)
+			}
+		})
+	}
+	t.Run("recover with pin refuses another pending question", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.card.Kind = model.KindReview
+			f.q.Answer = "approve"
+			f.offer.Reason = ""
+		})
+		if err := db.CreateQuestion(t.Context(), &model.Question{ID: "q-other", Objective: retryObjectiveID, Scope: retryCardID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "still waiting", Options: []string{"approve", "reject"}}); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errText := runMain(t, "--home", home, "card", "recover", retryCardID, "--channel", "alt-channel")
+		if code != 1 || out != "" || !strings.Contains(errText, "another pending") {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		if got := mustGetCard(t, db, retryCardID); got.Status != model.CardNeedsInput || got.WaitQuestionID != retryQuestionID {
+			t.Fatalf("pending question recover mutated: %+v", got)
+		}
+	})
+	t.Run("answer approve with pin does not resume a different wait", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.card.WaitQuestionID = "q-other"
+			f.offer.Reason = ""
+			f.q.Text = "synthetic card question"
+		})
+		if err := db.CreateQuestion(t.Context(), &model.Question{ID: "q-other", Objective: retryObjectiveID, Scope: retryCardID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "other wait", Options: []string{"approve", "reject"}}); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errText := runMain(t, "--home", home, "question", "answer", retryQuestionID, "approve", "--channel", "alt-channel")
+		if code != 0 || errText != "" || out != retryQuestionID+"\tapprove\n" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		c := mustGetCard(t, db, retryCardID)
+		if c.Status != model.CardNeedsInput || c.WaitQuestionID != "q-other" {
+			t.Fatalf("mismatched wait resumed: %+v", c)
+		}
+	})
+	t.Run("retry-offer approve with pin without retry stays needs_input", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, nil)
+		code, out, errText := runMain(t, "--home", home, "question", "answer", retryQuestionID, "approve", "--channel", "alt-channel", "--model", "alt-model")
+		if code != 0 || errText != "" || out != retryQuestionID+"\tapprove\n" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		c := mustGetCard(t, db, retryCardID)
+		if c.Status != model.CardNeedsInput || c.WaitQuestionID != retryQuestionID {
+			t.Fatalf("retry-offer pin without --retry requeued: %+v", c)
+		}
+	})
+	t.Run("pin recover refuses pending budget", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.q.Answer = "approve"
+		})
+		if err := db.CreateQuestion(t.Context(), &model.Question{ID: "q-budget", Objective: retryObjectiveID, Scope: retryObjectiveID, ScopeKind: "objective", Kind: model.QuestionBudget}); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errText := runMain(t, "--home", home, "card", "recover", retryCardID, "--channel", "alt-channel")
+		if code != 1 || out != "" || !strings.Contains(errText, "pending budget") {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		if got := mustGetCard(t, db, retryCardID); got.Status != model.CardNeedsInput {
+			t.Fatalf("budget recover mutated: %+v", got)
+		}
+	})
+	t.Run("pin recover refuses hard token limit", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.q.Answer = "approve"
+			f.obj.Budget.HardTokens = 16
+			f.last.Usage.Tokens = 16
+		})
+		code, out, errText := runMain(t, "--home", home, "card", "recover", retryCardID, "--channel", "alt-channel")
+		if code != 1 || out != "" || !strings.Contains(errText, "hard token budget") {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		if got := mustGetCard(t, db, retryCardID); got.Status != model.CardNeedsInput {
+			t.Fatalf("token recover mutated: %+v", got)
 		}
 	})
 }

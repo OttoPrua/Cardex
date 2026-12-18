@@ -307,6 +307,20 @@ func (s *svc) resumeApprovedCardQuestion(ctx context.Context, q model.Question) 
 	if card.Objective != q.Objective || card.Status != model.CardNeedsInput || card.WaitQuestionID != q.ID {
 		return nil
 	}
+	if other, err := s.store.FindPendingCardQuestion(ctx, card.ID); err != nil {
+		return err
+	} else if other != nil {
+		return nil
+	}
+	questions, err := s.store.ListQuestions(ctx, card.Objective)
+	if err != nil {
+		return err
+	}
+	for _, other := range questions {
+		if other.Kind == model.QuestionBudget && other.Scope == card.Objective && strings.TrimSpace(other.Answer) == "" {
+			return nil
+		}
+	}
 	card.Status = model.CardReady
 	card.WaitQuestionID = ""
 	card.WaitReason = ""

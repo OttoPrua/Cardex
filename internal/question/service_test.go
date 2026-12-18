@@ -394,4 +394,24 @@ func TestApproveResumesBoundCardQuestion(t *testing.T) {
 	if err != nil || still.Status != model.CardNeedsInput || still.WaitQuestionID != reject.ID {
 		t.Fatalf("reject resumed %+v err %v", still, err)
 	}
+
+	blocked := &model.Card{ID: "c-pending", Objective: obj.ID, Kind: model.KindDev, Title: "pending", Status: model.CardNeedsInput, WaitQuestionID: "q-pending"}
+	if err := st.CreateCard(ctx, blocked); err != nil {
+		t.Fatal(err)
+	}
+	pending := model.Question{ID: "q-pending", Objective: obj.ID, Scope: blocked.ID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "first?", Options: []string{"approve", "reject"}}
+	if err := st.CreateQuestion(ctx, &pending); err != nil {
+		t.Fatal(err)
+	}
+	other := model.Question{ID: "q-pending-other", Objective: obj.ID, Scope: blocked.ID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "second?", Options: []string{"approve", "reject"}}
+	if err := st.CreateQuestion(ctx, &other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(st, nil).Answer(ctx, pending.ID, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	heldPending, err := st.GetCard(ctx, blocked.ID)
+	if err != nil || heldPending.Status != model.CardNeedsInput || heldPending.WaitQuestionID != pending.ID {
+		t.Fatalf("other pending resumed %+v err %v", heldPending, err)
+	}
 }

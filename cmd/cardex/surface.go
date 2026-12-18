@@ -508,20 +508,15 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 		return emit(stdout, asJSON, result, result.Question+"\t"+result.Answer+"\t"+result.Card+"\t"+string(result.Status))
 	}
 	svc := loop.GuardOptionalCompletionAnswers(db, question.New(db, nil))
-	q, err := svc.Answer(ctx, fs.Arg(0), option)
+	var q model.Question
+	if routePin.Set() {
+		q, err = question.AnswerWithManualRoute(ctx, db, svc, fs.Arg(0), option, routePin)
+	} else {
+		q, err = svc.Answer(ctx, fs.Arg(0), option)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
-	}
-	if routePin.Set() {
-		if option != "approve" || q.ScopeKind != "card" || q.Scope == "" {
-			fmt.Fprintln(stderr, "question answer --channel/--model requires a card-scoped approve")
-			return 1
-		}
-		if _, err := question.ApplyManualRoute(ctx, db, q.Scope, routePin, true); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
 	}
 	return emit(stdout, asJSON, q, q.ID+"\t"+q.Answer)
 }

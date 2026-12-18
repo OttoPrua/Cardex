@@ -192,6 +192,7 @@ func (d Deps) applyDesign(ctx context.Context, obj model.Objective, card model.C
 	secs := splitSections(result)
 	before := append(model.OpenQuestionList(nil), node.OpenQuestions...)
 	var fresh []model.OpenQuestion
+	questionsOverflow := false
 	for _, line := range parseQuestionLines(secs["开放问题"]) {
 		switch line.kind {
 		case "drop":
@@ -199,6 +200,10 @@ func (d Deps) applyDesign(ctx context.Context, obj model.Objective, card model.C
 		case "recheck":
 			applyRecheck(&node, line.id)
 		case "add":
+			if activeOpenQuestionCount(node.OpenQuestions) >= maxActiveOpenQuestions {
+				questionsOverflow = true
+				continue
+			}
 			q, added := addOpenQuestion(&node, line.text, line.qtype)
 			if added {
 				fresh = append(fresh, q)
@@ -207,6 +212,11 @@ func (d Deps) applyDesign(ctx context.Context, obj model.Objective, card model.C
 	}
 	if err := d.Store.UpdateNode(ctx, &node); err != nil {
 		return err
+	}
+	if questionsOverflow {
+		if err := d.holdDesign(ctx, &node, designQuestionsOverflow); err != nil {
+			return err
+		}
 	}
 	for _, q := range fresh {
 		if q.Type == model.OQExperiment {

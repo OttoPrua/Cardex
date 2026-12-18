@@ -1025,6 +1025,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 		}
 	}
+	if d.ActualTier == model.TierNone && reason.ActualTier != model.TierNone {
+		d.ActualTier = reason.ActualTier
+	}
 	if !rel.released &&
 		(card.Channel == rt.Channel && card.Model == "" ||
 			card.Channel == "" && card.Model == "" && obj.Channel == "" && obj.Model == "") {

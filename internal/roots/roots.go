@@ -264,6 +264,61 @@ func ApplyTempEnv(env []string, dir string) []string {
 	return append(out, extra...)
 }
 
+// ApplyToolchainCacheEnv redirects common package-manager and build caches into
+// the writable attempt scratch directory when unset, avoiding sandboxed writes
+// under $HOME (e.g. macOS seatbelt) for Spike and Dev runs.
+func ApplyToolchainCacheEnv(env []string, dir string) []string {
+	if dir == "" {
+		return env
+	}
+	pairs := [][2]string{
+		{"NPM_CONFIG_CACHE", filepath.Join(dir, "npm-cache")},
+		{"YARN_CACHE_FOLDER", filepath.Join(dir, "yarn-cache")},
+		{"PIP_CACHE_DIR", filepath.Join(dir, "pip-cache")},
+		{"UV_CACHE_DIR", filepath.Join(dir, "uv-cache")},
+		{"XDG_CACHE_HOME", filepath.Join(dir, "xdg-cache")},
+	}
+	var extra []string
+	for _, kv := range pairs {
+		if !hasEnv(env, kv[0]) {
+			extra = append(extra, kv[0]+"="+kv[1])
+		}
+	}
+	if !hasEnv(env, "GOMODCACHE") && !hasExistingGoModCache(env) {
+		extra = append(extra, "GOMODCACHE="+filepath.Join(dir, "gomodcache"))
+	}
+	if len(extra) == 0 {
+		return env
+	}
+	out := make([]string, len(env), len(env)+len(extra))
+	copy(out, env)
+	return append(out, extra...)
+}
+
+func hasExistingGoModCache(env []string) bool {
+	var gopath, home string
+	for _, item := range env {
+		k, v, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "GOPATH":
+			gopath = v
+		case "HOME":
+			home = v
+		}
+	}
+	if gopath == "" && home != "" {
+		gopath = filepath.Join(home, "go")
+	}
+	if gopath == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(gopath, "pkg", "mod"))
+	return err == nil && info.IsDir()
+}
+
 // BelowFreeFloor reports that free bytes are under a positive floor.
 func BelowFreeFloor(free, floor uint64) bool {
 	return floor > 0 && free < floor

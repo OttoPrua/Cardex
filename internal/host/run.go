@@ -430,6 +430,9 @@ func run(ctx context.Context, home, attemptID string) error {
 		return failStart(ctx, db, &attempt, err)
 	}
 	cmd.Env = roots.ApplyTempEnv(cmd.Env, scratchDir)
+	if card.Kind == model.KindSpike || card.Kind == model.KindDev {
+		cmd.Env = roots.ApplyToolchainCacheEnv(cmd.Env, scratchDir)
+	}
 	// The shim is first on PATH. The executor keeps tool homes and GIT_*;
 	// only `go test` is started with AcceptanceEnv.
 	if !apiIsolated {

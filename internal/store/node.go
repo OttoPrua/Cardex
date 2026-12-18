@@ -38,8 +38,8 @@ func (s *Store) CreateNode(ctx context.Context, n *model.DesignNode) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO design_nodes(id, objective_id, parent_id, layer, doc_path, open_questions, status, title, design_hold_reason) VALUES (?,?,?,?,?,?,?,?,?)`,
-		n.ID, n.Objective, n.Parent, string(n.Layer), n.DocPath, raw, string(n.Status), n.Title, n.DesignHoldReason)
+	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO design_nodes(id, objective_id, parent_id, layer, doc_path, open_questions, status, title, design_hold_reason, next_qid_seq) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		n.ID, n.Objective, n.Parent, string(n.Layer), n.DocPath, raw, string(n.Status), n.Title, n.DesignHoldReason, n.NextQIDSeq)
 	return err
 }
 
@@ -64,8 +64,8 @@ func (s *Store) UpdateNode(ctx context.Context, n *model.DesignNode) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.q(ctx).ExecContext(ctx, `UPDATE design_nodes SET objective_id=?, parent_id=?, layer=?, doc_path=?, open_questions=?, status=?, title=?, design_hold_reason=? WHERE id=?`,
-		n.Objective, n.Parent, string(n.Layer), n.DocPath, raw, string(n.Status), n.Title, n.DesignHoldReason, n.ID)
+	res, err := s.q(ctx).ExecContext(ctx, `UPDATE design_nodes SET objective_id=?, parent_id=?, layer=?, doc_path=?, open_questions=?, status=?, title=?, design_hold_reason=?, next_qid_seq=? WHERE id=?`,
+		n.Objective, n.Parent, string(n.Layer), n.DocPath, raw, string(n.Status), n.Title, n.DesignHoldReason, n.NextQIDSeq, n.ID)
 	return rowsAffected(res, err)
 }
 
@@ -74,7 +74,7 @@ func (s *Store) DeleteNode(ctx context.Context, id string) error {
 	return rowsAffected(res, err)
 }
 
-const nodeSelect = `SELECT id, objective_id, parent_id, layer, doc_path, open_questions, status, title, design_hold_reason FROM design_nodes`
+const nodeSelect = `SELECT id, objective_id, parent_id, layer, doc_path, open_questions, status, title, design_hold_reason, next_qid_seq FROM design_nodes`
 
 func (s *Store) ListNodes(ctx context.Context, objectiveID string) ([]model.DesignNode, error) {
 	q := nodeSelect
@@ -103,7 +103,7 @@ func (s *Store) ListNodes(ctx context.Context, objectiveID string) ([]model.Desi
 func scanNode(sc scanner) (model.DesignNode, error) {
 	var n model.DesignNode
 	var questions, layer, status string
-	if err := sc.Scan(&n.ID, &n.Objective, &n.Parent, &layer, &n.DocPath, &questions, &status, &n.Title, &n.DesignHoldReason); err != nil {
+	if err := sc.Scan(&n.ID, &n.Objective, &n.Parent, &layer, &n.DocPath, &questions, &status, &n.Title, &n.DesignHoldReason, &n.NextQIDSeq); err != nil {
 		return n, err
 	}
 	var err error

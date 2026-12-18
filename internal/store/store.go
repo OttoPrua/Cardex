@@ -20,7 +20,8 @@ import (
 
 // latestSchema is the migration applied by Open.
 const designNodeSchema = 17
-const latestSchema = designNodeSchema
+const designP1Schema = 18
+const latestSchema = designP1Schema
 
 // ErrAppendOnly is returned by event update and delete.
 var ErrAppendOnly = errors.New("event is append-only")
@@ -754,6 +755,37 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 			}
 		}
 		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, designNodeSchema, formatTime(time.Now())); err != nil {
+			return err
+		}
+	}
+	if current < designP1Schema {
+		var exists bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('design_nodes') WHERE name='next_qid_seq')`).Scan(&exists); err != nil {
+			return fmt.Errorf("migration %d: %w", designP1Schema, err)
+		}
+		if !exists {
+			if _, err := conn.ExecContext(ctx, `ALTER TABLE design_nodes ADD COLUMN next_qid_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("migration %d: %w", designP1Schema, err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS objective_facts (
+			objective_id TEXT NOT NULL,
+			fact_key TEXT NOT NULL,
+			question_text TEXT NOT NULL,
+			answer TEXT NOT NULL DEFAULT '',
+			evidence TEXT NOT NULL DEFAULT '',
+			cited_paths TEXT NOT NULL DEFAULT '[]',
+			confidence TEXT NOT NULL DEFAULT '',
+			commit_sha TEXT NOT NULL DEFAULT '',
+			source_node_id TEXT NOT NULL DEFAULT '',
+			source_card_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'researching',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (objective_id, fact_key)
+		)`); err != nil {
+			return fmt.Errorf("migration %d: %w", designP1Schema, err)
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, designP1Schema, formatTime(time.Now())); err != nil {
 			return err
 		}
 	}

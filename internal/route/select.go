@@ -165,11 +165,11 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 		if rejection == "" && !PinnedRequirementsMet(req, name) {
 			rejection = ReasonCapability
 		}
-		if rejection == "" && spike && req.CheckPinnedPool {
+		if rejection == "" && spike {
 			switch {
 			case req.SubscriptionPolicy.PoolBlocked(ch.ID, name):
 				rejection = ReasonExhaustionPool
-			case sub.evaluateRules(ch, name) == RuleExclude:
+			case req.CheckPinnedPool && sub.evaluateRules(ch, name) == RuleExclude:
 				rejection = ReasonSubscriptionRedline
 			}
 		}
@@ -335,7 +335,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	}
 	ch, chosen, found := findPinTarget(req.Channels, channelID, modelName)
 	if found && channelID != "" && modelName == "" && req.Card.Kind == model.KindSpike {
-		req.CheckPinnedPool = false
+		req.SubscriptionPolicy = nil
 		_, ok := chooseChannelModel(req, ch, chosen, nil)
 		return !ok
 	}

@@ -456,7 +456,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	spikeChannelPin := probe.Kind == model.KindSpike && probe.Channel != "" && probe.Model == ""
 	var spikePinEvents []model.Event
-	if spikeChannelPin && req.SubscriptionPolicy != nil && probe.Channel != obj.Channel {
+	if spikeChannelPin && req.SubscriptionPolicy != nil {
 		var err error
 		spikePinEvents, err = db.ListEvents(ctx, "card:"+card.ID)
 		if err != nil {
@@ -518,7 +518,8 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)
-	if spikeChannelPin && req.CheckPinnedPool && errors.Is(err, route.ErrNoCandidate) && subscriptionRefusal(reason, card, classified) != nil {
+	if spikeChannelPin && req.CheckPinnedPool && probe.Channel != obj.Channel &&
+		errors.Is(err, route.ErrNoCandidate) && subscriptionRefusal(reason, card, classified) != nil {
 		if err := releasePoolPin(spikePinEvents); err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}

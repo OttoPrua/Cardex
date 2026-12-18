@@ -985,6 +985,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 				return "", err
 			}
 			pinned = !internalPoolPin(card, events)
+			if card.Kind == model.KindSpike && card.Model == "" &&
+				(card.Channel != "" || obj.Channel != "" && obj.Model == "") {
+				pinned = false
+			}
 		}
 		reason.PinSelected = &pinned
 		var allowed bool

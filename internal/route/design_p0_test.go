@@ -158,7 +158,8 @@ func TestPinnedSpikeFiltersEachModelBySubscription(t *testing.T) {
 		},
 	}
 	got, why, err := Select(t.Context(), req)
-	if err != nil || got.Model != "exhausted" || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonCapability {
+	if err != nil || got.Model != "excluded" || len(why.Filtered) != 2 ||
+		why.Filtered[0].Reason != ReasonCapability || why.Filtered[1].Reason != ReasonExhaustionPool {
 		t.Fatalf("explicit channel pin selected %+v, reason %+v: %v", got, why, err)
 	}
 	req.CheckPinnedPool = true

@@ -17,10 +17,35 @@ import (
 )
 
 func TestSuspectedRecheckLoserSelectsAlternateBeforePreparation(t *testing.T) {
+	assertSuspectedRecheckLoserSelectsAlternate(t, false)
+}
+
+func TestSpikeRecheckLoserSelectsAnotherModelOnObjectiveChannel(t *testing.T) {
+	assertSuspectedRecheckLoserSelectsAlternate(t, true)
+}
+
+func assertSuspectedRecheckLoserSelectsAlternate(t *testing.T, spike bool) {
+	t.Helper()
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()
 	addPinChannel(t, db, pinChannel{id: "preferred", modelName: "limited", pref: 1})
-	addPinChannel(t, db, pinChannel{id: "alternate", modelName: "other", pref: 2})
+	alternate := "alternate"
+	if spike {
+		alternate = "preferred"
+		ch, err := db.GetChannel(ctx, alternate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Models = append(ch.Models, "other")
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{Model: "other", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		addPinChannel(t, db, pinChannel{id: alternate, modelName: "other", pref: 2})
+	}
 	channels, err := db.ListChannels(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -31,6 +56,9 @@ func TestSuspectedRecheckLoserSelectsAlternateBeforePreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	card := model.Card{ID: "race-loser", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if spike {
+		card.Kind, card.Channel = model.KindSpike, ch.ID
+	}
 	if err := db.CreateCard(ctx, &card); err != nil {
 		t.Fatal(err)
 	}
@@ -38,9 +66,26 @@ func TestSuspectedRecheckLoserSelectsAlternateBeforePreparation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if spike {
+		obj.Channel = ch.ID
+		if err := db.UpdateObjective(ctx, &obj); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: "retry_backoff",
+			Data: []byte(`{"channel":"preferred","pin":""}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	pos, err := db.ListPositioning(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if spike {
+		for i := range pos {
+			if pos[i].Model == "limited" {
+				pos[i].Capabilities = append(pos[i].Capabilities, "exec")
+			}
+		}
 	}
 	other, err := store.Open(filepath.Join(r.Home, "cardex.db"))
 	if err != nil {
@@ -67,11 +112,11 @@ func TestSuspectedRecheckLoserSelectsAlternateBeforePreparation(t *testing.T) {
 		return rt, reason, err
 	}
 	started, err := r.launchCard(ctx, db, card, obj, channels, pos, map[string]int{}, nil)
-	if !raced || err != nil || started != "alternate" {
+	if !raced || err != nil || started != alternate {
 		t.Fatalf("lost claim did not start alternate: raced=%v started=%q err=%v", raced, started, err)
 	}
 	attempts, err := db.ListAttempts(ctx, card.ID)
-	if err != nil || len(attempts) != 1 || attempts[0].Route.Channel != "alternate" || attempts[0].PID == 0 {
+	if err != nil || len(attempts) != 1 || attempts[0].Route != (model.Route{Channel: alternate, Model: "other"}) || attempts[0].PID == 0 {
 		t.Fatalf("denied route left a preparation: attempts=%+v err=%v", attempts, err)
 	}
 }

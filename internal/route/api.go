@@ -58,6 +58,6 @@ type Request struct {
 	Now           time.Time           // 判断封锁和 Pace 的时刻；零值用 time.Now。
 
 	SubscriptionPolicy *SubscriptionPolicy
-	CheckPinnedPool    bool
+	CheckPinnedPool    bool // Internal pins enforce pool exclusions and, for Spike, subscription rules.
 	ReviewRouting      ReviewRouting
 }

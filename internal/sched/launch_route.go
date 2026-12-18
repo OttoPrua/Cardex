@@ -455,6 +455,15 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	req := reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now()))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	spikeChannelPin := probe.Kind == model.KindSpike && probe.Channel != "" && probe.Model == ""
+	var spikePinEvents []model.Event
+	if spikeChannelPin && req.SubscriptionPolicy != nil && probe.Channel != obj.Channel {
+		var err error
+		spikePinEvents, err = db.ListEvents(ctx, "card:"+card.ID)
+		if err != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+		}
+		req.CheckPinnedPool = internalPoolPin(card, spikePinEvents)
+	}
 	releasePoolPin := func(events []model.Event) error {
 		avoid, origin, err := loop.AutomaticFallbackExclusions(ctx, db, card)
 		if err != nil {
@@ -463,6 +472,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		delete(avoid, probe.Channel)
 		req.AvoidChannels, rel.failoverOrigin = avoid, origin
 		req.Card.Channel, req.Card.Model = "", ""
+		req.CheckPinnedPool = false
 		if pin, replaced := route.ReleasedPinForReplacement(card, events); replaced &&
 			pin == (model.Route{Channel: req.Objective.Channel, Model: req.Objective.Model}) {
 			req.Objective.Channel, req.Objective.Model = "", ""
@@ -507,24 +517,18 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)
-	if spikeChannelPin && errors.Is(err, route.ErrNoCandidate) && subscriptionRefusal(reason, card, classified) != nil {
-		events, readErr := db.ListEvents(ctx, "card:"+card.ID)
-		if readErr != nil {
-			return model.Route{}, model.RouteReason{}, pinRelease{}, false, readErr
+	if spikeChannelPin && req.CheckPinnedPool && errors.Is(err, route.ErrNoCandidate) && subscriptionRefusal(reason, card, classified) != nil {
+		if err := releasePoolPin(spikePinEvents); err != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
-		if internalPoolPin(card, events) {
-			if err := releasePoolPin(events); err != nil {
-				return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+		var fallback model.RouteReason
+		rt, fallback, err = chooseRoute(ctx, req)
+		for _, candidate := range reason.Filtered {
+			if !slices.Contains(fallback.Filtered, candidate) {
+				fallback.Filtered = append(fallback.Filtered, candidate)
 			}
-			var fallback model.RouteReason
-			rt, fallback, err = chooseRoute(ctx, req)
-			for _, candidate := range reason.Filtered {
-				if !slices.Contains(fallback.Filtered, candidate) {
-					fallback.Filtered = append(fallback.Filtered, candidate)
-				}
-			}
-			reason = fallback
 		}
+		reason = fallback
 	}
 	if len(poolFiltered) > 0 {
 		if !slices.Contains(reason.Filtered, poolFiltered[0]) {

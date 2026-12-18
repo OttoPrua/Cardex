@@ -53,10 +53,6 @@ func TestSpikeRetrySkipsPoolRecheckExclusion(t *testing.T) {
 	if err := db.CreateCard(ctx, &card); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID, Type: "retry_backoff",
-		Data: json.RawMessage(`{"channel":"shared","pin":""}`)}); err != nil {
-		t.Fatal(err)
-	}
 	obj, err := db.GetObjective(ctx, objID)
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +63,21 @@ func TestSpikeRetrySkipsPoolRecheckExclusion(t *testing.T) {
 	}
 	excluded := map[model.Route]bool{{Channel: ch.ID, Model: "first-exec"}: true}
 	ctx = context.WithValue(ctx, recheckExclusionsKey{}, excluded)
+	explicitRoute := func(obj model.Objective, card model.Card) {
+		t.Helper()
+		rt, _, _, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, model.TierT2)
+		if err != nil || settled || rt != (model.Route{Channel: ch.ID, Model: "first-exec"}) {
+			t.Fatalf("explicit pin chose %+v, settled %t: %v", rt, settled, err)
+		}
+	}
+	explicitRoute(obj, card)
+	if err := db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID, Type: "retry_backoff",
+		Data: json.RawMessage(`{"channel":"shared","pin":""}`)}); err != nil {
+		t.Fatal(err)
+	}
+	pinnedObjective := obj
+	pinnedObjective.Channel = ch.ID
+	explicitRoute(pinnedObjective, card)
 	rt, why, _, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, rows, nil, nil, model.TierT2)
 	if err != nil || settled || rt != (model.Route{Channel: ch.ID, Model: "next-exec"}) ||
 		len(why.Filtered) != 2 || why.Filtered[1].Reason != route.ReasonExhaustionPool {

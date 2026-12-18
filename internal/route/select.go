@@ -144,7 +144,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
 	spike := req.Card.Kind == model.KindSpike
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
-	if reason != nil && spike {
+	if reason != nil && spike && req.CheckPinnedPool {
 		defer func() { reason.SubscriptionRules = sub.ruleEvidence }()
 	}
 	names := ch.Models
@@ -165,7 +165,7 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 		if rejection == "" && !PinnedRequirementsMet(req, name) {
 			rejection = ReasonCapability
 		}
-		if rejection == "" && spike {
+		if rejection == "" && spike && req.CheckPinnedPool {
 			switch {
 			case req.SubscriptionPolicy.PoolBlocked(ch.ID, name):
 				rejection = ReasonExhaustionPool
@@ -335,7 +335,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	}
 	ch, chosen, found := findPinTarget(req.Channels, channelID, modelName)
 	if found && channelID != "" && modelName == "" && req.Card.Kind == model.KindSpike {
-		req.SubscriptionPolicy = nil
+		req.CheckPinnedPool = false
 		_, ok := chooseChannelModel(req, ch, chosen, nil)
 		return !ok
 	}

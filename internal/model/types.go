@@ -98,29 +98,31 @@ type Claim struct {
 
 // Card is one unit of scheduled work.
 type Card struct {
-	ID           string     `json:"id"`            // 卡标识。
-	Objective    string     `json:"objective"`     // 所属目标。
-	Node         string     `json:"node"`          // 所属设计节点。
-	Kind         CardKind   `json:"kind"`          // 卡的种类。
-	Title        string     `json:"title"`         // 卡标题。
-	Body         string     `json:"body"`          // 卡正文。
-	Tier         Tier       `json:"tier"`          // T1、T2 或 T3；空则入队时分级。
-	Requires     []string   `json:"requires"`      // 能力要求，例如 web、goal_mode。
-	Claims       []Claim    `json:"claims"`        // 声明的路径和符号。
-	Deps         []string   `json:"deps"`          // 依赖的卡标识。
-	Acceptance   []string   `json:"acceptance"`    // 验收命令。
-	Base         string     `json:"base"`          // 起点；新卡默认集成分支 HEAD，续做时是本卡分支。
-	Status       CardStatus `json:"status"`        // 卡状态。
-	WaitReason   string     `json:"wait_reason"`   // waiting 的原因，写明被哪张卡占了哪个符号。
-	ReworkCount  int        `json:"rework_count"`  // 返工次数，唯一的返工计数。
-	Legacy       Legacy     `json:"legacy"`        // 从 v1 导入的原始状态和来源路径。
-	Channel      string     `json:"channel"`       // 显式指定的渠道，不过滤红线。
-	Model        string     `json:"model"`         // 显式指定的模型。
-	ReworkNote   string     `json:"rework_note"`   // 复核意见，附进下一次尝试的 prompt。
-	AuthorFamily string     `json:"author_family"` // 作者模型族；复核卡优先换族，没有别族时同族也可以。
-	Budget       Budget     `json:"budget"`        // 单卡预算。
-	Sandbox      string     `json:"sandbox"`       // 空表示沿用项目设置；"on" 在 Cardex 沙箱内跑；"off" 整张卡在沙箱外跑。只能在 card add 时设定。
-	Review       string     `json:"review"`        // 复核模式：空表示沿用目标和项目；auto、off、check、review。
+	ID            string     `json:"id"`            // 卡标识。
+	Objective     string     `json:"objective"`     // 所属目标。
+	Node          string     `json:"node"`          // 所属设计节点。
+	Kind          CardKind   `json:"kind"`          // 卡的种类。
+	Title         string     `json:"title"`         // 卡标题。
+	Body          string     `json:"body"`          // 卡正文。
+	Tier          Tier       `json:"tier"`          // T1、T2 或 T3；空则入队时分级。
+	Requires      []string   `json:"requires"`      // 能力要求，例如 web、goal_mode。
+	Claims        []Claim    `json:"claims"`        // 声明的路径和符号。
+	Deps          []string   `json:"deps"`          // 依赖的卡标识。
+	Acceptance    []string   `json:"acceptance"`    // 验收命令。
+	Base          string     `json:"base"`          // 起点；新卡默认集成分支 HEAD，续做时是本卡分支。
+	Status        CardStatus `json:"status"`        // 卡状态。
+	WaitReason    string     `json:"wait_reason"`   // waiting 的原因，写明被哪张卡占了哪个符号。
+	ReworkCount   int        `json:"rework_count"`  // 返工次数，唯一的返工计数。
+	Legacy        Legacy     `json:"legacy"`        // 从 v1 导入的原始状态和来源路径。
+	Channel       string     `json:"channel"`       // 显式指定的渠道，不过滤红线。
+	Model         string     `json:"model"`         // 显式指定的模型。
+	ManualChannel string     `json:"-"`             // card add --channel 记下的操作者渠道；空表示不是手动 pin。
+	ManualModel   string     `json:"-"`             // card add --model 记下的操作者模型；空表示不是手动 pin。
+	ReworkNote    string     `json:"rework_note"`   // 复核意见，附进下一次尝试的 prompt。
+	AuthorFamily  string     `json:"author_family"` // 作者模型族；复核卡优先换族，没有别族时同族也可以。
+	Budget        Budget     `json:"budget"`        // 单卡预算。
+	Sandbox       string     `json:"sandbox"`       // 空表示沿用项目设置；"on" 在 Cardex 沙箱内跑；"off" 整张卡在沙箱外跑。只能在 card add 时设定。
+	Review        string     `json:"review"`        // 复核模式：空表示沿用目标和项目；auto、off、check、review。
 
 	StrictDeps bool `json:"strict_deps,omitempty"` // Strict execution prerequisites; empty preserves legacy behavior.
 

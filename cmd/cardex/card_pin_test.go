@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func TestCardAddAcceptsChannelAndModelPins(t *testing.T) {
@@ -22,6 +23,8 @@ func TestCardAddAcceptsChannelAndModelPins(t *testing.T) {
 		{id: "c-dev", kind: "dev", channel: "pin-ch", model: "pin-model"},
 		{id: "c-review", kind: "review", channel: "pin-ch"},
 		{id: "c-research", kind: "research", model: "pin-model"},
+		{id: "c-design", kind: "design", channel: "pin-ch", model: "pin-model"},
+		{id: "c-spike", kind: "spike", model: "pin-model"},
 	}
 	for _, tc := range cases {
 		args := []string{"--json", "card", "add", "--id", tc.id, "--objective", "o1", "--kind", tc.kind, "--title", tc.id}
@@ -42,5 +45,17 @@ func TestCardAddAcceptsChannelAndModelPins(t *testing.T) {
 		if card.StrictComparison() {
 			t.Fatalf("%s became a strict comparison", tc.id)
 		}
+		withDB(t, home, func(db *store.Store) {
+			got, err := db.GetCard(t.Context(), tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Channel != tc.channel || got.Model != tc.model {
+				t.Fatalf("%s persisted pin %+v", tc.id, got)
+			}
+			if got.ManualChannel != tc.channel || got.ManualModel != tc.model {
+				t.Fatalf("%s manual pin %+v", tc.id, got)
+			}
+		})
 	}
 }

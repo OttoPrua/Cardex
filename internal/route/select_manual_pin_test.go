@@ -10,6 +10,12 @@ import (
 	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
+func markManualPin(card model.Card) model.Card {
+	card.ManualChannel = card.Channel
+	card.ManualModel = card.Model
+	return card
+}
+
 func TestSelectManualReviewPinBypassesFamilyAndPositioning(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	author := model.Channel{
@@ -27,8 +33,9 @@ func TestSelectManualReviewPinBypassesFamilyAndPositioning(t *testing.T) {
 	review := model.Card{Kind: model.KindReview, Tier: model.TierT2, AuthorFamily: "author-fam"}
 
 	t.Run("same family card pin", func(t *testing.T) {
-		card := review
+		card := markManualPin(review)
 		card.Channel, card.Model = author.ID, "author-model"
+		card = markManualPin(card)
 		rt, _, err := Select(context.Background(), Request{
 			Card: card, Channels: []model.Channel{author, other}, Positioning: pos, Now: now,
 			ReviewRouting:   ReviewRouting{Mode: RequireDifferent, AuthorModel: "author-model"},
@@ -45,6 +52,7 @@ func TestSelectManualReviewPinBypassesFamilyAndPositioning(t *testing.T) {
 	t.Run("unlisted review model pin", func(t *testing.T) {
 		card := review
 		card.Model = "author-model"
+		card = markManualPin(card)
 		rt, _, err := Select(context.Background(), Request{
 			Card: card, Channels: []model.Channel{author, other}, Positioning: pos, Now: now,
 		})
@@ -102,17 +110,160 @@ func TestSelectManualPinRequiresAvailableOfferedModel(t *testing.T) {
 	down := model.Channel{ID: "down-ch", Family: "f", Models: []string{"listed"}, Health: model.HealthDegraded}
 
 	_, _, err := Select(context.Background(), Request{
-		Card:     model.Card{Kind: model.KindDev, Channel: ch.ID, Model: "missing"},
+		Card:     markManualPin(model.Card{Kind: model.KindDev, Channel: ch.ID, Model: "missing"}),
 		Channels: []model.Channel{ch}, Now: now,
 	})
 	if !errors.Is(err, ErrPinnedUnavailable) {
 		t.Fatalf("unoffered model err %v", err)
 	}
 	_, _, err = Select(context.Background(), Request{
-		Card:     model.Card{Kind: model.KindDev, Channel: down.ID, Model: "listed"},
+		Card:     markManualPin(model.Card{Kind: model.KindDev, Channel: down.ID, Model: "listed"}),
 		Channels: []model.Channel{down}, Now: now,
 	})
 	if !errors.Is(err, ErrPinnedUnavailable) {
 		t.Fatalf("unavailable channel err %v", err)
+	}
+}
+
+func TestSelectManualPinBypassesForAnyKind(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	chat := model.Channel{ID: "chat", Family: "chat-fam", Models: []string{"chat-model"}, Health: model.HealthOK}
+	exec := model.Channel{ID: "exec", Family: "exec-fam", Models: []string{"exec-model"}, Health: model.HealthOK}
+	pos := []model.Positioning{
+		{Model: "chat-model", Family: "chat-fam", Tiers: []model.Tier{model.TierT2}},
+		{Model: "exec-model", Family: "exec-fam", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}},
+	}
+	for _, kind := range []model.CardKind{model.KindDev, model.KindReview, model.KindDesign, model.KindResearch, model.KindSpike} {
+		card := markManualPin(model.Card{Kind: kind, Tier: model.TierT2, Channel: chat.ID, Model: "chat-model", Requires: []string{"exec"}})
+		rt, _, err := Select(context.Background(), Request{
+			Card: card, Channels: []model.Channel{chat, exec}, Positioning: pos, Now: now,
+			CheckPinnedPool: true,
+			SubscriptionPolicy: &SubscriptionPolicy{
+				PoolBlocks: map[string]PoolBlock{chat.ID: {Scopes: quota.ExhaustionScopes{"channel:" + chat.ID: true}}},
+			},
+		})
+		if err != nil || rt.Channel != chat.ID || rt.Model != "chat-model" {
+			t.Fatalf("%s manual pin %+v err %v", kind, rt, err)
+		}
+	}
+}
+
+func TestSelectSystemWrittenChannelKeepsFilters(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	t.Run("same channel spike retry", func(t *testing.T) {
+		req := Request{
+			Card: model.Card{Kind: model.KindSpike, Tier: model.TierT2, Requires: []string{"exec"}},
+			Channels: []model.Channel{{
+				ID: "shared", Models: []string{"chat-model", "exec-model"}, Health: model.HealthOK,
+			}},
+			Positioning: []model.Positioning{
+				{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
+				{Model: "exec-model", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}},
+			},
+			Now: now,
+		}
+		first, _, err := Select(t.Context(), req)
+		if err != nil || first.Model != "exec-model" {
+			t.Fatalf("initial route %+v: %v", first, err)
+		}
+		req.Card.Channel = first.Channel
+		retry, why, err := Select(t.Context(), req)
+		if err != nil || retry != first || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonCapability {
+			t.Fatalf("retry route %+v, reason %+v, err %v; want %+v", retry, why, err, first)
+		}
+	})
+
+	t.Run("require different review retry", func(t *testing.T) {
+		req := Request{
+			Card: model.Card{Kind: model.KindReview, Tier: model.TierT1},
+			Channels: []model.Channel{
+				{ID: "preferred", Models: []string{"author", "reviewer"}, Health: model.HealthOK},
+			},
+			Positioning: []model.Positioning{
+				{Model: "author", Tiers: []model.Tier{model.TierT1}},
+				{Model: "reviewer", Tiers: []model.Tier{model.TierT1}, Preference: 1},
+			},
+			ReviewRouting: ReviewRouting{Mode: RequireDifferent, AuthorModel: "author"},
+			Now:           now,
+		}
+		initial, _, err := Select(t.Context(), req)
+		if err != nil || initial.Model != "reviewer" {
+			t.Fatalf("initial route %v, err %v", initial, err)
+		}
+		req.Card.Channel = initial.Channel
+		got, why, err := Select(t.Context(), req)
+		if err != nil || got != initial || len(why.Filtered) != 1 || why.Filtered[0].Reason != ReasonAuthorModel {
+			t.Fatalf("retry route %v, reason %+v, err %v; want %v", got, why, err, initial)
+		}
+	})
+
+	t.Run("auto route channel change", func(t *testing.T) {
+		req := Request{
+			Card: model.Card{Kind: model.KindSpike, Tier: model.TierT2, Channel: "shared", Requires: []string{"exec"}},
+			Channels: []model.Channel{{
+				ID: "shared", Models: []string{"chat", "exhausted", "excluded", "allowed"}, Health: model.HealthOK,
+			}},
+			Positioning: []model.Positioning{
+				{Model: "exhausted", Capabilities: []string{"exec"}},
+				{Model: "excluded", Capabilities: []string{"exec"}},
+				{Model: "allowed", Capabilities: []string{"exec"}},
+			},
+			SubscriptionPolicy: &SubscriptionPolicy{
+				PoolBlocks: map[string]PoolBlock{"shared": {Scopes: quota.ExhaustionScopes{"model:exhausted": true}}},
+				RuleHits:   map[string]map[string][]model.SubscriptionRuleHit{"shared": {"excluded": {{Mode: "on", Action: RuleExclude}}}},
+			},
+			CheckPinnedPool: true,
+			Now:             now,
+		}
+		got, why, err := Select(t.Context(), req)
+		if err != nil || got.Model != "allowed" || len(why.Filtered) != 3 ||
+			why.Filtered[0].Reason != ReasonCapability || why.Filtered[1].Reason != ReasonExhaustionPool ||
+			why.Filtered[2].Reason != ReasonSubscriptionRedline {
+			t.Fatalf("system channel pin selected %+v, reason %+v: %v", got, why, err)
+		}
+	})
+}
+
+func TestSelectManualSpikePinBypassesCapabilityAndPool(t *testing.T) {
+	req := Request{
+		Card: markManualPin(model.Card{Kind: model.KindSpike, Channel: "shared", Requires: []string{"web"}}),
+		Channels: []model.Channel{{
+			ID: "shared", Models: []string{"exec-only", "exec-and-web"}, Health: model.HealthOK,
+		}},
+		Positioning: []model.Positioning{
+			{Model: "exec-only", Capabilities: []string{"exec"}},
+			{Model: "exec-and-web", Capabilities: []string{"exec", "web"}},
+		},
+	}
+	got, why, err := Select(t.Context(), req)
+	if err != nil || got.Model != "exec-only" || len(why.Filtered) != 0 {
+		t.Fatalf("manual channel pin selected %+v, reason %+v: %v", got, why, err)
+	}
+	req.Card.Model = "exec-only"
+	req.Card = markManualPin(req.Card)
+	if got, _, err := Select(t.Context(), req); err != nil || got.Model != "exec-only" {
+		t.Fatalf("manual exact pin %+v: %v", got, err)
+	}
+
+	req = Request{
+		Card: markManualPin(model.Card{Kind: model.KindSpike, Channel: "shared"}),
+		Channels: []model.Channel{{
+			ID: "shared", Models: []string{"chat", "exhausted", "excluded", "allowed"}, Health: model.HealthOK,
+		}},
+		Positioning: []model.Positioning{
+			{Model: "exhausted", Capabilities: []string{"exec"}},
+			{Model: "excluded", Capabilities: []string{"exec"}},
+			{Model: "allowed", Capabilities: []string{"exec"}},
+		},
+		SubscriptionPolicy: &SubscriptionPolicy{
+			PoolBlocks: map[string]PoolBlock{"shared": {Scopes: quota.ExhaustionScopes{"model:exhausted": true}}},
+			RuleHits:   map[string]map[string][]model.SubscriptionRuleHit{"shared": {"excluded": {{Mode: "on", Action: RuleExclude}}}},
+		},
+		CheckPinnedPool: true,
+	}
+	got, why, err = Select(t.Context(), req)
+	if err != nil || got.Model != "chat" || len(why.Filtered) != 0 {
+		t.Fatalf("manual pool bypass selected %+v, reason %+v: %v", got, why, err)
 	}
 }

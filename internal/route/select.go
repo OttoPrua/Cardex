@@ -327,9 +327,26 @@ type cand struct {
 }
 
 // manualCardPin is a card-level channel or model chosen by the operator.
-// Objective pins and unpinned cards keep the positioning and filter path.
+// System-written Card.Channel/Card.Model, objective pins, and unpinned cards
+// keep the positioning and filter path. The operator pin stays in force only
+// while the card still carries that recorded channel and model.
 func manualCardPin(req Request) bool {
-	return (req.Card.Channel != "" || req.Card.Model != "") && !req.Card.StrictComparison()
+	if req.Card.StrictComparison() {
+		return false
+	}
+	if req.Card.ManualChannel == "" && req.Card.ManualModel == "" {
+		return false
+	}
+	if req.Card.Channel == "" && req.Card.Model == "" {
+		return false
+	}
+	if req.Card.ManualChannel != "" && req.Card.Channel != req.Card.ManualChannel {
+		return false
+	}
+	if req.Card.ManualModel != "" && req.Card.Model != req.Card.ManualModel {
+		return false
+	}
+	return true
 }
 
 // selectManualCardPin matches the named channel or model and skips review-family,

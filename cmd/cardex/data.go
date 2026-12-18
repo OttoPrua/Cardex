@@ -509,6 +509,9 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		WaitReason: strings.Join(reasons, "; "), Sandbox: *sandboxMode, Review: *cardReview,
 		Channel: strings.TrimSpace(*compareChannel), Model: strings.TrimSpace(*compareModel),
 	}
+	if !*strict && (c.Channel != "" || c.Model != "") {
+		c.ManualChannel, c.ManualModel = c.Channel, c.Model
+	}
 	if c.ID == "" {
 		gen, err := newID("c")
 		if err != nil {

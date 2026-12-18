@@ -294,7 +294,8 @@ parameters:
   resume  <id>
   revive  <id>
   absorb  <id> --json   running card whose passed attempt was already disposed -> reviewing
-  recover <id> --json                  queue the current, already approved auto-route recovery
+  recover <id> [--channel <id>] [--model <id>] --json
+                                       queue the current, already approved auto-route recovery, or pin a replacement route
   recover --note <code> <id> --json    save a predefined repair hint without changing routing or status
   merged  [--note <text>] <id> --json   merge_queued, reviewing or done card -> merged (after a manual merge)
 
@@ -550,16 +551,26 @@ func cardMerged(home string, asJSON bool, args []string, stdout, stderr io.Write
 // cardRecover queues the exact active, already approved automatic reroute, or
 // stores a fixed prompt hint. Hint storage never mutates any card fields.
 func cardRecover(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("card recover", "queue an approved recovery, or save a predefined repair hint only", "[--note <code>] <id> --json", stdout, stderr)
+	fs := newFlagSet("card recover", "queue an approved recovery, pin a replacement route, or save a predefined repair hint only", "[--note <code>] [--channel <id>] [--model <id>] <id> --json", stdout, stderr)
 	noteFlag := fs.String("note", "", "store only this hint: boundary-check, rerun-checks, resolve-conflicts")
+	channel := fs.String("channel", "", "write this channel to the card's manual pin and return a needs_input card to ready")
+	modelName := fs.String("model", "", "write this model to the card's manual pin and return a needs_input card to ready")
 	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
 		return code
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "card recover [--note <code>] <id>")
+		fmt.Fprintln(stderr, "card recover [--note <code>] [--channel <id>] [--model <id>] <id>")
 		return 2
 	}
 	noteOnly := flagSeen(fs, "note")
+	routePin := question.ManualRoute{
+		Channel: *channel, Model: *modelName,
+		SetChannel: flagSeen(fs, "channel"), SetModel: flagSeen(fs, "model"),
+	}
+	if noteOnly && routePin.Set() {
+		fmt.Fprintln(stderr, "card recover --note cannot be combined with --channel or --model")
+		return 2
+	}
 	hint := model.RepairHint(*noteFlag)
 	if noteOnly && hint.PromptText() == "" {
 		fmt.Fprintln(stderr, "card recover: use a predefined hint code: boundary-check, rerun-checks, resolve-conflicts")
@@ -576,7 +587,7 @@ func cardRecover(home string, asJSON bool, args []string, stdout, stderr io.Writ
 	defer db.Close()
 	ctx := context.Background()
 	if !noteOnly {
-		result, err := question.RetryApprovedAutoRoute(ctx, db, fs.Arg(0))
+		result, err := question.RetryApprovedAutoRoutePin(ctx, db, fs.Arg(0), routePin)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1

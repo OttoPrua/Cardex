@@ -352,3 +352,46 @@ func TestConcurrentAnswerAddsOneDecision(t *testing.T) {
 		t.Fatalf("decision events %d, want 1", decisions)
 	}
 }
+
+func TestApproveResumesBoundCardQuestion(t *testing.T) {
+	st := openStore(t)
+	ctx := t.Context()
+	if err := st.CreateProject(ctx, &model.Project{ID: "p-resume", RepoPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	obj := &model.Objective{ID: "o-resume", Project: "p-resume", Title: "resume", Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+	if err := st.CreateObjective(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	card := &model.Card{ID: "c-resume", Objective: obj.ID, Kind: model.KindDev, Title: "card", Status: model.CardNeedsInput, WaitQuestionID: "q-resume"}
+	if err := st.CreateCard(ctx, card); err != nil {
+		t.Fatal(err)
+	}
+	q := model.Question{ID: "q-resume", Objective: obj.ID, Scope: card.ID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "continue?", Options: []string{"approve", "reject"}}
+	if err := st.CreateQuestion(ctx, &q); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(st, nil).Answer(ctx, q.ID, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetCard(ctx, card.ID)
+	if err != nil || got.Status != model.CardReady || got.WaitQuestionID != "" || got.WaitReason != "" {
+		t.Fatalf("card %+v err %v", got, err)
+	}
+
+	held := &model.Card{ID: "c-reject", Objective: obj.ID, Kind: model.KindDev, Title: "held", Status: model.CardNeedsInput, WaitQuestionID: "q-reject"}
+	if err := st.CreateCard(ctx, held); err != nil {
+		t.Fatal(err)
+	}
+	reject := model.Question{ID: "q-reject", Objective: obj.ID, Scope: held.ID, ScopeKind: "card", Kind: model.QuestionCustom, Text: "stop?", Options: []string{"approve", "reject"}}
+	if err := st.CreateQuestion(ctx, &reject); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(st, nil).Answer(ctx, reject.ID, "reject"); err != nil {
+		t.Fatal(err)
+	}
+	still, err := st.GetCard(ctx, held.ID)
+	if err != nil || still.Status != model.CardNeedsInput || still.WaitQuestionID != reject.ID {
+		t.Fatalf("reject resumed %+v err %v", still, err)
+	}
+}

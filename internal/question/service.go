@@ -2,6 +2,7 @@ package question
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -217,7 +218,10 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 		}
 		if q.Answer == option {
 			if !manual {
-				return s.store.ResumeUnchangedMergeRepair(txCtx, q)
+				if err := s.store.ResumeUnchangedMergeRepair(txCtx, q); err != nil {
+					return err
+				}
+				return s.resumeApprovedCardQuestion(txCtx, q)
 			}
 			// Journal a validated manual answer if an older row lacks its
 			// durable decision; do not duplicate an existing decision.
@@ -256,7 +260,10 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 				return err
 			}
 			if !manual {
-				return s.store.ResumeUnchangedMergeRepair(txCtx, q)
+				if err := s.store.ResumeUnchangedMergeRepair(txCtx, q); err != nil {
+					return err
+				}
+				return s.resumeApprovedCardQuestion(txCtx, q)
 			}
 		}
 		body, err := json.Marshal(decision)
@@ -276,6 +283,47 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 		}
 	}
 	return q, nil
+}
+
+// resumeApprovedCardQuestion returns a card-level needs_input wait to ready
+// after the bound question is approved. Retry-offer questions keep the
+// existing --retry / card recover path. Manual integration answers stay on
+// confirm/reject and never enter this helper.
+func (s *svc) resumeApprovedCardQuestion(ctx context.Context, q model.Question) error {
+	if q.ScopeKind != "card" || q.Answer != "approve" || strings.TrimSpace(q.Scope) == "" {
+		return nil
+	}
+	offered, err := questionHasRetryOffer(ctx, s.store, q.ID)
+	if err != nil || offered {
+		return err
+	}
+	card, err := s.store.GetCard(ctx, q.Scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if card.Objective != q.Objective || card.Status != model.CardNeedsInput || card.WaitQuestionID != q.ID {
+		return nil
+	}
+	card.Status = model.CardReady
+	card.WaitQuestionID = ""
+	card.WaitReason = ""
+	return s.store.UpdateCard(ctx, &card)
+}
+
+func questionHasRetryOffer(ctx context.Context, db *store.Store, questionID string) (bool, error) {
+	events, err := db.ListEvents(ctx, "question:"+questionID)
+	if err != nil {
+		return false, err
+	}
+	for _, event := range events {
+		if event.Type == model.EventCardRetryOffered {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *svc) Pending(ctx context.Context, scope string) ([]model.Question, error) {

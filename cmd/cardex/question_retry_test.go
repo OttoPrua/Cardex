@@ -134,7 +134,6 @@ func TestQuestionAnswerRetryRefusesUnsafeStates(t *testing.T) {
 		{name: "unknown current link", reason: "current retry blocker", edit: func(f *questionRetryFixture) { f.card.WaitQuestionID = "" }},
 		{name: "stale current link", reason: "current retry blocker", edit: func(f *questionRetryFixture) { f.card.WaitQuestionID = "q-new" }},
 		{name: "other objective", reason: "current retry blocker", edit: func(f *questionRetryFixture) { f.q.Objective = "o-other" }},
-		{name: "review card", reason: "current retry blocker", edit: func(f *questionRetryFixture) { f.card.Kind = model.KindReview }},
 		{name: "canceled card", reason: "current retry blocker", edit: func(f *questionRetryFixture) { f.card.Status = model.CardCanceled }},
 		{name: "imported history", reason: "current retry blocker", edit: func(f *questionRetryFixture) { f.card.Legacy.Status = "failed" }},
 		{name: "separate wait reason", reason: "current retry blocker", edit: func(f *questionRetryFixture) { f.card.WaitReason = "review required" }},
@@ -329,5 +328,71 @@ func TestQuestionAnswerEscapesLiteralRetryOption(t *testing.T) {
 	}
 	if got := mustGetCard(t, db, retryCardID); got.Status != model.CardNeedsInput {
 		t.Fatalf("literal option requeued: %+v", got)
+	}
+}
+
+func TestReviewCardManualRecoverAndAnswerPin(t *testing.T) {
+	t.Run("question answer approve with replacement pin", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.card.Kind = model.KindReview
+			f.card.Channel = "held-channel"
+			f.card.Model = "held-model"
+			f.offer.Reason = ""
+		})
+		code, out, errText := runMain(t, "--home", home, "question", "answer", retryQuestionID, "approve", "--channel", "alt-channel", "--model", "alt-model")
+		if code != 0 || errText != "" || out != retryQuestionID+"\tapprove\n" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		c := mustGetCard(t, db, retryCardID)
+		if c.Status != model.CardReady || c.WaitQuestionID != "" || c.WaitReason != "" ||
+			c.Channel != "alt-channel" || c.Model != "alt-model" ||
+			c.ManualChannel != "alt-channel" || c.ManualModel != "alt-model" {
+			t.Fatalf("review answer pin: %+v", c)
+		}
+	})
+	t.Run("card recover with replacement pin", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.card.Kind = model.KindReview
+			f.card.Channel = "held-channel"
+			f.card.Model = "held-model"
+			f.offer.Reason = ""
+		})
+		code, out, errText := runMain(t, "--home", home, "card", "recover", retryCardID, "--channel", "alt-channel", "--model", "alt-model")
+		if code != 0 || errText != "" || out != retryCardID+"\tready\n" {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		c := mustGetCard(t, db, retryCardID)
+		if c.Status != model.CardReady || c.WaitQuestionID != "" || c.WaitReason != "" ||
+			c.Channel != "alt-channel" || c.Model != "alt-model" ||
+			c.ManualChannel != "alt-channel" || c.ManualModel != "alt-model" {
+			t.Fatalf("review recover pin: %+v", c)
+		}
+	})
+	t.Run("question answer retry accepts review cards", func(t *testing.T) {
+		home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+			f.card.Kind = model.KindReview
+		})
+		code, out, errText := runMain(t, "--home", home, "question", "answer", retryQuestionID, "approve", "--retry")
+		if code != 0 || errText != "" || !strings.HasSuffix(out, "\tready\n") {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+		}
+		if got := mustGetCard(t, db, retryCardID); got.Status != model.CardReady || got.WaitQuestionID != "" {
+			t.Fatalf("review retry: %+v", got)
+		}
+	})
+}
+
+func TestCardLevelApproveReturnsNeedsInputToReady(t *testing.T) {
+	home, db := seedQuestionRetry(t, func(f *questionRetryFixture) {
+		f.offer.Reason = ""
+		f.q.Text = "synthetic card question"
+	})
+	code, out, errText := runMain(t, "--home", home, "question", "answer", retryQuestionID, "approve")
+	if code != 0 || errText != "" || out != retryQuestionID+"\tapprove\n" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errText)
+	}
+	c := mustGetCard(t, db, retryCardID)
+	if c.Status != model.CardReady || c.WaitQuestionID != "" || c.WaitReason != "" {
+		t.Fatalf("approve did not resume: %+v", c)
 	}
 }

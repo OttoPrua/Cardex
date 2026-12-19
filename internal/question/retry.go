@@ -20,24 +20,85 @@ type RetryResult struct {
 	Status   model.CardStatus `json:"status"`
 }
 
+// ManualRoute is an optional operator pin supplied with recover or --retry.
+type ManualRoute struct {
+	Channel    string
+	Model      string
+	SetChannel bool
+	SetModel   bool
+}
+
+func (r ManualRoute) Set() bool {
+	return r.SetChannel || r.SetModel
+}
+
 // AnswerAndRetry records approval and returns a card to the scheduler in one
 // transaction. It does not bypass routing, authorization, or budget checks, or
 // start an executor itself.
 func AnswerAndRetry(ctx context.Context, db *store.Store, id, option string) (RetryResult, error) {
-	return queueRetry(ctx, db, id, option, "")
+	return AnswerAndRetryRoute(ctx, db, id, option, ManualRoute{})
+}
+
+// AnswerAndRetryRoute is AnswerAndRetry with an optional replacement pin.
+func AnswerAndRetryRoute(ctx context.Context, db *store.Store, id, option string, routePin ManualRoute) (RetryResult, error) {
+	return queueRetry(ctx, db, id, option, "", routePin)
 }
 
 // RetryApprovedAutoRoute consumes a previously answered, exact current
 // scheduler offer. Bare recovery is not approval and cannot target a stale
 // question. Use AnswerAndRetry for the combined, unanswered form.
 func RetryApprovedAutoRoute(ctx context.Context, db *store.Store, cardID string) (RetryResult, error) {
+	return RetryApprovedAutoRoutePin(ctx, db, cardID, ManualRoute{})
+}
+
+// RetryApprovedAutoRoutePin recovers an approved card, optionally writing a
+// replacement channel/model pin and returning a needs_input card to ready.
+// A replacement pin uses the same approval, kind, wait, budget, and pending
+// checks as bare recover; it only changes the route source.
+func RetryApprovedAutoRoutePin(ctx context.Context, db *store.Store, cardID string, routePin ManualRoute) (RetryResult, error) {
 	if cardID == "" {
 		return RetryResult{}, retryError("a card ID is required")
 	}
-	return queueRetry(ctx, db, "", "approve", cardID)
+	return queueRetry(ctx, db, "", "approve", cardID, routePin)
 }
 
-func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard string) (RetryResult, error) {
+// AnswerWithManualRoute saves a card-scoped approve and writes an operator
+// channel/model pin in one transaction. Returning the card to ready follows
+// resumeApprovedCardQuestion: the card must be waiting on this question, the
+// question must not be a retry offer, and no other blocker may remain.
+func AnswerWithManualRoute(ctx context.Context, db *store.Store, svc Service, id, option string, routePin ManualRoute) (model.Question, error) {
+	if svc == nil {
+		svc = New(db, nil)
+	}
+	if !routePin.Set() {
+		return svc.Answer(ctx, id, option)
+	}
+	var q model.Question
+	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
+		var err error
+		q, err = svc.Answer(ctx, id, option)
+		if err != nil {
+			return err
+		}
+		if option != "approve" || q.ScopeKind != "card" || strings.TrimSpace(q.Scope) == "" {
+			return fmt.Errorf("question answer --channel/--model requires a card-scoped approve")
+		}
+		c, err := db.GetCard(ctx, q.Scope)
+		if err != nil {
+			return err
+		}
+		if err := writeManualRoute(ctx, db, &c, routePin); err != nil {
+			return err
+		}
+		return db.UpdateCard(ctx, &c)
+	})
+	if err != nil {
+		return q, err
+	}
+	return q, nil
+}
+
+func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard string, routePin ManualRoute) (RetryResult, error) {
 	var result RetryResult
 	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
 		if approvedCard != "" {
@@ -71,7 +132,7 @@ func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard s
 			return err
 		}
 		if c.Objective != q.Objective || c.Status != model.CardNeedsInput || c.WaitQuestionID != q.ID || c.WaitReason != "" ||
-			!c.Kind.CanRetryTransient() || readOnlyHistory(c.Legacy.Status) {
+			!c.Kind.CanRecoverManually() || readOnlyHistory(c.Legacy.Status) {
 			return retryError("the question is not the current retry blocker for this card")
 		}
 		obj, err := db.GetObjective(ctx, c.Objective)
@@ -90,24 +151,46 @@ func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard s
 				return retryError("the card is not on a frozen node in this objective")
 			}
 		}
-		attempts, err := db.ListAttempts(ctx, c.ID)
-		if err != nil {
-			return err
-		}
-		latest, ok := latestSettledAttempt(attempts)
-		if !ok {
-			return retryError("there is no settled transient failure to retry")
-		}
-		offered, err := hasRetryOffer(ctx, db, q.ID, c.ID, latest)
-		if err != nil {
-			return err
-		}
-		if !offered {
-			return retryError("the scheduler did not offer a retry for the latest transient failure")
-		}
-		pin, err := recoverPin(ctx, db, c, obj, latest, q.ID, approvedCard != "")
-		if err != nil {
-			return err
+		var pin route.RecoveryAuthorization
+		if c.Kind != model.KindReview {
+			attempts, err := db.ListAttempts(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			latest, ok := latestSettledAttempt(attempts)
+			if !ok {
+				return retryError("there is no settled transient failure to retry")
+			}
+			offered, err := hasRetryOffer(ctx, db, q.ID, c.ID, latest)
+			if err != nil {
+				return err
+			}
+			if !offered {
+				return retryError("the scheduler did not offer a retry for the latest transient failure")
+			}
+			if !routePin.Set() {
+				pin, err = recoverPin(ctx, db, c, obj, latest, q.ID, approvedCard != "")
+				if err != nil {
+					return err
+				}
+			}
+		} else if !routePin.Set() {
+			attempts, err := db.ListAttempts(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if latest, ok := latestSettledAttempt(attempts); ok {
+				offered, err := hasRetryOffer(ctx, db, q.ID, c.ID, latest)
+				if err != nil {
+					return err
+				}
+				if offered {
+					pin, err = recoverPin(ctx, db, c, obj, latest, q.ID, approvedCard != "")
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
 		questions, err := db.ListQuestions(ctx, obj.ID)
 		if err != nil {
@@ -140,7 +223,13 @@ func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard s
 			return retryError("the card has another pending question")
 		}
 		c.Status = model.CardReady
-		if pin.Route.Channel != "" {
+		c.WaitQuestionID = ""
+		c.WaitReason = ""
+		if routePin.Set() {
+			if err := writeManualRoute(ctx, db, &c, routePin); err != nil {
+				return err
+			}
+		} else if pin.Route.Channel != "" {
 			ev, err := route.RecoveryPinEvent(c.ID, pin)
 			if err != nil {
 				return err
@@ -251,4 +340,15 @@ func hasRetryOffer(ctx context.Context, db *store.Store, questionID, cardID stri
 		matched = true
 	}
 	return matched, nil
+}
+
+func writeManualRoute(ctx context.Context, db *store.Store, c *model.Card, routePin ManualRoute) error {
+	if routePin.SetChannel {
+		c.Channel = strings.TrimSpace(routePin.Channel)
+	}
+	if routePin.SetModel {
+		c.Model = strings.TrimSpace(routePin.Model)
+	}
+	c.ManualChannel, c.ManualModel = c.Channel, c.Model
+	return db.SetManualPin(ctx, c)
 }

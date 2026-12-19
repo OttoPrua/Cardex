@@ -82,6 +82,9 @@ func (s *Store) CreateCard(ctx context.Context, c *model.Card) error {
 				return err
 			}
 		}
+		if err := s.recordManualPin(ctx, c); err != nil {
+			return err
+		}
 		s.noteStatus(ctx, *c)
 		return nil
 	})
@@ -116,6 +119,10 @@ func (s *Store) GetCard(ctx context.Context, id string) (model.Card, error) {
 		return c, err
 	}
 	c.Claims, err = s.claimsFor(ctx, c.ID)
+	if err != nil {
+		return c, err
+	}
+	err = s.loadManualPin(ctx, &c)
 	return c, err
 }
 
@@ -272,6 +279,9 @@ func (s *Store) listCards(ctx context.Context, objectiveID string, since *time.T
 			return nil, err
 		}
 		out[i].Claims = claims
+	}
+	if err := s.loadManualPins(ctx, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

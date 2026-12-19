@@ -20,6 +20,8 @@ type CardRetryOffer struct {
 
 // CanRetryTransient excludes review/ranking and design decisions from operator
 // retries. Those control flows must use their own decisions.
+// Background retry offers keep this boundary; they do not start offering
+// review cards just because an operator may recover one explicitly.
 func (k CardKind) CanRetryTransient() bool {
 	switch k {
 	case KindDev, KindSkeleton, KindRepair, KindRebase, KindBacklog:
@@ -27,6 +29,13 @@ func (k CardKind) CanRetryTransient() bool {
 	default:
 		return false
 	}
+}
+
+// CanRecoverManually is the operator recover/--retry gate. Review cards stay
+// outside automatic retry offers, but a person may still recover them,
+// especially when naming a replacement channel or model.
+func (k CardKind) CanRecoverManually() bool {
+	return k.CanRetryTransient() || k == KindReview
 }
 
 // Permits rejects managed auth, quota, permissions, and other nontransient

@@ -415,6 +415,8 @@ func cmdCard(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		return cardList(home, asJSON, args[1:], stdout, stderr)
 	case "show":
 		return cardShow(home, asJSON, args[1:], stdout, stderr)
+	case "update":
+		return cardUpdate(home, asJSON, args[1:], stdout, stderr)
 	case "cancel", "retry", "pause", "resume", "revive":
 		return cardTransition(home, asJSON, args[0], args[1:], stdout, stderr)
 	case "absorb":
@@ -448,8 +450,8 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 	sandboxMode := fs.String("sandbox", "", "on or off; empty inherits the project default (on unless the project says off); fixed once the card exists")
 	cardReview := fs.String("review", "", "review mode after a passed dev card: auto, off, check, review; empty inherits objective then project")
 	strict := fs.Bool("strict-comparison", false, "run a standalone research comparison with no channel/model fallback")
-	compareChannel := fs.String("channel", "", "explicit compatible channel for a strict comparison")
-	compareModel := fs.String("model", "", "exact model for a strict comparison")
+	compareChannel := fs.String("channel", "", "explicit channel pin for this card")
+	compareModel := fs.String("model", "", "explicit model pin for this card")
 	status := fs.String("status", string(model.CardReady), "status")
 	originFlag := fs.String("origin", "", "origin session kind:id; a present flag wins over CARDEX_ORIGIN")
 	if code, ok := parseSet(fs, args); !ok {
@@ -464,7 +466,7 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, "--objective is required")
 		return 2
 	}
-	if slices.Contains(requires, model.RequireStrictComparison) || (!*strict && (flagSeen(fs, "channel") || flagSeen(fs, "model"))) {
+	if slices.Contains(requires, model.RequireStrictComparison) {
 		fmt.Fprintln(stderr, "use --strict-comparison --channel ID --model ID together for strict comparisons")
 		return 2
 	}
@@ -508,6 +510,9 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		Deps: deps, StrictDeps: *strictDeps, Acceptance: acceptance, Base: *base, Status: statusVal,
 		WaitReason: strings.Join(reasons, "; "), Sandbox: *sandboxMode, Review: *cardReview,
 		Channel: strings.TrimSpace(*compareChannel), Model: strings.TrimSpace(*compareModel),
+	}
+	if !*strict && (c.Channel != "" || c.Model != "") {
+		c.ManualChannel, c.ManualModel = c.Channel, c.Model
 	}
 	if c.ID == "" {
 		gen, err := newID("c")
@@ -583,6 +588,154 @@ func reviewAddCheck(ctx context.Context, db *store.Store, card model.Card, stder
 		return nil
 	}
 	return err
+}
+
+func cardUpdateAllowed(status model.CardStatus) bool {
+	switch status {
+	case model.CardReady, model.CardWaiting, model.CardPaused, model.CardNeedsInput, model.CardFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("card update", "change channel, model, acceptance, tier, title, or body on a stored card that is not in flight", "<id> --channel --model --clear-pin --acceptance --clear-acceptance --tier --title --body --json", stdout, stderr)
+	channel := fs.String("channel", "", "explicit channel pin for this card")
+	modelName := fs.String("model", "", "explicit model pin for this card")
+	clearPin := fs.Bool("clear-pin", false, "clear the card channel and model and restore automatic routing")
+	var acceptance stringsFlag
+	fs.Var(&acceptance, "acceptance", "replace card acceptance commands; repeat for multiple")
+	clearAcceptance := fs.Bool("clear-acceptance", false, "clear card acceptance commands")
+	tier := fs.String("tier", "", "tier T1, T2, or T3")
+	title := fs.String("title", "", "title")
+	body := fs.String("body", "", "body")
+	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
+		return code
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "card update <id>")
+		return 2
+	}
+	if refuseManagedCardWrite(stderr) {
+		return 2
+	}
+	pinChange := flagSeen(fs, "channel") || flagSeen(fs, "model") || *clearPin
+	acceptanceChange := flagSeen(fs, "acceptance") || *clearAcceptance
+	if *clearPin && (flagSeen(fs, "channel") || flagSeen(fs, "model")) {
+		fmt.Fprintln(stderr, "--clear-pin cannot be combined with --channel or --model")
+		return 2
+	}
+	if *clearAcceptance && flagSeen(fs, "acceptance") {
+		fmt.Fprintln(stderr, "--clear-acceptance cannot be combined with --acceptance")
+		return 2
+	}
+	if !pinChange && !acceptanceChange && !flagSeen(fs, "tier") && !flagSeen(fs, "title") && !flagSeen(fs, "body") {
+		fmt.Fprintln(stderr, "card update requires at least one of --channel, --model, --clear-pin, --acceptance, --clear-acceptance, --tier, --title, or --body")
+		return 2
+	}
+	var tierVal model.Tier
+	if flagSeen(fs, "tier") {
+		var ok bool
+		tierVal, ok = normalizeTier(*tier)
+		if !ok {
+			fmt.Fprintf(stderr, "unrecognized tier %s\n", *tier)
+			return 2
+		}
+	}
+	db, err := openStoreForWrite(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer db.Close()
+	var c model.Card
+	err = db.WithWriteTx(context.Background(), func(ctx context.Context) error {
+		var err error
+		c, err = db.GetCard(ctx, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		if !cardUpdateAllowed(c.Status) {
+			return fmt.Errorf("card %s is %s; card update is allowed only for ready, waiting, paused, needs_input, or failed cards", c.ID, c.Status)
+		}
+		changed := map[string]any{}
+		if *clearPin {
+			c.Channel, c.Model = "", ""
+			c.ManualChannel, c.ManualModel = "", ""
+			changed["channel"] = ""
+			changed["model"] = ""
+			changed["clear_pin"] = true
+		} else {
+			if flagSeen(fs, "channel") {
+				c.Channel = strings.TrimSpace(*channel)
+				changed["channel"] = c.Channel
+			}
+			if flagSeen(fs, "model") {
+				c.Model = strings.TrimSpace(*modelName)
+				changed["model"] = c.Model
+			}
+			if pinChange {
+				c.ManualChannel, c.ManualModel = c.Channel, c.Model
+			}
+		}
+		if *clearAcceptance {
+			c.Acceptance = []string{}
+			changed["acceptance"] = c.Acceptance
+			changed["clear_acceptance"] = true
+		} else if flagSeen(fs, "acceptance") {
+			c.Acceptance = append([]string{}, acceptance...)
+			changed["acceptance"] = c.Acceptance
+		}
+		if flagSeen(fs, "tier") {
+			c.Tier = tierVal
+			changed["tier"] = string(c.Tier)
+		}
+		if flagSeen(fs, "title") {
+			c.Title = *title
+			changed["title"] = c.Title
+		}
+		if flagSeen(fs, "body") {
+			c.Body = *body
+			changed["body"] = c.Body
+		}
+		if err := db.UpdateCard(ctx, &c); err != nil {
+			return err
+		}
+		if pinChange {
+			if err := db.SetManualPin(ctx, &c); err != nil {
+				return err
+			}
+		}
+		raw, err := json.Marshal(changed)
+		if err != nil {
+			return err
+		}
+		if err := db.AppendEvent(ctx, &model.Event{
+			Entity: "card:" + c.ID,
+			Type:   "card_updated",
+			Data:   raw,
+			TS:     time.Now().UTC(),
+		}); err != nil {
+			return err
+		}
+		c, err = db.GetCard(ctx, c.ID)
+		return err
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	origin, err := loadCardOrigin(context.Background(), db, c.ID)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	line := c.ID + "\t" + c.Title
+	if origin != "" {
+		line += "\t" + origin
+	}
+	return emit(stdout, asJSON, cardView{Card: c, Origin: origin}, line)
 }
 
 func cardList(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {

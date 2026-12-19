@@ -5,6 +5,18 @@ import (
 	"testing"
 )
 
+func TestReviewManualRecoverDoesNotWidenAutomaticRetry(t *testing.T) {
+	if KindReview.CanRetryTransient() {
+		t.Fatal("review cards must stay outside automatic retry offers")
+	}
+	if !KindReview.CanRecoverManually() {
+		t.Fatal("review cards must allow an explicit operator recover")
+	}
+	if KindRanking.CanRecoverManually() || KindDesign.CanRecoverManually() {
+		t.Fatal("ranking and design decisions stay outside manual retry")
+	}
+}
+
 func TestClosedSetsAccepted(t *testing.T) {
 	for _, k := range AllCardKinds() {
 		if !k.Valid() {

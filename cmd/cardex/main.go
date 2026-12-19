@@ -30,7 +30,7 @@ commands:
   project add|list|show|set
   objective add|list|show|brief|set|pause|resume|cancel
   node list|show|freeze|reopen
-  card add|import|list|show|cancel|retry|pause|resume|revive|absorb|recover|merged
+  card add|import|list|show|update|cancel|retry|pause|resume|revive|absorb|recover|merged
   wait <card-id|objective-id> --until <statuses> --timeout <duration>
   reads
   blockers [--objective <id>]

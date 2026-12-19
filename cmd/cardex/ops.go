@@ -105,14 +105,14 @@ parameters:
   list    --project --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> [--pending | --node-tree] --json
-  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off
+  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin
   pause   <id>
   resume  <id>
   cancel  <id> [--cascade] --json
 `
 
 func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("objective set", "update mode, freeze-mode, budget, or priority on a stored objective", "--json", stdout, stderr)
+	fs := newFlagSet("objective set", "update mode, freeze-mode, budget, priority, or channel/model pin on a stored objective", "--json", stdout, stderr)
 	id := fs.String("id", "", "objective id")
 	mode := fs.String("mode", "", "auto or manual")
 	freeze := fs.String("freeze-mode", "", "safe or fast")
@@ -125,6 +125,9 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (empty inherits the project; default off)")
 	digestMode := fs.String("lifecycle-digest", "", "batch merged events and remind on unresolved failures: 30m or off (default off)")
+	channel := fs.String("channel", "", "explicit channel pin for this objective")
+	modelName := fs.String("model", "", "explicit model pin for this objective")
+	clearPin := fs.Bool("clear-pin", false, "clear the objective channel and model and restore automatic routing")
 	var rules stringsFlag
 	fs.Var(&rules, "hard-rule", "replace objective hard rules; repeat for multiple rules or pass an empty value to clear")
 	if code, ok := parseSet(fs, args); !ok {
@@ -139,6 +142,10 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	}
 	if flagSeen(fs, "lifecycle-digest") && *digestMode != "30m" && *digestMode != "off" {
 		fmt.Fprintln(stderr, "lifecycle-digest must be 30m or off")
+		return 2
+	}
+	if *clearPin && (flagSeen(fs, "channel") || flagSeen(fs, "model")) {
+		fmt.Fprintln(stderr, "--clear-pin cannot be combined with --channel or --model")
 		return 2
 	}
 	db, err := openStoreForWrite(home)
@@ -189,6 +196,16 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	}
 	if flagSeen(fs, "events") {
 		o.Events = *eventsMode
+	}
+	if *clearPin {
+		o.Channel, o.Model = "", ""
+	} else {
+		if flagSeen(fs, "channel") {
+			o.Channel = strings.TrimSpace(*channel)
+		}
+		if flagSeen(fs, "model") {
+			o.Model = strings.TrimSpace(*modelName)
+		}
 	}
 	if err := db.WithWriteTx(context.Background(), func(ctx context.Context) error {
 		if err := db.UpdateObjective(ctx, &o); err != nil {
@@ -260,7 +277,7 @@ func objectiveVerbStatus(verb string) model.ObjectiveStatus {
 }
 
 const cardGroupUsage = `card — read and update card records
-purpose: add, import, list, show, cancel, retry, pause, resume, revive, absorb, recover, or mark merged a card
+purpose: add, import, list, show, update, cancel, retry, pause, resume, revive, absorb, recover, or mark merged a card
 
 parameters:
   add     --id --objective --node --kind --title --body --tier --require --dep [--strict-deps] --acceptance --claim --base --status --origin
@@ -270,13 +287,15 @@ parameters:
   show    <id> --retry-handoff-preview --json
   show    <id>... --receipt --json
   show    <id>... --receipt --evidence --json
+  update  <id> --channel --model --clear-pin --acceptance --clear-acceptance --tier --title --body --json
   cancel  <id>
   retry   <id>
   pause   <id>
   resume  <id>
   revive  <id>
   absorb  <id> --json   running card whose passed attempt was already disposed -> reviewing
-  recover <id> --json                  queue the current, already approved auto-route recovery
+  recover <id> [--channel <id>] [--model <id>] --json
+                                       queue the current, already approved auto-route recovery, or pin a replacement route
   recover --note <code> <id> --json    save a predefined repair hint without changing routing or status
   merged  [--note <text>] <id> --json   merge_queued, reviewing or done card -> merged (after a manual merge)
 
@@ -532,16 +551,26 @@ func cardMerged(home string, asJSON bool, args []string, stdout, stderr io.Write
 // cardRecover queues the exact active, already approved automatic reroute, or
 // stores a fixed prompt hint. Hint storage never mutates any card fields.
 func cardRecover(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("card recover", "queue an approved recovery, or save a predefined repair hint only", "[--note <code>] <id> --json", stdout, stderr)
+	fs := newFlagSet("card recover", "queue an approved recovery, pin a replacement route, or save a predefined repair hint only", "[--note <code>] [--channel <id>] [--model <id>] <id> --json", stdout, stderr)
 	noteFlag := fs.String("note", "", "store only this hint: boundary-check, rerun-checks, resolve-conflicts")
+	channel := fs.String("channel", "", "write this channel to the card's manual pin and return a needs_input card to ready")
+	modelName := fs.String("model", "", "write this model to the card's manual pin and return a needs_input card to ready")
 	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
 		return code
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "card recover [--note <code>] <id>")
+		fmt.Fprintln(stderr, "card recover [--note <code>] [--channel <id>] [--model <id>] <id>")
 		return 2
 	}
 	noteOnly := flagSeen(fs, "note")
+	routePin := question.ManualRoute{
+		Channel: *channel, Model: *modelName,
+		SetChannel: flagSeen(fs, "channel"), SetModel: flagSeen(fs, "model"),
+	}
+	if noteOnly && routePin.Set() {
+		fmt.Fprintln(stderr, "card recover --note cannot be combined with --channel or --model")
+		return 2
+	}
 	hint := model.RepairHint(*noteFlag)
 	if noteOnly && hint.PromptText() == "" {
 		fmt.Fprintln(stderr, "card recover: use a predefined hint code: boundary-check, rerun-checks, resolve-conflicts")
@@ -558,7 +587,7 @@ func cardRecover(home string, asJSON bool, args []string, stdout, stderr io.Writ
 	defer db.Close()
 	ctx := context.Background()
 	if !noteOnly {
-		result, err := question.RetryApprovedAutoRoute(ctx, db, fs.Arg(0))
+		result, err := question.RetryApprovedAutoRoutePin(ctx, db, fs.Arg(0), routePin)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1

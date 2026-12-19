@@ -33,7 +33,7 @@ commands:
   card add|import|list|show|update|cancel|retry|pause|resume|revive|absorb|recover|merged
   wait <card-id|objective-id> --until <statuses> --timeout <duration>
   reads
-  blockers [--objective <id>]
+  blockers [--objective <id>] [--include-paused]
   research report       inspect/export synthetic workflow receipts offline
   verify <card-id>       verify recorded evidence for the latest attempt
   question list|show|answer

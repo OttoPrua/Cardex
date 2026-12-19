@@ -103,19 +103,36 @@ func TestBlockersCurrentCardsAndReasons(t *testing.T) {
 		{ID: "c-needs", Objective: "o-a", Status: model.CardNeedsInput, Reason: "Confirm retry?", QuestionID: "q-z-bound"},
 		{ID: "c-no-reason", Objective: "o-a", Status: model.CardWaiting, Reason: "waiting; no reason recorded"},
 		{ID: "c-ordinary-missing", Objective: "o-a", Status: model.CardReady, Reason: "dependency absent does not exist"},
-		{ID: "c-paused", Objective: "o-a", Status: model.CardPaused, Reason: "card is paused"},
 		{ID: "c-review-extra", Objective: "o-a", Status: model.CardReady, Reason: "dependency c-fail is failed"},
 		{ID: "c-review-missing", Objective: "o-a", Status: model.CardReady, Reason: "review subject absent does not exist"},
 		{ID: "c-wait", Objective: "o-a", Status: model.CardWaiting, Reason: "blocked by c-live for a claim"},
-		{ID: "c-on-paused-objective", Objective: "o-b", Status: model.CardReady, Reason: "objective is paused"},
 		{ID: "c-candidate-fail", Objective: "o-c", Status: model.CardFailed, Reason: "legacy reason"},
 	}
 	if !reflect.DeepEqual(rows, want) {
 		t.Fatalf("blockers mismatch:\ngot %+v\nwant %+v", rows, want)
 	}
+	code, pausedOut, stderr := call("blockers", "--include-paused", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("include-paused: %d %s", code, stderr)
+	}
+	var pausedRows []blockerRow
+	if err := json.Unmarshal([]byte(pausedOut), &pausedRows); err != nil {
+		t.Fatal(err)
+	}
+	wantPaused := []blockerRow{
+		want[0], want[1], want[2], want[3], want[4], want[5], want[6],
+		{ID: "c-paused", Objective: "o-a", Status: model.CardPaused, Reason: "card is paused"},
+		want[7], want[8], want[9],
+		{ID: "c-on-paused-objective", Objective: "o-b", Status: model.CardReady, Reason: "objective is paused"},
+		want[10],
+	}
+	if !reflect.DeepEqual(pausedRows, wantPaused) {
+		t.Fatalf("include-paused mismatch:\ngot %+v\nwant %+v", pausedRows, wantPaused)
+	}
 	code, text, stderr := call("blockers", "--objective", "o-a")
-	if code != 0 || stderr != "" || len(strings.Split(strings.TrimSpace(text), "\n")) != 11 ||
-		!strings.Contains(text, "o-a\tc-needs\tneeds_input\tConfirm retry? (question q-z-bound)\n") {
+	if code != 0 || stderr != "" || strings.Contains(text, "c-paused") ||
+		!strings.Contains(text, "o-a\tc-needs\tneeds_input\tConfirm retry? (question q-z-bound)\n") ||
+		!strings.Contains(text, "excluded 1 paused (0 objectives, 1 cards)\n") {
 		t.Fatalf("text: code=%d output=%q stderr=%q", code, text, stderr)
 	}
 
@@ -145,7 +162,7 @@ func TestBlockersEmptyAndInvalidScope(t *testing.T) {
 		{args: []string{"blockers", "--json"}, output: "[]\n"},
 		{args: []string{"blockers", "--objective", "missing"}, code: 1, err: `objective "missing" not found`},
 		{args: []string{"blockers", "unexpected"}, code: 2, err: "blockers [--objective"},
-		{args: []string{"--help"}, output: "blockers [--objective <id>]"},
+		{args: []string{"--help"}, output: "blockers [--objective <id>] [--include-paused]"},
 	} {
 		code, out, err := callCLI(t, append([]string{"--home", home}, tc.args...))
 		if code != tc.code || !strings.Contains(out, tc.output) || !strings.Contains(err, tc.err) {

@@ -309,10 +309,20 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 }
 
 func objectiveList(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("objective list", "list stored objectives, optionally for one project", "--json", stdout, stderr)
+	fs := newFlagSet("objective list", "list stored objectives, optionally for one project", "--project --status --json", stdout, stderr)
 	project := fs.String("project", "", "project id")
+	status := fs.String("status", "", "only objectives with this status: active, paused, done_candidate, done, or canceled")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
+	}
+	var statusFilter model.ObjectiveStatus
+	if flagSeen(fs, "status") {
+		parsed, ok := normalizeObjectiveStatus(*status)
+		if !ok || strings.TrimSpace(*status) == "" {
+			fmt.Fprintf(stderr, "unrecognized status %s\n", *status)
+			return 2
+		}
+		statusFilter = parsed
 	}
 	db, err := openStore(home)
 	if err != nil {
@@ -324,6 +334,15 @@ func objectiveList(home string, asJSON bool, args []string, stdout, stderr io.Wr
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	if statusFilter != "" {
+		filtered := items[:0]
+		for _, item := range items {
+			if item.Status == statusFilter {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
 	}
 	if asJSON {
 		return writeJSON(stdout, items)

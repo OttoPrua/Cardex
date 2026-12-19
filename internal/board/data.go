@@ -53,10 +53,17 @@ type currentView struct {
 	// pane instead of the overview.
 	ViewChosen bool `json:"-"`
 	// Inbox is PendingQuestions minus ones the scheduler no longer delivers
-	// (canceled card, or a no-output question on a card that finished since).
+	// (canceled card, or a no-output question on a card that finished since)
+	// and, by default, minus questions on paused objectives or paused cards.
 	Inbox  []questionBrief `json:"inbox"`
 	Lanes  []runningLane   `json:"lanes"`
 	Models []modelActivity `json:"models"`
+	// PausedQuestionCount is unanswered Inbox-eligible questions that belong
+	// to a paused objective or a paused card. Default Inbox omits them.
+	PausedQuestionCount int `json:"paused_question_count"`
+	// IncludePaused is true when the request asked to list paused questions
+	// in Inbox. HTML-only; JSON still reports paused_question_count.
+	IncludePaused bool `json:"-"`
 }
 
 type objectiveView struct {
@@ -331,17 +338,17 @@ type eventView struct {
 }
 
 type attemptView struct {
-	ID           string            `json:"id"`
-	RouteReason  model.RouteReason `json:"route_reason"`
-	Outcome      string            `json:"outcome"`
-	ErrorExcerpt string            `json:"error_excerpt"`
-	Exit         *int              `json:"exit"`
-	BaseCommit   string            `json:"base_commit"`
-	HeadCommit   string            `json:"head_commit"`
-	Events       []eventView       `json:"events"`
-	LogTailURL   string            `json:"log_tail_url"`
-	Ended        bool              `json:"ended"`
-	Evidence     []string          `json:"evidence"`
+	ID            string            `json:"id"`
+	RouteReason   model.RouteReason `json:"route_reason"`
+	Outcome       string            `json:"outcome"`
+	ErrorExcerpt  string            `json:"error_excerpt"`
+	Exit          *int              `json:"exit"`
+	BaseCommit    string            `json:"base_commit"`
+	HeadCommit    string            `json:"head_commit"`
+	Events        []eventView       `json:"events"`
+	LogTailURL    string            `json:"log_tail_url"`
+	Ended         bool              `json:"ended"`
+	Evidence      []string          `json:"evidence"`
 	APIMetering   *apiusage.View    `json:"api_metering,omitempty"`
 	RequestedTier string            `json:"requested_tier,omitempty"`
 	ActualTier    string            `json:"actual_tier,omitempty"`
@@ -424,8 +431,13 @@ func (h historyItem) Href() string {
 // loadCurrent lists active objectives and their current cards. Cards of other
 // objectives, including a large done/canceled history, are never loaded into
 // this response. Unanswered questions are selected separately and stay when
-// the objective is active, paused, or done_candidate.
+// the objective is active, paused, or done_candidate. Default Inbox omits
+// questions on paused objectives and paused cards.
 func loadCurrent(ctx context.Context, db *store.Store) (*currentView, error) {
+	return loadCurrentInbox(ctx, db, false)
+}
+
+func loadCurrentInbox(ctx context.Context, db *store.Store, includePaused bool) (*currentView, error) {
 	objectives, err := db.ListObjectives(ctx, "")
 	if err != nil {
 		return nil, err
@@ -446,6 +458,7 @@ func loadCurrent(ctx context.Context, db *store.Store) (*currentView, error) {
 		MergeQueue:       []cardBrief{},
 		PendingQuestions: []questionBrief{},
 		Inbox:            []questionBrief{},
+		IncludePaused:    includePaused,
 	}
 	counts := map[model.CardStatus]int{}
 	var inputs []progressInput
@@ -529,9 +542,17 @@ func loadCurrent(ctx context.Context, db *store.Store) (*currentView, error) {
 		}
 		b := briefQuestion(ctx, db, q, objByID)
 		view.PendingQuestions = append(view.PendingQuestions, b)
-		if !staleQuestion(ctx, db, q) {
-			view.Inbox = append(view.Inbox, b)
+		if staleQuestion(ctx, db, q) {
+			continue
 		}
+		paused := pausedInboxQuestion(ctx, db, q, objStatus[q.Objective])
+		if paused {
+			view.PausedQuestionCount++
+			if !includePaused {
+				continue
+			}
+		}
+		view.Inbox = append(view.Inbox, b)
 	}
 	view.Progress, view.Lanes = buildProgress(inputs, attempts, time.Now())
 	view.Models = buildModelActivity(nil, view.Lanes)
@@ -659,6 +680,23 @@ func pendingQuestionStatus(status model.ObjectiveStatus) bool {
 	default:
 		return false
 	}
+}
+
+// pausedInboxQuestion reports whether an unanswered question belongs to a
+// paused objective or a paused card. Those questions stay in PendingQuestions
+// and are counted, but the default Inbox omits them.
+func pausedInboxQuestion(ctx context.Context, db *store.Store, q model.Question, status model.ObjectiveStatus) bool {
+	if status == model.ObjectivePaused {
+		return true
+	}
+	if q.ScopeKind != "card" || q.Scope == "" {
+		return false
+	}
+	c, err := db.GetCard(ctx, q.Scope)
+	if err != nil {
+		return false
+	}
+	return c.Status == model.CardPaused
 }
 
 func openQuestionCount(n model.DesignNode) int {
@@ -858,15 +896,15 @@ func loadCardSnapshot(ctx context.Context, db *store.Store, id string) (*cardVie
 			ActualTier:    actTier,
 			BorrowReason:  borrowReason,
 			TierLabel:     tierLabel,
-			Outcome:      string(a.Outcome),
-			ErrorExcerpt: a.ErrorExcerpt,
-			Exit:         a.Exit,
-			BaseCommit:   a.BaseCommit,
-			HeadCommit:   a.HeadCommit,
-			Events:       evs,
-			LogTailURL:   "/attempts/" + a.ID + "/output.log",
-			Ended:        !a.EndedAt.IsZero(),
-			Evidence:     roots.EvidenceRefs(home, a.ID, a.PromptPath),
+			Outcome:       string(a.Outcome),
+			ErrorExcerpt:  a.ErrorExcerpt,
+			Exit:          a.Exit,
+			BaseCommit:    a.BaseCommit,
+			HeadCommit:    a.HeadCommit,
+			Events:        evs,
+			LogTailURL:    "/attempts/" + a.ID + "/output.log",
+			Ended:         !a.EndedAt.IsZero(),
+			Evidence:      roots.EvidenceRefs(home, a.ID, a.PromptPath),
 		})
 	}
 	return view, nil

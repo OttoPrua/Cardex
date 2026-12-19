@@ -102,7 +102,7 @@ purpose: add, list, show, brief, set, pause, resume, or cancel an objective
 
 parameters:
   add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
-  list    --project --json
+  list    --project --status --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> [--pending | --node-tree] --json
   set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin

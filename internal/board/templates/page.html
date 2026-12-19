@@ -873,7 +873,9 @@ a.ic-title:hover{text-decoration:underline}
 {{range .Inbox}}<li class="qcard">{{template "question" .}}</li>
 {{end}}</ul>
 </div>{{else}}<div class="panel"><div class="empty">没有等你处理的事。</div></div>{{end}}
-{{$stale := len .PendingQuestions}}{{if gt $stale (len .Inbox)}}<p class="sub" style="margin-top:16px">另有 {{sub $stale (len .Inbox)}} 个问题对应的卡已经结束或取消，调度器不再提醒，这里不列出。</p>{{end}}
+{{$omittedPaused := 0}}{{if not .IncludePaused}}{{$omittedPaused = .PausedQuestionCount}}{{end}}
+{{$stale := sub (sub (len .PendingQuestions) (len .Inbox)) $omittedPaused}}{{if gt $stale 0}}<p class="sub" style="margin-top:16px">另有 {{$stale}} 个问题对应的卡已经结束或取消，调度器不再提醒，这里不列出。</p>{{end}}
+{{if gt $omittedPaused 0}}<p class="sub" style="margin-top:16px">另有 {{$omittedPaused}} 个问题属于已暂停的目标或卡，这里不列出。</p>{{end}}
 {{end}}
 
 {{define "question"}}

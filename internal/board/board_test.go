@@ -996,6 +996,85 @@ func TestPendingQuestionsOnOpenObjectives(t *testing.T) {
 	}
 }
 
+func TestInboxExcludesPausedQuestions(t *testing.T) {
+	t.Chdir(t.TempDir())
+	db, home := openHome(t)
+	ctx := context.Background()
+	must(t, db.CreateProject(ctx, &model.Project{ID: "p1", RepoPath: home}))
+	for _, o := range []model.Objective{
+		{ID: "o-live", Title: "live", Status: model.ObjectiveActive},
+		{ID: "o-paused", Title: "held", Status: model.ObjectivePaused},
+		{ID: "o-cand", Title: "candidate", Status: model.ObjectiveDoneCandidate},
+	} {
+		o.Project = "p1"
+		o.Mode = model.ModeManual
+		o.FreezeMode = model.FreezeSafe
+		must(t, db.CreateObjective(ctx, &o))
+	}
+	must(t, db.CreateCard(ctx, &model.Card{
+		ID: "c-paused", Objective: "o-live", Title: "paused card", Kind: model.KindDev, Status: model.CardPaused,
+	}))
+	must(t, db.CreateCard(ctx, &model.Card{
+		ID: "c-live", Objective: "o-live", Title: "live card", Kind: model.KindDev, Status: model.CardNeedsInput,
+	}))
+	for _, q := range []model.Question{
+		{ID: "q-live", Objective: "o-live", Scope: "c-live", ScopeKind: "card", Kind: model.QuestionCustom, Text: "live question"},
+		{ID: "q-paused-obj", Objective: "o-paused", Kind: model.QuestionBudget, Text: "paused objective question"},
+		{ID: "q-paused-card", Objective: "o-live", Scope: "c-paused", ScopeKind: "card", Kind: model.QuestionCustom, Text: "paused card question"},
+		{ID: "q-cand", Objective: "o-cand", Kind: model.QuestionDone, Text: "candidate question"},
+	} {
+		must(t, db.CreateQuestion(ctx, &q))
+	}
+
+	view := decode[currentView](t, do(t, http.MethodGet, "/api/work"))
+	if view.PausedQuestionCount != 2 {
+		t.Fatalf("paused_question_count %d", view.PausedQuestionCount)
+	}
+	gotInbox := map[string]bool{}
+	for _, q := range view.Inbox {
+		gotInbox[q.ID] = true
+	}
+	if !gotInbox["q-live"] || !gotInbox["q-cand"] || gotInbox["q-paused-obj"] || gotInbox["q-paused-card"] {
+		t.Fatalf("default inbox %#v", view.Inbox)
+	}
+	gotPending := map[string]bool{}
+	for _, q := range view.PendingQuestions {
+		gotPending[q.ID] = true
+	}
+	for _, id := range []string{"q-live", "q-cand", "q-paused-obj", "q-paused-card"} {
+		if !gotPending[id] {
+			t.Fatalf("pending_questions lost %s: %#v", id, view.PendingQuestions)
+		}
+	}
+
+	html := do(t, http.MethodGet, "/").Body.String()
+	_, inboxHTML, found := strings.Cut(html, `id="pane-input"`)
+	if !found {
+		t.Fatal("missing inbox pane")
+	}
+	inboxHTML, _, _ = strings.Cut(inboxHTML, `id="pane-detail"`)
+	if !strings.Contains(inboxHTML, "q-live") || strings.Contains(inboxHTML, "q-paused-obj") || strings.Contains(inboxHTML, "q-paused-card") {
+		t.Fatalf("default html inbox leaked paused questions: %s", inboxHTML)
+	}
+	if !strings.Contains(html, "另有 2 个问题属于已暂停的目标或卡，这里不列出。") {
+		t.Fatalf("html missing paused question count")
+	}
+
+	opt := decode[currentView](t, do(t, http.MethodGet, "/api/work?include_paused=1"))
+	if opt.PausedQuestionCount != 2 {
+		t.Fatalf("opt-in paused_question_count %d", opt.PausedQuestionCount)
+	}
+	gotInbox = map[string]bool{}
+	for _, q := range opt.Inbox {
+		gotInbox[q.ID] = true
+	}
+	for _, id := range []string{"q-live", "q-cand", "q-paused-obj", "q-paused-card"} {
+		if !gotInbox[id] {
+			t.Fatalf("include_paused inbox missing %s: %#v", id, opt.Inbox)
+		}
+	}
+}
+
 func TestHistoryPages(t *testing.T) {
 	db, _ := openHome(t)
 	ctx := context.Background()

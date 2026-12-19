@@ -67,6 +67,32 @@ func TestDispatchSkillModeAndCardBody(t *testing.T) {
 	}
 }
 
+func TestDispatchSkillManagementPollingDefaults(t *testing.T) {
+	root := moduleRoot(t)
+	skill := string(readRepoFile(t, filepath.Join(root, "skills", "cardex-dispatch", "SKILL.md")))
+	_, poll, found := strings.Cut(skill, "- **Management polling:**")
+	if !found {
+		t.Fatal("skill has no Management polling bullet")
+	}
+	poll, _, _ = strings.Cut(poll, "\n- ")
+	for _, phrase := range []string{
+		"low-token summary and incremental commands",
+		"Fetch full details only on demand",
+		"`cardex objective brief <id> --pending`",
+		"`cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`",
+		"`cardex question list --pending --status active --limit <n> --since <RFC3339-cutoff>`",
+		"`cardex objective list --status active`",
+		"`cardex blockers`",
+		"`--include-paused`",
+		"`cardex card show <id> --brief`",
+		"Do not dump full `card list --json`, `question list --json`, or `objective list --json`",
+	} {
+		if !strings.Contains(poll, phrase) {
+			t.Errorf("management polling lacks %q", phrase)
+		}
+	}
+}
+
 func TestDispatchSkillChecksOnlyWhenNeeded(t *testing.T) {
 	root := moduleRoot(t)
 	skill := string(readRepoFile(t, filepath.Join(root, "skills", "cardex-dispatch", "SKILL.md")))

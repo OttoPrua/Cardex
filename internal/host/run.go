@@ -25,6 +25,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/sandbox"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 // Set only by the test harness. A same-UID CLI, environment variable,
@@ -1051,10 +1052,7 @@ func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cau
 
 func trimExcerpt(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 400 {
-		return s[:400]
-	}
-	return s
+	return textclip.TruncateHead(s, 400)
 }
 
 // goalTerminalStatus names the goal terminal Drive observed, or "" when Drive

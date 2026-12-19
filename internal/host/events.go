@@ -7,6 +7,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 // Progress reports from a running executor are ordinary attempt events.
@@ -58,8 +59,5 @@ func excerpt(output []byte, class model.ErrorClass) string {
 			}
 		}
 	}
-	if len(picked) > 400 {
-		picked = picked[:400]
-	}
-	return picked
+	return textclip.TruncateHead(picked, 400)
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/strongcustody"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
@@ -412,10 +413,7 @@ func excerptFor(outcome model.Outcome, acc acceptState, accOut string, output []
 func tail(s string) string {
 	const max = 2000
 	s = strings.TrimSpace(s)
-	if len(s) <= max {
-		return s
-	}
-	return s[len(s)-max:]
+	return textclip.TruncateTail(s, max)
 }
 
 func acceptLabel(s acceptState) string {

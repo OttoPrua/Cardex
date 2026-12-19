@@ -504,6 +504,10 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		reasons = append(reasons, "status "+*status)
 		statusVal = model.CardNeedsInput
 	}
+	if err := model.ValidateAcceptance(acceptance); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
 	c := model.Card{
 		ID: *id, Objective: *objective, Node: *node, Kind: kindVal,
 		Title: titleVal, Body: *body, Tier: tierVal, Requires: requires,
@@ -629,6 +633,12 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 	if *clearAcceptance && flagSeen(fs, "acceptance") {
 		fmt.Fprintln(stderr, "--clear-acceptance cannot be combined with --acceptance")
 		return 2
+	}
+	if flagSeen(fs, "acceptance") {
+		if err := model.ValidateAcceptance(acceptance); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
 	}
 	if !pinChange && !acceptanceChange && !flagSeen(fs, "tier") && !flagSeen(fs, "title") && !flagSeen(fs, "body") {
 		fmt.Fprintln(stderr, "card update requires at least one of --channel, --model, --clear-pin, --acceptance, --clear-acceptance, --tier, --title, or --body")

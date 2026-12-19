@@ -372,7 +372,7 @@ func readGoalChunk(ctx context.Context, r io.Reader, buf []byte, sessionDir stri
 
 func (g Grok) Classify(exit int, output []byte) model.ErrorClass {
 	if exit != 0 && strings.TrimSpace(string(output)) != strings.TrimSpace(g.Prompt) &&
-		grokBalanceExhausted.MatchString(errorScan(output, g.Prompt)) {
+		grokBalanceExhaustedMatch(output, g.Prompt) {
 		return model.ErrorSubscriptionExhausted
 	}
 	if grokBudgetLimited(output, g.Prompt) {
@@ -402,14 +402,14 @@ func (Grok) ParseUsage(output []byte) model.Usage {
 var (
 	transportRe    = regexp.MustCompile(`(?i)connection (?:reset|refused|closed|error)|error sending request|i/o timeout|stream disconnect|no such host|network is unreachable|temporary failure in name resolution|disconnected before`)
 	limitRe        = regexp.MustCompile(`(?i)usage limit|limit reached|out of extra usage|hit your (?:\w+ )?limit|limit will reset|out of usage credits|out of credits|/usage-credits|session limit`)
-	engineQuotaRe  = regexp.MustCompile(`(?i)quota (?:exceeded|exhausted)|insufficient quota|exceeded your .{0,24}quota|额度不足|额度已用完|配额不足|配额已用尽|余额不足|欠费`)
-	grokQuotaRe    = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|usage limit|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
-	cursorQuotaRe  = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|usage limit|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
+	engineQuotaRe  = regexp.MustCompile(`(?i)quota (?:exceeded|exhausted|reached)|insufficient quota|exceeded your .{0,24}quota|额度不足|额度已用完|配额不足|配额已用尽|余额不足|欠费`)
+	grokQuotaRe    = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|usage limit|quota (?:exceeded|exhausted|reached)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
+	cursorQuotaRe  = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|usage limit|quota (?:exceeded|exhausted|reached)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
 	cursorPolicyRe = regexp.MustCompile(`(?i)actionrequired(?:error)?:.*review data policy|acknowledge .*data retention policy|review data policy`)
-	kimiQuotaRe    = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|usage limit|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
+	kimiQuotaRe    = regexp.MustCompile(`(?i)(?:^|[^0-9])429(?:[^0-9]|$)|too many requests|rate limit|quota (?:exceeded|exhausted|reached)|insufficient (?:quota|credits)|usage limit|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽)`)
 	// plainQuotaLine is v1 policyPlainQuotaDiagnosticRe: a whole-line presemantic
 	// quota diagnostic. A sentence that merely contains the words is not a line.
-	plainQuotaLine = regexp.MustCompile(`(?i)^(?:error:\s*)?(?:(?:http(?:/\d(?:\.\d)?)?\s+)?429(?::\s*(?:too many requests|rate limit(?:ed)?|usage limit(?: reached)?|quota (?:exceeded|exhausted)))?|too many requests|rate limit(?:ed)?|usage limit(?: reached)?|quota (?:exceeded|exhausted)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽))$`)
+	plainQuotaLine = regexp.MustCompile(`(?i)^(?:error:\s*)?(?:(?:http(?:/\d(?:\.\d)?)?\s+)?429(?::\s*(?:too many requests|rate limit(?:ed)?|usage limit(?: reached)?|quota (?:exceeded|exhausted|reached)))?|too many requests|rate limit(?:ed)?|usage limit(?: reached)?|quota (?:exceeded|exhausted|reached)|insufficient (?:quota|credits)|out of (?:credits|usage)|额度(?:不足|已用完)|配额(?:不足|已用尽)|限额(?:不足|已用尽))$`)
 	// plainTransportLine is v1 policyPlainTransportDiagnosticRe plus whole lines
 	// transportRe already accepts (connection error/reset, disconnected before).
 	plainTransportLine = regexp.MustCompile(`(?i)^(?:error:\s*)?(?:connection (?:reset(?: by peer)?|refused|closed|error)|socket (?:closed|error)|error sending request|tls (?:handshake|error)|unexpected eof|disconnected before(?: (?:receiving )?(?:a )?response)?|i/o timeout|econn(?:reset|refused)|stream disconnect|no route to host|network is unreachable|host is unreachable|temporary failure in name resolution|no such host|dns (?:lookup|resolution) (?:failed|error)|getaddrinfo\s+(?:enotfound|eai_again)(?:\s+[a-z0-9._:-]+)?|dial tcp:\s*lookup\s+[a-z0-9._-]+(?:\s+on\s+[^:;]+)?:\s*no such host|(?:read|write) tcp [^;]+:\s*(?:connection reset by peer|i/o timeout))$`)
@@ -827,7 +827,7 @@ var grokBalanceExhausted = regexp.MustCompile(`(?im)^(?:error:\s*)?api error \(s
 
 func plainDiagnostic(line string) bool {
 	switch {
-	case grokBalanceExhausted.MatchString(line), plainQuotaLine.MatchString(line), plainTransportLine.MatchString(line), plainTimeoutLine.MatchString(line):
+	case plainQuotaLine.MatchString(line), plainTransportLine.MatchString(line), plainTimeoutLine.MatchString(line):
 		return true
 	case cursorUsageExhaustion.MatchString(line):
 		return true
@@ -1620,4 +1620,115 @@ var agyUsageAliases = map[string]string{
 	"cache_read_input_tokens":     "cache_read_input_tokens",
 	"cache_creation_input_tokens": "cache_creation_input_tokens",
 	"total_tokens":                "total_tokens",
+}
+
+// grokNestedErrorMessage strips an optional "Internal error:" wrapper from a
+// Grok error field and decodes an embedded JSON error object when present.
+func grokNestedErrorMessage(text string) (msg string, httpStatus int, ok bool) {
+	trimmed := strings.TrimSpace(text)
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "internal error:") {
+		trimmed = strings.TrimSpace(trimmed[len("internal error:"):])
+	}
+	if trimmed == "" || trimmed[0] != '{' || !json.Valid([]byte(trimmed)) {
+		return "", 0, false
+	}
+	var inner struct {
+		Message    string `json:"message"`
+		HTTPStatus int    `json:"http_status"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &inner); err != nil {
+		return "", 0, false
+	}
+	return strings.TrimSpace(inner.Message), inner.HTTPStatus, true
+}
+
+func grokFieldBalanceExhausted(field string) bool {
+	trimmed := strings.TrimSpace(field)
+	if trimmed == "" {
+		return false
+	}
+	if grokBalanceExhausted.MatchString(trimmed) {
+		return true
+	}
+	if msg, status, ok := grokNestedErrorMessage(trimmed); ok {
+		return status == 402 && grokBalanceExhausted.MatchString(msg)
+	}
+	return false
+}
+
+func grokBalanceExhaustedMatch(output []byte, prompt string) bool {
+	if completeJSONObject(output) {
+		for _, f := range documentErrorFields(output, prompt) {
+			if grokFieldBalanceExhausted(f) {
+				return true
+			}
+		}
+		return false
+	}
+	found := false
+	walkNonEchoLines(output, prompt, func(line string) {
+		if found || heldJSONRecord(line) {
+			return
+		}
+		var obj map[string]any
+		if line[0] == '{' {
+			if json.Unmarshal([]byte(line), &obj) == nil && len(obj) > 0 {
+				for _, f := range errorFields(obj) {
+					if grokFieldBalanceExhausted(f) {
+						found = true
+						return
+					}
+				}
+			}
+			return
+		}
+		if grokBalanceExhausted.MatchString(line) {
+			found = true
+		}
+	})
+	return found
+}
+
+// LastErrorDiagnostic returns the last structured error message (unwrapping
+// nested Grok "Internal error: {...}" JSON when present) or plain diagnostic
+// line from output. Returns "" if no diagnostic is found.
+func LastErrorDiagnostic(output []byte) string {
+	if len(bytes.TrimSpace(output)) == 0 {
+		return ""
+	}
+	if completeJSONObject(output) {
+		fields := documentErrorFields(output, "")
+		if len(fields) == 0 {
+			return ""
+		}
+		last := strings.TrimSpace(fields[len(fields)-1])
+		if msg, _, ok := grokNestedErrorMessage(last); ok && msg != "" {
+			return msg
+		}
+		return last
+	}
+	var last string
+	walkNonEchoLines(output, "", func(line string) {
+		if heldJSONRecord(line) {
+			return
+		}
+		var obj map[string]any
+		if line[0] == '{' && json.Unmarshal([]byte(line), &obj) == nil && len(obj) > 0 {
+			fields := errorFields(obj)
+			if len(fields) > 0 {
+				cand := strings.TrimSpace(fields[len(fields)-1])
+				if msg, _, ok := grokNestedErrorMessage(cand); ok && msg != "" {
+					last = msg
+				} else if cand != "" {
+					last = cand
+				}
+			}
+			return
+		}
+		if grokBalanceExhausted.MatchString(line) || plainDiagnostic(line) {
+			last = strings.TrimSpace(line)
+		}
+	})
+	return last
 }

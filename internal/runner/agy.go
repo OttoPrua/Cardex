@@ -49,7 +49,8 @@ func (AGY) Build(spec LaunchSpec) ([]string, []string, error) {
 
 func (AGY) Classify(_ int, output []byte) model.ErrorClass {
 	cls := classifyScanned(output, "", nil, func(text string) model.ErrorClass {
-		if limitRe.MatchString(text) || strings.Contains(strings.ToLower(text), "quota exceeded") || strings.Contains(strings.ToLower(text), "quota exhausted") {
+		low := strings.ToLower(text)
+		if limitRe.MatchString(text) || strings.Contains(low, "quota exceeded") || strings.Contains(low, "quota exhausted") || strings.Contains(low, "quota reached") {
 			return model.ErrorQuotaHit
 		}
 		return ""

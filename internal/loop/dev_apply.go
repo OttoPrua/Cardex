@@ -2758,7 +2758,11 @@ func noOutputDetail(attempts []model.Attempt, cur model.Attempt) string {
 			class = "unclassified"
 		}
 		fmt.Fprintf(&b, "\n- attempt %s on %s/%s: %s", a.ID, a.Route.Channel, a.Route.Model, class)
-		if ex := oneLine(a.ErrorExcerpt, 200); ex != "" {
+		exSrc := a.ErrorExcerpt
+		if diag := runner.LastErrorDiagnostic([]byte(exSrc)); diag != "" {
+			exSrc = diag
+		}
+		if ex := oneLine(exSrc, 200); ex != "" {
 			b.WriteString(": " + ex)
 		}
 	}

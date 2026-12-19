@@ -392,6 +392,9 @@ func excerptFor(outcome model.Outcome, acc acceptState, accOut string, output []
 	case model.OutcomeResultUnparsable:
 		return "result unparsable"
 	default:
+		if diag := runner.LastErrorDiagnostic(output); diag != "" {
+			return tail(diag)
+		}
 		return tail(string(output))
 	}
 }

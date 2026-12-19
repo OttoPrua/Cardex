@@ -83,7 +83,7 @@ func cursorPrivilegeFlag(arg string) bool {
 	}
 }
 
-var cursorUsageExhaustion = regexp.MustCompile(`(?i)^ActionRequiredError:\s+Increase limits for faster responses\s+You're out of usage\.\s+Switch to Auto(?:\b[^\r\n]*)?$`)
+var cursorUsageExhaustion = regexp.MustCompile(`(?i)^ActionRequiredError:\s+(?:Increase limits for faster responses\s+)?You(?:'|’)re out of usage\.(?:\s+[^\r\n]*)?$`)
 
 func CursorUsageExhaustion(output []byte, prompt string) string {
 	for _, line := range strings.Split(errorScan(output, prompt), "\n") {

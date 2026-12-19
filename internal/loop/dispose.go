@@ -527,7 +527,15 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 	}
 	if strings.TrimSpace(res.Excerpt) != "" &&
 		!(attempt.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") != "") {
-		attempt.ErrorExcerpt = res.Excerpt
+		hostEx := strings.TrimSpace(attempt.ErrorExcerpt)
+		keepHost := hostEx != "" &&
+			res.Outcome != model.OutcomeTestsFailed &&
+			res.Outcome != model.OutcomeResultUnparsable &&
+			!strings.HasPrefix(hostEx, `{"type":"init"`) &&
+			!strings.HasPrefix(hostEx, `{"type":"system"`)
+		if !keepHost {
+			attempt.ErrorExcerpt = res.Excerpt
+		}
 	}
 	putAttempt(st.snap, attempt)
 	if st.snap.disposed(attempt.ID) {

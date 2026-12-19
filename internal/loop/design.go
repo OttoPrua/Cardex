@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 
@@ -220,7 +221,7 @@ func (d Deps) applyDesign(ctx context.Context, obj model.Objective, card model.C
 	}
 	for _, q := range fresh {
 		if q.Type == model.OQExperiment {
-			if err := d.createSpike(ctx, obj, node, q); err != nil {
+			if err := d.createSpikeExcluding(ctx, obj, node, q, card.ID); err != nil {
 				return err
 			}
 		}
@@ -388,6 +389,10 @@ func (d Deps) recordDesignIssue(ctx context.Context, obj model.Objective, card m
 }
 
 func (d Deps) createSpike(ctx context.Context, obj model.Objective, node model.DesignNode, q model.OpenQuestion) error {
+	return d.createSpikeExcluding(ctx, obj, node, q, "")
+}
+
+func (d Deps) createSpikeExcluding(ctx context.Context, obj model.Objective, node model.DesignNode, q model.OpenQuestion, excludeCardID string) error {
 	if obj.Mode != model.ModeAuto {
 		return nil
 	}
@@ -401,7 +406,11 @@ func (d Deps) createSpike(ctx context.Context, obj model.Objective, node model.D
 			return nil
 		}
 	}
-	return d.addCard(ctx, obj, &model.Card{
+	allowed, err := d.designDispatchAllowedExcluding(ctx, obj, node, cards, model.KindSpike, false, excludeCardID)
+	if err != nil || !allowed {
+		return err
+	}
+	card := &model.Card{
 		Objective: obj.ID,
 		Node:      node.ID,
 		Kind:      model.KindSpike,
@@ -410,6 +419,15 @@ func (d Deps) createSpike(ctx context.Context, obj model.Objective, node model.D
 		Tier:      model.TierT2,
 		Requires:  []string{"exec"},
 		Status:    model.CardReady,
+	}
+	if err := d.addCard(ctx, obj, card); err != nil {
+		return err
+	}
+	return d.Store.AppendEvent(ctx, &model.Event{
+		Entity: "node:" + node.ID,
+		Type:   designDispatched,
+		TS:     clockFrom(ctx),
+		Data:   designEventCard(card.ID),
 	})
 }
 
@@ -438,6 +456,12 @@ func (d Deps) createChild(ctx context.Context, obj model.Objective, parent model
 				return false, nil
 			}
 		}
+	}
+	if parent.DesignHoldReason != "" {
+		return false, nil
+	}
+	if maxNodes := LoadConfig(os.Getenv("CARDEX_HOME")).MaxNodes; maxNodes > 0 && len(nodes) >= maxNodes {
+		return false, d.holdDesign(ctx, &parent, designNodesLimit)
 	}
 	child := &model.DesignNode{
 		Objective:     obj.ID,
@@ -470,9 +494,23 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 		return err
 	}
 	for _, node := range nodes {
-		if node.DesignHoldReason != "" {
+		wasHeld := node.DesignHoldReason != ""
+		if wasHeld {
 			if err := d.resumeDesign(ctx, &node, questions); err != nil {
 				return err
+			}
+		}
+		if wasHeld && node.DesignHoldReason == "" {
+			for _, q := range node.OpenQuestions {
+				if q.Type == model.OQExperiment && q.Status == model.OQOpen {
+					if err := d.createSpike(ctx, obj, node, q); err != nil {
+						return err
+					}
+					cards, err = d.Store.ListCards(ctx, obj.ID)
+					if err != nil {
+						return err
+					}
+				}
 			}
 		}
 		blocked, err := d.unmergedDesignFile(ctx, obj, node, cards)
@@ -836,6 +874,11 @@ func (d Deps) ensureDirection(ctx context.Context, obj model.Objective) error {
 	}
 	inv := inventoryCard(cards)
 	if inv == nil {
+		for _, c := range cards {
+			if !c.StrictComparison() && c.Kind == model.KindDev {
+				return nil
+			}
+		}
 		return d.createInventory(ctx, obj)
 	}
 	if !terminalCard(inv.Status) {

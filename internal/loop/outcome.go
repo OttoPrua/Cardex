@@ -82,6 +82,14 @@ func Decide(card model.Card, outcome model.Outcome, excerpt string, reworkLimit,
 			return Decision{}
 		}
 	case model.OutcomeTestsFailed:
+		if model.IsInvalidAcceptanceExcerpt(excerpt) {
+			return Decision{
+				Action:       ActionQuestion,
+				QuestionKind: model.QuestionCustom,
+				QuestionText: strings.TrimSpace(excerpt),
+				NeedsInput:   true,
+			}
+		}
 		return reworkOrQuestion(card, reworkLimit, "tests failed")
 	case model.OutcomeNoOutput:
 		if hist.NoOutput >= 1 {
@@ -213,11 +221,12 @@ type ListedCard struct {
 
 // ListEvent is a fact recorded while normalizing a card list.
 type ListEvent struct {
-	Type string
-	Card string
-	Dep  string
-	From string
-	To   string
+	Type   string
+	Card   string
+	Dep    string
+	From   string
+	To     string
+	Detail string
 }
 
 // ListQuestion is an open design question hung on a node.
@@ -306,6 +315,15 @@ func normalizeList(raws []rawCard, scope string, known map[string]bool) CardList
 		if !d.Outside && d.Op != "delete" {
 			valid[d.Key] = true
 		}
+	}
+	for _, d := range drafts {
+		if err := model.ValidateAcceptance(d.Acceptance); err != nil {
+			out.Bad = true
+			out.Events = append(out.Events, ListEvent{Type: "invalid_acceptance", Card: d.Key, Detail: err.Error()})
+		}
+	}
+	if out.Bad {
+		return out
 	}
 	for i := range drafts {
 		if drafts[i].Outside {

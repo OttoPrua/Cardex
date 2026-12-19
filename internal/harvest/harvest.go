@@ -291,6 +291,10 @@ func runAcceptance(ctx context.Context, dir string, commands []string, env []str
 	if len(cmds) == 0 {
 		return acceptOK, "", nil, nil, nil
 	}
+	if err := model.ValidateAcceptance(cmds); err != nil {
+		msg := err.Error()
+		return acceptFailed, msg, []byte(msg + "\n"), nil, nil
+	}
 	timeout := acceptanceBudget(ctx)
 	if dl, ok := ctx.Deadline(); ok {
 		if remain := time.Until(dl); remain < timeout {
@@ -338,6 +342,12 @@ func runAcceptance(ctx context.Context, dir string, commands []string, env []str
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
+			if model.IsMissingFirstCommand127(command, dir, run.Exit, run.Output) {
+				first := model.FirstAcceptanceToken(command)
+				msg := fmt.Sprintf("%s %q: command %q not found (exit 127); fix acceptance command or move description to checklist\n%s",
+					model.InvalidAcceptanceMarker, command, first, strings.TrimSpace(string(run.Output)))
+				return acceptFailed, tail(msg), log.Bytes(), runs, nil
+			}
 			state = acceptFailed
 			continue
 		}

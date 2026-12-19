@@ -301,6 +301,9 @@ func cardFromManifest(root *os.Root, item manifestCard) (model.Card, *model.Acce
 		}
 		claims = append(claims, model.Claim{Path: claim.Path, Symbol: claim.Symbol})
 	}
+	if err := model.ValidateAcceptance(item.Acceptance); err != nil {
+		return model.Card{}, nil, err
+	}
 	spec, err := optionalAcceptanceSpec(item.AcceptanceSpec)
 	if err != nil {
 		return model.Card{}, nil, err

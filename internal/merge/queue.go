@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -168,6 +169,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	// empty config keeps the appended project test.
 	dedup := cfg.DeduplicateAppendedTest
 	if out, failed := runMergeChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch, dedup); failed {
+		if model.IsInvalidAcceptanceExcerpt(out) {
+			return q.holdInvalidAcceptance(ctx, card, out)
+		}
 		return q.failCard(ctx, card, model.KindRepair, "rp-", out)
 	}
 	newHead, err := gitOut(ctx, wt, "rev-parse", "HEAD")
@@ -512,6 +516,23 @@ func mergeArgs(branch string) []string {
 	}
 }
 
+func (q *Service) holdInvalidAcceptance(ctx context.Context, card *model.Card, detail string) error {
+	detail = strings.TrimSpace(detail)
+	return q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
+		fresh, err := q.DB.GetCard(ctx, card.ID)
+		if err != nil {
+			return err
+		}
+		fresh.Status = model.CardNeedsInput
+		fresh.WaitReason = detail
+		if err := q.DB.UpdateCard(ctx, &fresh); err != nil {
+			return err
+		}
+		*card = fresh
+		return nil
+	})
+}
+
 func (q *Service) failCard(ctx context.Context, card *model.Card, kind model.CardKind, prefix, detail string) error {
 	detail = strings.TrimSpace(detail)
 	if detail == "" {
@@ -796,6 +817,9 @@ func runChecks(ctx context.Context, dir string, acceptance []string, testCmd, sc
 }
 
 func runMergeChecks(ctx context.Context, dir string, acceptance []string, testCmd, scratch string, dedup bool) (string, bool) {
+	if err := model.ValidateAcceptance(acceptance); err != nil {
+		return err.Error(), true
+	}
 	var buf bytes.Buffer
 	for _, command := range effectiveMergeChecks(acceptance, testCmd, dedup) {
 		cmd := proc.Shell(ctx, command)
@@ -808,6 +832,12 @@ func runMergeChecks(ctx context.Context, dir string, acceptance []string, testCm
 		fmt.Fprintf(&buf, "$ %s\n%s", command, out)
 		if err != nil {
 			fmt.Fprintf(&buf, "exit: %v\n", err)
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && model.IsMissingFirstCommand127(command, dir, exitErr.ExitCode(), out) {
+				first := model.FirstAcceptanceToken(command)
+				return fmt.Sprintf("%s %q: command %q not found (exit 127)\n%s",
+					model.InvalidAcceptanceMarker, command, first, buf.String()), true
+			}
 			return buf.String(), true
 		}
 	}

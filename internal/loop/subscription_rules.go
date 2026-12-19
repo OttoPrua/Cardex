@@ -96,7 +96,7 @@ func (r *SubscriptionRuleConfig) valid() bool {
 		b := &r.Boost[i]
 		d, err := time.ParseDuration(b.ResetWithin)
 		if err != nil || d <= 0 || b.RemainingAtLeast == nil || !validRemaining(b.RemainingAtLeast) ||
-			(r.DemoteBelow != nil && *b.RemainingAtLeast <= *r.DemoteBelow) {
+			(r.DemoteBelow != nil && (r.release == 0 || d > r.release) && *b.RemainingAtLeast <= *r.DemoteBelow) {
 			return false
 		}
 		b.within = d

@@ -127,7 +127,8 @@ cardex channel show cursor --json
 - `id` 必须唯一；`mode` 可选 `off`（忽略）、`shadow`（记录）或 `on`（实际应用）。`provider` 必填，`channel`、`source` 可选；`models` 支持精确 ID 和 glob，不填则匹配所有符合其余条件的模型。Gemini 的 glob 不匹配同渠道的 Claude 模型。
 - `window` 必须指定稳定 ID 或周期（`5h`、`daily`、`weekly`、`monthly`）；两者都填时必须同时匹配。没有唯一、可用的窗口时不产生新命中。Cursor 周池不匹配示例月池；只有真实快照报告月池时才试行。
 - 阈值按 0–1 剩余比例。严格低于 `exclude_below` 才从自动候选移除；严格低于 `demote_below` 则排在本档末尾。满足任一 boost 档的两项条件即提到本档最前；移除优先于降序，降序优先于提权。不改变复核族优先、借档范围或显式路线。
-- `release_within` 可选，接受正时长（如 `24h`）。有可信重置时间且进入这段时间时，该规则撤销降序和排除（包括锁存），证据记为 `released`；boost 仍可生效，其剩余阈值须严格高于该规则的 `demote_below`（若配置）。无重置时间不应用释放。
+- `release_within` 可选，接受正时长（如 `8h`、`24h`）。有可信重置时间且进入这段时间时，该规则撤销降序和排除（包括锁存），证据记为 `released`；位于释放窗口外的 boost 档其剩余阈值须严格高于该规则的 `demote_below`（若配置），位于释放窗口内（`reset_within <= release_within`）的 boost 档允许低于或等于 `demote_below`（如 `0.05`），用于重置前清零剩余额度。无重置时间不应用释放。
+- 开箱即用的周池红线 + 三档临期 boost（`48h/24h/8h`）与月池五档临期 boost（`168h/72h/48h/24h/8h`）配置模板见 [`docs/examples/subscription-routing-rules.json`](../examples/subscription-routing-rules.json)（默认 `shadow` 观察模式，确认命中后再切 `on`）。
 - 有可信重置时间的排除可按渠道、模型和规则窗口锁存，快照过期后仍可持续到重置或进入释放期；映射失效或更新的匹配快照恢复时可解除。把该规则改为 `off`（或移除）下个 tick 就忽略它；旧的 `clear-redline-hold` 只清渠道级锁存。
 - `route explain` 返回派发时的 `subscription_rules` 以及当前可模拟自动路线的 `current_subscription_rule_hits`；`route simulate --policy full` 可只读试算启用影子规则后的结果；`route shadow-report` 的 `rule_hits` 按候选的订阅组、规则、模式和动作计数。
 

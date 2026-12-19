@@ -1,0 +1,63 @@
+{
+  "subscription_routing": {
+    "rules": [
+      {
+        "id": "weekly-redline-and-3tier-boost",
+        "mode": "shadow",
+        "match": {
+          "channel": "agy",
+          "provider": "antigravity",
+          "source": "cli",
+          "window": {
+            "period": "weekly",
+            "id": "antigravity-quota-summary-gemini-weekly"
+          },
+          "models": ["gemini-*"]
+        },
+        "demote_below": 0.25,
+        "exclude_below": 0.10,
+        "release_within": "8h",
+        "boost": [
+          { "reset_within": "48h", "remaining_at_least": 0.45 },
+          { "reset_within": "24h", "remaining_at_least": 0.30 },
+          { "reset_within": "8h",  "remaining_at_least": 0.05 }
+        ]
+      },
+      {
+        "id": "weekly-3tier-boost",
+        "mode": "shadow",
+        "match": {
+          "channel": "codex",
+          "provider": "codex",
+          "window": {
+            "period": "weekly"
+          }
+        },
+        "boost": [
+          { "reset_within": "48h", "remaining_at_least": 0.40 },
+          { "reset_within": "24h", "remaining_at_least": 0.20 },
+          { "reset_within": "8h",  "remaining_at_least": 0.05 }
+        ]
+      },
+      {
+        "id": "monthly-5tier-boost",
+        "mode": "shadow",
+        "match": {
+          "channel": "cursor",
+          "provider": "cursor",
+          "source": "web",
+          "window": {
+            "period": "monthly"
+          }
+        },
+        "boost": [
+          { "reset_within": "168h", "remaining_at_least": 0.50 },
+          { "reset_within": "72h",  "remaining_at_least": 0.25 },
+          { "reset_within": "48h",  "remaining_at_least": 0.20 },
+          { "reset_within": "24h",  "remaining_at_least": 0.10 },
+          { "reset_within": "8h",   "remaining_at_least": 0.05 }
+        ]
+      }
+    ]
+  }
+}

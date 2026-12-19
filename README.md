@@ -148,10 +148,10 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 `subscription_routing.rules[]` 可以按渠道、模型（含 glob）、来源和额度窗口配置红线与临期提权。三个阶段的配合：
 
 1. **平时**：剩余比例严格低于 `demote_below` 时排到本档末尾，严格低于 `exclude_below` 时移出自动候选。
-2. **临期**：仍有大量余量且满足一档 `boost` 时提到本档队首；红线仍生效，排除优先于降序，降序优先于提权。同一条规则的 boost 余量阈值须大于该规则的降序阈值。
-3. **最后一天**：配置 `"release_within": "24h"` 后，该窗口距可信重置时间不超过 24 小时即撤销规则降序与排除（含锁存），留下 `released` 证据；boost 继续按原条件判断。无重置时间不释放，也不改变其他窗口、显式路线或借档范围。
+2. **临期**：仍有大量余量且满足一档 `boost` 时提到本档队首；红线仍生效，排除优先于降序，降序优先于提权。在 `release_within` 之外的 boost 档，余量阈值须严格大于该规则的 `demote_below`。
+3. **最后冲刺（释放窗口）**：配置 `"release_within": "8h"`（或 `"24h"`）后，该窗口距可信重置时间不超过该时长即撤销规则降序与排除（含锁存），留下 `released` 证据；位于 `release_within` 内的 boost 档（`reset_within <= release_within`）允许设置低于或等于 `demote_below` 的余量阈值（如 `0.05`），便于在重置前把剩余额度用尽。无重置时间不释放，也不改变其他窗口、显式路线或借档范围。
 
-完整配置示例见[按模型和额度窗口试行](docs/v2/channel-setup.md#按模型和额度窗口试行)。
+完整配置模板见 [`docs/examples/subscription-routing-rules.json`](docs/examples/subscription-routing-rules.json) 与[按模型和额度窗口试行](docs/v2/channel-setup.md#按模型和额度窗口试行)。
 
 可信的明确耗尽诊断会立即写入公共池；Cursor 提示可切到 Auto 时只标记报错的模型。未达到一次确认标准的额度报错，默认同池同模型连续 2 次标记，12 小时后复查。可用 `subscription_routing.suspected_failures` 和 `subscription_routing.suspected_recheck`（如 `"24h"`）调整。裸 429、网络错误、超时及未分类失败不计。到期后优先用已启用且映射唯一的原生采集，否则仅放行一个正常任务；复查失败则重新等待，成功或新鲜正余额则清除。明确耗尽仍使用原有的 `exhaustion_every`。显式 pin 不受此自动限制；用 `cardex route explain <card>` 查看计数和复查时间，或用 `cardex channel clear-exhaustion-pool --id <channel>` 清除。
 

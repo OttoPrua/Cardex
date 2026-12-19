@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/host"
@@ -18,11 +19,17 @@ func init() {
 	// Internal host startup is only `host <attempt-id>` plus the marker
 	// launchDetached sets. An inherited CARDEX_SCHED_ATTEMPT must not pull
 	// version, card add, or any other ordinary CLI back into host.Run.
-	if os.Getenv("CARDEX_SCHED_HOST") != "1" || os.Getenv(proc.ManagedExecutorEnv) == "1" {
+	id := attemptFromArgs(os.Args)
+	if id == "" {
 		return
 	}
-	id := attemptFromArgs(os.Args)
-	if id == "" || os.Getenv("CARDEX_SCHED_ATTEMPT") != id {
+	if os.Getenv("CARDEX_SCHED_HOST") != "1" || os.Getenv(proc.ManagedExecutorEnv) == "1" || os.Getenv("CARDEX_SCHED_ATTEMPT") != id {
+		// A Go test binary invoked with exact `host <attempt-id>` must never fall
+		// through to testing.Main(), which would recursively re-run the test suite.
+		if isTestBinary(os.Args[0]) {
+			fmt.Fprintf(os.Stderr, "cardex: refusing test binary host launch without valid scheduler markers (attempt=%s)\n", id)
+			os.Exit(2)
+		}
 		return
 	}
 	ctx := host.WithWorkspace(context.Background(), workspace.Git{})
@@ -31,6 +38,11 @@ func init() {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+func isTestBinary(arg0 string) bool {
+	base := strings.ToLower(filepath.Base(arg0))
+	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
 }
 
 // attemptFromArgs accepts only the argv launchDetached builds: the executable,
@@ -60,11 +72,7 @@ func startDetached(ctx context.Context, home, attemptID, dir string) (int, <-cha
 	}
 	cmd := exec.Command(exe, "host", attemptID)
 	ctx = runner.WithCompatibleCredentialEnv(ctx, home)
-	cmd.Env = append(proc.CompatibleChildEnv(ctx, os.Environ()),
-		"CARDEX_HOME="+home,
-		"CARDEX_SCHED_HOST=1",
-		"CARDEX_SCHED_ATTEMPT="+attemptID,
-	)
+	cmd.Env = proc.HostLaunchEnv(proc.CompatibleChildEnv(ctx, os.Environ()), home, attemptID)
 	proc.Detach(cmd)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 0, nil, err

@@ -466,13 +466,13 @@ func TestStoredRepairRetryRestoresChannel(t *testing.T) {
 func storedRepairFixtureRunner(t *testing.T, home string) *sched.Runner {
 	t.Helper()
 	r := sched.New(home)
-	r.Launch = func(_ context.Context, home, attempt string) (int, error) {
+	r.Launch = func(ctx context.Context, home, attempt string) (int, error) {
 		exe, err := os.Executable()
 		if err != nil {
 			return 0, err
 		}
 		cmd := exec.Command(exe, "host", attempt)
-		cmd.Env = append(os.Environ(), "CARDEX_HOME="+home, "CARDEX_SCHED_HOST=1", "CARDEX_SCHED_ATTEMPT="+attempt)
+		cmd.Env = proc.HostLaunchEnv(proc.CompatibleChildEnv(ctx, os.Environ()), home, attempt)
 		proc.Detach(cmd)
 		var log bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &log, &log

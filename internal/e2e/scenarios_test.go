@@ -2337,36 +2337,59 @@ func processAlive(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
+type e2eStartKey struct {
+	home string
+	id   string
+}
+
 type e2eStart struct {
 	home string
 	id   string
 	pid  int
+	done <-chan struct{}
 }
 
 var (
 	e2eMu      sync.Mutex
-	e2eStarted = map[string]e2eStart{}
+	e2eStarted = map[e2eStartKey]e2eStart{}
 )
 
 func rememberE2E(item e2eStart) {
-	if item.pid <= 1 || item.id == "" {
+	if item.pid <= 1 || item.home == "" || item.id == "" {
 		return
 	}
 	e2eMu.Lock()
-	e2eStarted[item.id] = item
+	e2eStarted[e2eStartKey{home: item.home, id: item.id}] = item
 	e2eMu.Unlock()
 }
 
 func takeE2E(id string) (e2eStart, bool) {
 	e2eMu.Lock()
-	item, ok := e2eStarted[id]
-	e2eMu.Unlock()
-	return item, ok && item.pid > 1
+	defer e2eMu.Unlock()
+	for _, item := range e2eStarted {
+		if item.id == id && item.pid > 1 {
+			return item, true
+		}
+	}
+	return e2eStart{}, false
 }
 
-func forgetE2E(id string) {
+func takeE2EByKey(home, id string, pid int) (e2eStart, bool) {
 	e2eMu.Lock()
-	delete(e2eStarted, id)
+	item, ok := e2eStarted[e2eStartKey{home: home, id: id}]
+	e2eMu.Unlock()
+	if !ok || item.pid <= 1 || (pid > 1 && item.pid != pid) {
+		return e2eStart{}, false
+	}
+	return item, true
+}
+
+func forgetE2E(home, id string, pid int) {
+	e2eMu.Lock()
+	key := e2eStartKey{home: home, id: id}
+	if item, ok := e2eStarted[key]; ok && (pid <= 1 || item.pid == pid) {
+		delete(e2eStarted, key)
+	}
 	e2eMu.Unlock()
 }
 
@@ -2383,15 +2406,32 @@ func executorPGID(home, id string) int {
 }
 
 func signalE2E(item e2eStart) {
-	if _, ok := takeE2E(item.id); !ok || item.pid <= 1 {
+	cur, ok := takeE2EByKey(item.home, item.id, item.pid)
+	if !ok || cur.pid <= 1 {
 		return
 	}
-	if pgid := executorPGID(item.home, item.id); pgid > 1 {
+	if cur.done != nil {
+		select {
+		case <-cur.done:
+			forgetE2E(cur.home, cur.id, cur.pid)
+			return
+		default:
+		}
+	}
+	if pgid := executorPGID(cur.home, cur.id); pgid > 1 {
 		_ = host.SignalGroup(pgid, syscall.SIGKILL)
 	}
-	_ = host.SignalGroup(item.pid, syscall.SIGKILL)
-	_ = host.SignalProcess(item.pid, syscall.SIGKILL)
-	forgetE2E(item.id)
+	if processAlive(cur.pid) {
+		_ = host.SignalGroup(cur.pid, syscall.SIGKILL)
+		_ = host.SignalProcess(cur.pid, syscall.SIGKILL)
+	}
+	if cur.done != nil {
+		select {
+		case <-cur.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	forgetE2E(cur.home, cur.id, cur.pid)
 }
 
 func stopLater(t *testing.T, h *Harness) {
@@ -2403,61 +2443,66 @@ func stopLater(t *testing.T, h *Harness) {
 	inner := r.Launch
 	r.Launch = func(ctx context.Context, home, id string) (int, error) {
 		var pid int
+		var done <-chan struct{}
 		var err error
 		if inner != nil {
 			pid, err = inner(ctx, home, id)
 		} else {
-			pid, err = startE2EHost(home, id)
+			pid, done, err = startE2EHost(ctx, home, id)
 		}
 		if err == nil && pid > 1 {
-			rememberE2E(e2eStart{home: home, id: id, pid: pid})
+			rememberE2E(e2eStart{home: home, id: id, pid: pid, done: done})
 		}
 		return pid, err
 	}
 	t.Cleanup(func() { stopAttempts(h) })
 }
 
-// startE2EHost starts the test binary as the attempt host and returns its pid.
-// The scheduler's production start stays unexported. This helper records nothing;
-// stopLater records only a pid this call started and that is greater than 1.
-func startE2EHost(home, attemptID string) (int, error) {
+// startE2EHost starts the test binary as the attempt host and returns its pid
+// and exit channel. The scheduler's production start stays unexported.
+func startE2EHost(ctx context.Context, home, attemptID string) (int, <-chan struct{}, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	cmd := exec.Command(exe, "host", attemptID)
-	cmd.Env = append(os.Environ(),
-		"CARDEX_HOME="+home,
-		"CARDEX_SCHED_HOST=1",
-		"CARDEX_SCHED_ATTEMPT="+attemptID,
-	)
+	cmd.Env = proc.HostLaunchEnv(proc.CompatibleChildEnv(ctx, os.Environ()), home, attemptID)
 	proc.NewGroup(cmd)
 	dir := filepath.Join(home, "attempts", attemptID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	logf, err := os.OpenFile(filepath.Join(dir, "launcher.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	if err := cmd.Start(); err != nil {
 		logf.Close()
-		return 0, err
+		return 0, nil, err
 	}
+	pid := cmd.Process.Pid
+	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		_ = logf.Close()
+		forgetE2E(home, attemptID, pid)
+		close(done)
 	}()
-	return cmd.Process.Pid, nil
+	return pid, done, nil
 }
 
 func stopAttempts(h *Harness) {
+	if h == nil || h.Home == "" {
+		return
+	}
 	e2eMu.Lock()
 	items := make([]e2eStart, 0, len(e2eStarted))
 	for _, item := range e2eStarted {
-		items = append(items, item)
+		if item.home == h.Home {
+			items = append(items, item)
+		}
 	}
 	e2eMu.Unlock()
 	for _, item := range items {

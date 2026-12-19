@@ -79,3 +79,25 @@ func ExecutorEnv(base []string) []string {
 	}
 	return out
 }
+
+
+// HostLaunchEnv builds the environment for an internal `host <attempt-id>`
+// subprocess. It starts from ExecutorEnv so inherited CARDEX_MANAGED_EXECUTOR
+// and CARDEX_SCHED_* markers are cleared, removes any prior CARDEX_HOME so the
+// child sees a single home value, and then sets the fresh host markers.
+func HostLaunchEnv(base []string, home, attemptID string) []string {
+	cleaned := ExecutorEnv(base)
+	out := make([]string, 0, len(cleaned)+3)
+	for _, kv := range cleaned {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || key == "" || strings.EqualFold(key, "CARDEX_HOME") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out,
+		"CARDEX_HOME="+home,
+		"CARDEX_SCHED_HOST=1",
+		"CARDEX_SCHED_ATTEMPT="+attemptID,
+	)
+}

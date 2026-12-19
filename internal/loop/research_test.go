@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -344,7 +345,7 @@ func TestRecheckThenUnansweredFact(t *testing.T) {
 		t.Fatalf("after first recheck %+v", q)
 	}
 	finishCard(t, st, again, "## 事实\n### Q1\n结论：仍然是 8787\n证据：docs/v2/design.md:2\n把握：中\n")
-	if err := designStep(t.Context(), depsOf(st), obj.ID); err != nil {
+	if err := designStep(WithClock(t.Context(), time.Now().Add(15*time.Minute)), depsOf(st), obj.ID); err != nil {
 		t.Fatal(err)
 	}
 	designID = readyKind(t, st, obj.ID, node.ID, model.KindDesign)

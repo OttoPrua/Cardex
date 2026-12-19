@@ -88,53 +88,81 @@ func (d Deps) dispatchResearch(ctx context.Context, obj model.Objective) error {
 			}
 			continue
 		}
-		for _, g := range groups {
-			body := researchBody(g.items)
-			card := &model.Card{
-				Objective: obj.ID,
-				Node:      node.ID,
-				Kind:      model.KindResearch,
-				Title:     "研究 " + node.ID,
-				Body:      body,
-				Tier:      g.tier,
-				Status:    model.CardReady,
-			}
-			if g.web {
-				card.Requires = []string{"web"}
-			}
-			if err := d.addCard(ctx, obj, card); err != nil {
-				return err
-			}
-			ids := make([]string, len(g.items))
-			for i, q := range g.items {
-				ids[i] = q.ID
-				for j := range node.OpenQuestions {
-					if node.OpenQuestions[j].ID == q.ID {
-						node.OpenQuestions[j].Status = model.OQResearching
-					}
-				}
-				if fk := objectiveFactKey(node, q.Text); fk != "" {
-					if err := d.Store.UpsertObjectiveFact(ctx, model.ObjectiveFact{
-						ObjectiveID:  obj.ID,
-						FactKey:      fk,
-						QuestionText: q.Text,
-						SourceNodeID: node.ID,
-						SourceCardID: card.ID,
-						Status:       "researching",
-					}); err != nil {
-						return err
-					}
-				}
-			}
-			raw, err := json.Marshal(ids)
-			if err != nil {
-				return err
-			}
-			if err := d.noteEvent(ctx, "card:"+card.ID, evResearch, raw); err != nil {
-				return err
-			}
+		allowed, err := d.designDispatchAllowed(ctx, obj, node, cards, model.KindResearch, false)
+		if err != nil {
+			return err
 		}
-		if err := d.Store.UpdateNode(ctx, &node); err != nil {
+		if !allowed {
+			if reused {
+				if err := d.Store.UpdateNode(ctx, &node); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := d.Store.WithWriteTx(ctx, func(ctx context.Context) error {
+			var firstCardID string
+			for _, g := range groups {
+				body := researchBody(g.items)
+				card := &model.Card{
+					Objective: obj.ID,
+					Node:      node.ID,
+					Kind:      model.KindResearch,
+					Title:     "研究 " + node.ID,
+					Body:      body,
+					Tier:      g.tier,
+					Status:    model.CardReady,
+				}
+				if g.web {
+					card.Requires = []string{"web"}
+				}
+				if err := d.addCard(ctx, obj, card); err != nil {
+					return err
+				}
+				if firstCardID == "" {
+					firstCardID = card.ID
+				}
+				ids := make([]string, len(g.items))
+				for i, q := range g.items {
+					ids[i] = q.ID
+					for j := range node.OpenQuestions {
+						if node.OpenQuestions[j].ID == q.ID {
+							node.OpenQuestions[j].Status = model.OQResearching
+						}
+					}
+					if fk := objectiveFactKey(node, q.Text); fk != "" {
+						if err := d.Store.UpsertObjectiveFact(ctx, model.ObjectiveFact{
+							ObjectiveID:  obj.ID,
+							FactKey:      fk,
+							QuestionText: q.Text,
+							SourceNodeID: node.ID,
+							SourceCardID: card.ID,
+							Status:       "researching",
+						}); err != nil {
+							return err
+						}
+					}
+				}
+				raw, err := json.Marshal(ids)
+				if err != nil {
+					return err
+				}
+				if err := d.noteEvent(ctx, "card:"+card.ID, evResearch, raw); err != nil {
+					return err
+				}
+			}
+			if firstCardID != "" {
+				if err := d.Store.AppendEvent(ctx, &model.Event{
+					Entity: "node:" + node.ID,
+					Type:   designDispatched,
+					TS:     clockFrom(ctx),
+					Data:   designEventCard(firstCardID),
+				}); err != nil {
+					return err
+				}
+			}
+			return d.Store.UpdateNode(ctx, &node)
+		}); err != nil {
 			return err
 		}
 		cards, err = d.Store.ListCards(ctx, obj.ID)

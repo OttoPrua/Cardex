@@ -2,6 +2,7 @@ package loop
 
 import (
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/question"
@@ -263,11 +264,11 @@ func TestUnconvergedNodeKeepsMoving(t *testing.T) {
 			t.Fatal(err)
 		}
 		finishCard(t, st, readyResearch(t, st, obj.ID, node.ID), "## 事实\n### Q1\n结论：仍然是 8787\n证据：docs/v2/design.md:2\n把握：中\n")
-		if err := loopStep(t, depsOf(st), obj.ID); err != nil {
+		if err := designStep(WithClock(t.Context(), time.Now().Add(15*time.Minute)), depsOf(st), obj.ID); err != nil {
 			t.Fatal(err)
 		}
 		finishCard(t, st, readyKind(t, st, obj.ID, node.ID, model.KindDesign), "## 开放问题\n- [fact] Q1 复查：还是不对\n")
-		if err := loopStep(t, depsOf(st), obj.ID); err != nil {
+		if err := designStep(WithClock(t.Context(), time.Now().Add(16*time.Minute)), depsOf(st), obj.ID); err != nil {
 			t.Fatal(err)
 		}
 		q := findQ(nodeOf(t, st, node.ID), "Q1")

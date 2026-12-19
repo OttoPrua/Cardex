@@ -34,6 +34,7 @@ type Config struct {
 	BreakerRepair              int
 	BreakerStall               time.Duration
 	BreakerSpend               int64
+	MaxNodes                   int
 	Budgets                    map[model.CardKind]model.Budget
 	NotifyFallback             string
 	Warnings                   []string
@@ -185,7 +186,7 @@ func LoadConfig(home string) Config {
 		"objective_acceptance_backoff_seconds": true,
 		"breaker_consecutive":                  true, "breaker_same_error": true, "breaker_repair": true,
 		"breaker_stall_hours": true, "breaker_spend_tokens": true, "budgets": true,
-		"retry_handoff": true,
+		"retry_handoff": true, "max_nodes": true,
 	}
 	for key := range loop {
 		if !known[key] {
@@ -223,6 +224,9 @@ func LoadConfig(home string) Config {
 	}
 	if n, ok := int64From(loop, "breaker_spend_tokens"); ok {
 		cfg.BreakerSpend = n
+	}
+	if n, ok := intFrom(loop, "max_nodes"); ok && n > 0 {
+		cfg.MaxNodes = n
 	}
 	budgetsRaw, ok := loop["budgets"]
 	if !ok {

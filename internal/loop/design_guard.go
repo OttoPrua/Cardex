@@ -20,6 +20,7 @@ const (
 	designLimit      = "design_round_limit"
 	designStagnant   = "design_stagnant"
 	designQuestionsOverflow = "open_questions_overflow"
+	designNodesLimit        = "design_max_nodes"
 	designWindow     = 10 * time.Minute
 )
 
@@ -63,7 +64,20 @@ func (d Deps) designSystemPaused(ctx context.Context, cards []model.Card, nodeID
 }
 
 func (d Deps) designDispatchAllowed(ctx context.Context, obj model.Objective, node model.DesignNode, cards []model.Card, kind model.CardKind, approvedReopen bool) (bool, error) {
-	if node.DesignHoldReason != "" || activeWork(cards, node.ID) || (kind == model.KindDesign && pausedDesign(cards, node.ID)) {
+	return d.designDispatchAllowedExcluding(ctx, obj, node, cards, kind, approvedReopen, "")
+}
+
+func (d Deps) designDispatchAllowedExcluding(ctx context.Context, obj model.Objective, node model.DesignNode, cards []model.Card, kind model.CardKind, approvedReopen bool, excludeCardID string) (bool, error) {
+	if excludeCardID != "" {
+		filtered := make([]model.Card, 0, len(cards))
+		for _, c := range cards {
+			if c.ID != excludeCardID {
+				filtered = append(filtered, c)
+			}
+		}
+		cards = filtered
+	}
+	if node.DesignHoldReason != "" || (excludeCardID == "" && activeWork(cards, node.ID)) || (kind == model.KindDesign && pausedDesign(cards, node.ID)) {
 		return false, nil
 	}
 	if approvedReopen {

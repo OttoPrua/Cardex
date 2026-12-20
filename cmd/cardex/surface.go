@@ -362,7 +362,7 @@ const questionGroupUsage = `question — list, show, and answer stored questions
 purpose: answer goes through question.Service and stores only a listed option
 
 parameters:
-  list    --objective --json
+  list    --objective --pending --status --limit --since --json
   show    <id> --json
   answer  <id> <option> [--retry] [--channel <id>] [--model <id>] --json
   answer  --file <answers.json> --json
@@ -386,11 +386,36 @@ func cmdQuestion(home string, asJSON bool, args []string, stdout, stderr io.Writ
 }
 
 func questionList(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("question list", "list stored questions", "--json", stdout, stderr)
+	fs := newFlagSet("question list", "list stored questions", "--objective --pending --status --limit --since --json", stdout, stderr)
 	objective := fs.String("objective", "", "objective id")
 	pending := fs.Bool("pending", false, "show only questions awaiting an answer")
+	status := fs.String("status", "", "only questions whose objective has this status")
+	limit := fs.Int("limit", 0, "maximum questions to return; 0 means no limit")
+	since := fs.String("since", "", "RFC3339 time; list questions with a recorded change after it")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
+	}
+	var statusFilter model.ObjectiveStatus
+	if flagSeen(fs, "status") {
+		parsed, ok := normalizeObjectiveStatus(*status)
+		if !ok || strings.TrimSpace(*status) == "" {
+			fmt.Fprintf(stderr, "unrecognized status %s\n", *status)
+			return 2
+		}
+		statusFilter = parsed
+	}
+	if flagSeen(fs, "limit") && *limit < 0 {
+		fmt.Fprintln(stderr, "--limit must be 0 or greater")
+		return 2
+	}
+	var sinceTime *time.Time
+	if flagSeen(fs, "since") {
+		parsed, err := parseQuestionSince(*since)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		sinceTime = &parsed
 	}
 	db, err := openStore(home)
 	if err != nil {
@@ -398,13 +423,14 @@ func questionList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		return 1
 	}
 	defer db.Close()
-	items, err := db.ListQuestions(context.Background(), *objective)
+	ctx := context.Background()
+	items, err := db.ListQuestions(ctx, *objective)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	for i := range items {
-		items[i] = loop.PresentManualQuestion(context.Background(), db, items[i])
+		items[i] = loop.PresentManualQuestion(ctx, db, items[i])
 	}
 	if *pending {
 		unanswered := items[:0]
@@ -414,6 +440,44 @@ func questionList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 			}
 		}
 		items = unanswered
+	}
+	if statusFilter != "" {
+		objectives, err := db.ListObjectives(ctx, "")
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		byID := make(map[string]model.ObjectiveStatus, len(objectives))
+		for _, o := range objectives {
+			byID[o.ID] = o.Status
+		}
+		filtered := items[:0]
+		for _, item := range items {
+			if byID[item.Objective] == statusFilter {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
+	if sinceTime != nil {
+		changed, err := questionChangedTimes(ctx, db, items)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		filtered := items[:0]
+		for _, item := range items {
+			at := changed[item.ID]
+			// Questions with no recorded clock stay visible so a poll cannot
+			// drop an unanswered item that has never been timestamped.
+			if at.IsZero() || at.After(*sinceTime) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
+	if *limit > 0 && len(items) > *limit {
+		items = items[:*limit]
 	}
 	if asJSON {
 		return writeJSON(stdout, items)
@@ -426,6 +490,44 @@ func questionList(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		fmt.Fprintf(stdout, "%s\t%s\n", q.ID, text)
 	}
 	return 0
+}
+
+func parseQuestionSince(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, fmt.Errorf("--since requires an RFC3339 time")
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return parsed, nil
+	}
+	return time.Time{}, fmt.Errorf("--since must be RFC3339, got %q", raw)
+}
+
+func questionChangedTimes(ctx context.Context, db *store.Store, items []model.Question) (map[string]time.Time, error) {
+	out := make(map[string]time.Time, len(items))
+	wanted := make(map[string]bool, len(items))
+	for _, item := range items {
+		wanted[item.ID] = true
+		for _, delivery := range item.Deliveries {
+			if delivery.At.After(out[item.ID]) {
+				out[item.ID] = delivery.At
+			}
+		}
+	}
+	events, err := db.ListEvents(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, event := range events {
+		id, ok := strings.CutPrefix(event.Entity, "question:")
+		if !ok || !wanted[id] {
+			continue
+		}
+		if event.TS.After(out[id]) {
+			out[id] = event.TS
+		}
+	}
+	return out, nil
 }
 
 func questionShow(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {

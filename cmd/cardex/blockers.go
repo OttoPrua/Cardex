@@ -19,14 +19,22 @@ type blockerRow struct {
 	QuestionID string           `json:"question_id,omitempty"`
 }
 
+type blockerCounts struct {
+	PausedObjectives int
+	PausedCards      int
+}
+
+func (c blockerCounts) Total() int { return c.PausedObjectives + c.PausedCards }
+
 func cmdBlockers(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("blockers", "list current blocked cards and why they stopped", "[--objective <id>] --json", stdout, stderr)
+	fs := newFlagSet("blockers", "list current blocked cards and why they stopped", "[--objective <id>] [--include-paused] --json", stdout, stderr)
 	objective := fs.String("objective", "", "only report cards in this objective")
+	includePaused := fs.Bool("include-paused", false, "include paused objectives and paused cards")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "blockers [--objective <id>] [--json]")
+		fmt.Fprintln(stderr, "blockers [--objective <id>] [--include-paused] [--json]")
 		return 2
 	}
 	db, err := openStore(home)
@@ -36,9 +44,10 @@ func cmdBlockers(home string, asJSON bool, args []string, stdout, stderr io.Writ
 	}
 	defer db.Close()
 	var blockers []blockerRow
+	var excluded blockerCounts
 	if err := db.WithTx(context.Background(), func(ctx context.Context) error {
 		var err error
-		blockers, err = collectBlockers(ctx, db, *objective)
+		blockers, excluded, err = collectBlockersFiltered(ctx, db, *objective, *includePaused)
 		return err
 	}); err != nil {
 		fmt.Fprintf(stderr, "blockers: %v\n", err)
@@ -57,21 +66,30 @@ func cmdBlockers(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		}
 		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", clipBriefText(blocker.Objective), clipBriefText(blocker.ID), blocker.Status, reason)
 	}
+	if excluded.Total() > 0 {
+		fmt.Fprintf(stdout, "excluded %d paused (%d objectives, %d cards)\n", excluded.Total(), excluded.PausedObjectives, excluded.PausedCards)
+	}
 	return 0
 }
 
 func collectBlockers(ctx context.Context, db *store.Store, objective string) ([]blockerRow, error) {
+	rows, _, err := collectBlockersFiltered(ctx, db, objective, true)
+	return rows, err
+}
+
+func collectBlockersFiltered(ctx context.Context, db *store.Store, objective string, includePaused bool) ([]blockerRow, blockerCounts, error) {
+	var excluded blockerCounts
 	if objective != "" {
 		if _, err := db.GetObjective(ctx, objective); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return nil, fmt.Errorf("objective %q not found", objective)
+				return nil, excluded, fmt.Errorf("objective %q not found", objective)
 			}
-			return nil, err
+			return nil, excluded, err
 		}
 	}
 	states, err := db.ListCardBlockerStates(ctx)
 	if err != nil {
-		return nil, err
+		return nil, excluded, err
 	}
 	cards := make(map[string]*model.Card, len(states))
 	failedNormalizers := make(map[string][]string)
@@ -95,7 +113,7 @@ func collectBlockers(ctx context.Context, db *store.Store, objective string) ([]
 		switch state.Status {
 		case model.CardNeedsInput, model.CardFailed:
 			if err := stoppedReason(ctx, db, state.Card, &row, failedNormalizers[state.ID]); err != nil {
-				return nil, err
+				return nil, excluded, err
 			}
 		case model.CardPaused:
 			row.Reason = "card is paused"
@@ -123,9 +141,19 @@ func collectBlockers(ctx context.Context, db *store.Store, objective string) ([]
 			continue
 		}
 		row.Reason = clipBriefText(row.Reason)
+		if !includePaused {
+			if state.Status == model.CardPaused {
+				excluded.PausedCards++
+				continue
+			}
+			if state.ObjectiveStatus == model.ObjectivePaused {
+				excluded.PausedObjectives++
+				continue
+			}
+		}
 		result = append(result, row)
 	}
-	return result, nil
+	return result, excluded, nil
 }
 
 func stoppedReason(ctx context.Context, db *store.Store, c model.Card, row *blockerRow, failedNormalizers []string) error {

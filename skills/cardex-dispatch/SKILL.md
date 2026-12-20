@@ -8,6 +8,14 @@ description: Manage Cardex objectives and cards from Codex or Hermes.
 Use `--home` or `CARDEX_HOME`. One thread per objective.
 
 - **Resume:** `cardex objective brief <id>`. At ~80k context or phase end, hand off the brief and pending actions to a new thread. [Migrate notifications](../../docs/v2/agent-guide.md#会话轮换); remove only fully replaced subscriptions.
+- **Management polling:** Default to the existing low-token summary and incremental commands. Fetch full details only on demand.
+  - `cardex objective brief <id> --pending`
+  - `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`
+  - `cardex question list --pending --status active --limit <n> --since <RFC3339-cutoff>`
+  - `cardex objective list --status active`
+  - `cardex blockers` (paused objectives and paused cards are omitted by default and counted; pass `--include-paused` only when those items are in scope)
+  - `cardex card show <id> --brief`
+  - Do not dump full `card list --json`, `question list --json`, or `objective list --json` on a routine poll.
 - **Check:** If notifications for this objective are verified to reach this thread, do not poll. Act on notifications that need attention. Proactive inspections stay at 0. Do not add a scheduled inspection.
   - Without reliable notifications, only if waiting for a specific condition now, run `cardex wait <id> --until <status> --timeout 5m` once. On timeout, stop; do not loop or chain shorter waits.
   - When a check is needed, use `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`. Overlap the last cutoff and deduplicate by card ID inside that window only. The same card ID dispatched again in a later round is in scope again; do not deduplicate it permanently across rounds. After the enhanced receipt is read, do not deduplicate a later result by card ID alone; it is new when `card_id`, `attempt_id`, or status differs, including a change in `verify_result`, `review_state`, or `attention`. If nothing changed, stop; do not read summary.
@@ -44,7 +52,7 @@ Use [batch import](../../docs/v2/guide.md#批量导入卡) when adding more than
 
 ## Dispatching parallel work
 
-Add every card of the batch in one go ([batch import](../../docs/v2/guide.md#批量导入卡)). Use precise `--claim`, real `--dep`, and current `--origin`. If staged paused, `objective resume` once. Check `cardex blockers` for stalls; see [review policy](../../docs/review-policy.md) for review mode.
+Add every card of the batch in one go ([batch import](../../docs/v2/guide.md#批量导入卡)). Use precise `--claim`, real `--dep`, and current `--origin`. If staged paused, `objective resume` once. Check `cardex blockers` for stalls; see [review policy](../../docs/review-policy.md) for review mode. Routine stall checks use the default `blockers` view, which omits paused items.
 
 ## Handing a decision to 使用者（owner）
 

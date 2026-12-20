@@ -99,7 +99,8 @@ func serveCurrent(w http.ResponseWriter, r *http.Request, asJSON bool) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	view, err := loadCurrent(r.Context(), db)
+	includePaused := includePausedQuery(r)
+	view, err := loadCurrentInbox(r.Context(), db, includePaused)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -113,6 +114,15 @@ func serveCurrent(w http.ResponseWriter, r *http.Request, asJSON bool) {
 	q := r.URL.Query().Get("view")
 	view.ViewChosen = q == "status" || q == "project"
 	render(w, pageData{Title: "当前工作", View: viewName, Current: view})
+}
+
+func includePausedQuery(r *http.Request) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_paused"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 // boardView accepts only status and project. Anything else, including an

@@ -318,6 +318,45 @@ func scanCard(sc scanner) (model.Card, error) {
 	return c, nil
 }
 
+// CardRevision is the compact card clock used by incremental management reads.
+// It omits bodies, claims, and attempt logs.
+type CardRevision struct {
+	ID        string
+	Objective string
+	Status    model.CardStatus
+	ChangedAt time.Time
+}
+
+// ListCardRevisions returns id, objective, status, and changed_at for stored cards.
+func (s *Store) ListCardRevisions(ctx context.Context, objectiveID string) ([]CardRevision, error) {
+	q := `SELECT id, objective_id, status, changed_at FROM cards`
+	var args []any
+	if objectiveID != "" {
+		q += ` WHERE objective_id=?`
+		args = append(args, objectiveID)
+	}
+	q += ` ORDER BY id`
+	rows, err := s.q(ctx).QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CardRevision{}
+	for rows.Next() {
+		var item CardRevision
+		var status, changed string
+		if err := rows.Scan(&item.ID, &item.Objective, &status, &changed); err != nil {
+			return nil, err
+		}
+		item.Status = model.CardStatus(status)
+		if item.ChangedAt, err = parseTime(changed); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // SetUnassignedStrictTier only updates the tier of a still-strict, unassigned
 // card. The scheduler validates the rest of the observed card under its
 // surrounding writer transaction before calling this field-level CAS.

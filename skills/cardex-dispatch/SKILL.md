@@ -9,6 +9,7 @@ Use `--home` or `CARDEX_HOME`. One thread per objective.
 
 - **Resume:** `cardex objective brief <id>`. At ~80k context or phase end, hand off the brief and pending actions to a new thread. [Migrate notifications](../../docs/v2/agent-guide.md#会话轮换); remove only fully replaced subscriptions.
 - **Management polling:** Default to the existing low-token summary and incremental commands. Fetch full details only on demand.
+  - `cardex changes [--objective <id>] [--since <RFC3339-cutoff>] [--cursor <cursor>]` (compact status changes, new blockers, pending decisions, and counts; pass the returned `cursor` on the next poll; paused objectives and paused cards are omitted by default)
   - `cardex objective brief <id> --pending`
   - `cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`
   - `cardex question list --pending --status active --limit <n> --since <RFC3339-cutoff>`

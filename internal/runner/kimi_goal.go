@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 // Kimi goal mode drives the interactive kimi-code TUI over a PTY.
@@ -361,8 +363,6 @@ func kimiStartFailure(text string) (string, bool) {
 		msg = msg[:j]
 	}
 	msg = strings.Join(strings.Fields(msg), " ")
-	if len(msg) > 200 {
-		msg = msg[:200]
-	}
+	msg = textclip.TruncateHead(msg, 200)
 	return msg, true
 }

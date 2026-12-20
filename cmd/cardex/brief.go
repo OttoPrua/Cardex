@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 // briefAttemptLimit is the folded attempt history on card show --brief.
@@ -264,13 +264,7 @@ func clipBriefText(raw string) string {
 		raw = raw[:end]
 	}
 	raw = strings.TrimSpace(raw)
-	if len(raw) > briefTextLimit {
-		limit := briefTextLimit
-		for limit > 0 && !utf8.RuneStart(raw[limit]) {
-			limit--
-		}
-		raw = raw[:limit]
-	}
+	raw = textclip.TruncateHead(raw, briefTextLimit)
 	return strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return ' '

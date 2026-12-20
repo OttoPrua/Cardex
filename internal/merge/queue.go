@@ -19,6 +19,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
@@ -852,7 +853,7 @@ func conflictReport(ctx context.Context, dir string) (string, error) {
 			continue
 		}
 		if len(hunks) > hunkBudget {
-			hunks = hunks[:hunkBudget]
+			hunks = textclip.TruncateHead(hunks, hunkBudget)
 			if !strings.HasSuffix(hunks, "\n") {
 				hunks += "\n"
 			}

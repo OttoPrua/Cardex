@@ -81,6 +81,49 @@ func TestQuestionListStatusLimitSince(t *testing.T) {
 		t.Fatalf("text %q", text)
 	}
 
+	payload := strings.Repeat("P", 32*1024)
+	withDB(t, home, func(db *store.Store) {
+		ctx := context.Background()
+		for i := 0; i < 40; i++ {
+			if err := db.AppendEvent(ctx, &model.Event{
+				Entity: "card:noise", Type: "card_status", TS: newer.Add(time.Duration(i) * time.Millisecond),
+				Data: []byte(`{"blob":"` + payload + `"}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	started := time.Now()
+	same(ids(mustHome(t, home, "question", "list", "--pending", "--status", "active", "--limit", "1", "--since", cutoff.Format(time.RFC3339), "--json")), []string{"q-new"})
+	filtered := time.Since(started)
+	var listed time.Duration
+	withDB(t, home, func(db *store.Store) {
+		started = time.Now()
+		events, err := db.ListEvents(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed = time.Since(started)
+		payloadBytes := 0
+		for _, event := range events {
+			payloadBytes += len(event.Data)
+		}
+		if payloadBytes < 40*32*1024 {
+			t.Fatalf("fixture payloads %d", payloadBytes)
+		}
+		latest, err := db.LatestQuestionEventTimes(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !latest["q-new"].Equal(newer) || !latest["q-old"].Equal(old) {
+			t.Fatalf("latest question times %+v", latest)
+		}
+	})
+	if filtered >= listed && listed > 20*time.Millisecond {
+		t.Fatalf("question list --since %s; full event scan %s", filtered, listed)
+	}
+	t.Logf("question list --since %s; ListEvents %s", filtered, listed)
+
 	code, _, errb := callCLI(t, []string{"--home", home, "question", "list", "--status", "running"})
 	if code != 2 || !strings.Contains(errb, "unrecognized status") {
 		t.Fatalf("bad status: %d %s", code, errb)

@@ -53,7 +53,7 @@ func aggregate(ctx context.Context, db *store.Store) ([]Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	events, err := db.ListEvents(ctx, "")
+	events, err := db.ListEventsByTypes(ctx, reviewPass, reviewBind)
 	if err != nil {
 		return nil, err
 	}

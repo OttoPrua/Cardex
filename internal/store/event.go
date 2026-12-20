@@ -91,6 +91,179 @@ func (s *Store) ListEvents(ctx context.Context, entity string) ([]model.Event, e
 	return s.listEvents(ctx, q, args...)
 }
 
+// EventLookup selects a subset of events. Empty fields leave that dimension
+// unrestricted. Results keep ListEvents order: stored timestamp text, then id.
+// Since is exclusive and Until is exclusive, matching question --since.
+// RFC3339Nano text is not lexicographic, so the window is applied after parsing.
+type EventLookup struct {
+	Objective string
+	Entity    string
+	Prefix    string
+	Types     []string
+	Since     time.Time
+	Until     time.Time
+}
+
+// ListEventsLookup reads only the events named by lookup. Objective, entity,
+// and prefix filters use the existing events_entity_type index. Unrelated
+// payloads stay unread.
+func (s *Store) ListEventsLookup(ctx context.Context, lookup EventLookup) ([]model.Event, error) {
+	var (
+		events []model.Event
+		err    error
+	)
+	switch {
+	case lookup.Objective != "":
+		events, err = s.ListObjectiveEvents(ctx, lookup.Objective)
+	case lookup.Entity != "":
+		events, err = s.ListEvents(ctx, lookup.Entity)
+	case lookup.Prefix != "":
+		events, err = s.listEventsByPrefix(ctx, lookup.Prefix)
+	case len(lookup.Types) > 0:
+		events, err = s.ListEventsByTypes(ctx, lookup.Types...)
+	default:
+		events, err = s.ListEvents(ctx, "")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return filterEvents(events, lookup), nil
+}
+
+// ListObjectiveEvents returns the events DevStep needs for one objective:
+// that objective's cards, attempts, questions, nodes, and objective row,
+// plus global manager, notice, channel, and comparison-scope history.
+// Events for another objective's entities are omitted. Ordering matches
+// ListEvents. Stall-notice timestamp handling is unchanged.
+func (s *Store) ListObjectiveEvents(ctx context.Context, objectiveID string) ([]model.Event, error) {
+	if objectiveID == "" {
+		return nil, fmt.Errorf("objective id required")
+	}
+	noticeStart, noticeEnd := prefixBounds("notice:")
+	channelStart, channelEnd := prefixBounds("channel:")
+	managerStart, managerEnd := prefixBounds("manager:")
+	scopeStart, scopeEnd := prefixBounds(comparisonScopeNamespace)
+	cardStart, cardEnd := prefixBounds("card:")
+	attemptStart, attemptEnd := prefixBounds("attempt:")
+	questionStart, questionEnd := prefixBounds("question:")
+	nodeStart, nodeEnd := prefixBounds("node:")
+	objectiveStart, objectiveEnd := prefixBounds("objective:")
+	return s.listEvents(ctx, listObjectiveEventsSQL,
+		"objective:"+objectiveID,
+		objectiveID,
+		objectiveID,
+		objectiveID,
+		objectiveID,
+		noticeStart, noticeEnd,
+		channelStart, channelEnd,
+		managerStart, managerEnd,
+		scopeStart, scopeEnd,
+		cardStart, cardEnd,
+		attemptStart, attemptEnd,
+		questionStart, questionEnd,
+		nodeStart, nodeEnd,
+		objectiveStart, objectiveEnd,
+	)
+}
+
+// ListEventsByTypes returns events of the given types in ListEvents order.
+func (s *Store) ListEventsByTypes(ctx context.Context, types ...string) ([]model.Event, error) {
+	if len(types) == 0 {
+		return []model.Event{}, nil
+	}
+	placeholders := make([]string, len(types))
+	args := make([]any, len(types))
+	for i, typ := range types {
+		placeholders[i] = "?"
+		args[i] = typ
+	}
+	q := `SELECT id, ts, entity, event_type, data FROM events WHERE event_type IN (` + strings.Join(placeholders, ",") + `) ORDER BY ts, id`
+	return s.listEvents(ctx, q, args...)
+}
+
+// ListRouteEvents returns quota_block history plus one card's events.
+// Automatic routing reads those two subsets and does not need other payloads.
+func (s *Store) ListRouteEvents(ctx context.Context, cardID string) ([]model.Event, error) {
+	if cardID == "" {
+		return s.ListEventsByTypes(ctx, "quota_block")
+	}
+	return s.listEvents(ctx, listRouteEventsSQL, "card:"+cardID, "quota_block")
+}
+
+func (s *Store) listEventsByPrefix(ctx context.Context, prefix string) ([]model.Event, error) {
+	start, end := prefixBounds(prefix)
+	return s.listEvents(ctx, `SELECT id, ts, entity, event_type, data FROM events WHERE entity >= ? AND entity < ? ORDER BY ts, id`, start, end)
+}
+
+func filterEvents(events []model.Event, lookup EventLookup) []model.Event {
+	needEntity := lookup.Objective != "" && lookup.Entity != ""
+	needPrefix := lookup.Prefix != "" && (lookup.Objective != "" || lookup.Entity != "")
+	needTypes := len(lookup.Types) > 0 && (lookup.Objective != "" || lookup.Entity != "" || lookup.Prefix != "")
+	if !needEntity && !needPrefix && !needTypes && lookup.Since.IsZero() && lookup.Until.IsZero() {
+		return events
+	}
+	types := map[string]bool{}
+	for _, typ := range lookup.Types {
+		types[typ] = true
+	}
+	out := make([]model.Event, 0, len(events))
+	for _, event := range events {
+		if needEntity && event.Entity != lookup.Entity {
+			continue
+		}
+		if needPrefix && !strings.HasPrefix(event.Entity, lookup.Prefix) {
+			continue
+		}
+		if len(lookup.Types) > 0 && !types[event.Type] {
+			continue
+		}
+		if !lookup.Since.IsZero() && !event.TS.After(lookup.Since) {
+			continue
+		}
+		if !lookup.Until.IsZero() && !event.TS.Before(lookup.Until) {
+			continue
+		}
+		out = append(out, event)
+	}
+	return out
+}
+
+func prefixBounds(prefix string) (string, string) {
+	if prefix == "" {
+		return "", ""
+	}
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return prefix, string(b[:i+1])
+		}
+	}
+	return prefix, prefix + "\x00"
+}
+
+const listObjectiveEventsSQL = `SELECT id, ts, entity, event_type, data FROM events
+WHERE entity = ?
+   OR entity IN (SELECT 'card:' || id FROM cards WHERE objective_id = ?)
+   OR entity IN (SELECT 'attempt:' || attempts.id FROM attempts JOIN cards ON cards.id = attempts.card_id WHERE cards.objective_id = ?)
+   OR entity IN (SELECT 'question:' || id FROM questions WHERE objective_id = ?)
+   OR entity IN (SELECT 'node:' || id FROM design_nodes WHERE objective_id = ?)
+   OR (entity >= ? AND entity < ?)
+   OR (entity >= ? AND entity < ?)
+   OR (entity >= ? AND entity < ?)
+   OR (entity >= ? AND entity < ?)
+   OR (entity >= ? AND entity < ? AND substr(entity, 6) NOT IN (SELECT id FROM cards))
+   OR (entity >= ? AND entity < ? AND substr(entity, 9) NOT IN (SELECT id FROM attempts))
+   OR (entity >= ? AND entity < ? AND substr(entity, 10) NOT IN (SELECT id FROM questions))
+   OR (entity >= ? AND entity < ? AND substr(entity, 6) NOT IN (SELECT id FROM design_nodes))
+   OR (entity >= ? AND entity < ? AND substr(entity, 11) NOT IN (SELECT id FROM objectives))
+ORDER BY ts, id`
+
+const listRouteEventsSQL = `SELECT id, ts, entity, event_type, data FROM events WHERE entity = ?
+UNION
+SELECT id, ts, entity, event_type, data FROM events WHERE event_type = ?
+ORDER BY ts, id`
+
 // EntityEventSequence reads a single entity's events in causal append order.
 func (s *Store) EntityEventSequence(ctx context.Context, entity string) ([]model.Event, error) {
 	return s.listEvents(ctx, `SELECT id, ts, entity, event_type, data FROM events WHERE entity=? ORDER BY rowid`, entity)

@@ -3,8 +3,10 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -396,7 +398,7 @@ func excludeResultFile(ctx context.Context, worktree string) error {
 		if len(existing) > 0 && !bytes.HasSuffix(existing, []byte("\n")) {
 			existing = append(existing, '\n')
 		}
-		existing = append(existing, []byte(".cardex-result.md\n")...)
+		existing = append(existing, []byte("/.cardex-result.md\n")...)
 		if err := os.WriteFile(path, existing, 0o644); err != nil {
 			return err
 		}
@@ -539,4 +541,252 @@ func runGitRaw(ctx context.Context, dir string, args ...string) ([]byte, error) 
 		return stdout.Bytes(), GitFailure(ctx, dir, args, err, out)
 	}
 	return stdout.Bytes(), nil
+}
+
+// CommitCandidate captures only product changes from the persisted attempt
+// checkout. A detached review may return its exact base, but never publishes
+// changes of its own. On a mismatch leave the index and author commits intact
+// for inspection rather than repairing the candidate.
+func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, message string, review bool) (string, error) {
+	ctx = WithGitEvidence(ctx, "", "", worktree)
+	if !optionalOID(base, 40) && !optionalOID(base, 64) {
+		return "", fmt.Errorf("workspace: missing exact candidate base")
+	}
+	for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		if os.Getenv(key) != "" {
+			return "", fmt.Errorf("workspace: alternate Git checkout or index is not supported")
+		}
+	}
+	if branch == "" && !review {
+		return "", fmt.Errorf("workspace: missing author branch")
+	}
+	path, pathInfo, ok := retainedCheckoutPath(worktree)
+	if !ok || repo == "" {
+		return "", fmt.Errorf("workspace: missing managed checkout")
+	}
+	admin, adminInfo := retainedLinkedAdmin(ctx, repo, path, pathInfo)
+	if adminInfo == nil {
+		return "", fmt.Errorf("workspace: checkout does not belong to the project")
+	}
+	command := func(args ...string) *exec.Cmd {
+		cmd := optionalGit(ctx, path, args...)
+		cmd.Env = append(cmd.Env, "GIT_GRAFT_FILE="+os.DevNull)
+		return cmd
+	}
+	git := func(args ...string) (string, error) {
+		cmd := command(args...)
+		out, err := cmd.Output()
+		if err != nil {
+			return "", GitFailure(ctx, path, args, err, nil)
+		}
+		return string(out), nil
+	}
+	line := func(args ...string) string {
+		raw, _ := git(args...)
+		return strings.TrimSpace(raw)
+	}
+	ref := "refs/heads/" + branch
+	if branch != "" {
+		if _, err := git("check-ref-format", ref); err != nil {
+			return "", err
+		}
+	}
+	check := func(head string) error {
+		current, currentInfo, ok := retainedCheckoutPath(worktree)
+		if !ok || current != path || !os.SameFile(pathInfo, currentInfo) {
+			return fmt.Errorf("workspace: candidate checkout changed")
+		}
+		dir, info := retainedLinkedAdmin(ctx, repo, path, pathInfo)
+		if info == nil || dir != admin || !os.SameFile(adminInfo, info) {
+			return fmt.Errorf("workspace: candidate Git directory changed")
+		}
+		index := filepath.Clean(filepath.FromSlash(line("rev-parse", "--path-format=absolute", "--git-path", "index")))
+		parent, parentInfo, ok := retainedCheckoutPath(filepath.Dir(index))
+		idx, err := os.Lstat(index)
+		if !ok || parent != admin || !os.SameFile(parentInfo, adminInfo) ||
+			err != nil || !idx.Mode().IsRegular() || filepath.Base(index) != "index" {
+			return fmt.Errorf("workspace: candidate index is not the managed index")
+		}
+		binding, bindErr := optionalGitOutput(ctx, path, "symbolic-ref", "--quiet", "HEAD")
+		if review {
+			var exit *exec.ExitError
+			if binding != "" || !errors.As(bindErr, &exit) || exit.ExitCode() != 1 || head != base {
+				return fmt.Errorf("workspace: detached review is not at its exact base")
+			}
+		} else if bindErr != nil || binding != ref ||
+			line("for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref) != ref+"\x00"+head+"\x00" {
+			return fmt.Errorf("workspace: candidate is not on the recorded branch")
+		}
+		if line("rev-parse", "--verify", "HEAD^{commit}") != head {
+			return fmt.Errorf("workspace: candidate HEAD changed")
+		}
+		return nil
+	}
+	head := line("rev-parse", "--verify", "HEAD^{commit}")
+	if !optionalOID(head, len(base)) {
+		return "", fmt.Errorf("workspace: invalid candidate HEAD")
+	}
+	if err := check(head); err != nil {
+		return "", err
+	}
+	if _, err := git("merge-base", "--is-ancestor", base, head); err != nil {
+		return "", fmt.Errorf("workspace: candidate is not descended from its recorded base: %w", err)
+	}
+	// Only these two root paths are runtime receipts. Names are compared
+	// without ASCII case distinctions so the check is consistent on Mac/Windows.
+	receipt := func(name string) bool {
+		return strings.EqualFold(name, ".cardex-result.md") || strings.EqualFold(name, ".cardex-strong-references.json")
+	}
+	hasReceipt := func(paths string) bool {
+		for name := range strings.SplitSeq(paths, "\x00") {
+			root, _, _ := strings.Cut(name, "/")
+			if receipt(root) {
+				return true
+			}
+		}
+		return false
+	}
+	checkIndex := func() error {
+		// Candidate capture must not finish an outstanding Git operation or
+		// turn conflicts into staged product changes.
+		for _, state := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"} {
+			if _, err := os.Lstat(filepath.Join(admin, state)); !os.IsNotExist(err) {
+				return fmt.Errorf("workspace: candidate has an unfinished Git operation")
+			}
+		}
+		unmerged, err := git("ls-files", "--unmerged", "-z")
+		if err != nil {
+			return err
+		}
+		if unmerged != "" {
+			return fmt.Errorf("workspace: candidate index has unresolved entries")
+		}
+		paths, err := git("ls-files", "--cached", "-z")
+		if err != nil {
+			return err
+		}
+		if hasReceipt(paths) {
+			return fmt.Errorf("workspace: runtime receipt already tracked or staged in the candidate index")
+		}
+		return nil
+	}
+	checkTree := func(object string) error {
+		paths, err := git("ls-tree", "--name-only", "-z", object)
+		if err != nil {
+			return err
+		}
+		if hasReceipt(paths) {
+			return fmt.Errorf("workspace: runtime receipt already in a candidate tree")
+		}
+		return nil
+	}
+	if err := checkIndex(); err != nil {
+		return "", err
+	}
+	if err := checkTree(head); err != nil {
+		return "", err
+	}
+	history, err := git("rev-list", head, "^"+base)
+	if err != nil {
+		return "", err
+	}
+	for _, commit := range strings.Fields(history) {
+		if commit != head {
+			if err := checkTree(commit); err != nil {
+				return "", err
+			}
+		}
+	}
+	exclusions := []string{":(top,icase,exclude,literal).cardex-result.md", ":(top,icase,exclude,literal).cardex-strong-references.json"}
+	if review {
+		args := append([]string{"status", "--porcelain", "--untracked-files=all", "--", "."}, exclusions...)
+		status, err := git(args...)
+		if err != nil {
+			return "", err
+		}
+		if status != "" {
+			return "", fmt.Errorf("workspace: detached review contains product changes")
+		}
+		if err := check(head); err != nil {
+			return "", err
+		}
+		// Keep the clean-review convention so harvest can establish its
+		// own clean, exact checkout evidence before and after acceptance.
+		return "", nil
+	}
+	// Enumerate changed tracked paths (including deletions) and nonignored
+	// untracked paths. Pass names literally, NUL-delimited, in a single add.
+	paths, err := git("ls-files", "--modified", "--deleted", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return "", err
+	}
+	var stage strings.Builder
+	seen := make(map[string]bool)
+	for name := range strings.SplitSeq(paths, "\x00") {
+		root, _, _ := strings.Cut(name, "/")
+		if name == "" || receipt(root) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		stage.WriteString(name)
+		stage.WriteByte(0)
+	}
+	if stage.Len() > 0 {
+		args := []string{"--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"}
+		cmd := command(args...)
+		cmd.Stdin = strings.NewReader(stage.String())
+		if err := cmd.Run(); err != nil {
+			return "", GitFailure(ctx, path, args, err, nil)
+		}
+	}
+	if err := checkIndex(); err != nil {
+		return "", err
+	}
+	rawTree, err := git("write-tree")
+	if err != nil {
+		return "", err
+	}
+	tree := strings.TrimSpace(rawTree)
+	if !optionalOID(tree, len(base)) {
+		return "", fmt.Errorf("workspace: invalid candidate tree")
+	}
+	if err := checkTree(tree); err != nil {
+		return "", err
+	}
+	if err := check(head); err != nil {
+		return "", err
+	}
+	headTree := line("rev-parse", "--verify", head+"^{tree}")
+	if !optionalOID(headTree, len(base)) {
+		return "", fmt.Errorf("workspace: invalid author tree")
+	}
+	candidate := head
+	if tree != headTree {
+		raw, err := git("-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false",
+			"commit-tree", tree, "-p", head, "-m", message)
+		if err != nil {
+			return "", err
+		}
+		candidate = strings.TrimSpace(raw)
+		if !optionalOID(candidate, len(base)) || line("rev-parse", "--verify", candidate+"^{tree}") != tree ||
+			line("rev-parse", "--verify", candidate+"^") != head {
+			return "", fmt.Errorf("workspace: captured commit does not match verified tree and parent")
+		}
+		if err := check(head); err != nil {
+			return "", err
+		}
+		if _, err := git("update-ref", "--no-deref", ref, candidate, head); err != nil {
+			return "", err
+		}
+	}
+	if err := check(candidate); err != nil {
+		return "", err
+	}
+	if line("rev-parse", "--verify", "HEAD^{tree}") != tree || line("write-tree") != tree {
+		return "", fmt.Errorf("workspace: captured HEAD or index no longer matches the verified tree")
+	}
+	if candidate == base {
+		return "", nil // no author or captured changes
+	}
+	return candidate, nil
 }

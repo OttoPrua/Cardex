@@ -77,7 +77,7 @@ func TestReconcileStaleLiveSnapshotCannotRewindStrictDisposition(t *testing.T) {
 			// Model the later race too: external cleanup was already done
 			// when another writer changed the claim, so only the atomic
 			// persistence check can now stop the stale row.
-			if err := persistLostHost(ctx, db, observed[0], time.Now().UTC().Add(time.Second)); err != nil {
+			if err := persistLostHost(ctx, db, home, observed[0], time.Now().UTC().Add(time.Second)); err != nil {
 				t.Fatal(err)
 			}
 			got, err := db.GetAttempt(ctx, a.ID)

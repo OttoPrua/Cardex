@@ -1,0 +1,3 @@
+{"role":"assistant","content":"done"}
+{"type":"usage.record","agentId":"main","usage":{"inputOther":10,"output":4,"inputCacheRead":2,"inputCacheCreation":1},"usageScope":"turn"}
+{"role":"meta","type":"session.resume_hint","session_id":"sess-kimi","command":"kimi -r sess-kimi","content":"To resume this session: kimi -r sess-kimi"}

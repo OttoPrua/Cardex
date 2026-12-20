@@ -1,0 +1,2 @@
+{"role":"assistant","content":"Hello! How can I help you?"}
+{"role":"meta","type":"session.resume_hint","session_id":"sess-kimi","command":"kimi -r sess-kimi","content":"To resume this session: kimi -r sess-kimi"}

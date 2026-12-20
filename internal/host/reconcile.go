@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/roots"
+	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -72,7 +74,7 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 		if err := reapRunScratch(dir, a.ID); err != nil {
 			appendEvent(ctx, db, a.ID, "scratch_cleanup_failed", map[string]string{"error": err.Error()})
 		}
-		if err := persistLostHost(ctx, db, a, now); err != nil {
+		if err := persistLostHost(ctx, db, home, a, now); err != nil {
 			return err
 		}
 	}
@@ -85,7 +87,7 @@ func sameReconcileClaim(observed, current model.Attempt) bool {
 
 // persistLostHost compares the exact live claim under the SQLite writer;
 // post-scan terminal receipts and released claims have authority.
-func persistLostHost(ctx context.Context, db *store.Store, observed model.Attempt, now time.Time) error {
+func persistLostHost(ctx context.Context, db *store.Store, home string, observed model.Attempt, now time.Time) error {
 	return db.WithWriteTx(ctx, func(ctx context.Context) error {
 		current, err := db.GetAttempt(ctx, observed.ID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -97,19 +99,93 @@ func persistLostHost(ctx context.Context, db *store.Store, observed model.Attemp
 		if !sameReconcileClaim(observed, current) || processAlive(current.PID) {
 			return nil
 		}
+		recovered := recoverLostHostOutput(ctx, db, home, current)
 		current.EndedAt = now
+		if current.Usage.Source == "" && recovered.usage.Source != "" {
+			current.Usage = recovered.usage
+		}
+		if current.ErrorClass == "" && recovered.class != "" {
+			current.ErrorClass = recovered.class
+		}
 		if current.ErrorExcerpt == "" {
-			current.ErrorExcerpt = "host process exited before recording a result"
+			if recovered.excerpt != "" {
+				current.ErrorExcerpt = recovered.excerpt
+			} else {
+				current.ErrorExcerpt = "host process exited before recording a result"
+			}
 		}
 		if err := db.UpdateAttempt(ctx, &current); err != nil {
 			return err
 		}
-		raw, err := json.Marshal(map[string]int{"pid": current.PID})
+		raw, err := json.Marshal(map[string]any{
+			"pid":           current.PID,
+			"tokens":        current.Usage.Tokens,
+			"source":        current.Usage.Source,
+			"usage_receipt": recovered.receipt,
+		})
 		if err != nil {
 			return err
 		}
 		return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + current.ID, Type: "host_lost", TS: now, Data: raw})
 	})
+}
+
+type lostHostRecovery struct {
+	usage   model.Usage
+	class   model.ErrorClass
+	excerpt string
+	receipt runner.UsageReceipt
+}
+
+// recoverLostHostOutput reads leftover executor output after a host disappears.
+// A missing, empty, or unreadable output.log leaves usage unknown and does not
+// fail reconciliation.
+func recoverLostHostOutput(ctx context.Context, db *store.Store, home string, attempt model.Attempt) lostHostRecovery {
+	receipt := runner.DescribeUsage(nil, nil, model.Usage{})
+	dir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
+	raw, err := os.ReadFile(filepath.Join(dir, "output.log"))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return lostHostRecovery{receipt: receipt}
+	}
+	r := lostHostRunner(ctx, db, attempt)
+	usage := model.Usage{}
+	class := model.ErrorClass("")
+	if r != nil {
+		usage = r.ParseUsage(raw)
+		class = r.Classify(0, raw)
+		receipt = runner.DescribeUsage(r, raw, usage)
+	}
+	excerptText := excerpt(raw, class)
+	if excerptText == "" {
+		excerptText = diagnosticExcerpt(raw)
+	}
+	return lostHostRecovery{usage: usage, class: class, excerpt: excerptText, receipt: receipt}
+}
+
+func lostHostRunner(ctx context.Context, db *store.Store, attempt model.Attempt) runner.Runner {
+	if attempt.Route.Channel == "" {
+		return nil
+	}
+	channel, err := db.GetChannel(ctx, attempt.Route.Channel)
+	if err != nil {
+		return nil
+	}
+	r, ok := runner.Lookup(string(channel.Runner))
+	if !ok {
+		return nil
+	}
+	return r
+}
+
+func diagnosticExcerpt(output []byte) string {
+	for _, line := range bytes.Split(output, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		return trimExcerpt(string(line))
+	}
+	return ""
 }
 
 func processAlive(pid int) bool {

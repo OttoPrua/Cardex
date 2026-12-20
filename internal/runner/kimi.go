@@ -127,5 +127,13 @@ func (Kimi) Classify(_ int, output []byte) model.ErrorClass {
 	})
 }
 
-// ParseUsage returns an empty Usage. v1's kimi CLI parser records no token fields.
-func (Kimi) ParseUsage([]byte) model.Usage { return model.Usage{} }
+// ParseUsage reads Kimi stream-json, wire, and usage.record payloads.
+// Output with no reliable token fields stays unknown (empty Source), never a
+// fabricated known zero.
+func (Kimi) ParseUsage(output []byte) model.Usage {
+	parsed, ok := parseKimiUsage(output)
+	if !ok {
+		return model.Usage{}
+	}
+	return model.Usage{Tokens: parsed.total, Source: usageSourceKimi, Confidence: 1}
+}

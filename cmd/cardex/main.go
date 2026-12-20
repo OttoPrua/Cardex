@@ -29,7 +29,7 @@ commands:
   serve
   project add|list|show|set
   objective add|list|show|brief|set|pause|resume|cancel
-  node list|show|freeze|reopen
+  node list|show|freeze|reopen|similar-questions
   card add|import|list|show|update|cancel|retry|pause|resume|revive|absorb|recover|merged
   wait <card-id|objective-id> --until <statuses> --timeout <duration>
   reads
@@ -129,6 +129,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	// Incremental management reads must not create a home or write the store.
 	if rest[0] == "changes" {
 		return cmdChanges(home, asJSON, rest[1:], stdout, stderr)
+	}
+	// Similar-question reports only read design-node questions.
+	if isSimilarQuestionsQuery(rest) {
+		return cmdNode(home, asJSON, rest[1:], stdout, stderr)
 	}
 	applyCommandProxy(home, stderr)
 	switch rest[0] {

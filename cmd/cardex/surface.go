@@ -35,13 +35,14 @@ import (
 )
 
 const nodeGroupUsage = `node — read and change design nodes
-purpose: list, show, freeze, or reopen a design node
+purpose: list, show, freeze, reopen, or report similar open questions on a design node
 
 parameters:
   list    [--objective <id>] [--pending] --json
   show    <id> --json
   freeze  <id>
   reopen  <id>
+  similar-questions [--objective <id>] [--node <id>] --json
 `
 
 func cmdNode(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
@@ -57,6 +58,8 @@ func cmdNode(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		return nodeStatus(home, asJSON, model.NodeFrozen, args[1:], stdout, stderr)
 	case "reopen":
 		return nodeStatus(home, asJSON, model.NodeReopened, args[1:], stdout, stderr)
+	case "similar-questions":
+		return nodeSimilarQuestions(home, asJSON, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown node verb %q\n", args[0])
 		return 2

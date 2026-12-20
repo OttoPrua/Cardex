@@ -104,6 +104,13 @@ func DescribeUsage(r Runner, output []byte, parsed model.Usage) UsageReceipt {
 			return u
 		}
 		return describeCursorUsage(u, output)
+	case Kimi:
+		return describeKimiUsage(u, output)
+	case *Kimi:
+		if v == nil {
+			return u
+		}
+		return describeKimiUsage(u, output)
 	default:
 		return u
 	}
@@ -644,6 +651,56 @@ func describeCodexUsage(u UsageReceipt, output []byte, parsed model.Usage) Usage
 		u.InputSemantics = InputSemanticsIncludesCacheRead
 	}
 	return u
+}
+
+func describeKimiUsage(u UsageReceipt, output []byte) UsageReceipt {
+	b, ok := parseKimiUsage(output)
+	if !ok || u.Total == nil {
+		return u
+	}
+	u.Terminal = true
+	if b.total != *u.Total {
+		u.Disagreement = true
+		u.Coverage = UsageCoverageConflict
+		return u
+	}
+	applyBreakdown(&u, b)
+	u.Coverage = breakdownCoverage(u)
+	if u.Coverage == UsageCoverageComplete && kimiDisjointInput(output) {
+		u.InputSemantics = InputSemanticsDisjointFromCache
+	}
+	return u
+}
+
+func kimiDisjointInput(output []byte) bool {
+	found := false
+	native := true
+	scanUsageObjects(output, func(doc map[string]json.RawMessage, _ []byte) {
+		for _, candidate := range kimiUsageDocs(doc) {
+			_, _, _, saw, valid := kimiUsageFromDoc(candidate)
+			if !saw || !valid {
+				continue
+			}
+			found = true
+			raw := candidate["usage"]
+			if isNullOrEmpty(raw) {
+				raw = candidate["token_usage"]
+			}
+			if isNullOrEmpty(raw) && !isNullOrEmpty(candidate["payload"]) {
+				var payload map[string]json.RawMessage
+				if json.Unmarshal(candidate["payload"], &payload) == nil {
+					raw = payload["token_usage"]
+					if isNullOrEmpty(raw) {
+						raw = payload["usage"]
+					}
+				}
+			}
+			if !kimiNativeUsageObject(raw) {
+				native = false
+			}
+		}
+	})
+	return found && native
 }
 
 func parseClaudeStyleBreakdown(doc map[string]json.RawMessage, aliases map[string]string) (usageBreakdown, bool) {

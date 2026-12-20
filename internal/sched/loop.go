@@ -1562,6 +1562,9 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		Revision:     attempt.BaseCommit,
 		RepairHint:   hint,
 	}
+	if card.Kind == model.KindRebase {
+		in.ConflictFiles = prompt.ConflictFilesFromCard(card)
+	}
 	if card.Node != "" && (card.Kind == model.KindDesign || card.Kind == model.KindReplan) {
 		node, err := db.GetNode(ctx, card.Node)
 		if err != nil {

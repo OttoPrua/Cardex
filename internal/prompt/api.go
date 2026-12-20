@@ -27,6 +27,10 @@ type Input struct {
 	// summary exactly as it is. Review prompts ignore both fields.
 	FailureLocators []byte
 	FailureBound    model.FailureLocateBound
+	// ConflictFiles is the exact unmerged path list for a KindRebase card.
+	// Empty means Build falls back to the recorded card body, then renders
+	// rebase.md without a file list.
+	ConflictFiles []string
 }
 
 // StageContext replaces the broad context pack with scoped evidence and Git references.

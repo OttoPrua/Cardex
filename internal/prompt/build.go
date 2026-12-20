@@ -59,6 +59,13 @@ func BuildMeasured(ctx context.Context, in Input) (string, Measurement, error) {
 		preface = in.ReworkNote
 		in.ReworkNote = ""
 	}
+	if in.Card.Kind == model.KindRebase {
+		rendered, rerr := renderRebasePreface(rebaseConflictFiles(in))
+		if rerr != nil {
+			return "", Measurement{}, rerr
+		}
+		preface = rendered
+	}
 	var b strings.Builder
 	b.WriteString(preface)
 	if !strings.HasSuffix(preface, "\n") {

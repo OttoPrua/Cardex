@@ -26,5 +26,12 @@ func Preface(kind model.CardKind) (string, error) {
 	if kind == model.KindReview {
 		text, _ = splitFrozenAcceptanceSpec(text)
 	}
+	if kind == model.KindRebase {
+		rendered, rerr := renderRebasePreface(nil)
+		if rerr != nil {
+			return "", rerr
+		}
+		return rendered, nil
+	}
 	return text, nil
 }

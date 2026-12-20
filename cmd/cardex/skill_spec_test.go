@@ -78,6 +78,7 @@ func TestDispatchSkillManagementPollingDefaults(t *testing.T) {
 	for _, phrase := range []string{
 		"low-token summary and incremental commands",
 		"Fetch full details only on demand",
+		"`cardex changes [--objective <id>] [--since <RFC3339-cutoff>] [--cursor <cursor>]`",
 		"`cardex objective brief <id> --pending`",
 		"`cardex card list --objective <id> --fields id,status --changed-since <RFC3339-cutoff>`",
 		"`cardex question list --pending --status active --limit <n> --since <RFC3339-cutoff>`",

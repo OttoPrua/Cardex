@@ -150,6 +150,29 @@ func TestListCardsChangedSinceAfterMigration(t *testing.T) {
 	}
 }
 
+func TestListCardRevisionsOmitsBodies(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateProject(ctx, &model.Project{ID: "p", RepoPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &model.Objective{ID: "o", Project: "p", Title: "live", Status: model.ObjectiveActive, Mode: model.ModeManual, FreezeMode: model.FreezeSafe}); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c1", Objective: "o", Title: "one", Body: "secret body", Kind: model.KindDev, Status: model.CardReady, Tier: model.TierT1}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListCardRevisions(ctx, "o")
+	if err != nil || len(rows) != 1 || rows[0].ID != "c1" || rows[0].Status != model.CardReady || rows[0].ChangedAt.IsZero() {
+		t.Fatalf("revisions %+v %v", rows, err)
+	}
+}
+
 func TestOpenWALAndVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cardex.db")
 	db, err := Open(path)

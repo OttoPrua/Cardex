@@ -34,6 +34,7 @@ commands:
   wait <card-id|objective-id> --until <statuses> --timeout <duration>
   reads
   blockers [--objective <id>] [--include-paused]
+  changes [--objective <id>] [--since <RFC3339>] [--cursor <cursor>] [--include-paused]
   research report       inspect/export synthetic workflow receipts offline
   verify <card-id>       verify recorded evidence for the latest attempt
   question list|show|answer
@@ -125,6 +126,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if isCardReceipt(rest) {
 		return cmdCard(home, asJSON, rest[1:], stdout, stderr)
 	}
+	// Incremental management reads must not create a home or write the store.
+	if rest[0] == "changes" {
+		return cmdChanges(home, asJSON, rest[1:], stdout, stderr)
+	}
 	applyCommandProxy(home, stderr)
 	switch rest[0] {
 	case "proxy":
@@ -143,6 +148,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return cmdReads(home, asJSON, rest[1:], stdout, stderr)
 	case "blockers":
 		return cmdBlockers(home, asJSON, rest[1:], stdout, stderr)
+	case "changes":
+		return cmdChanges(home, asJSON, rest[1:], stdout, stderr)
 	case "node":
 		return cmdNode(home, asJSON, rest[1:], stdout, stderr)
 	case "question":

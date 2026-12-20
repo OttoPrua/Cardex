@@ -165,24 +165,23 @@ type loopReopenNote struct {
 
 func applyNodeReopen(db *store.Store, n *model.DesignNode) error {
 	ctx := context.Background()
-	n.Status = model.NodeReopened
-	if err := db.UpdateNode(ctx, n); err != nil {
-		return err
-	}
 	cards, err := db.ListCards(ctx, n.Objective)
 	if err != nil {
 		return err
 	}
-	for i := range cards {
-		if cards[i].Node != n.ID || !nodeNotStarted(cards[i].Status) {
-			continue
-		}
-		cards[i].Status = model.CardPaused
-		if err := db.UpdateCard(ctx, &cards[i]); err != nil {
-			return err
-		}
+	replanID, inFlight := loop.ReplanInFlight(cards, n.ID)
+	n.Status = model.NodeReopened
+	if err := db.UpdateNode(ctx, n); err != nil {
+		return err
 	}
-	replanID, inFlight := nodeReplanInFlight(cards, n.ID)
+	keepReplan := ""
+	if inFlight {
+		keepReplan = replanID
+	}
+	d := loop.Deps{Store: db}
+	if err := d.PauseUnstartedForReopen(ctx, n.ID, keepReplan, cards); err != nil {
+		return err
+	}
 	if !inFlight {
 		card := model.Card{
 			Objective: n.Objective,
@@ -231,14 +230,18 @@ func applyNodeReopen(db *store.Store, n *model.DesignNode) error {
 		}
 	}
 	if len(reopenIDs) == 0 {
-		return appendReopenNote(ctx, db, n.ID, "", freezeIDs, replanID)
-	}
-	for _, id := range reopenIDs {
-		if err := appendReopenNote(ctx, db, n.ID, id, freezeIDs, replanID); err != nil {
+		if err := appendReopenNote(ctx, db, n.ID, "", freezeIDs, replanID); err != nil {
 			return err
 		}
+	} else {
+		for _, id := range reopenIDs {
+			if err := appendReopenNote(ctx, db, n.ID, id, freezeIDs, replanID); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	_, err = d.ProtectRecoveredNormalizes(ctx, n.Objective, n.ID, "")
+	return err
 }
 
 func applyNodeFreeze(db *store.Store, n *model.DesignNode) error {
@@ -325,37 +328,6 @@ func questionConsented(q model.Question) bool {
 		return false
 	}
 	return q.Answer == q.Options[0]
-}
-
-func nodeNotStarted(st model.CardStatus) bool {
-	switch st {
-	case model.CardReady, model.CardWaiting, model.CardNeedsInput:
-		return true
-	default:
-		return false
-	}
-}
-
-func nodeTerminal(st model.CardStatus) bool {
-	switch st {
-	case model.CardDone, model.CardMerged, model.CardCanceled, model.CardFailed:
-		return true
-	default:
-		return false
-	}
-}
-
-func nodeReplanInFlight(cards []model.Card, nodeID string) (string, bool) {
-	for _, c := range cards {
-		if c.Node != nodeID || c.Kind != model.KindReplan {
-			continue
-		}
-		if nodeTerminal(c.Status) || c.Status == model.CardPaused || nodeNotStarted(c.Status) {
-			continue
-		}
-		return c.ID, true
-	}
-	return "", false
 }
 
 const questionGroupUsage = `question — list, show, and answer stored questions

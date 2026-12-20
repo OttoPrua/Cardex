@@ -174,7 +174,7 @@ func (s *Store) ResumeUnchangedMergeRepair(ctx context.Context, q model.Question
 	if err != nil {
 		return err
 	}
-	if card.Objective != q.Objective || card.Kind != model.KindRepair {
+	if card.Objective != q.Objective || (card.Kind != model.KindRepair && card.Kind != model.KindRebase) {
 		return nil
 	}
 	if q.Answer == "reject" {
@@ -207,7 +207,11 @@ func (s *Store) ResumeUnchangedMergeRepair(ctx context.Context, q model.Question
 			follow = &copy
 		}
 	}
-	if follow == nil || follow.ID != "rp-"+card.ID || len(follow.Deps) != 1 || follow.Deps[0] != card.ID {
+	prefix := "rp-"
+	if card.Kind == model.KindRebase {
+		prefix = "rb-"
+	}
+	if follow == nil || follow.ID != prefix+card.ID || len(follow.Deps) != 1 || follow.Deps[0] != card.ID {
 		return errors.New("unchanged merge repair approval has no matching descendant template")
 	}
 	return s.EnsureMergeRepairFollow(ctx, *follow)

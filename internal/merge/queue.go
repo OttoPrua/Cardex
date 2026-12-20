@@ -543,7 +543,7 @@ func (q *Service) failCard(ctx context.Context, card *model.Card, kind model.Car
 		if err != nil {
 			return err
 		}
-		if kind == model.KindRepair {
+		if kind == model.KindRepair || kind == model.KindRebase {
 			streak, err := q.unchangedRepairStreak(ctx, *card)
 			if err != nil {
 				return err
@@ -591,10 +591,15 @@ func mergeReworkLimit(home string) int {
 	return limit
 }
 
-// unchangedRepairStreak counts only executed repairs whose latest ended
-// attempt has two equal, non-empty commits. Test names and card-local rework
-// counts are deliberately irrelevant. An approved stop is the new watermark.
+// unchangedRepairStreak counts only executed repair or rebase cards whose
+// latest ended attempt has two equal, non-empty commits. Test names and
+// card-local rework counts are deliberately irrelevant. An approved stop is
+// the new watermark. The walk stays inside one follow kind so a repair streak
+// does not absorb a rebase, and a rebase streak does not absorb a repair.
 func (q *Service) unchangedRepairStreak(ctx context.Context, card model.Card) (int, error) {
+	if card.Kind != model.KindRepair && card.Kind != model.KindRebase {
+		return 0, nil
+	}
 	questions, err := q.DB.ListQuestions(ctx, card.Objective)
 	if err != nil {
 		return 0, err
@@ -608,7 +613,7 @@ func (q *Service) unchangedRepairStreak(ctx context.Context, card model.Card) (i
 	streak := 0
 	seen := map[string]bool{}
 	cur := card
-	for cur.Kind == model.KindRepair && !seen[cur.ID] {
+	for cur.Kind == card.Kind && !seen[cur.ID] {
 		seen[cur.ID] = true
 		if approved[cur.ID] {
 			break
@@ -630,7 +635,7 @@ func (q *Service) unchangedRepairStreak(ctx context.Context, card model.Card) (i
 		if err != nil {
 			return 0, err
 		}
-		if parent.Kind != model.KindRepair {
+		if parent.Kind != card.Kind {
 			break
 		}
 		cur = parent
@@ -673,10 +678,17 @@ func unstartedMergeRepair(attempts []model.Attempt) bool {
 	return true
 }
 
+func mergeFollowPrefix(kind model.CardKind) string {
+	if kind == model.KindRebase {
+		return "rb-"
+	}
+	return "rp-"
+}
+
 // HoldLegacyReadyTail applies the same budget before launching an old ready
 // descendant. Existing cards and attempts stay in place; only the tail is held.
 func HoldLegacyReadyTail(ctx context.Context, db *store.Store, card *model.Card) (bool, error) {
-	if card == nil || card.Kind != model.KindRepair || card.Status != model.CardReady {
+	if card == nil || (card.Kind != model.KindRepair && card.Kind != model.KindRebase) || card.Status != model.CardReady {
 		return false, nil
 	}
 	q := New(db)
@@ -686,7 +698,7 @@ func HoldLegacyReadyTail(ctx context.Context, db *store.Store, card *model.Card)
 		if err != nil {
 			return err
 		}
-		if fresh.Kind != model.KindRepair || fresh.Status != model.CardReady {
+		if (fresh.Kind != model.KindRepair && fresh.Kind != model.KindRebase) || fresh.Status != model.CardReady {
 			return nil
 		}
 		attempts, err := db.ListAttempts(ctx, fresh.ID)
@@ -711,7 +723,7 @@ func HoldLegacyReadyTail(ctx context.Context, db *store.Store, card *model.Card)
 		if detail == "" {
 			detail = store.UnchangedMergeRepairReason(limit)
 		}
-		follow, err := q.mergeFollow(ctx, fresh, model.KindRepair, "rp-", detail)
+		follow, err := q.mergeFollow(ctx, fresh, fresh.Kind, mergeFollowPrefix(fresh.Kind), detail)
 		if err != nil {
 			return err
 		}
@@ -763,16 +775,66 @@ func (q *Service) noteOrphan(ctx context.Context, card *model.Card, stale *works
 	})
 }
 
+const (
+	conflictFilesHeader     = "conflict_files:"
+	maxConflictFiles        = 64
+	maxConflictPathBytes    = 512
+	maxConflictHunkBytes    = 8 << 10
+	conflictHunksTruncated  = "(conflict hunks truncated)\n"
+	conflictFilesOmittedFmt = "(+%d more conflict files omitted)\n"
+)
+
+func boundConflictFiles(names []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] || len(name) > maxConflictPathBytes {
+			continue
+		}
+		if strings.ContainsAny(name, "\x00\n\r") {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+		if len(out) == maxConflictFiles {
+			break
+		}
+	}
+	return out
+}
+
+func formatConflictFiles(names []string, omitted int) string {
+	var b strings.Builder
+	b.WriteString(conflictFilesHeader)
+	b.WriteByte('\n')
+	for _, name := range names {
+		fmt.Fprintf(&b, "- %s\n", name)
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, conflictFilesOmittedFmt, omitted)
+	}
+	return b.String()
+}
+
 func conflictReport(ctx context.Context, dir string) (string, error) {
 	raw, err := gitOut(ctx, dir, "diff", "--name-only", "--diff-filter=U")
 	if err != nil {
 		return "", err
 	}
-	names := splitLines(raw)
+	all := splitLines(raw)
+	names := boundConflictFiles(all)
 	if len(names) == 0 {
 		return "", nil
 	}
+	omitted := 0
+	if len(all) > len(names) {
+		omitted = len(all) - len(names)
+	}
 	var b strings.Builder
+	b.WriteString(formatConflictFiles(names, omitted))
+	hunkBudget := maxConflictHunkBytes
+	truncated := false
 	for _, name := range names {
 		fmt.Fprintf(&b, "file: %s\n", name)
 		body, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
@@ -785,10 +847,25 @@ func conflictReport(ctx context.Context, dir string) (string, error) {
 			b.WriteString("(no conflict markers)\n")
 			continue
 		}
+		if truncated || hunkBudget <= 0 {
+			truncated = true
+			continue
+		}
+		if len(hunks) > hunkBudget {
+			hunks = hunks[:hunkBudget]
+			if !strings.HasSuffix(hunks, "\n") {
+				hunks += "\n"
+			}
+			truncated = true
+		}
 		b.WriteString(hunks)
 		if !strings.HasSuffix(hunks, "\n") {
 			b.WriteByte('\n')
 		}
+		hunkBudget -= len(hunks)
+	}
+	if truncated {
+		b.WriteString(conflictHunksTruncated)
 	}
 	return b.String(), nil
 }

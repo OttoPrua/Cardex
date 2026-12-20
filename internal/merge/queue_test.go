@@ -199,7 +199,7 @@ func TestQueueConflictEnqueuesRebase(t *testing.T) {
 	if follow.Base != CardBranch(obj, c2.ID) || len(follow.Deps) != 1 || follow.Deps[0] != c2.ID {
 		t.Fatalf("rebase does not continue on the card branch: %+v", follow)
 	}
-	if !strings.Contains(follow.Body, "file: a.txt") || !strings.Contains(follow.Body, "<<<<<<<") || !strings.Contains(follow.ReworkNote, ">>>>>>>") {
+	if !strings.Contains(follow.Body, "conflict_files:\n- a.txt\n") || !strings.Contains(follow.Body, "file: a.txt") || !strings.Contains(follow.Body, "<<<<<<<") || !strings.Contains(follow.ReworkNote, ">>>>>>>") {
 		t.Fatalf("conflict detail missing:\n%s", follow.Body)
 	}
 	blocked, err := db.GetCard(ctx, c2.ID)

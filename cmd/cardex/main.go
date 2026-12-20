@@ -35,6 +35,7 @@ commands:
   reads
   blockers [--objective <id>] [--include-paused]
   changes [--objective <id>] [--since <RFC3339>] [--cursor <cursor>] [--include-paused]
+  metrics [--objective <id>] [--since <RFC3339>] [--until <RFC3339>]
   research report       inspect/export synthetic workflow receipts offline
   verify <card-id>       verify recorded evidence for the latest attempt
   question list|show|answer
@@ -130,6 +131,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if rest[0] == "changes" {
 		return cmdChanges(home, asJSON, rest[1:], stdout, stderr)
 	}
+	// Node-level metrics are a read-only report over an existing store.
+	if rest[0] == "metrics" {
+		return cmdMetrics(home, asJSON, rest[1:], stdout, stderr)
+	}
 	applyCommandProxy(home, stderr)
 	switch rest[0] {
 	case "proxy":
@@ -150,6 +155,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return cmdBlockers(home, asJSON, rest[1:], stdout, stderr)
 	case "changes":
 		return cmdChanges(home, asJSON, rest[1:], stdout, stderr)
+	case "metrics":
+		return cmdMetrics(home, asJSON, rest[1:], stdout, stderr)
 	case "node":
 		return cmdNode(home, asJSON, rest[1:], stdout, stderr)
 	case "question":

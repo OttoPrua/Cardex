@@ -80,7 +80,7 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 	var result resultState
 	var complete *strongcustody.Result
 	if in.CaptureStrongResult != nil {
-		if in.Card.ID != in.Attempt.Card {
+		if in.SingleShot || in.Card.ID != in.Attempt.Card {
 			return Result{}, model.ErrStrongArtifact
 		}
 		var err error
@@ -127,35 +127,70 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		cleanReviewCheckout = checkReviewCheckout(ctx, dir, base)
 	}
 	frozenCandidate := stageCandidate(ctx, in, dir)
-	acceptRan := hasAcceptance(in.Card.Acceptance)
+	path := filepath.Join(dir, ".cardex-result.md")
+	var priorRaw string
+	var priorState resultState
+	read := readResult
+	if in.SingleShot {
+		read = readSingleShotResult
+		var readErr error
+		priorRaw, priorState, readErr = read(path)
+		if readErr != nil {
+			return Result{}, readErr
+		}
+	}
+	commands := in.Card.Acceptance
+	if in.SingleShot && (!singleShotProcessEnded(in) || in.SingleShotExit.Stop == "canceled") {
+		commands = nil
+	}
+	acceptRan := hasAcceptance(commands)
 	env := proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, os.Environ()))
 	if proc.ExactGitObjects(ctx) {
 		env = proc.GitObjectScopeEnv(env)
 	}
 	var scratchRoot string
-	if acceptRan {
+	if acceptRan && !in.SingleShot {
 		scratchRoot = roots.Load(in.Home).EffectiveScratch(in.Scratch)
 	}
 	scratchDir, cleanup, err := roots.PrepareAttemptScratch(scratchRoot, in.Attempt.ID)
 	if err != nil {
 		return Result{}, err
 	}
-	acc, accOut, accLog, runs, err := runAcceptance(ctx, dir, in.Card.Acceptance, roots.ApplyTempEnv(env, scratchDir))
+	var acc acceptState
+	var accOut string
+	var accLog []byte
+	var runs []commandRun
+	if in.SingleShot && acceptRan {
+		acc, accOut, accLog, runs, err = runSingleShotAcceptance(ctx, in, env, commands)
+	} else {
+		acc, accOut, accLog, runs, err = runAcceptance(ctx, dir, commands, roots.ApplyTempEnv(env, scratchDir))
+	}
 	// Scratch can be inside the candidate worktree, so clean it before the summary diff.
 	_ = cleanup()
 	if err != nil {
-		return Result{}, err
+		if !in.SingleShot || ctx.Err() != nil {
+			return Result{}, err
+		}
+		acc, accOut = acceptFailed, err.Error()
+		accLog = []byte("verifier error: " + accOut + "\n")
 	}
 	if cleanReviewCheckout != nil && *cleanReviewCheckout {
 		cleanReviewCheckout = checkReviewCheckout(ctx, dir, base)
 	}
 	if in.CaptureStrongResult == nil {
-		raw, result, err = readResult(filepath.Join(dir, ".cardex-result.md"))
+		raw, result, err = read(path)
 		if err != nil {
 			return Result{}, err
 		}
 	}
-	outcome := decide(facts{
+	if in.SingleShot {
+		if priorState != result || priorRaw != raw {
+			result = resultUnparsable
+		} else if result == resultValid && !hasSingleShotConclusion(raw) {
+			result = resultUnparsable
+		}
+	}
+	f := facts{
 		ProducesCode: producesCode(in.Card.Kind),
 		HasChanges:   len(changed) > 0,
 		Acceptance:   acc,
@@ -163,9 +198,13 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		Result:       result,
 		Class:        in.ErrorClass,
 		Exit:         in.Exit,
-	})
+	}
+	outcome := decide(f)
+	if in.SingleShot {
+		outcome = decideSingleShot(in, f, len(runs))
+	}
 	spikeDiagnostic := ""
-	if in.Card.Kind == model.KindSpike && (outcome == model.OutcomePassed || outcome == model.OutcomeResultUnparsable) {
+	if !in.SingleShot && in.Card.Kind == model.KindSpike && (outcome == model.OutcomePassed || outcome == model.OutcomeResultUnparsable) {
 		report := ParseSpikeResult(raw)
 		switch {
 		case report.Blocked != "" && (in.Exit == 0 || in.ErrorClass == model.ErrorPermissionDenied):
@@ -195,7 +234,21 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		res.Excerpt = spikeDiagnostic
 		res.ErrorClass = model.ErrorPermissionDenied
 	}
-	if complete != nil && in.Exit == 0 && outcome == model.OutcomePassed {
+	if in.SingleShot {
+		exitText := "unreported"
+		if in.SingleShotExit.Exit != nil {
+			exitText = strconv.Itoa(*in.SingleShotExit.Exit)
+		}
+		acceptanceText := "not_run"
+		if len(runs) != 0 {
+			acceptanceText = acceptLabel(acc)
+		} else if len(accLog) != 0 {
+			acceptanceText = "verifier_error"
+		}
+		res.Evidence = fmt.Sprintf("exit=%s stop=%q events=%d truncated=%t changes=%t acceptance=%s result=%s class=%s",
+			exitText, in.SingleShotExit.Stop, events, truncated, len(changed) > 0, acceptanceText, resultLabel(result), in.ErrorClass)
+	}
+	if complete != nil && !in.SingleShot && in.Exit == 0 && outcome == model.OutcomePassed {
 		res.StrongResult = complete
 	}
 	if outcome == model.OutcomeViolation {
@@ -207,14 +260,14 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 	if werr := writeEvidence(in.Home, in.Attempt.ID, in.Attempt.PromptPath, accLog, result != resultMissing, []byte(raw)); werr != nil {
 		res.EvidenceErr = werr
 	}
-	acceptance := acceptanceResults(ctx, in.Home, dir, base, runs, env, scratchRoot)
+	acceptance := acceptanceResults(ctx, in.Home, dir, base, runs, env, scratchRoot, !in.SingleShot)
 	sum := buildSummary(ctx, in, dir, base, acceptance, raw, result != resultMissing)
 	sum.TimeoutSource = timeoutSource
 	sum.CleanReviewCheckout = cleanReviewCheckout
 	if werr := writeSummary(in.Home, in.Attempt, sum); werr != nil {
 		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
 	}
-	if frozenCandidate != "" && (outcome == model.OutcomePassed || outcome == model.OutcomeTestsFailed) {
+	if frozenCandidate != "" && !in.SingleShot && (outcome == model.OutcomePassed || outcome == model.OutcomeTestsFailed) {
 		// One frozen snapshot feeds both projections. Skipping it leaves both
 		// artifacts absent, which readers treat as unknown rather than stale.
 		if paths, ok := currentFrozenPaths(ctx, in, dir, frozenCandidate); ok {
@@ -228,6 +281,19 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 	}
 	if werr := recordAcceptancePending(ctx, in, dir, frozenCandidate, runs, res, acc); werr != nil {
 		res.EvidenceErr = errors.Join(res.EvidenceErr, werr)
+	}
+	if in.SingleShot {
+		if outcome == model.OutcomePassed && (res.EvidenceErr != nil || strings.TrimSpace(in.Home) == "" || in.Attempt.ID == "") {
+			res.Outcome, res.Excerpt = model.OutcomeNoOutput, "single-shot acceptance evidence could not be retained"
+		}
+		if res.Outcome == model.OutcomePassed {
+			a := in.Attempt
+			res.singleShotPass = &singleShotPass{
+				attempt: a.ID, card: a.Card, route: a.Route, ended: a.EndedAt,
+				worktree: a.Worktree, base: a.BaseCommit, prompt: a.PromptPath,
+				acceptance: append([]string(nil), in.Card.Acceptance...),
+			}
+		}
 	}
 	return res, nil
 }

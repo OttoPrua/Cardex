@@ -272,7 +272,7 @@ func routeMatches(in Input, channel, modelName string) bool {
 	return in.Attempt.RouteReason.SelectedTier(model.Route{Channel: channel, Model: modelName}).Rank() >= want.Rank()
 }
 
-func acceptanceResults(ctx context.Context, home, dir, base string, runs []commandRun, env []string, scratchRoot string) []AcceptanceResult {
+func acceptanceResults(ctx context.Context, home, dir, base string, runs []commandRun, env []string, scratchRoot string, compare bool) []AcceptanceResult {
 	out := make([]AcceptanceResult, 0, len(runs))
 	for _, run := range runs {
 		item := AcceptanceResult{
@@ -281,7 +281,7 @@ func acceptanceResults(ctx context.Context, home, dir, base string, runs []comma
 			DurationMS: run.Duration.Milliseconds(),
 			Stop:       run.Stop,
 		}
-		if isGoTest(run.Command) {
+		if compare && isGoTest(run.Command) {
 			item.Baseline = compareBaseline(ctx, home, dir, base, run, env, scratchRoot)
 		}
 		out = append(out, item)

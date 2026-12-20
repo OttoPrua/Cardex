@@ -3,6 +3,7 @@ package harvest
 
 import (
 	"errors"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/strongcustody"
@@ -27,6 +28,11 @@ type Input struct {
 	ExpectedModel       string
 	CaptureStrongResult *strongcustody.Capture // Only an opted-in strong stage requests a complete canonical result.
 	ExpectedTier        string                 // 复核卡的档位。空表示不拿档位做对照。
+
+	SingleShot             bool
+	SingleShotExit         model.SingleShotExit
+	SingleShotDuration     time.Duration
+	SingleShotVerifierRepo string
 }
 
 // Result is the outcome and the evidence behind it.
@@ -43,6 +49,8 @@ type Result struct {
 	ResultText    string                // 宽松解析前的结果文件原文。
 	StrongResult  *strongcustody.Result // Present only for complete, valid, successful opted-in results.
 	EvidenceErr   error                 // acceptance.log 或 result.md 写失败。outcome 不变。
+
+	singleShotPass *singleShotPass
 }
 
 // Harvest reads the exit code, the event stream, the diff, acceptance, and the result file.

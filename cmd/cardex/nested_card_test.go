@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/OttoPrua/Cardex/internal/host"
 )
 
 // TestMain drops CARDEX_MANAGED_EXECUTOR before any test runs. CLI tests in
@@ -13,6 +15,9 @@ import (
 // those writes into the nested-card refusal. TestManagedExecutorCardWrite
 // sets the marker itself for the refusal cases.
 func TestMain(m *testing.M) {
+	if code, ok := host.RunSingleShotWorker(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	if code, handled := runLiveSnapshotWorker(os.Args[1:]); handled {
 		os.Exit(code)
 	}

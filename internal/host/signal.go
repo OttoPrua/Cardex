@@ -44,3 +44,31 @@ func refuseTarget(id int) error {
 	}
 	return nil
 }
+
+// signalPinnedSpikeGroup is only for the authenticated supervisor's pinned
+// identity: its own live PID (after moving out) or the host's unreaped direct
+// supervisee. A PID can belong to our group even though its former group,
+// still reserved by that PID, is distinct. Never use receipts or stored IDs.
+func signalPinnedSpikeGroup(group int, sig syscall.Signal) error {
+	if group <= 1 || group == ownGroup() {
+		return ErrRefused
+	}
+	return signalKill(-group, sig)
+}
+
+// abortIsolatedSpikeWorkerGroup handles owner loss when the detached runner
+// group has this authenticated worker as its leader and no receipt consumer.
+func abortIsolatedSpikeWorkerGroup() {
+	if pid := os.Getpid(); pid > 1 && ownGroup() == pid {
+		_ = signalKill(-pid, syscall.SIGKILL)
+	}
+}
+
+// A direct OS handle remains owned until Wait. Used only to reap the private
+// worker after its report or when anchored group shutdown is necessary.
+func stopDirectSpikeWorker(p *os.Process) error {
+	if p == nil || p.Pid <= 1 || p.Pid == os.Getpid() {
+		return ErrRefused
+	}
+	return p.Kill()
+}

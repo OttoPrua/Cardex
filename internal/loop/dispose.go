@@ -189,6 +189,20 @@ func disposeTx(ctx context.Context, db *store.Store, home string, card *model.Ca
 	if err != nil {
 		return nil, err
 	}
+	if shot, err := db.SingleShot(ctx, stored.ID); err != nil {
+		return nil, err
+	} else if shot.Enabled() {
+		current, err := disposeSingleShot(ctx, db, stored, attempt.ID, res)
+		if err != nil {
+			return nil, err
+		}
+		*card = current
+		if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
+			receipt.PersistedCard = true
+			receipt.HeldAttempt = true
+		}
+		return nil, nil
+	}
 	if stored.StrictComparison() || card.StrictComparison() || attempt.StrictComparison() {
 		// Strict evidence is handled atomically by the isolated result store.
 		// A generic caller must not treat this as an ordinary consumable result.
@@ -306,7 +320,7 @@ func attemptDispositionHeld(ctx context.Context, db *store.Store, id string) (bo
 		return false, err
 	}
 	for _, event := range events {
-		if event.Type == model.EventCompatibleAttemptHeld || event.Type == model.EventCompatibleRefusedNoWire || event.Type == model.EventLegacyClaudeBuildHeld {
+		if event.Type == model.EventStrictBudgetStopped || event.Type == model.EventCompatibleAttemptHeld || event.Type == model.EventCompatibleRefusedNoWire || event.Type == model.EventLegacyClaudeBuildHeld {
 			return true, nil
 		}
 	}

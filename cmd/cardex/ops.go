@@ -98,13 +98,14 @@ func projectSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 }
 
 const objectiveGroupUsage = `objective — read and update objective records
-purpose: add, list, show, brief, set, pause, resume, or cancel an objective
+purpose: add, list, show, brief, budget, set, pause, resume, or cancel an objective
 
 parameters:
-  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
+  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
   list    --project --status --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> [--pending | --node-tree] --json
+  budget  <id> --json
   set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin
   pause   <id>
   resume  <id>
@@ -277,10 +278,11 @@ func objectiveVerbStatus(verb string) model.ObjectiveStatus {
 }
 
 const cardGroupUsage = `card — read and update card records
-purpose: add, import, list, show, update, cancel, retry, pause, resume, revive, absorb, recover, or mark merged a card
+purpose: add, import, list, show, usage, update, cancel, retry, pause, resume, revive, absorb, recover, or mark merged a card
 
 parameters:
-  add     --id --objective --node --kind --title --body --tier --require --dep [--strict-deps] --acceptance --claim --base --status --origin
+  add     --id --objective --node --kind --title --body --tier --require --dep [--strict-deps] [--single-shot-duration DURATION --channel ID --model ID] --acceptance --claim --base --status --origin
+  usage   <id> --json
   import  --objective <id> --file <manifest.json> [--dispatch-preview | --apply] [--origin <kind:id>] --json
   list    --objective --changed-since <RFC3339> --fields <name> [--origin <kind:id>] --json
   show    <id> --brief --claims --attempts all [--origin <kind:id>] --json --summary
@@ -328,6 +330,15 @@ func cardTransition(home string, asJSON bool, verb string, args []string, stdout
 			return err
 		}
 		target := cardVerbStatus(verb)
+		if target == model.CardReady {
+			shot, err := db.SingleShot(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if shot.Enabled() && (shot.AttemptID != "" || shot.Stopped || c.Status == model.CardCanceled) {
+				return fmt.Errorf("single-shot spike cannot be retried or revived; create a new explicit authorization")
+			}
+		}
 		leavingBlocked := c.Status == model.CardNeedsInput && (target == model.CardPaused || target == model.CardCanceled)
 		if target == model.CardReady || leavingBlocked {
 			events, err := db.ListEvents(ctx, "card:"+c.ID)

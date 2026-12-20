@@ -58,15 +58,38 @@ func run(ctx context.Context, home, attemptID string) error {
 		return err
 	}
 	attempt, card := preclaim.Attempt, preclaim.Card
+	reservation, err := db.CheckStrictBudgetPreparation(ctx, attempt)
+	if reservation != nil || errors.Is(err, store.ErrStrictBudgetBlocked) {
+		return runStrictBudget(ctx, db, home, attempt, card)
+	}
+	if err != nil {
+		return err
+	}
 	promptPath := roots.ResolveStored(home, attempt.PromptPath)
+	attemptDirEarly := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	strict := card.StrictComparison() || attempt.StrictComparison()
+	single, err := db.SingleShot(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	if single.Enabled() {
+		if single.AttemptID != attempt.ID || !single.LaunchIssued || single.HostClaimed {
+			return nil
+		}
+		if strict || card.StrictDeps || requiresBrowser(card) || requiresGoal(card) {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "unsupported protected spike execution mode")
+		}
+		if reason := mismatchedSingleShotDuration(attemptDirEarly, single.Duration); reason != "" {
+			return stopUnclaimedSingleShot(ctx, db, attempt, reason)
+		}
+	}
 	if strict && syntheticStrictComparisonRelay == nil {
 		// Never take an execution claim or touch the generic D1 admission for
 		// a disabled provider. Only the writer can prove this is still the
 		// same pristine, current strict dispatch and persist a no-wire refusal.
 		return refuseDisabledComparison(ctx, db, card, attempt)
 	}
-	if !card.StrictDeps && !strict {
+	if !single.Enabled() && !card.StrictDeps && !strict {
 		if ok, err := db.GuardPreparedRetainedRetry(ctx, attempt, false); err != nil || !ok {
 			return err
 		}
@@ -95,15 +118,33 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	channel, err := db.GetChannel(ctx, attempt.Route.Channel)
 	if err != nil {
+		if single.Enabled() {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
+		}
 		if strict {
 			return stopHostComparison(ctx, db, &attempt, &card, "strict comparison channel is unavailable")
 		}
 		return fmt.Errorf("host: load channel: %w", err)
 	}
+	if single.Enabled() {
+		if channel.Runner != model.RunnerCursor || channel.CompatibleRuntimeHeld() || channel.Health != model.HealthOK || attempt.Route != single.Route {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
+		}
+		claimed, claimErr := db.ClaimSingleShotHost(ctx, &attempt, os.Getpid(), time.Now())
+		if claimErr != nil {
+			return claimErr
+		}
+		if !claimed {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike launch could not claim authorization")
+		}
+	}
 	if strict && !comparisonTargetReady(card, attempt, channel) {
 		return stopHostComparison(ctx, db, &attempt, &card, "strict comparison target is no longer available")
 	}
 	handoff := func(reason string) error {
+		if single.Enabled() {
+			return failSingleShotStart(ctx, db, &attempt, errors.New(reason))
+		}
 		if strict {
 			return handoffReview(ctx, db, &attempt, &card, reason)
 		}
@@ -325,6 +366,8 @@ func run(ctx context.Context, home, attemptID string) error {
 		if err != nil || !allowed {
 			return err
 		}
+	} else if single.Enabled() {
+		// ClaimSingleShotHost already recorded this host PID.
 	} else {
 		claimed := false
 		if err := db.WithWriteTx(ctx, func(tx context.Context) error {
@@ -355,6 +398,9 @@ func run(ctx context.Context, home, attemptID string) error {
 					return err
 				}
 			}
+			if err := db.ClaimStrictBudgetPreparation(tx, fresh); err != nil {
+				return err
+			}
 			attempt.PID = os.Getpid()
 			if attempt.StartedAt.IsZero() {
 				attempt.StartedAt = time.Now().UTC()
@@ -365,6 +411,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			claimed = true
 			return nil
 		}); err != nil || !claimed {
+			if errors.Is(err, store.ErrStrictBudgetBlocked) {
+				return runStrictBudget(ctx, db, home, attempt, card)
+			}
 			return err
 		}
 	}
@@ -557,6 +606,12 @@ func run(ctx context.Context, home, attemptID string) error {
 			}
 			return err
 		}
+	}
+	if single.Enabled() {
+		if needPTY {
+			return failSingleShotStart(ctx, db, &attempt, errors.New("protected spike cannot use a PTY"))
+		}
+		return runSingleShot(ctx, db, home, single, card, attempt, attemptDir, wrapped, r, capture, logRead, logWrite, copied)
 	}
 	appendEvent(ctx, db, attempt.ID, "host_start", map[string]any{
 		"runner":      r.Name(),
@@ -1033,6 +1088,9 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 }
 
 func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cause error) error {
+	if shot, err := db.SingleShot(ctx, attempt.Card); err == nil && shot.Enabled() && shot.HostClaimed {
+		return failSingleShotStart(ctx, db, attempt, cause)
+	}
 	pctx, cancel := persistContext(ctx)
 	defer cancel()
 	code := 127

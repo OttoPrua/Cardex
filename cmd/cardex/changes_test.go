@@ -148,6 +148,61 @@ func TestChangesIncrementalEmptyPendingAndReadOnly(t *testing.T) {
 	t.Logf("output size: changes --json %d bytes; card list --json + question list --json %d bytes", len(deltaJSON), len(fullCards)+len(fullQuestions))
 }
 
+func TestChangesQuestionTimesUseEventsAndDeliveries(t *testing.T) {
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "live")
+	old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	cutoff := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	payload := strings.Repeat("E", 32*1024)
+	withDB(t, home, func(db *store.Store) {
+		ctx := t.Context()
+		for _, q := range []model.Question{
+			{ID: "q-old", Objective: "o1", Kind: model.QuestionCustom, Text: "old pending"},
+			{ID: "q-event", Objective: "o1", Kind: model.QuestionCustom, Text: "event pending"},
+			{ID: "q-delivery", Objective: "o1", Kind: model.QuestionCustom, Text: "delivery pending", Deliveries: []model.Delivery{{At: newer, Adapter: "file", Destination: "inbox"}}},
+			{ID: "q-untimed", Objective: "o1", Kind: model.QuestionCustom, Text: "no clock"},
+		} {
+			if err := db.CreateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 30; i++ {
+			if err := db.AppendEvent(ctx, &model.Event{Entity: "card:noise", Type: "card_status", TS: newer, Data: []byte(`{"blob":"` + payload + `"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, ev := range []model.Event{
+			{Entity: "question:q-old", Type: "opened", TS: old},
+			{Entity: "question:q-event", Type: "opened", TS: newer},
+		} {
+			if err := db.AppendEvent(ctx, &ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	started := time.Now()
+	code, out, stderr := callCLI(t, []string{"--home", home, "--json", "changes", "--since", cutoff.Format(time.RFC3339)})
+	elapsed := time.Since(started)
+	if code != 0 || stderr != "" {
+		t.Fatalf("changes: %d %s", code, stderr)
+	}
+	var view changesView
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, item := range view.PendingDecisions {
+		got[item.ID] = true
+	}
+	if got["q-old"] || !got["q-event"] || !got["q-delivery"] || !got["q-untimed"] {
+		t.Fatalf("pending filter %+v", view.PendingDecisions)
+	}
+	t.Logf("changes --since with bulky unrelated events: %s, json %d bytes", elapsed, len(out))
+}
+
 func TestChangesRejectsWritesAndInvalidFlags(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing-home")
 	code, _, stderr := callCLI(t, []string{"--home", missing, "changes"})

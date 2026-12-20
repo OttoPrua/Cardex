@@ -197,7 +197,11 @@ func loadChanges(db *store.Store, objective string, cutoff *time.Time, includePa
 		if err != nil {
 			return err
 		}
-		changed, err := questionChangedTimes(ctx, db, questions)
+		changed, err := changesQuestionTimes(ctx, db, questions)
+		if err != nil {
+			return err
+		}
+		claimed, err := db.OptionalManualClaimIDs(ctx)
 		if err != nil {
 			return err
 		}
@@ -257,7 +261,10 @@ func loadChanges(db *store.Store, objective string, cutoff *time.Time, includePa
 		}
 
 		for _, item := range questions {
-			projected := loop.PresentManualQuestion(ctx, db, item)
+			projected := item
+			if item.Kind == model.QuestionManualIntegration || claimed[item.ID] {
+				projected = loop.PresentManualQuestion(ctx, db, item)
+			}
 			if projected.Kind == model.QuestionManualIntegration &&
 				(projected.Answer == model.OptionalManualHeld || projected.Answer == model.OptionalManualRetired) {
 				continue
@@ -293,6 +300,27 @@ func loadChanges(db *store.Store, objective string, cutoff *time.Time, includePa
 		return nil
 	})
 	return view, err
+}
+
+func changesQuestionTimes(ctx context.Context, db *store.Store, items []model.Question) (map[string]time.Time, error) {
+	out := make(map[string]time.Time, len(items))
+	for _, item := range items {
+		for _, delivery := range item.Deliveries {
+			if delivery.At.After(out[item.ID]) {
+				out[item.ID] = delivery.At
+			}
+		}
+	}
+	events, err := db.LatestQuestionEventTimes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		if at := events[item.ID]; at.After(out[item.ID]) {
+			out[item.ID] = at
+		}
+	}
+	return out, nil
 }
 
 func objectiveListed(obj model.Objective, filter string) bool {

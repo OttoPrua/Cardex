@@ -43,6 +43,36 @@ func (s *Store) OptionalManualQuestionClaims(ctx context.Context, question strin
 	return s.optionalQuestionClaims(ctx, question, model.EventOptionalManualHandoff)
 }
 
+// OptionalManualClaimIDs returns question IDs named by optional-manual or
+// optional-comparison claim events. A management poll can skip the per-question
+// claim scan when an ordinary question is absent from this set.
+func (s *Store) OptionalManualClaimIDs(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT event_type, data FROM events WHERE event_type IN (?,?)`,
+		model.EventOptionalManualHandoff, model.EventOptionalComparisonCompletion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var kind string
+		var raw []byte
+		if err := rows.Scan(&kind, &raw); err != nil {
+			return nil, err
+		}
+		var claim model.HistoricalIdentity
+		if kind == model.EventOptionalManualHandoff {
+			claim = model.ManualQuestionIdentity(raw)
+		} else {
+			claim = model.OptionalParentIdentity(raw)
+		}
+		for _, id := range claim.IDs {
+			out[id] = true
+		}
+	}
+	return out, rows.Err()
+}
+
 // optionalQuestionClaims counts own-role claims while making any opposing
 // durable role a denial. An opposing role alone does not claim this role.
 func (s *Store) optionalQuestionClaims(ctx context.Context, question, role string) (int, string, error) {

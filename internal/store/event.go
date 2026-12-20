@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -45,6 +46,39 @@ func (s *Store) GetEvent(ctx context.Context, id string) (model.Event, error) {
 	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, ts, entity, event_type, data FROM events WHERE id=?`, id)
 	return scanEvent(row)
 }
+
+// LatestQuestionEventTimes returns the newest parsed timestamp for each
+// question entity. It reads entity and ts only, so unrelated event payloads
+// stay out of the management poll. RFC3339Nano text is not lexicographic, so
+// the latest value is chosen after parsing.
+func (s *Store) LatestQuestionEventTimes(ctx context.Context) (map[string]time.Time, error) {
+	rows, err := s.q(ctx).QueryContext(ctx, latestQuestionEventTimesSQL, "question:", "question;")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var entity, ts string
+		if err := rows.Scan(&entity, &ts); err != nil {
+			return nil, err
+		}
+		id, ok := strings.CutPrefix(entity, "question:")
+		if !ok || id == "" {
+			continue
+		}
+		parsed, err := parseTime(ts)
+		if err != nil {
+			return nil, err
+		}
+		if parsed.After(out[id]) {
+			out[id] = parsed
+		}
+	}
+	return out, rows.Err()
+}
+
+const latestQuestionEventTimesSQL = `SELECT entity, ts FROM events WHERE entity >= ? AND entity < ?`
 
 func (s *Store) ListEvents(ctx context.Context, entity string) ([]model.Event, error) {
 	q := `SELECT id, ts, entity, event_type, data FROM events`

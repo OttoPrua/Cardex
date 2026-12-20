@@ -173,6 +173,81 @@ func TestListCardRevisionsOmitsBodies(t *testing.T) {
 	}
 }
 
+func TestLatestQuestionEventTimesOmitsUnrelatedPayloads(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exact := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	frac := exact.Add(100 * time.Millisecond)
+	payload := strings.Repeat("P", 64*1024)
+	for i := 0; i < 40; i++ {
+		if err := db.AppendEvent(ctx, &model.Event{
+			Entity: "card:unrelated", Type: "card_status", TS: exact, Data: []byte(`{"blob":"` + payload + `"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ev := range []model.Event{
+		{Entity: "question:q-old", Type: "opened", TS: exact},
+		{Entity: "question:q-new", Type: "opened", TS: exact},
+		{Entity: "question:q-new", Type: "delivered", TS: frac},
+	} {
+		if err := db.AppendEvent(ctx, &ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Contains(latestQuestionEventTimesSQL, "data") {
+		t.Fatal("question event lookup selects payload data")
+	}
+	got, err := db.LatestQuestionEventTimes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got["q-old"].Equal(exact) || !got["q-new"].Equal(frac) {
+		t.Fatalf("latest times %+v", got)
+	}
+	started := time.Now()
+	if _, err := db.LatestQuestionEventTimes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lookup := time.Since(started)
+	started = time.Now()
+	events, err := db.ListEvents(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := time.Since(started)
+	payloadBytes := 0
+	for _, event := range events {
+		payloadBytes += len(event.Data)
+	}
+	if payloadBytes < 40*64*1024 {
+		t.Fatalf("fixture payloads %d", payloadBytes)
+	}
+	t.Logf("question event lookup %s; ListEvents %s with %d payload bytes", lookup, listed, payloadBytes)
+}
+
+func TestOptionalManualClaimIDs(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "objective:o", Type: model.EventOptionalManualHandoff, Data: []byte(`{"confirmation_question_id":"q-claim"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.OptionalManualClaimIDs(ctx)
+	if err != nil || !got["q-claim"] || got["q-other"] {
+		t.Fatalf("claim ids %+v %v", got, err)
+	}
+}
+
 func TestOpenWALAndVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cardex.db")
 	db, err := Open(path)

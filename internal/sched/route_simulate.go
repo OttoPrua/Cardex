@@ -72,7 +72,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
 	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
 	addRefusal := func(ch, name string) {
-		name = pinnedModel(channels, ch, name)
+		name = pinnedAutomaticModel(channels, ch, name, poolPolicy)
 		if poolPolicy.PoolBlocked(ch, name) {
 			out.PoolRefusals = append(out.PoolRefusals, poolRefusal(ch, name).Filtered...)
 		}

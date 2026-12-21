@@ -1290,7 +1290,7 @@ func positioningPropose(home string, asJSON bool, args []string, stdout, stderr 
 		var chans []model.Channel
 		chans, err = h.Channels(ctx)
 		if err == nil {
-			entries, err = h.StarterEntries(chans)
+			entries, err = h.StarterEntriesFiltered(chans, positioningManualOnlyFilter(home))
 		}
 	}
 	if err != nil {
@@ -1787,4 +1787,12 @@ func printImportReport(stdout io.Writer, report importer.Report) {
 	for _, line := range report.Notes {
 		fmt.Fprintf(stdout, "note: %s\n", line)
 	}
+}
+
+func positioningManualOnlyFilter(home string) func(channelID, modelName string) bool {
+	cfg := loop.LoadConfig(home).SubscriptionRouting
+	if len(cfg.ManualOnlyModels) == 0 {
+		return nil
+	}
+	return func(_, modelName string) bool { return cfg.ManualOnly(modelName) }
 }

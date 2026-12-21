@@ -99,11 +99,21 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 		}
 	}
 	legacy := c.Mode != "off" || c.RedlineMode != "off" || c.ResetBoostMode != "off"
+	balanceOn := c.Balance.enabled()
+	manualOn := len(c.ManualOnlyModels) > 0
 	if !legacy && len(c.Rules) == 0 {
-		if len(blocks) == 0 && len(c.ProtectedChannels) == 0 {
+		if len(blocks) == 0 && len(c.ProtectedChannels) == 0 && !balanceOn && !manualOn {
 			return nil
 		}
-		return &route.SubscriptionPolicy{PoolBlocks: blocks, ProtectedChannels: c.ProtectedChannels}
+		p := &route.SubscriptionPolicy{
+			PoolBlocks: blocks, ProtectedChannels: c.ProtectedChannels,
+			ManualOnlyModels: append([]string(nil), c.ManualOnlyModels...),
+			Balance:          balancePolicyFrom(c.Balance),
+		}
+		if balanceOn {
+			p.Signals, p.Confirmations = quota.LoadSignalsWithConfirmations(home, channels, now, c.MaxAge)
+		}
+		return p
 	}
 	groups := c.Groups
 	if len(groups) == 0 && (c.RedlineMode != "off" || c.ResetBoostMode != "off") {
@@ -116,6 +126,8 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 		ApplyResetBoost: c.ResetBoostMode == "on", ShadowResetBoost: c.ResetBoostMode == "shadow",
 		DefaultRedline: c.DefaultRedline, SoftFloor: c.Floor, ResetGrace: c.ResetGrace, Groups: groups,
 		Holds: make(map[string]*quota.RedlineHold), RecordSignals: legacy,
+		ManualOnlyModels: append([]string(nil), c.ManualOnlyModels...),
+		Balance:          balancePolicyFrom(c.Balance),
 	}
 	if c.Mode != "off" {
 		p.SoftGroups = c.Groups

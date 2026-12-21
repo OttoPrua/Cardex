@@ -33,7 +33,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	}
 	rows = rowsWithModel(rows)
 	if len(rows) == 0 {
-		channels, rows = candidatesFromChannels(channels)
+		channels, rows = candidatesFromChannels(channels, LoadConfig(rankingDir(ctx)).SubscriptionRouting)
 	}
 	inUse, attempts, err := globalOccupancy(ctx, db)
 	if err != nil {
@@ -446,10 +446,13 @@ const modelChannelSep = route.ChannelModelSeparator
 
 // candidatesFromChannels builds selector rows from each channel's own tier
 // and models. Shared model names are aliased per channel. Nothing is stored.
-func candidatesFromChannels(channels []model.Channel) ([]model.Channel, []model.Positioning) {
+func candidatesFromChannels(channels []model.Channel, routing SubscriptionRoutingConfig) ([]model.Channel, []model.Positioning) {
 	counts := map[string]int{}
 	for _, ch := range channels {
 		for _, name := range uniqueModels(ch.Models) {
+			if routing.ManualOnly(name) {
+				continue
+			}
 			counts[name]++
 		}
 	}
@@ -460,6 +463,9 @@ func candidatesFromChannels(channels []model.Channel) ([]model.Channel, []model.
 		names := uniqueModels(ch.Models)
 		offered := make([]string, 0, len(names))
 		for _, name := range names {
+			if routing.ManualOnly(name) {
+				continue
+			}
 			label := name
 			if counts[name] > 1 {
 				label = name + modelChannelSep + ch.ID

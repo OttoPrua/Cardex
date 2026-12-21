@@ -10,12 +10,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/positioning"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
+
+func loopManualOnlyFilter(home string) func(channelID, modelName string) bool {
+	cfg := loop.LoadConfig(home).SubscriptionRouting
+	if len(cfg.ManualOnlyModels) == 0 {
+		return nil
+	}
+	return func(_, modelName string) bool { return cfg.ManualOnly(modelName) }
+}
 
 // EventRouteNoCandidate records why a ready card was not dispatched. It is
 // written when the explanation changes, so a card that sits in ready always has
@@ -244,7 +253,7 @@ func (r *Runner) ensureStarter(ctx context.Context, db *store.Store, channels []
 		return
 	}
 	defer h.Close()
-	p, created, ok, err := h.EnsureStarter(ctx, channels)
+	p, created, ok, err := h.EnsureStarterFiltered(ctx, channels, loopManualOnlyFilter(r.Home))
 	if err != nil || !ok || !created {
 		return
 	}

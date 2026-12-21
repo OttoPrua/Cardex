@@ -486,17 +486,13 @@ func questionChangedTimes(ctx context.Context, db *store.Store, items []model.Qu
 			}
 		}
 	}
-	events, err := db.ListEvents(ctx, "")
+	latest, err := db.LatestQuestionEventTimes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, event := range events {
-		id, ok := strings.CutPrefix(event.Entity, "question:")
-		if !ok || !wanted[id] {
-			continue
-		}
-		if event.TS.After(out[id]) {
-			out[id] = event.TS
+	for id := range wanted {
+		if at := latest[id]; at.After(out[id]) {
+			out[id] = at
 		}
 	}
 	return out, nil

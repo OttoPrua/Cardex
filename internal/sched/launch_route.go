@@ -470,6 +470,10 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
 	req.SubscriptionPolicy = policy
+	balanceModeName := balanceMode(policy)
+	if bypass {
+		balanceModeName = balanceMode(r.poolPolicy(ctx, channels))
+	}
 	spikeChannelPin := probe.Kind == model.KindSpike && probe.Channel != "" && probe.Model == ""
 	var spikePinEvents []model.Event
 	if spikeChannelPin && req.SubscriptionPolicy != nil {
@@ -535,7 +539,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	}
 	rt, reason, err := chooseRoute(ctx, req)
 	if bypass {
-		bypassStrictBudgetBalance(&reason)
+		bypassStrictBudgetBalance(&reason, balanceModeName)
 	}
 	if spikeChannelPin && req.CheckPinnedPool && probe.Channel != obj.Channel &&
 		errors.Is(err, route.ErrNoCandidate) && subscriptionRefusal(reason, card, classified) != nil {
@@ -545,7 +549,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		var fallback model.RouteReason
 		rt, fallback, err = chooseRoute(ctx, req)
 		if bypass {
-			bypassStrictBudgetBalance(&fallback)
+			bypassStrictBudgetBalance(&fallback, balanceModeName)
 		}
 		for _, candidate := range reason.Filtered {
 			if !slices.Contains(fallback.Filtered, candidate) {
@@ -596,7 +600,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 		rt, reason, err2 = chooseRoute(ctx, req)
 		if bypass {
-			bypassStrictBudgetBalance(&reason)
+			bypassStrictBudgetBalance(&reason, balanceModeName)
 		}
 		if err2 == nil {
 			return rt, reason, rel, false, nil

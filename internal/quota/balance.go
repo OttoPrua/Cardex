@@ -298,6 +298,9 @@ type BalancePoolMatch struct {
 // the pool. Two pools on the same channel stay independent because each call
 // uses that pool's own match and window IDs.
 func MatchBalancePool(match BalancePoolMatch, channelID, provider, modelName string) bool {
+	if match.Provider == "" && len(match.Channels) == 0 && len(match.Models) == 0 {
+		return false
+	}
 	if match.Provider != "" && match.Provider != provider {
 		return false
 	}

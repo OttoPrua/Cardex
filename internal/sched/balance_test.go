@@ -14,6 +14,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/prompt"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
 func TestProjectBalanceOccupancyCoversReserveWindows(t *testing.T) {
@@ -223,7 +224,7 @@ func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := model.Route{Channel: "alpha", Model: "workhorse"}
-	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{ChosenPool: "alpha"}}
+	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}}
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	started := make([]bool, 2)
@@ -480,5 +481,314 @@ func TestFailoverLaunchKeepsSelectedModel(t *testing.T) {
 	}
 	if attempts[1].Route.Model == "scarce-high" {
 		t.Fatal("failover hit a manual_only model")
+	}
+}
+
+func TestBalanceIneligibleOccupancyUsesActualRoute(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	cfg := map[string]any{
+		"schedules": []any{},
+		"subscription_routing": map[string]any{
+			"balance": map[string]any{
+				"mode": "balanced", "eligible_kinds": []string{"dev"},
+				"pools": []any{
+					map[string]any{"id": "alpha", "weight": 1, "max_inflight": 1, "match": map[string]any{"channels": []string{"alpha"}, "models": []string{"workhorse"}},
+						"windows": []any{map[string]any{"id": "alpha-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.05}}},
+					map[string]any{"id": "beta", "weight": 8, "max_inflight": 1, "match": map[string]any{"channels": []string{"beta"}, "models": []string{"sidekick"}},
+						"windows": []any{map[string]any{"id": "beta-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.05}}},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "research", Objective: obj, Kind: model.KindResearch, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "research-a", Card: card.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{
+			Mode: "balanced", Applied: false, FallbackReason: "ineligible",
+			Baseline: "alpha/workhorse", Chosen: "alpha/workhorse", ChosenPool: "beta",
+		}},
+		StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["alpha"] != 1 || occ.PoolInFlight["beta"] != 0 {
+		t.Fatalf("ineligible occupancy attributed to trial pool: %+v", occ)
+	}
+	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{
+		Mode: "balanced", Applied: false, FallbackReason: "ineligible", ChosenPool: "beta",
+	}}
+	if err := r.verifyPoolAdmissionTx(ctx, db, channels, card, model.Route{Channel: "beta", Model: "sidekick"}, reason, now); err != nil {
+		t.Fatalf("ineligible admission used trial pool: %v", err)
+	}
+}
+
+func TestBalanceShadowOccupancyIgnoresUnappliedChosenPool(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	writeOccupancyConfigMode(t, r.Home, "balanced")
+	writeOccupancyConfig(t, r.Home, true)
+	card := model.Card{ID: "shadowed", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "shadow-a", Card: card.ID, Route: model.Route{Channel: "beta", Model: "sidekick"},
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode: "shadow", Applied: false, Baseline: "beta/sidekick", Chosen: "alpha/workhorse", ChosenPool: "alpha",
+		}},
+		StartedAt: now, PID: 7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["beta"] != 1 || occ.PoolInFlight["alpha"] != 0 {
+		t.Fatalf("shadow occupancy trusted unapplied chosen_pool: %+v", occ)
+	}
+}
+
+func TestManualPinBypassesBalanceAdmission(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	remain := 0.12
+	writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", now, remain)
+	holder := model.Card{ID: "holder", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning, Channel: "alpha"}
+	if err := db.CreateCard(ctx, &holder); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
+		StartedAt: now, PID: 9,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pinned := model.Card{ID: "pinned", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+	if err := db.CreateCard(ctx, &pinned); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, pinned.ID)
+	if err != nil || len(attempts) != 1 {
+		t.Fatalf("pinned card did not launch: %+v %v", attempts, err)
+	}
+	if attempts[0].Route.Channel != "alpha" || attempts[0].Outcome == model.OutcomeLaunchFailed {
+		t.Fatalf("pinned launch %+v", attempts[0])
+	}
+}
+
+func TestBalanceAdmissionConflictDoesNotThrashWorktree(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", now, 0.12)
+	writeBalanceWindow(t, r.Home, db, "beta", "beta-week", now, 0.12)
+	card := model.Card{ID: "blocked", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	orig := addWorktree
+	created := 0
+	addWorktree = func(ctx context.Context, req workspace.CreateRequest) (workspace.Worktree, error) {
+		created++
+		return orig(ctx, req)
+	}
+	t.Cleanup(func() { addWorktree = orig })
+
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objRow, err := db.GetObjective(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.launchCard(ctx, db, card, objRow, channels, rows, map[string]int{}, nil); err != nil && !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatal(err)
+	}
+	if created != 0 {
+		t.Fatalf("reserve block created a worktree: %d", created)
+	}
+	events, err := db.ListEvents(ctx, "card:"+card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = events
+
+	holder := model.Card{ID: "full", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+	if err := db.CreateCard(ctx, &holder); err != nil {
+		t.Fatal(err)
+	}
+	writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", now, 0.80)
+	writeBalanceWindow(t, r.Home, db, "beta", "beta-week", now, 0.12)
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "full-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
+		StartedAt: now, PID: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.balanceOccReady = false
+	created = 0
+	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Mode: "balanced", Applied: true, ChosenPool: "alpha"}}
+	if err := r.precheckPoolAdmission(ctx, db, channels, card, model.Route{Channel: "alpha", Model: "workhorse"}, reason); !errors.Is(err, errPoolReservationChanged) {
+		t.Fatalf("full pool precheck %v", err)
+	}
+	r.noteBalanceAdmissionConflict(ctx, db, card, model.Route{Channel: "alpha", Model: "workhorse"}, reason, channels)
+	r.noteBalanceAdmissionConflict(ctx, db, card, model.Route{Channel: "alpha", Model: "workhorse"}, reason, channels)
+	listed, err := db.ListEvents(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflicts := 0
+	for _, event := range listed {
+		if event.Type == "route_balance_admission_conflict" {
+			conflicts++
+		}
+	}
+	if conflicts != 1 {
+		t.Fatalf("conflict events %d", conflicts)
+	}
+	if _, err := r.launchCard(ctx, db, card, objRow, channels, rows, map[string]int{}, nil); err != nil && !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatal(err)
+	}
+	if created != 0 {
+		t.Fatalf("full pool launch created worktrees: %d", created)
+	}
+}
+
+func TestFinishedAttemptWithoutSnapshotReleasesAfterSettleGrace(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "nosnap", Runner: model.RunnerFake, Family: "nosnap", SourceGroup: "nosnap", Models: []string{"workhorse"}, Health: model.HealthOK, Concurrency: 2, Tier: model.TierT2}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreatePositioning(ctx, &model.Positioning{ID: "pos-nosnap", Model: "workhorse", Family: "nosnap", Tiers: []model.Tier{model.TierT2}, Preference: 1}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{
+		"schedules": []any{},
+		"subscription_routing": map[string]any{
+			"balance": map[string]any{
+				"mode": "balanced", "settle_grace": "2m",
+				"pools": []any{
+					map[string]any{"id": "nosnap", "weight": 1, "max_inflight": 1, "unknown_policy": "fallback_only",
+						"match":   map[string]any{"channels": []string{"nosnap"}, "models": []string{"workhorse"}},
+						"windows": []any{map[string]any{"id": "nosnap-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.05}}},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ended := model.Card{ID: "ended", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &ended); err != nil {
+		t.Fatal(err)
+	}
+	endedAt := now.Add(-3 * time.Minute)
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "ended-a", Card: ended.ID, Route: model.Route{Channel: "nosnap", Model: "workhorse"},
+		StartedAt: endedAt.Add(-time.Minute), EndedAt: endedAt, Outcome: model.OutcomeTestsFailed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["nosnap"] != 0 {
+		t.Fatalf("finished attempt without snapshot still occupied pool: %+v", occ)
+	}
+	for _, id := range []string{"alpha", "beta"} {
+		ch, err := db.GetChannel(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.Health = model.HealthDegraded
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := model.Card{ID: "next", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &next); err != nil {
+		t.Fatal(err)
+	}
+	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Mode: "balanced", Applied: true, ChosenPool: "nosnap"}}
+	channels, err = db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.verifyPoolAdmissionTx(ctx, db, channels, next, model.Route{Channel: "nosnap", Model: "workhorse"}, reason, now); err != nil {
+		t.Fatalf("new card blocked by pool_concurrency after settle_grace: %v", err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.ListAttempts(ctx, next.ID)
+	if err != nil || len(got) != 1 || got[0].Route.Channel != "nosnap" {
+		t.Fatalf("new card blocked by stale occupancy: %+v %v", got, err)
+	}
+}
+
+func TestStrictBudgetBypassKeepsBalanceMode(t *testing.T) {
+	reason := model.RouteReason{}
+	bypassStrictBudgetBalance(&reason, "balanced")
+	if reason.Balance == nil || reason.Balance.Mode != "balanced" || reason.Balance.FallbackReason != "strict_attempt_budget" {
+		t.Fatalf("bypass record %+v", reason.Balance)
 	}
 }

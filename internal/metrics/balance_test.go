@@ -263,3 +263,32 @@ func TestComputeBalanceLinksUnavailableQualityGateWithoutZero(t *testing.T) {
 		t.Fatal("unavailable no_progress_attempt_rate coerced")
 	}
 }
+
+func TestComputeBalanceCountsShadowReservePools(t *testing.T) {
+	db := openMetricsDB(t)
+	ctx := context.Background()
+	seedObjective(t, db, "o1")
+	mustCard(t, db, model.Card{ID: "c-shadow", Objective: "o1", Kind: model.KindDev, Title: "shadow", Status: model.CardDone, Tier: model.TierT2})
+	start := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	mustAttempt(t, db, model.Attempt{
+		ID: "a-shadow", Card: "c-shadow", Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: start, Outcome: model.OutcomePassed,
+		RouteReason: model.RouteReason{
+			Balance: &model.BalanceRecord{
+				Version: "v1", Mode: modeShadow, Applied: false, Baseline: "alpha/workhorse", Chosen: "beta/sidekick",
+				ChosenPool: "beta", Confidence: "confirmed",
+				Pools: []model.BalancePoolCandidate{
+					{PoolID: "alpha", State: "excluded", ExcludeReason: reasonBalanceReserve, TopCandidate: "alpha/workhorse"},
+					{PoolID: "beta", State: "known", TopCandidate: "beta/sidekick"},
+				},
+			},
+		},
+	})
+	report, err := ComputeBalance(ctx, db, Filter{Objective: "o1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.FamilyReserveBlocks != 1 {
+		t.Fatalf("shadow reserve blocks %d", report.FamilyReserveBlocks)
+	}
+}

@@ -49,17 +49,19 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
-	if shot, err := db.SingleShot(ctx, id); err != nil {
-		return out, err
-	} else if shot.Enabled() {
-		out.Path = "single_shot"
-		return out, nil
-	}
-	if policyBudget, err := db.StrictAttemptPolicy(ctx, card.Objective); err != nil {
-		return out, err
-	} else if policyBudget != nil {
-		out.Path = "strict_attempt_budget"
-		return out, nil
+	if policy == "balanced" {
+		if shot, err := db.SingleShot(ctx, id); err != nil {
+			return out, err
+		} else if shot.Enabled() {
+			out.Path = "single_shot"
+			return out, nil
+		}
+		if policyBudget, err := db.StrictAttemptPolicy(ctx, card.Objective); err != nil {
+			return out, err
+		} else if policyBudget != nil {
+			out.Path = "strict_attempt_budget"
+			return out, nil
+		}
 	}
 	channels, err := db.ListChannels(ctx)
 	if err != nil {

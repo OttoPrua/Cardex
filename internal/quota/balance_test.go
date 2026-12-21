@@ -217,3 +217,9 @@ func TestMatchBalancePoolEmptyAllowlist(t *testing.T) {
 		t.Fatal("channel outside pool must not participate")
 	}
 }
+
+func TestMatchBalancePoolEmptyMatchNeverMatches(t *testing.T) {
+	if MatchBalancePool(BalancePoolMatch{}, "ch", "prov", "workhorse") {
+		t.Fatal("empty match must not participate")
+	}
+}

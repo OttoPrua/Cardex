@@ -87,7 +87,7 @@ func TestBalanceTailReserveOmittedAndExplicit(t *testing.T) {
 		return quota.EffectiveHardReserve(specs[0], 0, now.Add(ttl), now)
 	}
 
-	omitted := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h"}]}]}}}`)
+	omitted := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","match":{"channels":["ch"]},"windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h"}]}]}}}`)
 	if omitted.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve != nil {
 		t.Fatalf("omitted tail_reserve was stored as %v", omitted.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve)
 	}
@@ -97,7 +97,7 @@ func TestBalanceTailReserveOmittedAndExplicit(t *testing.T) {
 		}
 	}
 
-	explicit := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"24h","tail_reserve":0.05}]}]}}}`)
+	explicit := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","match":{"channels":["ch"]},"windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"24h","tail_reserve":0.05}]}]}}}`)
 	for _, tc := range []struct {
 		ttl  time.Duration
 		want float64
@@ -113,7 +113,7 @@ func TestBalanceTailReserveOmittedAndExplicit(t *testing.T) {
 		}
 	}
 
-	zero := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"24h","tail_reserve":0}]}]}}}`)
+	zero := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","match":{"channels":["ch"]},"windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"24h","tail_reserve":0}]}]}}}`)
 	if zero.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve == nil || *zero.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve != 0 {
 		t.Fatalf("explicit zero tail_reserve %+v", zero.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve)
 	}
@@ -122,8 +122,8 @@ func TestBalanceTailReserveOmittedAndExplicit(t *testing.T) {
 	}
 
 	for _, raw := range []string{
-		`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_reserve":-0.01}]}]}}}`,
-		`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_reserve":0.16}]}]}}}`,
+		`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","match":{"channels":["ch"]},"windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_reserve":-0.01}]}]}}}`,
+		`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","match":{"channels":["ch"]},"windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_reserve":0.16}]}]}}}`,
 	} {
 		cfg := write(raw)
 		if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), "invalid subscription_routing.balance") {
@@ -148,6 +148,17 @@ func TestBalanceDemoteDefaultsAndFailSafe(t *testing.T) {
 	cfg = write(`{"subscription_routing":{"balance":{"mode":"balanced","demote_factor":1.5,"pools":[{"id":"alpha","match":{"channels":["ch"],"models":["workhorse"]},"windows":[{"id":"week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}}`)
 	if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), "invalid subscription_routing.balance") {
 		t.Fatalf("illegal demote_factor did not fail safe: %+v %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
+	}
+}
+
+func TestBalanceEmptyMatchRejected(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"all","match":{},"windows":[{"id":"week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig(home)
+	if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), "invalid subscription_routing.balance") {
+		t.Fatalf("empty match did not fail safe: %+v %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
 	}
 }
 

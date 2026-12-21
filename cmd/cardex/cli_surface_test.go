@@ -109,6 +109,7 @@ func TestCommandHelpNamesPurposeAndParameters(t *testing.T) {
 		{[]string{"schedule", "list", "--help"}, []string{"--json"}},
 		{[]string{"schedule", "run", "--help"}, []string{"<name>"}},
 		{[]string{"scorecard", "--help"}, []string{"no command arguments"}},
+		{[]string{"metrics", "--help"}, []string{"--objective", "--since", "--until", "tokens_per_frozen_node", "no_progress_attempt_rate", "research_reuse_rate", "tier_borrow_rate"}},
 		{[]string{"import-legacy", "--help"}, []string{"<v1-home>", "-dry-run"}},
 		{[]string{"doctor", "--help"}, []string{"no command arguments"}},
 		{[]string{"host", "--help"}, []string{"<attempt-id>"}},

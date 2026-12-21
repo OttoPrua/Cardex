@@ -17,7 +17,7 @@ if [[ -n "$(git status --porcelain)" ]]; then
   echo "native receipt requires a clean candidate" >&2; exit 2
 fi
 t=$(mktemp -d)
-trap 'rm -rf -- "$t"' EXIT
+trap 'chmod -R u+w -- "$t" 2>/dev/null || true; rm -rf -- "$t"' EXIT
 mkdir -p "$t"/{home,config,tmp,data,cache}
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror scripts/testdata/single-shot-no-sockets-linux-amd64.c -o "$t/offline"
 offline() {

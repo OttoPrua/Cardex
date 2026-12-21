@@ -132,6 +132,25 @@ func TestBalanceTailReserveOmittedAndExplicit(t *testing.T) {
 	}
 }
 
+func TestBalanceDemoteDefaultsAndFailSafe(t *testing.T) {
+	home := t.TempDir()
+	write := func(raw string) Config {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(home)
+	}
+	cfg := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"alpha","match":{"channels":["ch"],"models":["workhorse"]},"windows":[{"id":"week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}}`)
+	if cfg.SubscriptionRouting.Balance.DemoteBehavior != "factor" || cfg.SubscriptionRouting.Balance.DemoteFactor != 0.25 || cfg.SubscriptionRouting.Balance.InflightPenalty != 0.2 {
+		t.Fatalf("defaults %+v", cfg.SubscriptionRouting.Balance)
+	}
+	cfg = write(`{"subscription_routing":{"balance":{"mode":"balanced","demote_factor":1.5,"pools":[{"id":"alpha","match":{"channels":["ch"],"models":["workhorse"]},"windows":[{"id":"week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}}`)
+	if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), "invalid subscription_routing.balance") {
+		t.Fatalf("illegal demote_factor did not fail safe: %+v %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
+	}
+}
+
 func TestCandidatesFromChannelsSkipsManualOnly(t *testing.T) {
 	channels := []model.Channel{{ID: "ch", Tier: model.TierT2, Models: []string{"scarce-high", "workhorse"}}}
 	_, rows := candidatesFromChannels(channels, SubscriptionRoutingConfig{})

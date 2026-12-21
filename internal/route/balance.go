@@ -1,0 +1,619 @@
+package route
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"math"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+)
+
+const (
+	balanceRecordVersion  = "v1"
+	balanceHashPrefix     = "cardex-balance-v1:"
+	defaultInflightLambda = 0.2
+	defaultDemoteFactor   = 0.25
+)
+
+func applyBalance(req Request, kept []ranked, reason *model.RouteReason, now time.Time) ([]ranked, error) {
+	policy := balancePolicy(req)
+	if policy == nil || policy.Mode == "" || policy.Mode == "off" {
+		return kept, nil
+	}
+	baseline := slices.Clone(kept)
+	record, chosen, filtered, applied := trialBalance(req, policy, baseline, now)
+	record.Mode = policy.Mode
+	record.AttemptIndex = req.AttemptIndex
+	record.Baseline = rankedKey(baseline[0])
+	if policy.Mode == "shadow" {
+		record.Applied = false
+		if chosen.ch.ID != "" {
+			record.Chosen = rankedKey(chosen)
+		} else {
+			record.Chosen = record.Baseline
+		}
+		reason.Balance = record
+		return baseline, nil
+	}
+	if !balanceEligible(policy, req.Card, baseline[0].tier) {
+		record.Applied = false
+		record.Chosen = record.Baseline
+		record.FallbackReason = "ineligible"
+		reason.Balance = record
+		return baseline, nil
+	}
+	if len(filtered) > 0 {
+		reason.Filtered = append(reason.Filtered, filtered...)
+	}
+	if chosen.ch.ID == "" {
+		record.Applied = false
+		record.Chosen = ""
+		reason.Balance = record
+		return nil, ErrNoCandidate
+	}
+	record.Applied = applied
+	record.Chosen = rankedKey(chosen)
+	reason.Balance = record
+	return reorderKept(baseline, chosen, filtered), nil
+}
+
+func balancePolicy(req Request) *BalancePolicy {
+	if req.SubscriptionPolicy == nil {
+		return nil
+	}
+	return req.SubscriptionPolicy.Balance
+}
+
+func trialBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Time) (*model.BalanceRecord, ranked, []model.FilteredCandidate, bool) {
+	record := &model.BalanceRecord{Version: balanceRecordVersion, Confidence: "unknown"}
+	boosted, ordinary := splitBoost(kept)
+	var filtered []model.FilteredCandidate
+	if winner, pools, groupFiltered, ok := balanceGroup(req, policy, boosted, now); ok {
+		record.Pools = pools
+		fillChosen(req, policy, record, winner, pools, now)
+		return record, winner, groupFiltered, true
+	} else if len(boosted) > 0 {
+		record.Pools = pools
+		filtered = append(filtered, groupFiltered...)
+		winner, fallbackPools, fallbackFiltered, ok := fallbackGroup(req, policy, boosted, now)
+		filtered = append(filtered, fallbackFiltered...)
+		record.Pools = mergePoolRecords(record.Pools, fallbackPools)
+		if ok {
+			record.FallbackReason = "known_pools_unavailable"
+			fillChosen(req, policy, record, winner, record.Pools, now)
+			return record, winner, uniqueFiltered(filtered), false
+		}
+	}
+	if winner, pools, groupFiltered, ok := balanceGroup(req, policy, ordinary, now); ok {
+		record.Pools = mergePoolRecords(record.Pools, pools)
+		fillChosen(req, policy, record, winner, record.Pools, now)
+		return record, winner, uniqueFiltered(append(filtered, groupFiltered...)), true
+	} else if len(ordinary) > 0 {
+		record.Pools = mergePoolRecords(record.Pools, pools)
+		filtered = append(filtered, groupFiltered...)
+	}
+	winner, pools, fallbackFiltered, applied, fallback := fallbackBalance(req, policy, ordinaryOrKept(ordinary, kept), now)
+	filtered = append(filtered, fallbackFiltered...)
+	if len(record.Pools) == 0 {
+		record.Pools = pools
+	} else {
+		record.Pools = mergePoolRecords(record.Pools, pools)
+	}
+	record.FallbackReason = fallback
+	if winner.ch.ID != "" {
+		fillChosen(req, policy, record, winner, record.Pools, now)
+	}
+	return record, winner, uniqueFiltered(filtered), applied
+}
+
+func ordinaryOrKept(ordinary, kept []ranked) []ranked {
+	if len(ordinary) > 0 {
+		return ordinary
+	}
+	return kept
+}
+
+func fallbackGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
+	if len(group) == 0 {
+		return ranked{}, nil, nil, false
+	}
+	pools, filtered := aggregatePools(req, policy, group, now, true)
+	excluded := filteredKeys(filtered)
+	for _, item := range group {
+		if excluded[rankedKey(item)] {
+			continue
+		}
+		id := poolIDFor(req, policy, item)
+		if id == "" {
+			return item, pools, filtered, true
+		}
+		pool := poolByID(pools, id)
+		if pool != nil && pool.State == "unknown" && unknownPolicy(policy, id) == "fallback_only" {
+			return item, pools, filtered, true
+		}
+	}
+	return ranked{}, pools, filtered, false
+}
+
+func balanceGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
+	if len(group) == 0 {
+		return ranked{}, nil, nil, false
+	}
+	band := preferenceBand(group)
+	pools, filtered := aggregatePools(req, policy, band, now, true)
+	winnerPool, ok := pickWeightedPool(req, pools)
+	if !ok {
+		return ranked{}, pools, filtered, false
+	}
+	for _, item := range band {
+		if poolIDFor(req, policy, item) == winnerPool {
+			return item, pools, filtered, true
+		}
+	}
+	return ranked{}, pools, filtered, false
+}
+
+func fallbackBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool, string) {
+	pools, filtered := aggregatePools(req, policy, kept, now, true)
+	excluded := filteredKeys(filtered)
+	var fallback ranked
+	found := false
+	for _, item := range kept {
+		if excluded[rankedKey(item)] {
+			continue
+		}
+		id := poolIDFor(req, policy, item)
+		if id == "" {
+			fallback, found = item, true
+			break
+		}
+		pool := poolByID(pools, id)
+		if pool != nil && pool.State == "unknown" && unknownPolicy(policy, id) == "fallback_only" {
+			fallback, found = item, true
+			break
+		}
+	}
+	if found {
+		return fallback, pools, filtered, false, "known_pools_unavailable"
+	}
+	if len(kept) > 0 && len(filtered) == len(uniqueKeys(kept)) {
+		return ranked{}, pools, filtered, false, ReasonBalanceReserve
+	}
+	if len(kept) > 0 {
+		return kept[0], pools, filtered, false, "known_pools_unavailable"
+	}
+	return ranked{}, pools, filtered, false, "known_pools_unavailable"
+}
+
+func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time.Time, enforce bool) ([]model.BalancePoolCandidate, []model.FilteredCandidate) {
+	order := []string{}
+	members := map[string][]ranked{}
+	unmanaged := []ranked{}
+	for _, item := range items {
+		id := poolIDFor(req, policy, item)
+		if id == "" {
+			unmanaged = append(unmanaged, item)
+			continue
+		}
+		if _, ok := members[id]; !ok {
+			order = append(order, id)
+		}
+		members[id] = append(members[id], item)
+	}
+	slices.Sort(order)
+	var pools []model.BalancePoolCandidate
+	var filtered []model.FilteredCandidate
+	for _, id := range order {
+		pool := poolConfig(policy, id)
+		group := members[id]
+		top := group[0]
+		cand := model.BalancePoolCandidate{
+			PoolID: id, TopCandidate: rankedKey(top), InFlightCount: poolInFlight(req, id),
+		}
+		eval, reserved := evaluatePool(req, pool, top, now)
+		fillPoolEval(&cand, eval, reserved)
+		switch {
+		case pool.MaxInflight > 0 && cand.InFlightCount >= pool.MaxInflight:
+			cand.State = "excluded"
+			cand.ExcludeReason = ReasonPoolConcurrency
+		case eval.State != quota.SignalUsable || eval.Remaining == nil || eval.Available == nil:
+			cand.State = "unknown"
+			cand.Remaining, cand.Available, cand.HardReserve = nil, nil, nil
+			if unknownPolicy(policy, id) == "exclude" && enforce {
+				cand.State = "excluded"
+				cand.ExcludeReason = eval.Reason
+				if cand.ExcludeReason == "" {
+					cand.ExcludeReason = ReasonUnknownQuota
+				}
+			}
+		case !eval.Eligible:
+			cand.State = "excluded"
+			cand.ExcludeReason = ReasonBalanceReserve
+		default:
+			cand.State = "known"
+			cand.Weight = poolWeight(policy, pool, eval, group, cand.InFlightCount)
+		}
+		if cand.State == "excluded" && enforce {
+			for _, item := range group {
+				filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: cand.ExcludeReason})
+			}
+		}
+		pools = append(pools, cand)
+	}
+	if len(unmanaged) > 0 {
+		pools = append(pools, model.BalancePoolCandidate{
+			PoolID: "unmanaged", State: "unmanaged", TopCandidate: rankedKey(unmanaged[0]),
+		})
+	}
+	assignShares(pools)
+	return pools, filtered
+}
+
+func evaluatePool(req Request, pool BalancePool, top ranked, now time.Time) (quota.PoolBalanceEval, float64) {
+	sig := quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonMissing}
+	if req.SubscriptionPolicy != nil {
+		if got, ok := req.SubscriptionPolicy.Signals[top.ch.ID]; ok {
+			sig = got
+		}
+	}
+	redline := top.ch.Redline
+	if redline == 0 && req.SubscriptionPolicy != nil {
+		redline = req.SubscriptionPolicy.DefaultRedline
+	}
+	reserved := poolReserved(req, pool.ID)
+	return quota.EvaluatePoolBalance(pool.ID, sig, redline, poolSpecs(pool), reserved, top.tier, now), bottleneckReserved(reserved, pool)
+}
+
+func poolWeight(policy *BalancePolicy, pool BalancePool, eval quota.PoolBalanceEval, group []ranked, inflight int) float64 {
+	base := pool.Weight
+	if base <= 0 {
+		base = 1
+	}
+	demote := 1.0
+	if groupDemoted(group) {
+		demote = policy.DemoteFactor
+		if demote <= 0 {
+			demote = defaultDemoteFactor
+		}
+	}
+	minV := math.Inf(1)
+	for _, window := range eval.Windows {
+		if window.State != quota.WindowKnown {
+			return 0
+		}
+		if window.Throughput < minV {
+			minV = window.Throughput
+		}
+	}
+	if math.IsInf(minV, 1) || minV <= 0 {
+		return 0
+	}
+	lambda := policy.InflightPenalty
+	if lambda == 0 {
+		lambda = defaultInflightLambda
+	}
+	return base * demote * minV * (1 / (1 + lambda*float64(inflight)))
+}
+
+func pickWeightedPool(req Request, pools []model.BalancePoolCandidate) (string, bool) {
+	bestID := ""
+	bestKey := math.Inf(1)
+	total := 0.0
+	for i := range pools {
+		if pools[i].State != "known" || pools[i].Weight <= 0 {
+			continue
+		}
+		total += pools[i].Weight
+		u := balanceUnit(req.Card.ID, req.AttemptIndex, pools[i].PoolID)
+		key := -math.Log(u) / pools[i].Weight
+		pools[i].HashKey = cloneFloat64(key)
+		if key < bestKey || (key == bestKey && (bestID == "" || pools[i].PoolID < bestID)) {
+			bestKey, bestID = key, pools[i].PoolID
+		}
+	}
+	if bestID == "" || total <= 0 {
+		return "", false
+	}
+	assignShares(pools)
+	return bestID, true
+}
+
+func balanceUnit(cardID string, attempt int, poolID string) float64 {
+	sum := sha256.Sum256([]byte(balanceHashPrefix + cardID + ":" + strconv.Itoa(attempt) + ":" + poolID))
+	u := binary.BigEndian.Uint64(sum[:8])
+	return (float64(u) + 1.0) / (float64(^uint64(0)) + 2.0)
+}
+
+func assignShares(pools []model.BalancePoolCandidate) {
+	total := 0.0
+	for _, pool := range pools {
+		if pool.State == "known" && pool.Weight > 0 {
+			total += pool.Weight
+		}
+	}
+	if total <= 0 {
+		return
+	}
+	for i := range pools {
+		if pools[i].State == "known" && pools[i].Weight > 0 {
+			pools[i].Share = pools[i].Weight / total
+		}
+	}
+}
+
+func fillChosen(req Request, policy *BalancePolicy, record *model.BalanceRecord, chosen ranked, pools []model.BalancePoolCandidate, now time.Time) {
+	record.Chosen = rankedKey(chosen)
+	id := poolIDFor(req, policy, chosen)
+	if id == "" {
+		id = "unmanaged"
+	}
+	record.ChosenPool = id
+	for _, pool := range pools {
+		if pool.PoolID != id {
+			continue
+		}
+		record.BottleneckWindow = pool.BottleneckWindow
+		record.Remaining = cloneFloatPtr(pool.Remaining)
+		record.HardReserve = cloneFloatPtr(pool.HardReserve)
+		record.InFlightReserved = cloneFloatPtr(pool.InFlightReserved)
+		record.Available = cloneFloatPtr(pool.Available)
+		if pool.Weight > 0 {
+			record.Weight = cloneFloat64(pool.Weight)
+		}
+		if pool.Share > 0 {
+			record.Share = cloneFloat64(pool.Share)
+		}
+		if pool.State == "known" {
+			record.Confidence = "confirmed"
+		} else {
+			record.Confidence = "unknown"
+			record.Remaining, record.Available = nil, nil
+		}
+		break
+	}
+	if id == "unmanaged" || policy == nil {
+		return
+	}
+	eval, _ := evaluatePool(req, poolConfig(policy, id), chosen, now)
+	for _, window := range eval.Windows {
+		if window.ID != eval.Bottleneck && window.Period != eval.Bottleneck {
+			continue
+		}
+		if window.State == quota.WindowKnown {
+			record.EstimatedCost = cloneFloat64(window.EstimatedCost)
+			if !window.ResetAt.IsZero() {
+				record.HoursUntilReset = cloneFloat64(window.ResetAt.Sub(now).Hours())
+			}
+		}
+		break
+	}
+}
+
+func uniqueFiltered(filtered []model.FilteredCandidate) []model.FilteredCandidate {
+	seen := map[string]bool{}
+	var out []model.FilteredCandidate
+	for _, item := range filtered {
+		key := item.Channel + "/" + item.Model + "/" + item.Reason
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func fillPoolEval(cand *model.BalancePoolCandidate, eval quota.PoolBalanceEval, reserved float64) {
+	cand.BottleneckWindow = eval.Bottleneck
+	cand.Remaining = cloneFloatPtr(eval.Remaining)
+	cand.Available = cloneFloatPtr(eval.Available)
+	if reserved != 0 {
+		cand.InFlightReserved = cloneFloat64(reserved)
+	}
+	for _, window := range eval.Windows {
+		if window.ID == eval.Bottleneck || window.Period == eval.Bottleneck {
+			if window.State == quota.WindowKnown {
+				cand.HardReserve = cloneFloat64(window.HardReserve)
+			}
+			break
+		}
+	}
+}
+
+func reorderKept(baseline []ranked, chosen ranked, filtered []model.FilteredCandidate) []ranked {
+	skip := filteredKeys(filtered)
+	out := make([]ranked, 0, len(baseline))
+	out = append(out, chosen)
+	for _, item := range baseline {
+		key := rankedKey(item)
+		if key == rankedKey(chosen) || skip[key] {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func splitBoost(kept []ranked) (boosted, ordinary []ranked) {
+	for _, item := range kept {
+		if item.boosted || item.ruleAction == RuleBoost {
+			boosted = append(boosted, item)
+		} else {
+			ordinary = append(ordinary, item)
+		}
+	}
+	return boosted, ordinary
+}
+
+func preferenceBand(items []ranked) []ranked {
+	minPref := items[0].pref
+	for _, item := range items[1:] {
+		if item.pref < minPref {
+			minPref = item.pref
+		}
+	}
+	var band []ranked
+	for _, item := range items {
+		if item.pref == minPref {
+			band = append(band, item)
+		}
+	}
+	return band
+}
+
+func poolIDFor(req Request, policy *BalancePolicy, item ranked) string {
+	provider := candidateProvider(req, item.ch)
+	name := SubscriptionModelName(item.modelName, item.ch.ID)
+	for _, pool := range policy.Pools {
+		if quota.MatchBalancePool(quota.BalancePoolMatch{
+			Channels: pool.Match.Channels, Provider: pool.Match.Provider, Models: pool.Match.Models,
+		}, item.ch.ID, provider, name) {
+			return pool.ID
+		}
+	}
+	return ""
+}
+
+func candidateProvider(req Request, ch model.Channel) string {
+	if req.SubscriptionPolicy == nil {
+		return ""
+	}
+	if sig, ok := req.SubscriptionPolicy.Signals[ch.ID]; ok {
+		return sig.Provider
+	}
+	return ""
+}
+
+func poolConfig(policy *BalancePolicy, id string) BalancePool {
+	for _, pool := range policy.Pools {
+		if pool.ID == id {
+			return pool
+		}
+	}
+	return BalancePool{ID: id, Weight: 1, UnknownPolicy: "fallback_only"}
+}
+
+func unknownPolicy(policy *BalancePolicy, id string) string {
+	pool := poolConfig(policy, id)
+	if pool.UnknownPolicy == "" {
+		return "fallback_only"
+	}
+	return pool.UnknownPolicy
+}
+
+func poolSpecs(pool BalancePool) []quota.WindowReserveSpec {
+	out := make([]quota.WindowReserveSpec, 0, len(pool.Windows))
+	for _, window := range pool.Windows {
+		out = append(out, quota.WindowReserveSpec{
+			ID: window.ID, Period: window.Period, Reserve: window.Reserve, TailRampStart: window.TailRampStart,
+			TailWithin: window.TailWithin, TailReserve: cloneFloatPtr(window.TailReserve), EstimatedCost: window.EstimatedCost,
+			CostByTier: window.CostByTier, MinHorizon: window.MinHorizon,
+		})
+	}
+	return out
+}
+
+func poolInFlight(req Request, poolID string) int {
+	if req.SubscriptionPolicy == nil || req.SubscriptionPolicy.PoolInFlight == nil {
+		return 0
+	}
+	return req.SubscriptionPolicy.PoolInFlight[poolID]
+}
+
+func poolReserved(req Request, poolID string) map[string]float64 {
+	if req.SubscriptionPolicy == nil || req.SubscriptionPolicy.PoolReserved == nil {
+		return nil
+	}
+	return req.SubscriptionPolicy.PoolReserved[poolID]
+}
+
+func bottleneckReserved(reserved map[string]float64, pool BalancePool) float64 {
+	if len(reserved) == 0 {
+		return 0
+	}
+	for _, window := range pool.Windows {
+		if v, ok := reserved[window.ID]; ok {
+			return v
+		}
+		if v, ok := reserved[window.Period]; ok {
+			return v
+		}
+	}
+	return 0
+}
+
+func groupDemoted(group []ranked) bool {
+	if len(group) == 0 {
+		return false
+	}
+	return group[0].ruleAction == RuleDemote
+}
+
+func balanceEligible(policy *BalancePolicy, card model.Card, tier model.Tier) bool {
+	if len(policy.EligibleKinds) > 0 && !slices.Contains(policy.EligibleKinds, string(card.Kind)) {
+		return false
+	}
+	if len(policy.EligibleTiers) > 0 && !slices.Contains(policy.EligibleTiers, string(tier)) {
+		return false
+	}
+	return true
+}
+
+func rankedKey(item ranked) string {
+	return item.ch.ID + "/" + item.modelName
+}
+
+func filteredKeys(filtered []model.FilteredCandidate) map[string]bool {
+	out := map[string]bool{}
+	for _, item := range filtered {
+		out[item.Channel+"/"+item.Model] = true
+	}
+	return out
+}
+
+func uniqueKeys(items []ranked) map[string]bool {
+	out := map[string]bool{}
+	for _, item := range items {
+		out[rankedKey(item)] = true
+	}
+	return out
+}
+
+func poolByID(pools []model.BalancePoolCandidate, id string) *model.BalancePoolCandidate {
+	for i := range pools {
+		if pools[i].PoolID == id {
+			return &pools[i]
+		}
+	}
+	return nil
+}
+
+func mergePoolRecords(a, b []model.BalancePoolCandidate) []model.BalancePoolCandidate {
+	seen := map[string]bool{}
+	var out []model.BalancePoolCandidate
+	for _, pool := range append(a, b...) {
+		if seen[pool.PoolID] {
+			continue
+		}
+		seen[pool.PoolID] = true
+		out = append(out, pool)
+	}
+	return out
+}
+
+func cloneFloat64(v float64) *float64 {
+	copied := v
+	return &copied
+}
+
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}

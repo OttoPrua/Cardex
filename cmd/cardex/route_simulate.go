@@ -29,13 +29,13 @@ func inspectRoutes(home string, read func(string, *store.Store) error) error {
 }
 
 func routeSimulate(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("route simulate", "preview automatic routes and subscription rules (including release_within) without changing the store", "<card> [--policy current|soft|full] [--json]", stdout, stderr)
-	policy := fs.String("policy", "full", "compare current with soft or full; current runs no comparison")
+	fs := newFlagSet("route simulate", "preview automatic routes and subscription rules (including release_within) without changing the store", "<card> [--policy current|soft|full|balanced] [--json]", stdout, stderr)
+	policy := fs.String("policy", "full", "compare current with soft, full, or balanced; current runs no comparison")
 	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
 		return code
 	}
-	if fs.NArg() != 1 || (*policy != "current" && *policy != "soft" && *policy != "full") {
-		fmt.Fprintln(stderr, "route simulate <card> [--policy current|soft|full] [--json]")
+	if fs.NArg() != 1 || (*policy != "current" && *policy != "soft" && *policy != "full" && *policy != "balanced") {
+		fmt.Fprintln(stderr, "route simulate <card> [--policy current|soft|full|balanced] [--json]")
 		return 2
 	}
 	var result sched.RouteSimulation

@@ -59,6 +59,7 @@ type Request struct {
 	Classified    model.Tier          // 入队分级结果。卡上已有 tier 时不用。
 	UnknownQuota  string              // allow 或 exclude，空为 allow。
 	Now           time.Time           // 判断封锁和 Pace 的时刻；零值用 time.Now。
+	AttemptIndex  int                 // 本卡已有 attempts 数，供均衡哈希分散重试。
 
 	SubscriptionPolicy *SubscriptionPolicy
 	CheckPinnedPool    bool // Internal pins enforce pool exclusions and, for Spike, subscription rules.

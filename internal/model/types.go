@@ -176,6 +176,49 @@ type RouteReason struct {
 	RequestedTier     Tier                   `json:"requested_tier,omitempty"`
 	ActualTier        Tier                   `json:"actual_tier,omitempty"`
 	BorrowReason      string                 `json:"borrow_reason,omitempty"`
+	Balance           *BalanceRecord         `json:"balance,omitempty"`
+}
+
+// BalanceRecord explains one balanced-consumption trial or applied choice.
+// Unknown quota fields stay nil; they are never coerced to 0 or 1.
+type BalanceRecord struct {
+	Version               string                 `json:"version"`
+	Mode                  string                 `json:"mode"`
+	Applied               bool                   `json:"applied"`
+	AttemptIndex          int                    `json:"attempt_index"`
+	Baseline              string                 `json:"baseline"`
+	Chosen                string                 `json:"chosen"`
+	ChosenPool            string                 `json:"chosen_pool,omitempty"`
+	BottleneckWindow      string                 `json:"bottleneck_window,omitempty"`
+	Remaining             *float64               `json:"remaining,omitempty"`
+	HardReserve           *float64               `json:"hard_reserve,omitempty"`
+	InFlightReserved      *float64               `json:"in_flight_reserved,omitempty"`
+	Available             *float64               `json:"available,omitempty"`
+	EstimatedCost         *float64               `json:"estimated_cost,omitempty"`
+	HoursUntilReset       *float64               `json:"hours_until_reset,omitempty"`
+	Confidence            string                 `json:"confidence,omitempty"`
+	Weight                *float64               `json:"weight,omitempty"`
+	Share                 *float64               `json:"share,omitempty"`
+	FallbackReason        string                 `json:"fallback_reason,omitempty"`
+	SuppressedRuleActions []string               `json:"suppressed_rule_actions,omitempty"`
+	Pools                 []BalancePoolCandidate `json:"pools,omitempty"`
+}
+
+// BalancePoolCandidate is one logical pool after admission and weighting.
+type BalancePoolCandidate struct {
+	PoolID           string   `json:"pool_id"`
+	State            string   `json:"state"`
+	ExcludeReason    string   `json:"exclude_reason,omitempty"`
+	BottleneckWindow string   `json:"bottleneck_window,omitempty"`
+	Remaining        *float64 `json:"remaining,omitempty"`
+	HardReserve      *float64 `json:"hard_reserve,omitempty"`
+	InFlightReserved *float64 `json:"in_flight_reserved,omitempty"`
+	Available        *float64 `json:"available,omitempty"`
+	InFlightCount    int      `json:"in_flight_count"`
+	Weight           float64  `json:"weight"`
+	Share            float64  `json:"share"`
+	HashKey          *float64 `json:"hash_key,omitempty"`
+	TopCandidate     string   `json:"top_candidate,omitempty"`
 }
 
 type SubscriptionRuleHit struct {

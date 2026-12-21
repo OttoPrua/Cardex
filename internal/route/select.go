@@ -139,6 +139,10 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrNoCandidate
 	}
 	kept = sub.order(kept, &reason)
+	kept, balanceErr := applyBalance(req, kept, &reason, now)
+	if balanceErr != nil {
+		return model.Route{}, reason, balanceErr
+	}
 	if kept[0].tier != tier && borrowReason != "" {
 		reason.RequestedTier = tier
 		reason.ActualTier = kept[0].tier

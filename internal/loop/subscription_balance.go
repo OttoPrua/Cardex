@@ -28,6 +28,8 @@ type BalanceConfig struct {
 	SettleGrace     time.Duration
 	UnmanagedPolicy string
 	MinHorizonHours map[string]float64
+	DemoteBehavior  string
+	DemoteFactor    float64
 	Pools           []BalancePoolConfig
 }
 
@@ -70,6 +72,9 @@ func defaultBalanceConfig() BalanceConfig {
 		Mode:            "off",
 		UnmanagedPolicy: "fallback_only",
 		MinHorizonHours: map[string]float64{"5h": 1, "daily": 2, "weekly": 6, "monthly": 24},
+		InflightPenalty: 0.2,
+		DemoteBehavior:  "factor",
+		DemoteFactor:    0.25,
 	}
 }
 
@@ -104,6 +109,8 @@ func parseBalanceConfig(raw json.RawMessage, warnings *[]string) BalanceConfig {
 		SettleGrace     string             `json:"settle_grace"`
 		UnmanagedPolicy string             `json:"unmanaged_policy"`
 		MinHorizonHours map[string]float64 `json:"min_horizon_hours"`
+		DemoteBehavior  string             `json:"demote_behavior"`
+		DemoteFactor    *float64           `json:"demote_factor"`
 		Pools           []json.RawMessage  `json:"pools"`
 	}{Mode: "off", UnmanagedPolicy: "fallback_only"}
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -160,6 +167,21 @@ func parseBalanceConfig(raw json.RawMessage, warnings *[]string) BalanceConfig {
 		body.UnmanagedPolicy = "fallback_only"
 	}
 	c.UnmanagedPolicy = body.UnmanagedPolicy
+	if body.DemoteBehavior == "" {
+		body.DemoteBehavior = "factor"
+	}
+	if body.DemoteBehavior != "factor" {
+		warn("invalid subscription_routing.balance.demote_behavior")
+		body.DemoteBehavior = "factor"
+	}
+	c.DemoteBehavior = body.DemoteBehavior
+	if body.DemoteFactor != nil {
+		if *body.DemoteFactor <= 0 || *body.DemoteFactor > 1 {
+			warn("invalid subscription_routing.balance.demote_factor")
+		} else {
+			c.DemoteFactor = *body.DemoteFactor
+		}
+	}
 	if len(body.MinHorizonHours) > 0 {
 		for period, hours := range body.MinHorizonHours {
 			if !slices.Contains([]string{"5h", "daily", "weekly", "monthly"}, period) || hours <= 0 {
@@ -371,6 +393,7 @@ func balancePolicyFrom(c BalanceConfig) *route.BalancePolicy {
 		EligibleTiers: append([]string(nil), c.EligibleTiers...), InflightPenalty: c.InflightPenalty,
 		SettleGrace: c.SettleGrace, UnmanagedPolicy: c.UnmanagedPolicy,
 		MinHorizonHours: mapsCloneFloat(c.MinHorizonHours),
+		DemoteBehavior:  c.DemoteBehavior, DemoteFactor: c.DemoteFactor,
 	}
 	for _, pool := range c.Pools {
 		item := route.BalancePool{

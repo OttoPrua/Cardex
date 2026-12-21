@@ -22,6 +22,7 @@ type RouteSimulation struct {
 	Current      *SimulatedRoute            `json:"current,omitempty"`
 	Soft         *SimulatedRoute            `json:"soft,omitempty"`
 	Full         *SimulatedRoute            `json:"full,omitempty"`
+	Balanced     *SimulatedRoute            `json:"balanced,omitempty"`
 	Diverged     bool                       `json:"diverged"`
 	Signals      []quota.SubscriptionStatus `json:"signals,omitempty"`
 	PoolRefusals []model.FilteredCandidate  `json:"pool_refusals,omitempty"`
@@ -47,6 +48,18 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	obj, err := db.GetObjective(ctx, card.Objective)
 	if err != nil {
 		return out, err
+	}
+	if shot, err := db.SingleShot(ctx, id); err != nil {
+		return out, err
+	} else if shot.Enabled() {
+		out.Path = "single_shot"
+		return out, nil
+	}
+	if policyBudget, err := db.StrictAttemptPolicy(ctx, card.Objective); err != nil {
+		return out, err
+	} else if policyBudget != nil {
+		out.Path = "strict_attempt_budget"
+		return out, nil
 	}
 	channels, err := db.ListChannels(ctx)
 	if err != nil {
@@ -136,7 +149,11 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	}
 	now := r.now()
 	out.Signals = quota.SubscriptionStatuses(r.Home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
-	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse}, card, now))
+	cardAttempts, err := db.ListAttempts(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse, AttemptIndex: len(cardAttempts)}, card, now))
 	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {
 		req.SubscriptionPolicy = loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
 		picked, reason, err := route.Select(ctx, req)
@@ -149,6 +166,18 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	}
 	out.Current, err = run(cfg)
 	if err != nil || policy == "current" {
+		return out, err
+	}
+	if policy == "balanced" {
+		trial := cfg
+		trial.Balance.Mode = "balanced"
+		if trial.Balance.UnmanagedPolicy == "" {
+			trial.Balance.UnmanagedPolicy = "fallback_only"
+		}
+		out.Balanced, err = run(trial)
+		if err == nil && out.Current != nil && out.Balanced != nil {
+			out.Diverged = out.Current.Route != out.Balanced.Route
+		}
 		return out, err
 	}
 	cfg.Mode, cfg.RedlineMode, cfg.ResetBoostMode = "soft", "off", "off"

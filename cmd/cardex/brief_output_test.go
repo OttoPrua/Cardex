@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -199,6 +200,7 @@ func TestCardShowBriefFoldsClaimsAndAttempts(t *testing.T) {
 func TestCardListChangedSinceAndFields(t *testing.T) {
 	home := t.TempDir()
 	db := openBriefDB(t, home)
+	t.Cleanup(func() { _ = db.Close() })
 	ctx := t.Context()
 	if err := db.CreateProject(ctx, &model.Project{ID: "p", RepoPath: home}); err != nil {
 		t.Fatal(err)
@@ -211,16 +213,19 @@ func TestCardListChangedSinceAndFields(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	// Equal to the cutoff is not changed-since. Later attempt times are strictly after it.
+	cutoff := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	before := cutoff.Add(-time.Hour)
+	after := cutoff.Add(time.Second)
 	type spec struct {
 		id, objective string
 		status        model.CardStatus
 		start, end    time.Time
 	}
 	specs := []spec{
-		{id: "c-old", objective: "o-list", status: model.CardReady, start: base, end: base.Add(time.Minute)},
+		{id: "c-old", objective: "o-list", status: model.CardReady, start: before, end: before.Add(time.Minute)},
 		{id: "c-start", objective: "o-list", status: model.CardRunning},
-		{id: "c-end", objective: "o-list", status: model.CardFailed, start: base},
+		{id: "c-end", objective: "o-list", status: model.CardFailed, start: before},
 		{id: "c-node", objective: "o-list", status: model.CardNeedsInput},
 		{id: "c-other", objective: "o-other", status: model.CardRunning},
 	}
@@ -240,9 +245,18 @@ func TestCardListChangedSinceAndFields(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cutoff := time.Now().UTC()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stamp := cutoff.UTC().Format(time.RFC3339Nano)
+	pinFixtureChangedAt(t, home, stamp, []string{"c-old", "c-start", "c-end", "c-node", "c-other"}, []string{"a-c-old", "a-c-end"})
+	var err error
+	db, err = store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"c-start", "c-other"} {
-		if err := db.CreateAttempt(ctx, &model.Attempt{Card: id, StartedAt: time.Now()}); err != nil {
+		if err := db.CreateAttempt(ctx, &model.Attempt{ID: "a-" + id, Card: id, StartedAt: after}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -263,7 +277,7 @@ func TestCardListChangedSinceAndFields(t *testing.T) {
 	if err := db.UpdateCard(ctx, &card); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AppendEvent(ctx, &model.Event{Entity: "card:c-old", Type: "note"}); err != nil {
+	if err := db.AppendEvent(ctx, &model.Event{ID: "e-c-old-note", Entity: "card:c-old", Type: "note", TS: after}); err != nil {
 		t.Fatal(err)
 	}
 	unchanged, err := db.GetAttempt(ctx, "a-c-old")
@@ -890,6 +904,45 @@ func TestDashDashEndsFlags(t *testing.T) {
 	code, _, errb = callCLI(t, []string{"--home", home, "objective", "show", "--brief"})
 	if code != 2 || !strings.Contains(errb, "objective show <id>") {
 		t.Fatalf("missing objective id %d %s", code, errb)
+	}
+}
+
+// pinFixtureChangedAt sets historical write times to an explicit cutoff.
+// The store stamps changed_at from the wall clock, which is not a stable boundary.
+func pinFixtureChangedAt(t *testing.T, home, stamp string, cards, attempts []string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(home, "cardex.db"))+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tx, err := raw.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	pin := func(table, id string) {
+		t.Helper()
+		res, err := tx.Exec(`UPDATE `+table+` SET changed_at=? WHERE id=?`, stamp, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("%s %s updated %d rows", table, id, n)
+		}
+	}
+	for _, id := range cards {
+		pin("cards", id)
+	}
+	for _, id := range attempts {
+		pin("attempts", id)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 

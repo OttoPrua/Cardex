@@ -19,6 +19,11 @@ func TestAPI2ManualManagementImmediateRetirement(t *testing.T) {
 			ctx := t.Context()
 			home := t.TempDir()
 			db := openBriefDB(t, home)
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Errorf("close fixture store: %v", err)
+				}
+			})
 			repo, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)

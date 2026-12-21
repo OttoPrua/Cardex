@@ -91,7 +91,7 @@ func TestM3WorkspaceGitEvidence(t *testing.T) {
 		next.CardID, next.Continue = "conflict", true
 		_, err = (Git{}).Create(ctx, next)
 		assertGitEvidence(t, err, "checkout", "conflict", next, filepath.Join(root, "conflict-a-m3"))
-		if !strings.Contains(err.Error(), "dir="+strconv.Quote(prior.Path)) {
+		if !strings.Contains(err.Error(), "dir="+strconv.Quote(prior.Path)) && !strings.Contains(err.Error(), "dir="+strconv.Quote(filepath.ToSlash(prior.Path))) {
 			t.Fatalf("missing prior Git invocation directory: %v", err)
 		}
 		if gitOut(t, prior.Path, "ls-files", "-u") == "" {

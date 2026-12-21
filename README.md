@@ -145,6 +145,8 @@ codexbar usage --provider codex --source cli --format json | cardex channel impo
 
 订阅选路默认关闭。导入并确认映射后，可用 `cardex route explain <card>` 查看上次派发的订阅依据和当前锁存，或用 `cardex route simulate <card>` 只读对比当前配置与完整订阅策略。试行和回滚步骤见[渠道设置](docs/v2/channel-setup.md#订阅选路)。
 
+均匀消耗模式默认关闭（`subscription_routing.balance.mode` 为 `off`）。`pools[].match` 是参与池的白名单，未匹配渠道保持 `unmanaged`。临期 boost 高于均衡权重，硬排除和 family reserve 不能被突破。可先用 `cardex route simulate --policy balanced` 和 `cardex route shadow` 做只读预览与影子观察，步骤见[均匀消耗模式](docs/v2/channel-setup.md#均匀消耗模式balanced-consumption)。
+
 `subscription_routing.rules[]` 可以按渠道、模型（含 glob）、来源和额度窗口配置红线与临期提权。三个阶段的配合：
 
 1. **平时**：剩余比例严格低于 `demote_below` 时排到本档末尾，严格低于 `exclude_below` 时移出自动候选。

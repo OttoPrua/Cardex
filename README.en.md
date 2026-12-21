@@ -21,7 +21,7 @@ Cardex dispatches cards in the background. Open the local board to see what’s 
 
 ![Seven highlights: mix your tools, it breaks work down, parallel without clashes, test then review, no wasted quota, asks when it matters, stays local.](docs/assets/cardex-intro-highlights.en.svg)
 
-- **Route each card to a channel.** Cardex considers task difficulty, tool capabilities, and available quota. Run `route explain` to see why it picked a channel.
+- **Route each card to a channel.** Cardex considers task difficulty, tool capabilities, and available quota. Run `route explain` to see why it picked a channel. Balanced-consumption mode stays off until you opt in; preview it with `cardex route simulate --policy balanced` and `cardex route shadow`. See [channel setup](docs/v2/channel-setup.md#均匀消耗模式balanced-consumption).
 - **Write your own cards or let Cardex break down the work.** Manual objectives run the cards you add. For automatic objectives, Cardex examines the repository and proposes a design. Once you approve the direction, it breaks the work into development cards.
 - **Work in parallel in separate worktrees.** Each attempt gets its own Git worktree. Cards queue up when their declared changes overlap.
 - **Verify, review, and merge.** Cardex runs your configured checks. By default, it then sends development cards that pass to a different model family for review. Approved changes enter the merge queue for the objective branch.

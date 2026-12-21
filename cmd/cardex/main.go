@@ -41,7 +41,7 @@ commands:
   verify <card-id>       verify recorded evidence for the latest attempt
   question list|show|answer
   channel list|show|set|check
-  route explain|simulate|shadow-report
+  route explain|simulate|shadow-report|shadow
   positioning show|propose|proposals|approve|reject
   schedule list|run <name>
   scorecard

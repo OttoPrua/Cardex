@@ -30,7 +30,7 @@ func TestSetupPlanAndApply(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errb)
 	}
-	for _, want := range []string{"codex     ready", "grok      not_signed_in", "grok login", "claude    not_installed", "cardex setup --yes"} {
+	for _, want := range []string{"codex     ready", "grok      not_signed_in", "grok login", "claude    not_installed", "cardex setup --yes", "balance.mode=off", "cardex route simulate --policy balanced", "cardex route shadow"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("plan missing %q\n%s", want, out)
 		}

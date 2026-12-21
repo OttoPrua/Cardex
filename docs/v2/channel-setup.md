@@ -133,6 +133,56 @@ cardex channel show cursor --json
 - 有可信重置时间的排除可按渠道、模型和规则窗口锁存，快照过期后仍可持续到重置或进入释放期；映射失效或更新的匹配快照恢复时可解除。把该规则改为 `off`（或移除）下个 tick 就忽略它；旧的 `clear-redline-hold` 只清渠道级锁存。
 - `route explain` 返回派发时的 `subscription_rules` 以及当前可模拟自动路线的 `current_subscription_rule_hits`；`route simulate --policy full` 可只读试算启用影子规则后的结果；`route shadow-report` 的 `rule_hits` 按候选的订阅组、规则、模式和动作计数。
 
+### 均匀消耗模式（balanced consumption）
+
+`subscription_routing.balance.mode` 默认 `"off"`。省略或保持 `off` 时，选路和派发与空配置基线相同。`pools[].match` 是参与均衡的白名单：只有匹配的渠道/模型进入逻辑池；其余候选记为 `unmanaged`，继续按原来的顺序可用性选路。模型匹配使用精确 ID 或 `path.Match` glob。
+
+把下面一段合并进 `config.json` 的 `subscription_routing`。先保持 `mode: "shadow"` 观察，不要一上来就改成 `balanced`。
+
+```json
+{
+  "subscription_routing": {
+    "manual_only_models": ["scarce-high"],
+    "balance": {
+      "mode": "shadow",
+      "pools": [
+        {
+          "id": "alpha",
+          "weight": 1,
+          "match": {"channels": ["alpha"], "models": ["workhorse"]},
+          "windows": [
+            {
+              "id": "alpha-week",
+              "period": "weekly",
+              "reserve": 0.15,
+              "tail_ramp_start": "48h",
+              "tail_within": "24h",
+              "tail_reserve": 0.05,
+              "estimated_cost": 0.04,
+              "cost_by_tier": {"T1": 0.06, "T2": 0.04, "T3": 0.02}
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+- `mode`：`off`（默认，不记录也不改选）、`shadow`（实际仍走基线，只记录均衡试验）、`balanced`（对合格卡片应用均衡权重）。
+- `pools[].match`：`channels`、`provider`、`models`。未命中任何池的候选是 `unmanaged`。
+- 临期 `boost` 高于均衡权重。硬排除和 family reserve 是下限；`release_within` 不能释放 family reserve。
+- 每个窗口的 `reserve` 是 family reserve。`tail_ramp_start` / `tail_within` / `tail_reserve` 控制重置前的平滑下调；省略 `tail_reserve` 时下限保持 `reserve`，不会降到 0。未知余量、成本或重置时间保持未知，不会写成 0 或 100%。
+- `estimated_cost` 必填；`cost_by_tier` 可按 T1/T2/T3 覆盖。在途占用按这些估计成本预留。
+
+只读预览与观察：
+
+1. `cardex route simulate <card> --policy balanced`：对比当前基线和均衡试验，不写库。
+2. `cardex route shadow`（或 `shadow-report`）：在订阅影子统计之外，汇总 `BalanceRecord` 与 `route_balance_shadow_diverged`。订阅影子记录缺失时，均衡影子记录仍会统计。
+3. `cardex route explain <card>`：若该次尝试存了 `BalanceRecord`，会显示模式、所选池或 `unmanaged`、boost 优先还是加权均衡、瓶颈窗口、remaining/available/reserve/in-flight/estimated cost、family reserve、过滤原因，以及影子分歧。
+
+安全的 shadow-first 上线：至少观察 7 天或累计 30 次均衡影子分歧；family reserve 突破次数和 `manual_only` 误选次数必须为 0；同时核对既有质量门 `tokens_per_frozen_node`、`no_progress_attempt_rate`、`tier_borrow_rate`（未知值保持 unavailable，不当成 0）。未达标时留在 `shadow`。确认后再把 `mode` 改为 `balanced`。改回 `off` 下一 tick 恢复基线。
+
 试行前应有至少 7 天或 30 次分歧的同组影子数据。经 Otto 确认先只打开一组，试行 7–14 天，其他组保留影子观察。每周对比该组的撞线率、撞线后跨渠道重派、实测改选撞线率和排队等待；仅当前两项下降、改选撞线率未上升、排队中位数上升不超过 20% 时考虑扩大。没有可信排队样本时不能判定该项达标。改选连续两次撞线、归因于避让的等待超过一小时、可用信号年龄中位数超过 10 分钟，或人工判断选路失常时，改回 `shadow` 并记录原因。
 
 ## 4. 加进自动路由池（定位表）

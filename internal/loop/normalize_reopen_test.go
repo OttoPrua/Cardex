@@ -160,6 +160,122 @@ func TestReopenReplanRestoresNormalizeWithoutBreaker(t *testing.T) {
 	}
 }
 
+func TestLoopReopenDoesNotDuplicateReadyWaitingOrPausedReplan(t *testing.T) {
+	for _, status := range []model.CardStatus{model.CardReady, model.CardWaiting, model.CardPaused} {
+		t.Run(string(status), func(t *testing.T) {
+			f := newFx(t, model.ModeAuto)
+			f.card(model.Card{ID: "existing-replan", Kind: model.KindReplan, Status: status, Title: "existing replan"})
+			f.card(model.Card{ID: "ordinary", Status: model.CardReady, Title: "ordinary work"})
+			answerReopen(t, f)
+			if n := len(cardsKind(f, model.KindReplan)); n != 1 {
+				t.Fatalf("replans=%d, want 1", n)
+			}
+			if got := f.mustCard("existing-replan").Status; got != status {
+				t.Fatalf("existing replan %s, want %s", got, status)
+			}
+			if f.mustCard("ordinary").Status != model.CardPaused {
+				t.Fatal("ordinary card was not paused")
+			}
+			notes, err := depsOf(f.db).reopenNotes(f.ctx, f.node.ID)
+			if err != nil || len(notes) != 1 || notes[0].Replan != "existing-replan" {
+				t.Fatalf("reopen notes=%+v err=%v", notes, err)
+			}
+		})
+	}
+}
+
+func TestLoopReopenKeepsWaitingReplanNormalization(t *testing.T) {
+	for _, manuallyPaused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%t", manuallyPaused), func(t *testing.T) {
+			f := newFx(t, model.ModeAuto)
+			original := f.card(model.Card{ID: "original-replan", Kind: model.KindReplan, Status: model.CardHarvesting})
+			sibling := f.card(model.Card{ID: "ordinary-ready", Status: model.CardReady})
+			norm, attempt := recoverFixtureReplan(t, f, original)
+			want := model.CardReady
+			if manuallyPaused {
+				want = model.CardPaused
+				if err := setCardStatus(t, f.db, norm.ID, want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			answerReopen(t, f)
+			if got := f.mustCard(original.ID); got.Status != model.CardWaiting {
+				t.Fatalf("source=%+v, want waiting", got)
+			}
+			if got := f.mustCard(norm.ID).Status; got != want {
+				t.Fatalf("normalizer=%s, want %s", got, want)
+			}
+			if n := len(cardsKind(f, model.KindReplan)); n != 1 {
+				t.Fatalf("replans=%d, want 1", n)
+			}
+			if f.mustCard(sibling.ID).Status != model.CardPaused {
+				t.Fatal("ordinary unused card was not paused")
+			}
+			notes, err := depsOf(f.db).reopenNotes(f.ctx, f.node.ID)
+			if err != nil || len(notes) != 1 || notes[0].Replan != original.ID {
+				t.Fatalf("reopen notes=%+v, err=%v", notes, err)
+			}
+			if manuallyPaused {
+				if hasNodePauseOp(t, f, norm.ID, "pause") {
+					t.Fatal("manual pause was marked as a system pause")
+				}
+				return
+			}
+			finishFixtureReplan(t, f, original, f.mustCard(norm.ID), attempt)
+			if err := loopStep(t, depsOf(f.db), f.obj.ID); err != nil {
+				t.Fatal(err)
+			}
+			if len(cardsKind(f, model.KindReplan)) != 1 || len(normalizeCards(t, f.db, f.obj.ID, original.ID)) != 1 {
+				t.Fatal("reopen created duplicate work after absorption")
+			}
+		})
+	}
+}
+
+func recoverFixtureReplan(t *testing.T, f *fx, source model.Card) (model.Card, model.Attempt) {
+	t.Helper()
+	a := f.attempt(source, 0, model.OutcomePassed, "", "")
+	const result = "## 可冻结\n仍需讨论\n"
+	if err := AbsorbDisposed(f.ctx, depsOf(f.db), a.ID, model.OutcomePassed, result); err != nil {
+		t.Fatal(err)
+	}
+	norms := normalizeCards(t, f.db, f.obj.ID, source.ID)
+	if len(norms) != 1 || norms[0].Status != model.CardReady || f.mustCard(source.ID).Status != model.CardWaiting {
+		t.Fatalf("invalid recovery fixture: source=%+v normalizers=%+v", f.mustCard(source.ID), norms)
+	}
+	return norms[0], a
+}
+
+func finishFixtureReplan(t *testing.T, f *fx, source, norm model.Card, sourceAttempt model.Attempt) {
+	t.Helper()
+	a := f.attempt(norm, 0, model.OutcomePassed, "", "")
+	const result = "## 可冻结\n是\n"
+	if err := AbsorbDisposed(f.ctx, depsOf(f.db), a.ID, model.OutcomePassed, result); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mustCard(source.ID).Status; got != model.CardDone {
+		t.Fatalf("replan did not absorb: status=%s sourceAttempt=%s", got, sourceAttempt.ID)
+	}
+}
+
+func hasNodePauseOp(t *testing.T, f *fx, cardID, op string) bool {
+	t.Helper()
+	events, err := f.db.ListEvents(f.ctx, "card:"+cardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type != nodePauseEvent || len(event.Data) == 0 {
+			continue
+		}
+		var mark nodePauseMark
+		if json.Unmarshal(event.Data, &mark) == nil && mark.Op == op {
+			return true
+		}
+	}
+	return false
+}
+
 // TestMaterializeReplanRestoresUnstartedNormalize is the design-list path.
 // A frozen node, a failed recovery replan, or a different replan does not
 // resume the normalize. Committing the reopen replan does.

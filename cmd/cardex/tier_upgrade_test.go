@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,6 +54,9 @@ func TestTierUpgradeCLIRequiresExplicitActivation(t *testing.T) {
 		t.Fatalf("managed executor bypassed upgrade guard: %d %s", code, messages.String())
 	}
 	t.Setenv(proc.ManagedExecutorEnv, "")
+	if err := os.Mkdir(filepath.Join(home, "backups"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if code := run("migrate", "tiers", "--yes", "--json"); code != 0 || !strings.Contains(out.String(), "T1 strongest") {
 		t.Fatalf("explicit activation failed: %d %s %s", code, out.String(), messages.String())
 	}

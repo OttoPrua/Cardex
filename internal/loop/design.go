@@ -763,24 +763,12 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 	if err := d.Store.UpdateNode(ctx, node); err != nil {
 		return err
 	}
-	for i := range cards {
-		if cards[i].Node != node.ID || !notStartedCard(cards[i].Status) {
-			continue
-		}
-		previous := cards[i].Status
-		cards[i].Status = model.CardPaused
-		if err := d.Store.UpdateCard(ctx, &cards[i]); err != nil {
-			return err
-		}
-		// needs_input is paused with the other unstarted cards, but it is not
-		// a system hold that recovery may clear. A not-yet-started card can
-		// still be deleted by the replan, so nothing is resumed here.
-		if previous == model.CardNeedsInput {
-			continue
-		}
-		if err := d.noteSystemNodePause(ctx, cards[i]); err != nil {
-			return err
-		}
+	keepReplan := ""
+	if inFlight {
+		keepReplan = replanID
+	}
+	if err := d.pauseUnstartedForReopen(ctx, node.ID, keepReplan, cards); err != nil {
+		return err
 	}
 	if !inFlight {
 		if err := d.Store.WithWriteTx(ctx, func(ctx context.Context) error {
@@ -808,7 +796,11 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 	if err != nil {
 		return err
 	}
-	return d.Store.AppendEvent(ctx, &model.Event{Entity: "node:" + node.ID, Type: evReopenUsed, Data: raw})
+	if err := d.Store.AppendEvent(ctx, &model.Event{Entity: "node:" + node.ID, Type: evReopenUsed, Data: raw}); err != nil {
+		return err
+	}
+	_, err = d.protectRecoveredNormalizes(ctx, obj.ID, node.ID, "")
+	return err
 }
 
 func (d Deps) freezeNode(ctx context.Context, obj model.Objective, node model.DesignNode) error {
@@ -972,6 +964,11 @@ func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node mo
 	}
 	if unfinishedResearch(cards, node.ID) {
 		return nil
+	}
+	if kind == model.KindReplan {
+		if _, inFlight := replanInFlight(cards, node.ID); inFlight {
+			return nil
+		}
 	}
 	fresh, err := d.Store.GetNode(ctx, node.ID)
 	if err != nil {
@@ -1217,17 +1214,61 @@ func spentFreeze(notes []reopenNote) map[string]bool {
 	return spent
 }
 
+// ReplanInFlight returns a non-terminal replan that node reopen should reuse
+// instead of creating another. Waiting, ready, and paused replans count, as
+// do running and later in-progress statuses. A needs_input replan does not:
+// reopen still pauses it and may start a replacement.
+func ReplanInFlight(cards []model.Card, nodeID string) (string, bool) {
+	return replanInFlight(cards, nodeID)
+}
+
 func replanInFlight(cards []model.Card, nodeID string) (string, bool) {
 	for _, c := range cards {
 		if c.Node != nodeID || c.Kind != model.KindReplan {
 			continue
 		}
-		if terminalCard(c.Status) || c.Status == model.CardPaused || notStartedCard(c.Status) {
+		if terminalCard(c.Status) || c.Status == model.CardNeedsInput {
 			continue
 		}
 		return c.ID, true
 	}
 	return "", false
+}
+
+// PauseUnstartedForReopen pauses unstarted cards on nodeID except keepReplan,
+// and records loop.node_pause for a normalize or for the design source waiting
+// on one. Cards that are already paused stay paused and are not marked, so a
+// hand pause cannot be mistaken for this system hold. needs_input is paused
+// with the other unstarted cards, but it is not marked.
+func (d Deps) PauseUnstartedForReopen(ctx context.Context, nodeID, keepReplan string, cards []model.Card) error {
+	return d.pauseUnstartedForReopen(ctx, nodeID, keepReplan, cards)
+}
+
+func (d Deps) pauseUnstartedForReopen(ctx context.Context, nodeID, keepReplan string, cards []model.Card) error {
+	for i := range cards {
+		if cards[i].Node != nodeID || cards[i].ID == keepReplan || !notStartedCard(cards[i].Status) {
+			continue
+		}
+		previous := cards[i].Status
+		cards[i].Status = model.CardPaused
+		if err := d.Store.UpdateCard(ctx, &cards[i]); err != nil {
+			return err
+		}
+		if previous == model.CardNeedsInput {
+			continue
+		}
+		if err := d.noteSystemNodePause(ctx, cards[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ProtectRecoveredNormalizes resumes system-paused unstarted normalizers after
+// the reopen recovery replan is due. CLI node reopen uses the same restore
+// path as loop applyReopen.
+func (d Deps) ProtectRecoveredNormalizes(ctx context.Context, objectiveID, nodeID, finishingReplan string) (map[string]bool, error) {
+	return d.protectRecoveredNormalizes(ctx, objectiveID, nodeID, finishingReplan)
 }
 
 func (d Deps) promoteReopened(ctx context.Context, node *model.DesignNode) error {
@@ -1834,7 +1875,8 @@ func (d Deps) protectRecoveredNormalizes(ctx context.Context, objectiveID, nodeI
 // normalizeRecoveryDue is true only for the latest reopen note's replan, and
 // only while the node is still reopened. A failed, canceled, or needs_input
 // replan does not resume work. finishingReplan matches the replan whose list
-// is being committed before its status is terminal.
+// is being committed before its status is terminal. A waiting replan whose
+// wait names a pending normalizer is already finished and is due as well.
 func (d Deps) normalizeRecoveryDue(ctx context.Context, nodeID, finishingReplan string) (bool, error) {
 	if strings.TrimSpace(nodeID) == "" {
 		return false, nil
@@ -1871,9 +1913,21 @@ func (d Deps) normalizeRecoveryDue(ctx context.Context, nodeID, finishingReplan 
 	switch card.Status {
 	case model.CardDone, model.CardMerged, model.CardMergeQueued:
 		return true, nil
+	case model.CardWaiting:
+		// A finished replan waiting on its pending normalizer is already the
+		// recovery replan. Restore can run without creating a duplicate.
+		return replanWaitingOnNormalize(card), nil
 	default:
 		return false, nil
 	}
+}
+
+func replanWaitingOnNormalize(card model.Card) bool {
+	if card.Kind != model.KindReplan || card.Status != model.CardWaiting {
+		return false
+	}
+	reason := card.WaitReason
+	return strings.Contains(reason, "normalize:") || strings.Contains(reason, "normalization ")
 }
 
 func latestReopenReplan(notes []reopenNote) string {

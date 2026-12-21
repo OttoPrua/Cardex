@@ -59,7 +59,8 @@ func TestServeLaunchUsesGit(t *testing.T) {
 	git(t, repo, "worktree", "add", "-b", "cardex/o/c/c", wt, "main")
 	attempt := model.Attempt{
 		ID: id, Card: "c", Index: 0, Route: model.Route{Channel: "ch", Model: "fake"},
-		Worktree: wt, PromptPath: filepath.Join(dir, "prompt.txt"), StartedAt: time.Now().UTC(),
+		Worktree: wt, Branch: "cardex/o/c/c", BaseCommit: gitOutput(t, repo, "rev-parse", "main"),
+		PromptPath: filepath.Join(dir, "prompt.txt"), StartedAt: time.Now().UTC(),
 	}
 	if err := db.CreateAttempt(ctx, &attempt); err != nil {
 		t.Fatal(err)

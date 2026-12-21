@@ -736,20 +736,43 @@ func TestSingleShotSpikeOfflineLegacyControl(t *testing.T) {
 	now := time.Now().UTC()
 	f.tick(f.runner(now))
 	f.awaitHostExit(f.doneHost())
-	f.restartTicks(now)
+	// Harvest the finished attempt before the legacy transport backoff elapses.
+	// Current spike harvest records a non-zero runner exit as transport; it does
+	// not salvage the retained artifact into a pass.
+	f.tick(f.runner(now))
 	as := f.rows()
 	if len(as) != 1 || f.launchCount() != 1 || len(f.spawns()) != 1 {
 		t.Fatalf("legacy rows=%+v launches=%d spawns=%v", as, f.launchCount(), f.spawns())
 	}
 	a := as[0]
 	card := mustCard(t, f.db, "spike")
-	if a.Exit == nil || *a.Exit != 23 || a.ErrorClass != model.ErrorTransport || a.Outcome != model.OutcomePassed || card.Status != model.CardDone {
-		t.Fatalf("legacy artifact salvage behavior changed: attempt=%+v status=%s", a, card.Status)
+	if a.Exit == nil || *a.Exit != 23 || a.ErrorClass != model.ErrorTransport || a.Outcome != model.OutcomeTransport || card.Status == model.CardDone || strings.Contains(card.WaitReason, "single-shot") {
+		t.Fatalf("legacy transport failure changed: attempt=%+v status=%s reason=%q", a, card.Status, card.WaitReason)
 	}
 	if f.duration(a) != time.Hour {
 		t.Fatal("legacy duration default changed")
 	}
-	t.Logf("legacy-control attempt=%s actual-fake-cursor-spawns=1 exit=23 class=%s outcome=%s final=%s", a.ID, a.ErrorClass, a.Outcome, card.Status)
+	// A legacy spike may retry after the transport backoff. The single-shot
+	// fence is what must stay off this card.
+	f.tick(f.runner(now.Add(12 * time.Hour)))
+	if f.launchCount() != 2 || len(f.rows()) != 2 || len(f.spawns()) != 2 {
+		t.Fatalf("legacy retry missing: rows=%+v launches=%d spawns=%v card=%+v", f.rows(), f.launchCount(), f.spawns(), mustCard(t, f.db, "spike"))
+	}
+	f.mu.Lock()
+	retry := f.launches[1]
+	f.mu.Unlock()
+	f.awaitHostExit(retry)
+	f.tick(f.runner(now.Add(12 * time.Hour)))
+	var retried model.Attempt
+	for _, row := range f.rows() {
+		if row.Index == 1 {
+			retried = row
+		}
+	}
+	if retried.ID == "" || retried.EndedAt.IsZero() || retried.Outcome != model.OutcomeTransport {
+		t.Fatalf("legacy retry did not finish: %+v", f.rows())
+	}
+	t.Logf("legacy-control attempt=%s exit=23 class=%s outcome=%s retry=%s retry-outcome=%s duration=1h", a.ID, a.ErrorClass, a.Outcome, retried.ID, retried.Outcome)
 }
 
 // Two schedulers can race while a durable attempt exists but the OS launch

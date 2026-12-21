@@ -39,7 +39,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	if err != nil {
 		return route.Request{}, err
 	}
-	events, err := db.ListEvents(ctx, "")
+	events, err := db.ListRouteEvents(ctx, card.ID)
 	if err != nil {
 		return route.Request{}, err
 	}

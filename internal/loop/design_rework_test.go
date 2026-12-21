@@ -354,13 +354,30 @@ func TestReopenRoundConsumesConsent(t *testing.T) {
 		if nodeOf(t, st, node.ID).Status != model.NodeReopened {
 			t.Fatal("not reopened")
 		}
-		if n := countKind(t, st, obj.ID, node.ID, model.KindReplan); n != 2 {
+		if n := countKind(t, st, obj.ID, node.ID, model.KindReplan); n != 1 {
 			t.Fatalf("replans %d", n)
 		}
-		if readyCount(t, st, obj.ID, node.ID, model.KindReplan) != 1 {
-			t.Fatal("historical replan blocked the new one")
+		replanID := ""
+		var normalizeID string
+		for _, card := range cardsOf(t, st, obj.ID) {
+			if card.Node == node.ID && card.Kind == model.KindReplan {
+				replanID = card.ID
+			}
+			if card.Node == node.ID && card.Kind == model.KindNormalize && card.Status == model.CardReady {
+				normalizeID = card.ID
+			}
 		}
-		finishCard(t, st, readyKind(t, st, obj.ID, node.ID, model.KindReplan), "## 可冻结\n是\n")
+		if replanID == "" {
+			t.Fatal("missing reused replan")
+		}
+		if normalizeID != "" {
+			finishCard(t, st, normalizeID, "## 可冻结\n是\n")
+			if err := loopStep(t, depsOf(st), obj.ID); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			finishCard(t, st, replanID, "## 可冻结\n是\n")
+		}
 		if err := loopStep(t, depsOf(st), obj.ID); err != nil {
 			t.Fatal(err)
 		}

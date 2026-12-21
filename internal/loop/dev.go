@@ -344,7 +344,7 @@ func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, 
 	if err != nil {
 		return nil, err
 	}
-	s.events, err = db.ListEvents(ctx, "")
+	s.events, err = db.ListObjectiveEvents(ctx, objectiveID)
 	if err != nil {
 		return nil, err
 	}

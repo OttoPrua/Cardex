@@ -30,8 +30,8 @@ type reviewProgressFixture struct {
 func reviewProgressTest(t *testing.T) reviewProgressFixture {
 	t.Helper()
 	board.CloseDB()
-	t.Cleanup(board.CloseDB)
 	home := t.TempDir()
+	t.Cleanup(board.CloseDB)
 	t.Setenv("CARDEX_HOME", home)
 	db, err := store.Open(filepath.Join(home, "cardex.db"))
 	if err != nil {

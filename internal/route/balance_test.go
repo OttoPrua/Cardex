@@ -187,6 +187,67 @@ func TestBalanceBoostBeatsWeightAndReserveHolds(t *testing.T) {
 	}
 }
 
+func TestBalanceBoostFallbackBeatsOrdinaryKnownPool(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	unmanaged := boostVsOrdinaryRequest(now, "balanced")
+	unmanaged.Channels = append(unmanaged.Channels, model.Channel{ID: "gamma", Family: "fam-c", Health: model.HealthOK, Models: []string{"sidekick"}})
+	unmanaged.Positioning = append(unmanaged.Positioning, model.Positioning{Model: "sidekick", Family: "fam-c", Tiers: []model.Tier{model.TierT2}, Preference: 1})
+	unmanaged.SubscriptionPolicy.RuleHits = boostHit("gamma", "sidekick")
+	for i := 0; i < 40; i++ {
+		unmanaged.Card.ID = fmt.Sprintf("card-%d", i)
+		got, reason, err := Select(context.Background(), unmanaged)
+		if err != nil || got.Channel != "gamma" || got.Model != "sidekick" {
+			t.Fatalf("boosted unmanaged lost to known pool at %d: %+v %+v %v", i, got, reason.Balance, err)
+		}
+		if reason.Balance == nil || reason.Balance.FallbackReason != "known_pools_unavailable" {
+			t.Fatalf("boosted unmanaged fallback reason %+v", reason.Balance)
+		}
+	}
+	assertShadowMatchesOff(t, unmanaged)
+
+	unknown := twoPoolRequest(now, "balanced")
+	unknown.SubscriptionPolicy.Balance.Pools[1].UnknownPolicy = "fallback_only"
+	unknown.SubscriptionPolicy.Signals["beta"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonStale}
+	unknown.SubscriptionPolicy.RuleHits = boostHit("beta", "workhorse")
+	got, reason, err := Select(context.Background(), unknown)
+	if err != nil || got.Channel != "beta" {
+		t.Fatalf("boosted fallback_only lost to known pool: %+v %+v %v", got, reason.Balance, err)
+	}
+	if reason.Balance == nil || reason.Balance.FallbackReason != "known_pools_unavailable" || reason.Balance.Remaining != nil {
+		t.Fatalf("boosted unknown fallback record %+v", reason.Balance)
+	}
+	assertShadowMatchesOff(t, unknown)
+
+	reserved := twoPoolRequest(now, "balanced")
+	remain := 0.12
+	sig := reserved.SubscriptionPolicy.Signals["beta"]
+	sig.Windows[0].Remaining = &remain
+	reserved.SubscriptionPolicy.Signals["beta"] = sig
+	reserved.SubscriptionPolicy.RuleHits = boostHit("beta", "workhorse")
+	got, reason, err = Select(context.Background(), reserved)
+	if err != nil || got.Channel != "alpha" {
+		t.Fatalf("reserved boost did not fall back to ordinary known pool: %+v %+v %v", got, reason.Filtered, err)
+	}
+	if !filteredHas(reason, "beta", ReasonBalanceReserve) {
+		t.Fatalf("missing reserve filter: %+v", reason.Filtered)
+	}
+	assertShadowMatchesOff(t, reserved)
+
+	excluded := twoPoolRequest(now, "balanced")
+	excluded.SubscriptionPolicy.Balance.Pools[1].UnknownPolicy = "exclude"
+	excluded.SubscriptionPolicy.Signals["beta"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonMissing}
+	excluded.SubscriptionPolicy.RuleHits = boostHit("beta", "workhorse")
+	got, reason, err = Select(context.Background(), excluded)
+	if err != nil || got.Channel != "alpha" {
+		t.Fatalf("unknown exclude boost did not fall back: %+v %+v %v", got, reason.Filtered, err)
+	}
+	if reason.Balance == nil || poolState(reason.Balance, "beta") != "excluded" {
+		t.Fatalf("unknown exclude boost state %+v", reason.Balance)
+	}
+	assertShadowMatchesOff(t, excluded)
+}
+
 func TestBalanceUnknownAndUnmanagedFallback(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	req := twoPoolRequest(now, "balanced")
@@ -330,6 +391,43 @@ func TestBalanceShadowMatchesOff(t *testing.T) {
 		if reasonShadow.Balance == nil || reasonShadow.Balance.Applied || reasonShadow.Balance.Mode != "shadow" {
 			t.Fatalf("shadow record %+v", reasonShadow.Balance)
 		}
+	}
+}
+
+func boostVsOrdinaryRequest(now time.Time, mode string) Request {
+	return twoPoolRequest(now, mode)
+}
+
+func boostHit(channel, modelName string) map[string]map[string][]model.SubscriptionRuleHit {
+	return map[string]map[string][]model.SubscriptionRuleHit{
+		channel: {modelName: {{Mode: "on", Action: RuleBoost, Channel: channel, Model: modelName}}},
+	}
+}
+
+func assertShadowMatchesOff(t *testing.T, balanced Request) {
+	t.Helper()
+	off := balanced
+	off.Channels = append([]model.Channel(nil), balanced.Channels...)
+	off.Positioning = append([]model.Positioning(nil), balanced.Positioning...)
+	off.SubscriptionPolicy = clonePolicy(balanced.SubscriptionPolicy)
+	off.SubscriptionPolicy.Balance = nil
+	shadow := balanced
+	shadow.Channels = append([]model.Channel(nil), balanced.Channels...)
+	shadow.Positioning = append([]model.Positioning(nil), balanced.Positioning...)
+	shadow.SubscriptionPolicy = clonePolicy(balanced.SubscriptionPolicy)
+	shadow.SubscriptionPolicy.Balance = cloneBalance(balanced.SubscriptionPolicy.Balance)
+	shadow.SubscriptionPolicy.Balance.Mode = "shadow"
+	if balanced.SubscriptionPolicy.RuleHits != nil {
+		off.SubscriptionPolicy.RuleHits = balanced.SubscriptionPolicy.RuleHits
+		shadow.SubscriptionPolicy.RuleHits = balanced.SubscriptionPolicy.RuleHits
+	}
+	gotOff, reasonOff, errOff := Select(context.Background(), off)
+	gotShadow, reasonShadow, errShadow := Select(context.Background(), shadow)
+	if errOff != nil || errShadow != nil || gotOff != gotShadow || reasonOff.Balance != nil {
+		t.Fatalf("shadow diverged from off: off %+v %v shadow %+v %v", gotOff, errOff, gotShadow, errShadow)
+	}
+	if reasonShadow.Balance == nil || reasonShadow.Balance.Applied || reasonShadow.Balance.Mode != "shadow" {
+		t.Fatalf("shadow record %+v", reasonShadow.Balance)
 	}
 }
 

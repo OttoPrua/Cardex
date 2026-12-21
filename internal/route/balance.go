@@ -79,16 +79,24 @@ func trialBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Ti
 	} else if len(boosted) > 0 {
 		record.Pools = pools
 		filtered = append(filtered, groupFiltered...)
+		winner, fallbackPools, fallbackFiltered, ok := fallbackGroup(req, policy, boosted, now)
+		filtered = append(filtered, fallbackFiltered...)
+		record.Pools = mergePoolRecords(record.Pools, fallbackPools)
+		if ok {
+			record.FallbackReason = "known_pools_unavailable"
+			fillChosen(req, policy, record, winner, record.Pools, now)
+			return record, winner, uniqueFiltered(filtered), false
+		}
 	}
 	if winner, pools, groupFiltered, ok := balanceGroup(req, policy, ordinary, now); ok {
 		record.Pools = mergePoolRecords(record.Pools, pools)
 		fillChosen(req, policy, record, winner, record.Pools, now)
-		return record, winner, append(filtered, groupFiltered...), true
+		return record, winner, uniqueFiltered(append(filtered, groupFiltered...)), true
 	} else if len(ordinary) > 0 {
 		record.Pools = mergePoolRecords(record.Pools, pools)
 		filtered = append(filtered, groupFiltered...)
 	}
-	winner, pools, fallbackFiltered, applied, fallback := fallbackBalance(req, policy, kept, now)
+	winner, pools, fallbackFiltered, applied, fallback := fallbackBalance(req, policy, ordinaryOrKept(ordinary, kept), now)
 	filtered = append(filtered, fallbackFiltered...)
 	if len(record.Pools) == 0 {
 		record.Pools = pools
@@ -100,6 +108,35 @@ func trialBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Ti
 		fillChosen(req, policy, record, winner, record.Pools, now)
 	}
 	return record, winner, uniqueFiltered(filtered), applied
+}
+
+func ordinaryOrKept(ordinary, kept []ranked) []ranked {
+	if len(ordinary) > 0 {
+		return ordinary
+	}
+	return kept
+}
+
+func fallbackGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
+	if len(group) == 0 {
+		return ranked{}, nil, nil, false
+	}
+	pools, filtered := aggregatePools(req, policy, group, now, true)
+	excluded := filteredKeys(filtered)
+	for _, item := range group {
+		if excluded[rankedKey(item)] {
+			continue
+		}
+		id := poolIDFor(req, policy, item)
+		if id == "" {
+			return item, pools, filtered, true
+		}
+		pool := poolByID(pools, id)
+		if pool != nil && pool.State == "unknown" && unknownPolicy(policy, id) == "fallback_only" {
+			return item, pools, filtered, true
+		}
+	}
+	return ranked{}, pools, filtered, false
 }
 
 func balanceGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {

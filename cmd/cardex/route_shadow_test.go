@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,5 +124,83 @@ func TestRouteShadowReportGroupsCandidateSignals(t *testing.T) {
 	if candidate == nil || candidate.Signals != 1 || candidate.Attempts != 0 || candidate.UnknownShare != 0 ||
 		candidate.MedianAgeSeconds == nil || *candidate.MedianAgeSeconds != 60 || groups["group:renamed"] != nil {
 		t.Fatalf("wrong candidate group signals: %+v", candidate)
+	}
+}
+
+func TestRouteShadowReportKeepsBalanceWhenSubscriptionShadowMissing(t *testing.T) {
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "objective")
+	mustHome(t, home, "card", "add", "--id", "work", "--objective", "o1", "--title", "work")
+	db := openBriefDB(t, home)
+	t.Cleanup(func() { db.Close() })
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	remain := 0.7
+	if err := db.CreateAttempt(t.Context(), &model.Attempt{
+		ID: "bal1", Card: "work", Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: start, EndedAt: start.Add(time.Minute), Outcome: model.OutcomePassed,
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Version: "v1", Mode: "shadow", Applied: false, Baseline: "beta/sidekick", Chosen: "alpha/workhorse",
+			ChosenPool: "alpha", Remaining: &remain, Confidence: "confirmed",
+			Pools: []model.BalancePoolCandidate{
+				{PoolID: "alpha", State: "known", Remaining: &remain, TopCandidate: "alpha/workhorse"},
+				{PoolID: "beta", State: "known", TopCandidate: "beta/sidekick"},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(t.Context(), &model.Event{
+		Entity: "card:work", Type: "route_balance_shadow_diverged", TS: start,
+		Data: []byte(`{"attempt":"bal1","baseline":"beta/sidekick","chosen":"alpha/workhorse","mode":"shadow"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustHome(t, home, "route", "shadow", "--compare", "2026-12-01..2026-12-08", "--json")
+	var got struct {
+		Periods []shadowPeriod
+		Balance *struct {
+			BalanceRecords int `json:"balance_records"`
+			Shadow         struct {
+				DivergenceCount  int `json:"divergence_count"`
+				DivergenceEvents int `json:"divergence_events"`
+			} `json:"shadow"`
+		} `json:"balance"`
+	}
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("%v: %s", err, raw)
+	}
+	if got.Balance == nil || got.Balance.BalanceRecords != 1 || got.Balance.Shadow.DivergenceCount != 1 || got.Balance.Shadow.DivergenceEvents != 1 {
+		t.Fatalf("balanced shadow dropped: %s", raw)
+	}
+	text := mustHome(t, home, "route", "shadow-report", "--compare", "2026-12-01..2026-12-08")
+	if !strings.Contains(text, "均衡消耗影子统计") || !strings.Contains(text, "shadow_diverged=1") {
+		t.Fatalf("human shadow missing balance: %s", text)
+	}
+}
+
+func TestRouteShadowReportOmitsBalanceWhenOff(t *testing.T) {
+	home := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "objective")
+	mustHome(t, home, "card", "add", "--id", "work", "--objective", "o1", "--title", "work")
+	db := openBriefDB(t, home)
+	t.Cleanup(func() { db.Close() })
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := db.CreateAttempt(t.Context(), &model.Attempt{
+		ID: "off1", Card: "work", Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: start, Outcome: model.OutcomePassed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustHome(t, home, "route", "shadow-report", "--compare", "2026-12-01..2026-12-08", "--json")
+	if strings.Contains(raw, `"balance"`) {
+		t.Fatalf("off baseline grew a balance section: %s", raw)
 	}
 }

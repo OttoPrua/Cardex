@@ -27,7 +27,7 @@
 
 ## 3. 推荐首跑流程：`cardex setup`
 
-v2.2.2 已实现第 1、2、4、5 步：`cardex setup` 只打印计划，`cardex setup --yes` 为每个已登录的 CLI 建渠道（默认并发见 §6）并提交推荐定位（§5 的分档），用户 `positioning approve` 即可。已有渠道的 CLI 显示 configured，不会重复创建；已批准的定位不会被覆盖。第 3、6、7、8 步留到 v2.2.3。
+v2.2.2 已实现第 1、2、4、5 步：`cardex setup` 只打印计划，`cardex setup --yes` 为每个已登录的 CLI 建渠道（默认并发见 §6）并提交推荐定位（§5 的分档），用户 `positioning approve` 即可。已有渠道的 CLI 显示 configured，不会重复创建；已批准的定位不会被覆盖。第 3、6、7、8 步留到 v2.2.3。`setup` 会提示均匀消耗模式可用但默认关闭，可用 `cardex route simulate --policy balanced` 与 `cardex route shadow` 预览，不会自动改配置。
 
 完整设想如下：
 

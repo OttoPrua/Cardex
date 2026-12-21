@@ -11,6 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/metrics"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -68,8 +69,9 @@ func routeShadowReport(home string, asJSON bool, args []string, stdout, stderr i
 		}
 	}
 	out := struct {
-		Periods []shadowPeriod `json:"periods"`
-		Note    string         `json:"note"`
+		Periods []shadowPeriod         `json:"periods"`
+		Note    string                 `json:"note"`
+		Balance *metrics.BalanceReport `json:"balance,omitempty"`
 	}{Note: "影子目标未实际运行，无法证明其不会撞线；没有可靠 ready 时间戳时排队等待为 null。"}
 	err = inspectRoutes(home, func(_ string, db *store.Store) error {
 		ctx := context.Background()
@@ -85,6 +87,13 @@ func routeShadowReport(home string, asJSON bool, args []string, stdout, stderr i
 			out.Periods = append(out.Periods, summarizeShadow(attempts, channels, from.Add(-to.Sub(from)), from))
 		}
 		out.Periods = append(out.Periods, summarizeShadow(attempts, channels, from, to))
+		balance, err := metrics.ComputeBalance(ctx, db, metrics.Filter{Since: &from, Until: &to})
+		if err != nil {
+			return err
+		}
+		if metrics.BalanceObserved(balance) {
+			out.Balance = &balance
+		}
 		return nil
 	})
 	if err != nil {
@@ -96,7 +105,11 @@ func routeShadowReport(home string, asJSON bool, args []string, stdout, stderr i
 	}
 	if *compare == "" {
 		fmt.Fprintln(stdout, "订阅影子统计 · 按组选路")
-		return writeJSON(stdout, out)
+		code := writeJSON(stdout, out)
+		if code == 0 {
+			writeBalanceShadow(stdout, out.Balance)
+		}
+		return code
 	}
 	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(table, "UTC period\tGroup\tAttempts\tQuota hit rate\tRedispatches\tSoft switch hit rate\tMedian queue (s)")
@@ -122,6 +135,7 @@ func routeShadowReport(home string, asJSON bool, args []string, stdout, stderr i
 		}
 	}
 	fmt.Fprintln(stdout, out.Note)
+	writeBalanceShadow(stdout, out.Balance)
 	return 0
 }
 
@@ -213,44 +227,42 @@ func summarizeShadow(attempts []model.Attempt, channels []model.Channel, from, t
 			g.RuleHits[rule.Rule][rule.Mode+":"+rule.Action]++
 		}
 		s := a.RouteReason.Shadow
-		if s == nil {
-			continue
-		}
-		m.Decisions++
-		for _, s := range a.RouteReason.Subscription {
-			key := s.Key
-			if key == "" {
-				key = shadowGroupKey(s.Channel, nil, keys)
-			}
-			candidate := group(key)
-			candidate.Signals++
-			if s.State == string(quota.SignalUsable) {
-				if s.CapturedAt != nil {
-					candidate.ages = append(candidate.ages, max(0, a.StartedAt.Sub(*s.CapturedAt).Seconds()))
+		if s != nil {
+			m.Decisions++
+			for _, evidence := range a.RouteReason.Subscription {
+				key := evidence.Key
+				if key == "" {
+					key = shadowGroupKey(evidence.Channel, nil, keys)
 				}
-			} else {
-				reason := s.UnknownWhy
-				if reason == "" {
-					reason = "unknown"
+				candidate := group(key)
+				candidate.Signals++
+				if evidence.State == string(quota.SignalUsable) {
+					if evidence.CapturedAt != nil {
+						candidate.ages = append(candidate.ages, max(0, a.StartedAt.Sub(*evidence.CapturedAt).Seconds()))
+					}
+				} else {
+					reason := evidence.UnknownWhy
+					if reason == "" {
+						reason = "unknown"
+					}
+					candidate.Unknown[reason]++
 				}
-				candidate.Unknown[reason]++
 			}
-		}
-		if s.Chosen == "" || s.Chosen == a.Route.Channel+"/"+a.Route.Model {
-			continue
-		}
-		m.Diverged++
-		if hit {
-			m.BaselineQuotaHit++
-		}
-		if switched {
-			m.RedispatchAfterHit++
-		}
-		channel, _, _ := strings.Cut(s.Chosen, "/")
-		if slices.ContainsFunc(hits[channel], func(at time.Time) bool {
-			return !at.Before(a.StartedAt) && !at.After(a.EndedAt)
-		}) {
-			m.WouldTargetHit++
+			if s.Chosen != "" && s.Chosen != a.Route.Channel+"/"+a.Route.Model {
+				m.Diverged++
+				if hit {
+					m.BaselineQuotaHit++
+				}
+				if switched {
+					m.RedispatchAfterHit++
+				}
+				channel, _, _ := strings.Cut(s.Chosen, "/")
+				if slices.ContainsFunc(hits[channel], func(at time.Time) bool {
+					return !at.Before(a.StartedAt) && !at.After(a.EndedAt)
+				}) {
+					m.WouldTargetHit++
+				}
+			}
 		}
 	}
 	for _, m := range out.Groups {
@@ -288,6 +300,59 @@ func shadowGroupKey(channel string, evidence []model.SubscriptionEvidence, keys 
 		return key
 	}
 	return quota.SubscriptionKey("", channel)
+}
+
+func writeBalanceShadow(stdout io.Writer, report *metrics.BalanceReport) {
+	if report == nil {
+		return
+	}
+	fmt.Fprintln(stdout, "均衡消耗影子统计")
+	fmt.Fprintf(stdout, "records=%d managed=%d unmanaged=%d boost_priority_wins=%d unknown_or_fallback=%d\n",
+		report.BalanceRecords, report.Managed, report.Unmanaged, report.BoostPriorityWins, report.UnknownOrFallback)
+	fmt.Fprintf(stdout, "family_reserve_blocks=%d family_reserve_breaches=%d manual_only_exclusions=%d manual_only_mis_selections=%d\n",
+		report.FamilyReserveBlocks, report.FamilyReserveBreaches, report.ManualOnlyExclusions, report.ManualOnlyMisSelections)
+	fmt.Fprintf(stdout, "shadow_diverged=%d shadow_events=%d observed_days=%s\n",
+		report.Shadow.DivergenceCount, report.Shadow.DivergenceEvents, numberOrUnknown(report.Shadow.ObservedDays))
+	fmt.Fprintf(stdout, "admission_recheck_conflicts=%s\n", intOrUnknown(report.AdmissionRecheckConflicts, report.AdmissionRecheckStatus))
+	for _, pool := range slices.Sorted(maps.Keys(report.Shadow.BaselineDistribution)) {
+		fmt.Fprintf(stdout, "baseline_pool %s %d\n", pool, report.Shadow.BaselineDistribution[pool])
+	}
+	for _, pool := range slices.Sorted(maps.Keys(report.Shadow.BalancedDistribution)) {
+		fmt.Fprintf(stdout, "balanced_pool %s %d\n", pool, report.Shadow.BalancedDistribution[pool])
+	}
+	for _, pool := range slices.Sorted(maps.Keys(report.PoolUnknownQuotaRatio)) {
+		fmt.Fprintf(stdout, "unknown_quota_ratio %s %s\n", pool, ratioOrUnknown(report.PoolUnknownQuotaRatio[pool]))
+	}
+	for _, row := range report.QualityGate.Objectives {
+		fmt.Fprintf(stdout, "quality_gate %s tokens_per_frozen_node=%s no_progress_attempt_rate=%s tier_borrow_rate=%s\n",
+			row.Objective, formatOptionalFloat(row.TokensPerFrozenNode, row.TokensPerFrozenStatus),
+			formatRate(row.NoProgressAttempts), formatRate(row.TierBorrow))
+	}
+	ready := "unknown"
+	if report.RolloutReady != nil {
+		ready = fmt.Sprintf("%t", *report.RolloutReady)
+	}
+	fmt.Fprintf(stdout, "rollout_ready=%s\n", ready)
+	for _, note := range report.RolloutNotes {
+		fmt.Fprintf(stdout, "rollout_note %s\n", note)
+	}
+}
+
+func intOrUnknown(n *int, status string) string {
+	if n == nil {
+		if status != "" {
+			return status
+		}
+		return "unknown"
+	}
+	return fmt.Sprintf("%d", *n)
+}
+
+func ratioOrUnknown(n *float64) string {
+	if n == nil {
+		return "unknown"
+	}
+	return fmt.Sprintf("%.3f", *n)
 }
 
 func shadowRedispatched(a model.Attempt, attempts []model.Attempt) bool {

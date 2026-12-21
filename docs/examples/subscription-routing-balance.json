@@ -1,0 +1,34 @@
+{
+  "subscription_routing": {
+    "manual_only_models": ["scarce-high"],
+    "balance": {
+      "mode": "shadow",
+      "pools": [
+        {
+          "id": "alpha",
+          "weight": 1,
+          "match": {
+            "channels": ["alpha"],
+            "models": ["workhorse"]
+          },
+          "windows": [
+            {
+              "id": "alpha-week",
+              "period": "weekly",
+              "reserve": 0.15,
+              "tail_ramp_start": "48h",
+              "tail_within": "24h",
+              "tail_reserve": 0.05,
+              "estimated_cost": 0.04,
+              "cost_by_tier": {
+                "T1": 0.06,
+                "T2": 0.04,
+                "T3": 0.02
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

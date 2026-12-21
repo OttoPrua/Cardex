@@ -1037,6 +1037,7 @@ parameters:
   explain <card> --json
   simulate <card> [--policy current|soft|full|balanced] [--json]
   shadow-report [--since 7d] [--compare <from>..<to>] [--json]
+  shadow        alias of shadow-report
 `
 
 func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
@@ -1046,7 +1047,7 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	switch args[0] {
 	case "simulate":
 		return routeSimulate(home, asJSON, args[1:], stdout, stderr)
-	case "shadow-report":
+	case "shadow-report", "shadow":
 		return routeShadowReport(home, asJSON, args[1:], stdout, stderr)
 	case "explain":
 	default:
@@ -1076,8 +1077,11 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 		fmt.Fprintf(stdout, "card %s\n", cardID)
 	}
 	code := writeJSON(stdout, result)
-	if !asJSON && code == 0 && result.note != "" {
-		fmt.Fprintln(stdout, result.note)
+	if !asJSON && code == 0 {
+		writeBalanceExplain(stdout, result.RouteReason)
+		if result.note != "" {
+			fmt.Fprintln(stdout, result.note)
+		}
 	}
 	return code
 }

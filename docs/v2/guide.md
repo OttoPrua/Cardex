@@ -139,7 +139,8 @@ Hermes 接收者读取 `<root>/control/manager-wake/hermes-inbox/<id>/*.json`。
 - `doctor` 说某个等级没有健康渠道：给渠道补模型，并用 `positioning approve` 把该等级写进定位表。
 - 目标一直暂停：`objective show` 看是不是缺标题、模式写错，或冻结模式不是 `safe`/`fast`。
 - 卡停在 `needs_input`：`question list` 里有一张挂在这张卡上的问题。选好选项后用 `question answer` 提交。
-- 想知道为什么没派到某条渠道：`route explain <card>` 看红线、定位和模型族过滤。
+- 想知道为什么没派到某条渠道：`route explain <card>` 看红线、定位和模型族过滤。若启用了均匀消耗，同一命令还会显示 `BalanceRecord`（模式、所选池、boost 优先或加权选择、reserve 与过滤原因）。
+- 均匀消耗默认关闭。先 `route simulate <card> --policy balanced` 预览，再用 `route shadow` 观察影子分歧；细节见[渠道设置](channel-setup.md#均匀消耗模式balanced-consumption)。
 - 复核必须换模型族。作者族和复核族相同是路由结果，不是看板显示错误。
 
 ### 恢复自动换渠道后的卡

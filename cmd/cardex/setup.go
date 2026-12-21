@@ -139,7 +139,7 @@ func cmdSetup(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	}
 
 	if asJSON {
-		return writeJSON(stdout, map[string]any{"clis": rows, "created": created, "proposal": proposal})
+		return writeJSON(stdout, map[string]any{"clis": rows, "created": created, "proposal": proposal, "balance_hint": setupBalanceHint})
 	}
 	for _, r := range rows {
 		line := fmt.Sprintf("%-9s %-14s", r.Runner, r.Status)
@@ -166,8 +166,11 @@ func cmdSetup(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 		}
 		fmt.Fprintln(stdout, "then: cardex project add -id <id> -repo <path>   and start cardex serve")
 	}
+	fmt.Fprintln(stdout, setupBalanceHint)
 	return 0
 }
+
+const setupBalanceHint = "optional: balanced-consumption mode is available and disabled by default (balance.mode=off). Preview it safely with cardex route simulate --policy balanced and cardex route shadow."
 
 func modelNames(ms []setupModel) []string {
 	out := make([]string, 0, len(ms))

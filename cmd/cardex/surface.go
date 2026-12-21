@@ -1035,7 +1035,7 @@ purpose: explain, simulate, and summarize subscription routing without writing t
 
 parameters:
   explain <card> --json
-  simulate <card> [--policy current|soft|full] [--json]
+  simulate <card> [--policy current|soft|full|balanced] [--json]
   shadow-report [--since 7d] [--compare <from>..<to>] [--json]
 `
 

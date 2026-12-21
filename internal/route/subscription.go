@@ -37,12 +37,15 @@ type SubscriptionPolicy struct {
 	// automatic routing. A manual operator card pin that names the model
 	// explicitly is the only admission path.
 	ManualOnlyModels []string
-	// Balance is attached when balance.mode is shadow or balanced. PR 1
-	// records the policy only: default dispatch stays sequential while
-	// mode is omitted or "off". Boost priority stays above balanced
-	// weighting. Hard excludes and family reserve remain the floor;
-	// release_within can never release family reserve.
+	// Balance is attached when balance.mode is shadow or balanced.
+	// Boost priority stays above balanced weighting. Hard excludes and
+	// family reserve remain the floor; release_within can never release
+	// family reserve.
 	Balance *BalancePolicy
+	// PoolInFlight and PoolReserved are live occupancy inputs for PR 3.
+	// PR 2 accepts empty maps and treats missing keys as zero.
+	PoolInFlight map[string]int
+	PoolReserved map[string]map[string]float64
 }
 
 // BalancePolicy is the parsed opt-in balanced-consumption allowlist.
@@ -55,6 +58,8 @@ type BalancePolicy struct {
 	SettleGrace     time.Duration
 	UnmanagedPolicy string
 	MinHorizonHours map[string]float64
+	DemoteBehavior  string
+	DemoteFactor    float64
 	Pools           []BalancePool
 }
 

@@ -1,0 +1,489 @@
+package route
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+)
+
+func TestBalanceOffLeavesReasonNil(t *testing.T) {
+	req := twoPoolRequest(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC), "off")
+	req.SubscriptionPolicy.Balance = nil
+	got, reason, err := Select(context.Background(), req)
+	if err != nil || got.Channel != "alpha" || reason.Balance != nil {
+		t.Fatalf("off route %+v balance %+v err %v", got, reason.Balance, err)
+	}
+	raw, err := json.Marshal(reason)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) == "" || reason.Balance != nil {
+		t.Fatalf("balance leaked into off reason: %s", raw)
+	}
+}
+
+func TestBalanceShareDeterministicAndPoolSizeInvariant(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	req.SubscriptionPolicy.Balance.Pools[0].Weight = 4
+	req.SubscriptionPolicy.Balance.Pools[1].Weight = 1
+	counts := map[string]int{}
+	for i := 0; i < 10000; i++ {
+		req.Card.ID = fmt.Sprintf("card-%d", i)
+		got, reason, err := Select(context.Background(), req)
+		if err != nil || reason.Balance == nil || !reason.Balance.Applied {
+			t.Fatalf("card %d: %+v %+v %v", i, got, reason.Balance, err)
+		}
+		counts[reason.Balance.ChosenPool]++
+	}
+	assertShare(t, counts, "alpha", 10000, 0.80)
+	assertShare(t, counts, "beta", 10000, 0.20)
+
+	req = fourPoolRequest(now)
+	counts = map[string]int{}
+	want := map[string]float64{"p40": 0.40, "p10": 0.10, "p20": 0.20, "p30": 0.30}
+	for i := 0; i < 10000; i++ {
+		req.Card.ID = fmt.Sprintf("card-%d", i)
+		_, reason, err := Select(context.Background(), req)
+		if err != nil || reason.Balance == nil {
+			t.Fatalf("four pool card %d: %v %+v", i, err, reason.Balance)
+		}
+		counts[reason.Balance.ChosenPool]++
+	}
+	for id, share := range want {
+		assertShare(t, counts, id, 10000, share)
+	}
+
+	one := twoPoolRequest(now, "balanced")
+	five := twoPoolRequest(now, "balanced")
+	five.Channels[1].Models = []string{"workhorse", "workhorse-b", "workhorse-c", "workhorse-d", "workhorse-e"}
+	five.Positioning = append(five.Positioning,
+		model.Positioning{Model: "workhorse-b", Family: "fam-b", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		model.Positioning{Model: "workhorse-c", Family: "fam-b", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		model.Positioning{Model: "workhorse-d", Family: "fam-b", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		model.Positioning{Model: "workhorse-e", Family: "fam-b", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+	)
+	five.SubscriptionPolicy.Balance.Pools[1].Match.Models = []string{"workhorse*"}
+	oneCounts, fiveCounts := map[string]int{}, map[string]int{}
+	var oneShare, fiveShare float64
+	for i := 0; i < 4000; i++ {
+		id := fmt.Sprintf("card-%d", i)
+		one.Card.ID, five.Card.ID = id, id
+		_, oneReason, err := Select(context.Background(), one)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, fiveReason, err := Select(context.Background(), five)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oneCounts[oneReason.Balance.ChosenPool]++
+		fiveCounts[fiveReason.Balance.ChosenPool]++
+		if i == 0 {
+			oneShare = poolShare(oneReason.Balance, "beta")
+			fiveShare = poolShare(fiveReason.Balance, "beta")
+			if poolWeightOf(oneReason.Balance, "beta") != poolWeightOf(fiveReason.Balance, "beta") {
+				t.Fatalf("pool weight changed with model count: %v vs %v", poolWeightOf(oneReason.Balance, "beta"), poolWeightOf(fiveReason.Balance, "beta"))
+			}
+		}
+	}
+	if math.Abs(oneShare-fiveShare) > 1e-9 {
+		t.Fatalf("share changed with model count: %v vs %v", oneShare, fiveShare)
+	}
+	assertShare(t, oneCounts, "beta", 4000, 0.50)
+	assertShare(t, fiveCounts, "beta", 4000, 0.50)
+}
+
+func TestBalanceDeterministicAndAttemptIndexSpreads(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	req.Card.ID = "stable-card"
+	first, _, err := Select(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		got, _, err := Select(context.Background(), req)
+		if err != nil || got != first {
+			t.Fatalf("call %d: %+v want %+v %v", i, got, first, err)
+		}
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 40; i++ {
+		req.AttemptIndex = i
+		got, _, err := Select(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[got.Channel] = true
+	}
+	if !seen["alpha"] || !seen["beta"] {
+		t.Fatalf("attempt index did not spread pools: %v", seen)
+	}
+}
+
+func TestBalanceBoostBeatsWeightAndReserveHolds(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	req.SubscriptionPolicy.Balance.Pools[0].Weight = 8
+	req.SubscriptionPolicy.Balance.Pools[1].Weight = 1
+	req.SubscriptionPolicy.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+		"beta": {"workhorse": {{Mode: "on", Action: RuleBoost, Channel: "beta", Model: "workhorse"}}},
+	}
+	got, reason, err := Select(context.Background(), req)
+	if err != nil || got.Channel != "beta" || reason.Balance == nil || reason.Balance.ChosenPool != "beta" {
+		t.Fatalf("boost lost to weight: %+v %+v %v", got, reason.Balance, err)
+	}
+
+	boosted := twoBoostedPoolRequest(now)
+	counts := map[string]int{}
+	for i := 0; i < 4000; i++ {
+		boosted.Card.ID = fmt.Sprintf("card-%d", i)
+		_, why, err := Select(context.Background(), boosted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[why.Balance.ChosenPool]++
+	}
+	assertShare(t, counts, "alpha", 4000, 0.80)
+	assertShare(t, counts, "beta", 4000, 0.20)
+
+	reserved := twoPoolRequest(now, "balanced")
+	remain := 0.12
+	sig := reserved.SubscriptionPolicy.Signals["beta"]
+	sig.Windows[0].Remaining = &remain
+	reserved.SubscriptionPolicy.Signals["beta"] = sig
+	reserved.SubscriptionPolicy.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+		"beta": {"workhorse": {
+			{Mode: "on", Action: RuleBoost, Channel: "beta", Model: "workhorse"},
+			{Mode: "on", Action: RuleReleased, Channel: "beta", Model: "workhorse"},
+		}},
+	}
+	got, reason, err = Select(context.Background(), reserved)
+	if err != nil || got.Channel != "alpha" {
+		t.Fatalf("reserve broken by boost/release: %+v %+v %v", got, reason.Filtered, err)
+	}
+	if !filteredHas(reason, "beta", ReasonBalanceReserve) {
+		t.Fatalf("missing reserve filter: %+v", reason.Filtered)
+	}
+
+	excluded := twoPoolRequest(now, "balanced")
+	excluded.SubscriptionPolicy.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+		"alpha": {"workhorse": {{Mode: "on", Action: RuleExclude, Channel: "alpha", Model: "workhorse"}}},
+	}
+	got, reason, err = Select(context.Background(), excluded)
+	if err != nil || got.Channel != "beta" {
+		t.Fatalf("exclude was not hard: %+v %v", got, err)
+	}
+	if !filteredHas(reason, "alpha", ReasonSubscriptionRedline) {
+		t.Fatalf("exclude filter %+v", reason.Filtered)
+	}
+}
+
+func TestBalanceUnknownAndUnmanagedFallback(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	req.SubscriptionPolicy.Balance.Pools[1].UnknownPolicy = "exclude"
+	req.SubscriptionPolicy.Signals["beta"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonMissing}
+	got, reason, err := Select(context.Background(), req)
+	if err != nil || got.Channel != "alpha" {
+		t.Fatalf("exclude unknown chose %+v %v", got, err)
+	}
+	if reason.Balance == nil || poolState(reason.Balance, "beta") != "excluded" {
+		t.Fatalf("unknown exclude state %+v", reason.Balance)
+	}
+	if reason.Balance.Remaining != nil && got.Channel == "beta" {
+		t.Fatal("unknown remaining was fabricated")
+	}
+
+	req = twoPoolRequest(now, "balanced")
+	req.SubscriptionPolicy.Balance.Pools[1].UnknownPolicy = "fallback_only"
+	req.SubscriptionPolicy.Signals["beta"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonStale}
+	got, reason, err = Select(context.Background(), req)
+	if err != nil || got.Channel != "alpha" || reason.Balance.ChosenPool != "alpha" {
+		t.Fatalf("fallback_only stole known pool: %+v %+v %v", got, reason.Balance, err)
+	}
+
+	remain := 0.12
+	sig := req.SubscriptionPolicy.Signals["alpha"]
+	sig.Windows[0].Remaining = &remain
+	req.SubscriptionPolicy.Signals["alpha"] = sig
+	got, reason, err = Select(context.Background(), req)
+	if err != nil || got.Channel != "beta" || reason.Balance.FallbackReason != "known_pools_unavailable" {
+		t.Fatalf("fallback_only did not cover: %+v %+v %v", got, reason.Balance, err)
+	}
+	if reason.Balance.Remaining != nil || reason.Balance.Available != nil {
+		t.Fatalf("unknown fallback fabricated quota: %+v", reason.Balance)
+	}
+
+	req = twoPoolRequest(now, "balanced")
+	req.Channels = append(req.Channels, model.Channel{ID: "gamma", Family: "fam-c", Health: model.HealthOK, Models: []string{"sidekick"}})
+	req.Positioning = append(req.Positioning, model.Positioning{Model: "sidekick", Family: "fam-c", Tiers: []model.Tier{model.TierT2}, Preference: 1})
+	got, reason, err = Select(context.Background(), req)
+	if err != nil || got.Channel == "gamma" {
+		t.Fatalf("unmanaged stole known pools: %+v %v", got, err)
+	}
+	remain = 0.12
+	for _, id := range []string{"alpha", "beta"} {
+		sig := req.SubscriptionPolicy.Signals[id]
+		sig.Windows[0].Remaining = &remain
+		req.SubscriptionPolicy.Signals[id] = sig
+	}
+	got, reason, err = Select(context.Background(), req)
+	if err != nil || got.Channel != "gamma" || reason.Balance.FallbackReason != "known_pools_unavailable" {
+		t.Fatalf("unmanaged fallback %+v %+v %v", got, reason.Balance, err)
+	}
+}
+
+func TestBalanceProtectionBoundaries(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	policy := balancedPolicy()
+	req := Request{
+		Card: model.Card{ID: "research", Kind: model.KindResearch, Tier: model.TierT1},
+		Now:  now,
+		Channels: []model.Channel{
+			{ID: "t1", Family: "f", Health: model.HealthOK, Models: []string{"workhorse"}},
+		},
+		Positioning:        []model.Positioning{{Model: "workhorse", Family: "f", Tiers: []model.Tier{model.TierT1}, Preference: 1}},
+		SubscriptionPolicy: &SubscriptionPolicy{Balance: policy, Signals: map[string]quota.SubscriptionSignal{"t1": knownSignal(now, "alpha-week", 0.9)}},
+	}
+	if _, _, err := Select(context.Background(), req); !errors.Is(err, ErrNoCandidate) {
+		t.Fatalf("research borrowed T1: %v", err)
+	}
+
+	req = Request{
+		Card: model.Card{ID: "borrow", Kind: model.KindDesign, Tier: model.TierT2},
+		Now:  now,
+		Channels: []model.Channel{
+			{ID: "scarce", Family: "f", Health: model.HealthOK, Models: []string{"workhorse"}},
+		},
+		Positioning: []model.Positioning{{Model: "workhorse", Family: "f", Tiers: []model.Tier{model.TierT1}, Preference: 1}},
+		SubscriptionPolicy: &SubscriptionPolicy{
+			ProtectedChannels: map[string]bool{"scarce": true},
+			Balance:           policy,
+			Signals:           map[string]quota.SubscriptionSignal{"scarce": knownSignal(now, "alpha-week", 0.9)},
+		},
+	}
+	if _, why, err := Select(context.Background(), req); !errors.Is(err, ErrNoCandidate) || len(why.Filtered) == 0 || why.Filtered[0].Reason != ReasonProtectedTier {
+		t.Fatalf("protected borrow changed: %+v %v", why, err)
+	}
+
+	req = Request{
+		Card:         model.Card{ID: "review", Kind: model.KindReview, Tier: model.TierT2, AuthorFamily: "author"},
+		AuthorFamily: "author",
+		Now:          now,
+		Channels: []model.Channel{
+			{ID: "same", Family: "author", Health: model.HealthOK, Models: []string{"workhorse"}},
+			{ID: "other", Family: "other", Health: model.HealthOK, Models: []string{"sidekick"}},
+		},
+		Positioning: []model.Positioning{
+			{Model: "workhorse", Family: "author", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+			{Model: "sidekick", Family: "other", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		},
+		ReviewRouting: ReviewRouting{Mode: PreferDifferent, AuthorModel: "author-model"},
+		SubscriptionPolicy: &SubscriptionPolicy{
+			Balance: policy,
+			Signals: map[string]quota.SubscriptionSignal{
+				"same":  knownSignal(now, "alpha-week", 0.95),
+				"other": knownSignal(now, "beta-week", 0.40),
+			},
+		},
+	}
+	got, reason, err := Select(context.Background(), req)
+	if err != nil || got.Channel != "other" {
+		t.Fatalf("review diversity lost: %+v %+v %v", got, reason.Filtered, err)
+	}
+	if !filteredHas(reason, "same", ReasonFamily) && !filteredHas(reason, "same", ReasonAuthorModel) {
+		t.Fatalf("review filter missing: %+v", reason.Filtered)
+	}
+}
+
+func TestBalanceShadowMatchesOff(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 1000; i++ {
+		off := twoPoolRequest(now, "off")
+		off.Card.ID = fmt.Sprintf("card-%d", i)
+		off.AttemptIndex = i % 5
+		remainA := 0.30 + float64(i%50)/100
+		remainB := 0.25 + float64((i*3)%50)/100
+		setRemain(off, "alpha", remainA)
+		setRemain(off, "beta", remainB)
+		shadow := off
+		shadow.Channels = append([]model.Channel(nil), off.Channels...)
+		shadow.Positioning = append([]model.Positioning(nil), off.Positioning...)
+		shadow.SubscriptionPolicy = clonePolicy(off.SubscriptionPolicy)
+		shadow.SubscriptionPolicy.Balance = cloneBalance(off.SubscriptionPolicy.Balance)
+		shadow.SubscriptionPolicy.Balance.Mode = "shadow"
+		off.SubscriptionPolicy.Balance = nil
+		gotOff, reasonOff, errOff := Select(context.Background(), off)
+		gotShadow, reasonShadow, errShadow := Select(context.Background(), shadow)
+		if errOff != nil || errShadow != nil || gotOff != gotShadow || reasonOff.Balance != nil {
+			t.Fatalf("shadow diverged at %d: off %+v %v shadow %+v %v", i, gotOff, errOff, gotShadow, errShadow)
+		}
+		if reasonShadow.Balance == nil || reasonShadow.Balance.Applied || reasonShadow.Balance.Mode != "shadow" {
+			t.Fatalf("shadow record %+v", reasonShadow.Balance)
+		}
+	}
+}
+
+func twoPoolRequest(now time.Time, mode string) Request {
+	return Request{
+		Card: model.Card{ID: "card", Kind: model.KindDev, Tier: model.TierT2},
+		Now:  now,
+		Channels: []model.Channel{
+			{ID: "alpha", Family: "fam-a", Health: model.HealthOK, Models: []string{"workhorse"}},
+			{ID: "beta", Family: "fam-b", Health: model.HealthOK, Models: []string{"workhorse"}},
+		},
+		Positioning: []model.Positioning{
+			{Model: "workhorse", Family: "fam-a", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		},
+		SubscriptionPolicy: &SubscriptionPolicy{
+			Balance: &BalancePolicy{
+				Mode: mode, InflightPenalty: 0.2, UnmanagedPolicy: "fallback_only",
+				Pools: []BalancePool{
+					poolFixture("alpha", "alpha", "alpha-week", 1),
+					poolFixture("beta", "beta", "beta-week", 1),
+				},
+			},
+			Signals: map[string]quota.SubscriptionSignal{
+				"alpha": knownSignal(now, "alpha-week", 0.80),
+				"beta":  knownSignal(now, "beta-week", 0.80),
+			},
+		},
+	}
+}
+
+func fourPoolRequest(now time.Time) Request {
+	req := twoPoolRequest(now, "balanced")
+	req.Channels = []model.Channel{
+		{ID: "c40", Family: "f", Health: model.HealthOK, Models: []string{"workhorse"}},
+		{ID: "c10", Family: "f", Health: model.HealthOK, Models: []string{"workhorse"}},
+		{ID: "c20", Family: "f", Health: model.HealthOK, Models: []string{"workhorse"}},
+		{ID: "c30", Family: "f", Health: model.HealthOK, Models: []string{"workhorse"}},
+	}
+	req.SubscriptionPolicy.Balance.Pools = []BalancePool{
+		poolFixture("p40", "c40", "w40", 40),
+		poolFixture("p10", "c10", "w10", 10),
+		poolFixture("p20", "c20", "w20", 20),
+		poolFixture("p30", "c30", "w30", 30),
+	}
+	req.SubscriptionPolicy.Signals = map[string]quota.SubscriptionSignal{
+		"c40": knownSignal(now, "w40", 0.80),
+		"c10": knownSignal(now, "w10", 0.80),
+		"c20": knownSignal(now, "w20", 0.80),
+		"c30": knownSignal(now, "w30", 0.80),
+	}
+	return req
+}
+
+func twoBoostedPoolRequest(now time.Time) Request {
+	req := twoPoolRequest(now, "balanced")
+	req.SubscriptionPolicy.Balance.Pools[0].Weight = 4
+	req.SubscriptionPolicy.Balance.Pools[1].Weight = 1
+	req.SubscriptionPolicy.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+		"alpha": {"workhorse": {{Mode: "on", Action: RuleBoost, Channel: "alpha", Model: "workhorse"}}},
+		"beta":  {"workhorse": {{Mode: "on", Action: RuleBoost, Channel: "beta", Model: "workhorse"}}},
+	}
+	return req
+}
+
+func balancedPolicy() *BalancePolicy {
+	return &BalancePolicy{
+		Mode: "balanced", InflightPenalty: 0.2, UnmanagedPolicy: "fallback_only",
+		Pools: []BalancePool{
+			poolFixture("alpha", "t1", "alpha-week", 1),
+			poolFixture("alpha", "scarce", "alpha-week", 1),
+			poolFixture("alpha", "same", "alpha-week", 1),
+			poolFixture("beta", "other", "beta-week", 1),
+		},
+	}
+}
+
+func poolFixture(id, channel, window string, weight float64) BalancePool {
+	return BalancePool{
+		ID: id, Weight: weight, UnknownPolicy: "fallback_only",
+		Match:   BalancePoolMatch{Channels: []string{channel}, Models: []string{"workhorse", "sidekick"}},
+		Windows: []BalanceWindow{{ID: window, Period: "weekly", Reserve: 0.20, EstimatedCost: 0.05, MinHorizon: 6 * time.Hour}},
+	}
+}
+
+func knownSignal(now time.Time, window string, remaining float64) quota.SubscriptionSignal {
+	remain := remaining
+	return quota.SubscriptionSignal{
+		Provider: "prov", State: quota.SignalUsable, CapturedAt: now,
+		Windows: []quota.SubscriptionWindow{{ID: window, Period: "weekly", Remaining: &remain, ResetAt: now.Add(48 * time.Hour)}},
+	}
+}
+
+func setRemain(req Request, channel string, remaining float64) {
+	sig := req.SubscriptionPolicy.Signals[channel]
+	remain := remaining
+	sig.Windows[0].Remaining = &remain
+	req.SubscriptionPolicy.Signals[channel] = sig
+}
+
+func clonePolicy(p *SubscriptionPolicy) *SubscriptionPolicy {
+	copied := *p
+	copied.Signals = map[string]quota.SubscriptionSignal{}
+	for k, v := range p.Signals {
+		copied.Signals[k] = v
+	}
+	return &copied
+}
+
+func cloneBalance(p *BalancePolicy) *BalancePolicy {
+	copied := *p
+	copied.Pools = append([]BalancePool(nil), p.Pools...)
+	return &copied
+}
+
+func assertShare(t *testing.T, counts map[string]int, pool string, total int, want float64) {
+	t.Helper()
+	got := float64(counts[pool]) / float64(total)
+	if math.Abs(got-want) > 0.02 {
+		t.Fatalf("pool %s share %.4f want %.2f ± 0.02 (counts %v)", pool, got, want, counts)
+	}
+}
+
+func poolShare(record *model.BalanceRecord, id string) float64 {
+	for _, pool := range record.Pools {
+		if pool.PoolID == id {
+			return pool.Share
+		}
+	}
+	return 0
+}
+
+func poolWeightOf(record *model.BalanceRecord, id string) float64 {
+	for _, pool := range record.Pools {
+		if pool.PoolID == id {
+			return pool.Weight
+		}
+	}
+	return 0
+}
+
+func poolState(record *model.BalanceRecord, id string) string {
+	for _, pool := range record.Pools {
+		if pool.PoolID == id {
+			return pool.State
+		}
+	}
+	return ""
+}
+
+func filteredHas(reason model.RouteReason, channel, why string) bool {
+	for _, item := range reason.Filtered {
+		if item.Channel == channel && item.Reason == why {
+			return true
+		}
+	}
+	return false
+}

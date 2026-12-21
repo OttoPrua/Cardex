@@ -62,7 +62,7 @@ func reviewRequest(ctx context.Context, req route.Request) route.Request {
 // waits: no attempt, no fallback, and no drop.
 func (r *Runner) resolveLaunchRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
 	if card.StrictComparison() {
-		rt, reason, err := route.Select(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+		rt, reason, err := route.Select(ctx, attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now())))
 		if errors.Is(err, route.ErrStrictComparisonUnavailable) {
 			card.Status = model.CardNeedsInput
 			card.WaitReason = "strict comparison target is unavailable; no route substitution was attempted"
@@ -173,7 +173,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		// Recover the tier of the retained model, including a borrowed tier.
 		tier = dispatchExpectation(card, obj, classified, channels, pos).Tier
 		ch.Models = []string{modelName}
-		_, proof, err := route.Select(ctx, reviewRequest(ctx, launchRequest(card, obj, []model.Channel{ch}, pos, nil, nil, classified, r.now())))
+		_, proof, err := route.Select(ctx, attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(card, obj, []model.Channel{ch}, pos, nil, nil, classified, r.now()))))
 		if err == nil && proof.SelectedTier(rt) != model.TierNone {
 			tier = proof.SelectedTier(rt)
 		}
@@ -373,7 +373,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 	}
 
-	req := reviewRequest(ctx, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now()))
+	req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now())))
 	req.Objective.Channel, req.Objective.Model = "", ""
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	if req.SubscriptionPolicy != nil && len(req.SubscriptionPolicy.PoolBlocks) > 0 {
@@ -460,7 +460,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	req := reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now()))
+	req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now())))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	spikeChannelPin := probe.Kind == model.KindSpike && probe.Channel != "" && probe.Model == ""
 	var spikePinEvents []model.Event
@@ -571,7 +571,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			probeObj.Channel, probeObj.Model = "", ""
 		}
 		var err2 error
-		req := reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))
+		req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now())))
 		req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 		rt, reason, err2 = chooseRoute(ctx, req)
 		if err2 == nil {
@@ -594,6 +594,18 @@ func launchRequest(card model.Card, obj model.Objective, channels []model.Channe
 	return BuildRouteRequest(RouteInputs{
 		Objective: obj, Channels: channels, Positioning: pos, InUse: inUse, Quota: quotas, Classified: classified,
 	}, card, now)
+}
+
+func attachAttemptIndex(ctx context.Context, db *store.Store, cardID string, req route.Request) route.Request {
+	if db == nil || cardID == "" {
+		return req
+	}
+	attempts, err := db.ListAttempts(ctx, cardID)
+	if err != nil {
+		return req
+	}
+	req.AttemptIndex = len(attempts)
+	return req
 }
 
 // releaseUnusablePin drops an explicit channel or model route would keep launching.

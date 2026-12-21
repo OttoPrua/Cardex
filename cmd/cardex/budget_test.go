@@ -13,7 +13,8 @@ import (
 
 func TestStrictBudgetCLIOptIn(t *testing.T) {
 	home := t.TempDir()
-	openBriefDB(t, home)
+	db := openBriefDB(t, home)
+	t.Cleanup(func() { _ = db.Close() })
 	mustHome(t, home, "project", "add", "--id", "p", "--repo", home)
 	for _, flags := range [][]string{
 		{"--strict-attempt-tokens", "6"},
@@ -46,6 +47,7 @@ func TestStrictBudgetApprovedRetryStillUsesNonCacheBalance(t *testing.T) {
 			ctx := t.Context()
 			home := t.TempDir()
 			db := openBriefDB(t, home)
+			t.Cleanup(func() { _ = db.Close() })
 			o := model.Objective{ID: "fixture", Project: "p", Status: model.ObjectiveActive, Mode: mode, FreezeMode: model.FreezeSafe}
 			if err := db.CreateObjective(ctx, &o); err != nil {
 				t.Fatal(err)

@@ -20,6 +20,12 @@ import (
 const singleShotWorkerArg = "__single-shot-worker"
 const singleShotWorkerGate = "protected-spike-owner-v1"
 
+// singleShotReceiptGrace is how long the host waits after the hard cutoff for
+// the supervisor to reap the executor and write its authentic exit receipt.
+// The executor is already due to stop at the cutoff. A stalled supervisor
+// still cannot extend the run past this bound.
+const singleShotReceiptGrace = 200 * time.Millisecond
+
 type singleShotCommand struct {
 	Gate           string
 	Home, Attempt  string
@@ -190,11 +196,34 @@ func superviseSingleShot(ctx context.Context, db *store.Store, home string, a mo
 		}
 		return hardStop()
 	}
+	// The worker stops the executor at its own cutoff, slightly before the
+	// host watchdog, then reaps the group and reports the real exit. On
+	// Windows that reap can outlast the worker's small cutoff margin, so the
+	// host must not kill the supervisor before the receipt arrives.
+	finishAfterCutoff := func() (singleShotReport, error) {
+		if result, ok := queuedSingleShotAnswer(received); ok {
+			return finishReport(result)
+		}
+		timer := time.NewTimer(singleShotReceiptGrace)
+		defer timer.Stop()
+		select {
+		case result := <-received:
+			return finishReport(result)
+		case <-timer.C:
+			return finishQueuedOrStop()
+		case <-ctx.Done():
+			observeCancel()
+			if result, ok := queuedSingleShotAnswer(received); ok {
+				return finishReport(result)
+			}
+			return finishQueuedOrStop()
+		}
+	}
 	select {
 	case result := <-received:
 		return finishReport(result)
 	case <-watchdog.C:
-		return finishQueuedOrStop()
+		return finishAfterCutoff()
 	case <-ctx.Done():
 		observeCancel()
 		if result, ok := queuedSingleShotAnswer(received); ok {

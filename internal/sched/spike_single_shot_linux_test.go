@@ -725,8 +725,11 @@ func TestSingleShotSpikeOfflineRouteAndStartupFailure(t *testing.T) {
 
 func TestSingleShotSpikeOfflineLegacyControl(t *testing.T) {
 	f := newSpikeTrial(t, "legacy-post", model.HealthOK)
+	// card add records the operator pin. Without it, spike routing requires an
+	// exec capability on the positioning row and never starts a host.
 	c := model.Card{ID: "spike", Objective: f.obj, Kind: model.KindSpike, Status: model.CardReady, Tier: model.TierT2,
-		Title: "legacy spike", Body: "isolated control", Channel: "cursor", Model: spikeRequestedModel, Acceptance: []string{"test -s evidence.txt"}}
+		Title: "legacy spike", Body: "isolated control", Channel: "cursor", Model: spikeRequestedModel,
+		ManualChannel: "cursor", ManualModel: spikeRequestedModel, Acceptance: []string{"test -s evidence.txt"}}
 	if err := f.db.CreateCard(f.ctx, &c); err != nil {
 		t.Fatal(err)
 	}

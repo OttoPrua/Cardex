@@ -132,12 +132,20 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if _, inSet := channelByID(channels, saved.Channel); !inSet {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
+	req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	modelName := saved.Model
 	if modelName == "" && len(ch.Models) > 0 {
-		modelName = ch.Models[0]
+		modelName = pinnedAutomaticModel([]model.Channel{ch}, ch.ID, "", req.SubscriptionPolicy)
+		if modelName == "" {
+			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+		}
+	}
+	if modelName != "" && req.SubscriptionPolicy.ManualOnly(route.SubscriptionModelName(modelName, ch.ID)) &&
+		!(card.ManualModel != "" && card.Model == modelName) {
+		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
 	rt := model.Route{Channel: ch.ID, Model: modelName}
-	req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
 	if !route.PinnedRequirementsMet(req, rt.Model) {
 		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
@@ -481,13 +489,13 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		return nil
 	}
 	var poolFiltered []model.FilteredCandidate
-	if !spikeChannelPin && probe.Channel != "" && req.SubscriptionPolicy.PoolBlocked(probe.Channel, pinnedModel(routed, probe.Channel, probe.Model)) {
+	if !spikeChannelPin && probe.Channel != "" && req.SubscriptionPolicy.PoolBlocked(probe.Channel, pinnedAutomaticModel(routed, probe.Channel, probe.Model, req.SubscriptionPolicy)) {
 		events, err := db.ListEvents(ctx, "card:"+card.ID)
 		if err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 		if internalPoolPin(card, events) {
-			poolFiltered = poolRefusal(probe.Channel, pinnedModel(routed, probe.Channel, probe.Model)).Filtered
+			poolFiltered = poolRefusal(probe.Channel, pinnedAutomaticModel(routed, probe.Channel, probe.Model, req.SubscriptionPolicy)).Filtered
 			if err := releasePoolPin(events); err != nil {
 				return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 			}

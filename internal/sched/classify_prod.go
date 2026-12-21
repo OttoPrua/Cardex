@@ -48,7 +48,11 @@ func (r *Runner) productionClassify(ctx context.Context, channelID, prompt strin
 		return "", errors.New(model.CompatibleRuntimeHold)
 	}
 	pool := quota.PoolForChannel(r.Home, ch)
-	name := pinnedModel([]model.Channel{ch}, ch.ID, "")
+	policy := r.poolPolicy(ctx, []model.Channel{ch})
+	name, err := classifyModel(ch, policy)
+	if err != nil {
+		return "", err
+	}
 	if quota.ActiveExhaustion(r.Home, pool, r.now()).Blocks(pool, name) ||
 		quota.SuspectedExhaustionBlocks(r.Home, pool, r.now(), false).Blocks(pool, name) {
 		return "", errors.New(route.ReasonExhaustionPool)
@@ -118,9 +122,9 @@ func (r *Runner) classifyAttempt(ctx context.Context, db *store.Store, cardID st
 	if err := os.MkdirAll(wt, 0o755); err != nil {
 		return "", err
 	}
-	modelName := ""
-	if len(ch.Models) > 0 {
-		modelName = ch.Models[0]
+	modelName, err := classifyModel(ch, r.poolPolicy(ctx, []model.Channel{ch}))
+	if err != nil {
+		return "", err
 	}
 	attempt := model.Attempt{
 		ID: attemptID, Card: sideID, Index: 0,
@@ -163,6 +167,28 @@ func (r *Runner) classifyAttempt(ctx context.Context, db *store.Store, cardID st
 		return "", fmt.Errorf("%s", reason)
 	}
 	return answer, nil
+}
+
+// classifyModel picks the classifier model. With no manual-only models it
+// keeps the previous first-listed fallback. Otherwise it returns the first
+// healthy, unblocked, non-manual-only model, or an explicit error.
+func classifyModel(ch model.Channel, policy *route.SubscriptionPolicy) (string, error) {
+	if policy == nil || len(policy.ManualOnlyModels) == 0 {
+		if len(ch.Models) > 0 {
+			return ch.Models[0], nil
+		}
+		return "", nil
+	}
+	for _, name := range ch.Models {
+		if ch.HealthBlocksModel(name) {
+			continue
+		}
+		if policy.ManualOnly(route.SubscriptionModelName(name, ch.ID)) {
+			continue
+		}
+		return name, nil
+	}
+	return "", fmt.Errorf("sched: no classify model available")
 }
 
 // classifyPersistContext outlives the 30s classify call context the way host

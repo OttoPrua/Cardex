@@ -81,12 +81,29 @@ func poolRefusal(channel, name string) model.RouteReason {
 }
 
 func pinnedModel(channels []model.Channel, channel, name string) string {
-	if name == "" {
-		if ch, ok := channelByID(channels, channel); ok && len(ch.Models) != 0 {
-			return ch.Models[0]
+	return pinnedAutomaticModel(channels, channel, name, nil)
+}
+
+// pinnedAutomaticModel fills an empty model from the channel list. When
+// manual-only models are configured it skips them; otherwise it keeps the
+// previous first-listed fallback.
+func pinnedAutomaticModel(channels []model.Channel, channel, name string, policy *route.SubscriptionPolicy) string {
+	if name != "" {
+		return name
+	}
+	ch, ok := channelByID(channels, channel)
+	if !ok || len(ch.Models) == 0 {
+		return name
+	}
+	if policy == nil || len(policy.ManualOnlyModels) == 0 {
+		return ch.Models[0]
+	}
+	for _, candidate := range ch.Models {
+		if !policy.ManualOnly(route.SubscriptionModelName(candidate, ch.ID)) {
+			return candidate
 		}
 	}
-	return name
+	return ""
 }
 
 func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card model.Card, ch model.Channel, a model.Attempt) error {

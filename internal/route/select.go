@@ -43,8 +43,8 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 					continue
 				}
 				name := modelName
-				if name == "" && len(ch.Models) > 0 {
-					name = ch.Models[0]
+				if name == "" {
+					name = firstAutomaticModel(ch, req)
 				}
 				if req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
 					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: ReasonExhaustionPool})
@@ -54,12 +54,20 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			}
 			req.Channels = channels
 		}
-		ch, chosen, err := matchPinned(req.Channels, channelID, modelName)
+		if modelName != "" && manualOnlyBlocked(req, modelName) {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: channelID, Model: modelName, Reason: ReasonManualOnly})
+			return model.Route{}, reason, ErrPinnedUnavailable
+		}
+		ch, chosen, err := matchPinned(req, req.Channels, channelID, modelName)
 		if err != nil {
 			if len(reason.Filtered) != 0 {
 				return model.Route{}, reason, ErrNoCandidate
 			}
 			return model.Route{}, emptyReason(), err
+		}
+		if chosen != "" && manualOnlyBlocked(req, chosen) {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonManualOnly})
+			return model.Route{}, reason, ErrPinnedUnavailable
 		}
 		if choosePinnedModel {
 			var ok bool
@@ -167,6 +175,12 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 	}
 	for _, name := range names {
 		if ch.HealthBlocksModel(name) {
+			continue
+		}
+		if manualOnlyBlocked(req, routeSurface(name, ch.ID)) {
+			if reason != nil {
+				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: ReasonManualOnly})
+			}
 			continue
 		}
 		rejection := ""
@@ -352,11 +366,14 @@ func manualCardPin(req Request) bool {
 // selectManualCardPin matches the named channel or model and skips review-family,
 // positioning admission, and pinned-pool interception.
 func selectManualCardPin(ctx context.Context, req Request, channelID, modelName string, tier model.Tier) (model.Route, model.RouteReason, error) {
-	ch, chosen, err := matchPinned(req.Channels, channelID, modelName)
+	ch, chosen, err := matchPinned(req, req.Channels, channelID, modelName)
 	if err != nil {
 		return model.Route{}, emptyReason(), err
 	}
 	if modelName != "" && len(ch.Models) > 0 && !offers(ch, chosen) {
+		return model.Route{}, emptyReason(), ErrPinnedUnavailable
+	}
+	if modelName == "" && chosen != "" && req.SubscriptionPolicy.ManualOnly(routeSurface(chosen, ch.ID)) {
 		return model.Route{}, emptyReason(), ErrPinnedUnavailable
 	}
 	est, _ := fetchEst(ctx, req.Quota, ch.ID)
@@ -392,7 +409,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	if req.Card.Channel != "" || req.Card.Model != "" {
 		return false
 	}
-	ch, chosen, found := findPinTarget(req.Channels, channelID, modelName)
+	ch, chosen, found := findPinTarget(req, req.Channels, channelID, modelName)
 	if found && channelID != "" && modelName == "" && req.Card.Kind == model.KindSpike {
 		req.SubscriptionPolicy = nil
 		_, ok := chooseChannelModel(req, ch, chosen, nil)
@@ -447,7 +464,7 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 // model-only pin uses the first healthy provider, or the first provider
 // when none are healthy, so family and Requires see the channel matchPinned
 // would return.
-func findPinTarget(channels []model.Channel, channelID, modelName string) (model.Channel, string, bool) {
+func findPinTarget(req Request, channels []model.Channel, channelID, modelName string) (model.Channel, string, bool) {
 	if channelID != "" {
 		for _, ch := range channels {
 			if ch.ID != channelID {
@@ -455,7 +472,7 @@ func findPinTarget(channels []model.Channel, channelID, modelName string) (model
 			}
 			chosen := modelName
 			if chosen == "" {
-				chosen = ch.FirstUsableModel()
+				chosen = firstAutomaticModel(ch, req)
 			}
 			return ch, chosen, true
 		}
@@ -505,15 +522,18 @@ func ExplicitCompatibleHold(req Request) []model.FilteredCandidate {
 			return nil
 		}
 		name := modelName
-		if name == "" && len(ch.Models) != 0 {
-			name = ch.Models[0]
+		if name == "" {
+			name = firstAutomaticModel(ch, req)
+			if name == "" && len(ch.Models) != 0 {
+				name = ch.Models[0]
+			}
 		}
 		held = append(held, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: ReasonCompatibleRuntime})
 	}
 	return held
 }
 
-func matchPinned(channels []model.Channel, channelID, modelName string) (model.Channel, string, error) {
+func matchPinned(req Request, channels []model.Channel, channelID, modelName string) (model.Channel, string, error) {
 	if channelID != "" {
 		for _, ch := range channels {
 			if ch.ID != channelID {
@@ -524,7 +544,10 @@ func matchPinned(channels []model.Channel, channelID, modelName string) (model.C
 			}
 			chosen := modelName
 			if chosen == "" {
-				chosen = ch.FirstUsableModel()
+				chosen = firstAutomaticModel(ch, req)
+				if chosen == "" && req.SubscriptionPolicy != nil && len(req.SubscriptionPolicy.ManualOnlyModels) > 0 {
+					return model.Channel{}, "", ErrPinnedUnavailable
+				}
 			}
 			return ch, chosen, nil
 		}
@@ -590,6 +613,10 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 		}
 		for _, ch := range req.Channels {
 			if !offers(ch, row.Model) {
+				continue
+			}
+			if manualOnlyBlocked(req, routeSurface(row.Model, ch.ID)) {
+				filtered = append(filtered, model.FilteredCandidate{Channel: ch.ID, Model: row.Model, Reason: ReasonManualOnly})
 				continue
 			}
 			if !hasCardCaps(row.Capabilities, req.Card) {
@@ -716,6 +743,38 @@ func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) 
 
 func excludeUnknown(req Request) bool {
 	return strings.EqualFold(strings.TrimSpace(req.UnknownQuota), "exclude")
+}
+
+func routeSurface(name, channel string) string {
+	return SubscriptionModelName(name, channel)
+}
+
+// manualOnlyBlocked withholds a configured manual-only model unless the
+// operator pinned that exact model on the card.
+func manualOnlyBlocked(req Request, modelName string) bool {
+	if !req.SubscriptionPolicy.ManualOnly(modelName) {
+		return false
+	}
+	return !(manualCardPin(req) && strings.TrimSpace(req.Card.ManualModel) != "" && req.Card.Model == modelName)
+}
+
+// firstAutomaticModel is the channel model an empty pin may use. When no
+// manual-only models are configured it keeps FirstUsableModel, including the
+// previous fallback to the first listed model.
+func firstAutomaticModel(ch model.Channel, req Request) string {
+	if req.SubscriptionPolicy == nil || len(req.SubscriptionPolicy.ManualOnlyModels) == 0 {
+		return ch.FirstUsableModel()
+	}
+	for _, name := range ch.Models {
+		if ch.HealthBlocksModel(name) {
+			continue
+		}
+		if req.SubscriptionPolicy.ManualOnly(routeSurface(name, ch.ID)) {
+			continue
+		}
+		return name
+	}
+	return ""
 }
 
 func offers(ch model.Channel, modelName string) bool {

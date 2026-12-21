@@ -57,6 +57,19 @@ func TestEnsureStarterNothingToPropose(t *testing.T) {
 	}
 }
 
+func TestFromChannelsFilteredSkipsExcluded(t *testing.T) {
+	chans := []model.Channel{
+		{ID: "main", Runner: model.RunnerGrok, Models: []string{"workhorse", "scarce-high"}},
+	}
+	rows := FromChannelsFiltered(chans, func(_, name string) bool { return name == "scarce-high" })
+	if len(rows) != 1 || rows[0].Model != "workhorse" {
+		t.Fatalf("filtered starter %+v", rows)
+	}
+	if got := FromChannels(chans); len(got) != 2 {
+		t.Fatalf("baseline starter %+v", got)
+	}
+}
+
 func TestFamilyOf(t *testing.T) {
 	for in, want := range map[[2]string]string{
 		{"gpt-6.2-sol", "codex"}: "gpt", {"claude-opus-5", "claude"}: "claude", {"kimi-code/k3.1-pro", "kimi"}: "kimi",

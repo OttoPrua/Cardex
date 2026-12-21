@@ -33,6 +33,68 @@ type SubscriptionPolicy struct {
 	SoftGroups, ShadowSoftGroups      map[string]bool
 	RecordSignals                     bool
 	Signals                           map[string]quota.SubscriptionSignal
+	// ManualOnlyModels are exact IDs or path.Match globs withheld from
+	// automatic routing. A manual operator card pin that names the model
+	// explicitly is the only admission path.
+	ManualOnlyModels []string
+	// Balance is attached when balance.mode is shadow or balanced. PR 1
+	// records the policy only: default dispatch stays sequential while
+	// mode is omitted or "off". Boost priority stays above balanced
+	// weighting. Hard excludes and family reserve remain the floor;
+	// release_within can never release family reserve.
+	Balance *BalancePolicy
+}
+
+// BalancePolicy is the parsed opt-in balanced-consumption allowlist.
+// Channels and models outside Pools stay on sequential availability order.
+type BalancePolicy struct {
+	Mode            string
+	EligibleKinds   []string
+	EligibleTiers   []string
+	InflightPenalty float64
+	SettleGrace     time.Duration
+	UnmanagedPolicy string
+	MinHorizonHours map[string]float64
+	Pools           []BalancePool
+}
+
+// BalancePool is one logical quota pool.
+type BalancePool struct {
+	ID            string
+	Weight        float64
+	MaxInflight   int
+	UnknownPolicy string
+	Match         BalancePoolMatch
+	Windows       []BalanceWindow
+}
+
+// BalancePoolMatch selects participating channels, provider, and models.
+type BalancePoolMatch struct {
+	Channels []string
+	Provider string
+	Models   []string
+}
+
+// BalanceWindow is one declared window inside a logical pool.
+type BalanceWindow struct {
+	ID            string
+	Period        string
+	Reserve       float64
+	TailRampStart time.Duration
+	TailWithin    time.Duration
+	// TailReserve is nil when omitted so an unset tail floor is not read as 0.
+	TailReserve   *float64
+	EstimatedCost float64
+	CostByTier    map[string]float64
+	MinHorizon    time.Duration
+}
+
+// ManualOnly reports whether automatic routing must withhold modelName.
+func (p *SubscriptionPolicy) ManualOnly(modelName string) bool {
+	if p == nil || modelName == "" {
+		return false
+	}
+	return model.MatchAnyModelPattern(p.ManualOnlyModels, modelName)
 }
 
 type PoolBlock struct {

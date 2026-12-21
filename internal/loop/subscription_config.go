@@ -17,12 +17,17 @@ type SubscriptionRoutingConfig struct {
 	SuspectedFailures                 int
 	SuspectedRecheck                  time.Duration
 	Rules                             []SubscriptionRuleConfig
+	// ManualOnlyModels are exact IDs or path.Match globs. Automatic routing
+	// never selects them; only a manual operator card pin that names the
+	// model explicitly may use them.
+	ManualOnlyModels []string
+	Balance          BalanceConfig
 }
 
 func defaultSubscriptionRouting() SubscriptionRoutingConfig {
 	return SubscriptionRoutingConfig{Mode: "off", RedlineMode: "off", ResetBoostMode: "off",
 		Floor: .15, MaxAge: quota.SubscriptionMaxAge, ResetGrace: 20 * time.Minute,
-		SuspectedFailures: 2, SuspectedRecheck: 12 * time.Hour}
+		SuspectedFailures: 2, SuspectedRecheck: 12 * time.Hour, Balance: defaultBalanceConfig()}
 }
 
 func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
@@ -43,6 +48,8 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 		SuspectedFailures int               `json:"suspected_failures"`
 		SuspectedRecheck  string            `json:"suspected_recheck"`
 		Rules             []json.RawMessage `json:"rules"`
+		ManualOnlyModels  []string          `json:"manual_only_models"`
+		Balance           json.RawMessage   `json:"balance"`
 	}{Mode: c.Mode, RedlineMode: c.RedlineMode, ResetBoost: c.ResetBoostMode, Floor: c.Floor,
 		MaxAge: c.MaxAge.String(), ResetGrace: c.ResetGrace.String(),
 		SuspectedFailures: c.SuspectedFailures, SuspectedRecheck: c.SuspectedRecheck.String()}
@@ -99,5 +106,7 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 	} else {
 		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.suspected_recheck")
 	}
+	c.ManualOnlyModels = parseManualOnlyModels(body.ManualOnlyModels, &cfg.Warnings)
+	c.Balance = parseBalanceConfig(body.Balance, &cfg.Warnings)
 	cfg.SubscriptionRouting = c
 }

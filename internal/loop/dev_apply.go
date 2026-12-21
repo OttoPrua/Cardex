@@ -616,7 +616,7 @@ func (st *step) reschedule(card model.Card, attempt model.Attempt, dec Decision)
 		objChannel := st.snap.obj.Channel
 		objModel := st.snap.obj.Model
 		modelPin := card.Model
-		card.Model = ""
+		card.Model = modelName
 		card.Channel = channelID
 		card.Status = model.CardReady
 		if err := st.saveCard(card); err != nil {

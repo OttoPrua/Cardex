@@ -640,7 +640,7 @@ func TestFollowupFailedRoutePins(t *testing.T) {
 	f.step()
 	got := f.mustCard("c")
 	stored := f.objective()
-	if got.Channel != b.ID || got.Model != "" || stored.Channel != a.ID || stored.Model != "ma" {
+	if got.Channel != b.ID || got.Model != "mb" || stored.Channel != a.ID || stored.Model != "ma" {
 		t.Fatalf("card %+v objective %+v", got, stored)
 	}
 	req, err := routeRequestFrom(f.ctx, f.db, got, stored, time.Now().UTC(), "", false)

@@ -185,7 +185,7 @@ func (r *Runner) poolPolicy(ctx context.Context, channels []model.Channel) *rout
 	}
 	excluded, _ := ctx.Value(recheckExclusionsKey{}).(map[model.Route]bool)
 	if len(excluded) == 0 {
-		return p
+		return r.attachBalanceOccupancy(p)
 	}
 	policy := route.SubscriptionPolicy{}
 	if p != nil {
@@ -205,7 +205,7 @@ func (r *Runner) poolPolicy(ctx context.Context, channels []model.Channel) *rout
 		block.Scopes["model:"+strings.ToLower(strings.TrimSpace(name))] = true
 		policy.PoolBlocks[rt.Channel] = block
 	}
-	return &policy
+	return r.attachBalanceOccupancy(&policy)
 }
 
 func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store, a model.Attempt) error {

@@ -225,7 +225,7 @@ func TestAutomaticReassignmentUsesRoute(t *testing.T) {
 				return
 			}
 			routed := latestAuto(f, "c")
-			if got.Status != model.CardReady || got.Channel != tc.want || got.Model != "" || !routed.ok || routed.channel != tc.want || routed.exclude != a.ID {
+			if got.Status != model.CardReady || got.Channel != tc.want || got.Model != routed.model || !routed.ok || routed.channel != tc.want || routed.exclude != a.ID {
 				t.Fatalf("card %+v route %+v", got, routed)
 			}
 			wantModel := tc.modelName
@@ -266,7 +266,7 @@ func TestAutomaticReassignmentUsesRoute(t *testing.T) {
 			}
 			f.step()
 			again := latestAuto(f, "c")
-			if again != routed || f.mustCard("c").Channel != tc.want || f.mustCard("c").Model != "" {
+			if again != routed || f.mustCard("c").Channel != tc.want || f.mustCard("c").Model != routed.model {
 				t.Fatalf("second step card %+v route %+v", f.mustCard("c"), again)
 			}
 		})
@@ -288,7 +288,7 @@ func TestAutomaticRouteIsNotAnExplicitPin(t *testing.T) {
 		f.step()
 		got := f.mustCard("c")
 		routed := latestAuto(f, "c")
-		if got.Channel != b.ID || got.Model != "" || !routed.ok || routed.channel != b.ID || routed.model != "mb" || routed.exclude != a.ID {
+		if got.Channel != b.ID || got.Model != "mb" || !routed.ok || routed.channel != b.ID || routed.model != "mb" || routed.exclude != a.ID {
 			t.Fatalf("card %+v route %+v", got, routed)
 		}
 		b.Redline = 0.5
@@ -333,7 +333,7 @@ func TestAutomaticRouteIsNotAnExplicitPin(t *testing.T) {
 		f.step()
 		got := f.mustCard("c")
 		routed := latestAuto(f, "c")
-		if got.Channel != c.ID || got.Model != "" || !routed.ok || routed.channel != c.ID || routed.model != "mc" || routed.exclude != a.ID {
+		if got.Channel != c.ID || got.Model != "mc" || !routed.ok || routed.channel != c.ID || routed.model != "mc" || routed.exclude != a.ID {
 			t.Fatalf("card %+v route %+v", got, routed)
 		}
 		req, err := routeRequestFrom(f.ctx, f.db, got, f.objective(), time.Now().UTC(), "", false)
@@ -371,7 +371,7 @@ func TestAutomaticRouteIsNotAnExplicitPin(t *testing.T) {
 		f.step()
 		got := f.mustCard("c")
 		routed := latestAuto(f, "c")
-		if got.Channel != b.ID || got.Model != "" || !routed.ok || routed.channel != b.ID || routed.model != "mb" || routed.exclude != a.ID {
+		if got.Channel != b.ID || got.Model != "mb" || !routed.ok || routed.channel != b.ID || routed.model != "mb" || routed.exclude != a.ID {
 			t.Fatalf("card %+v route %+v", got, routed)
 		}
 		req, err := routeRequestFrom(f.ctx, f.db, got, f.objective(), time.Now().UTC(), "", false)
@@ -405,7 +405,7 @@ func TestAutomaticRouteIsNotAnExplicitPin(t *testing.T) {
 		f.step()
 		got := f.mustCard("c")
 		routed := latestAuto(f, "c")
-		if got.Channel != b.ID || got.Model != "" || got.Status != model.CardReady || !routed.ok || routed.channel != b.ID || routed.model != "mb" || routed.exclude != a.ID {
+		if got.Channel != b.ID || got.Model != "mb" || got.Status != model.CardReady || !routed.ok || routed.channel != b.ID || routed.model != "mb" || routed.exclude != a.ID {
 			t.Fatalf("card %+v route %+v", got, routed)
 		}
 		rows, err := f.db.ListPositioning(f.ctx)
@@ -504,7 +504,7 @@ func TestFailedChannelStaysExcluded(t *testing.T) {
 			f.step()
 			got := f.mustCard("c")
 			routed := latestAuto(f, "c")
-			if got.Status != model.CardReady || got.Channel != b.ID || got.Model != "" || !routed.ok || routed.channel != b.ID || routed.exclude != a.ID {
+			if got.Status != model.CardReady || got.Channel != b.ID || got.Model != routed.model || !routed.ok || routed.channel != b.ID || routed.exclude != a.ID {
 				t.Fatalf("card %+v route %+v", got, routed)
 			}
 			if tc.outcome == model.OutcomeQuotaHit && len(f.events("quota_block")) != 1 {
@@ -635,7 +635,7 @@ func TestSuccessiveFailedPinsStaySuppressed(t *testing.T) {
 				f.step()
 				got = f.mustCard("c")
 				wantCard = c.ID
-				if got.Channel != c.ID || got.Status != model.CardReady || got.Model != "" {
+				if got.Channel != c.ID || got.Status != model.CardReady || got.Model != "mc" {
 					t.Fatalf("second switch %+v", got)
 				}
 			}

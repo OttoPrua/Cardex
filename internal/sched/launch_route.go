@@ -135,6 +135,9 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	modelName := saved.Model
+	if modelName == "" && card.Model != "" {
+		modelName = card.Model
+	}
 	if modelName == "" && len(ch.Models) > 0 {
 		modelName = pinnedAutomaticModel([]model.Channel{ch}, ch.ID, "", req.SubscriptionPolicy)
 		if modelName == "" {
@@ -462,6 +465,11 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	}
 	req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now())))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
+	policy, bypass, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	req.SubscriptionPolicy = policy
 	spikeChannelPin := probe.Kind == model.KindSpike && probe.Channel != "" && probe.Model == ""
 	var spikePinEvents []model.Event
 	if spikeChannelPin && req.SubscriptionPolicy != nil {
@@ -526,6 +534,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)
+	if bypass {
+		bypassStrictBudgetBalance(&reason)
+	}
 	if spikeChannelPin && req.CheckPinnedPool && probe.Channel != obj.Channel &&
 		errors.Is(err, route.ErrNoCandidate) && subscriptionRefusal(reason, card, classified) != nil {
 		if err := releasePoolPin(spikePinEvents); err != nil {
@@ -533,6 +544,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 		var fallback model.RouteReason
 		rt, fallback, err = chooseRoute(ctx, req)
+		if bypass {
+			bypassStrictBudgetBalance(&fallback)
+		}
 		for _, candidate := range reason.Filtered {
 			if !slices.Contains(fallback.Filtered, candidate) {
 				fallback.Filtered = append(fallback.Filtered, candidate)
@@ -573,7 +587,17 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		var err2 error
 		req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now())))
 		req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
+		if bypass {
+			cloned, _, bypassErr := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
+			if bypassErr != nil {
+				return model.Route{}, model.RouteReason{}, pinRelease{}, false, bypassErr
+			}
+			req.SubscriptionPolicy = cloned
+		}
 		rt, reason, err2 = chooseRoute(ctx, req)
+		if bypass {
+			bypassStrictBudgetBalance(&reason)
+		}
 		if err2 == nil {
 			return rt, reason, rel, false, nil
 		}

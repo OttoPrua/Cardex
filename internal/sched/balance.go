@@ -1,0 +1,471 @@
+package sched
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/loop"
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
+	"github.com/OttoPrua/Cardex/internal/store"
+)
+
+const defaultSettleGrace = 2 * time.Minute
+
+// BalanceOccupancy is the live in-flight projection for one dispatch tick.
+// Unknown quota is never stored here as 0 or 1; reserved costs come only
+// from configured estimated_cost / cost_by_tier values.
+type BalanceOccupancy struct {
+	PoolInFlight map[string]int
+	PoolReserved map[string]map[string]float64
+}
+
+var errPoolReservationChanged = errors.New("balance pool concurrency or reserve changed")
+
+func (o *BalanceOccupancy) ensure() {
+	if o.PoolInFlight == nil {
+		o.PoolInFlight = map[string]int{}
+	}
+	if o.PoolReserved == nil {
+		o.PoolReserved = map[string]map[string]float64{}
+	}
+}
+
+// Add records one newly started attempt against its pool so the next card
+// in the same tick sees the updated N_p and I_pw.
+func (o *BalanceOccupancy) Add(poolID string, reserved map[string]float64) {
+	if o == nil || poolID == "" || poolID == "unmanaged" {
+		return
+	}
+	o.ensure()
+	o.PoolInFlight[poolID]++
+	if len(reserved) == 0 {
+		return
+	}
+	if o.PoolReserved[poolID] == nil {
+		o.PoolReserved[poolID] = map[string]float64{}
+	}
+	for key, cost := range reserved {
+		if key == "" || cost <= 0 {
+			continue
+		}
+		o.PoolReserved[poolID][key] += cost
+	}
+}
+
+func balanceMode(policy *route.SubscriptionPolicy) string {
+	if policy == nil || policy.Balance == nil {
+		return "off"
+	}
+	if policy.Balance.Mode == "" {
+		return "off"
+	}
+	return policy.Balance.Mode
+}
+
+func balanceAdmissionOn(policy *route.SubscriptionPolicy) bool {
+	return balanceMode(policy) == "balanced"
+}
+
+func settleGraceOf(policy *route.SubscriptionPolicy) time.Duration {
+	if policy != nil && policy.Balance != nil && policy.Balance.SettleGrace > 0 {
+		return policy.Balance.SettleGrace
+	}
+	return defaultSettleGrace
+}
+
+func (r *Runner) liveBalancePolicy(channels []model.Channel) *route.SubscriptionPolicy {
+	if r == nil || r.Home == "" {
+		return nil
+	}
+	return loop.SubscriptionPolicyFor(r.Home, channels, r.now(), loop.LoadConfig(r.Home).SubscriptionRouting)
+}
+
+func (r *Runner) ensureBalanceOccupancy(ctx context.Context, db *store.Store, channels []model.Channel, attempts []model.Attempt) error {
+	if r == nil {
+		return nil
+	}
+	policy := r.liveBalancePolicy(channels)
+	if !balanceAdmissionOn(policy) {
+		r.balanceOcc = BalanceOccupancy{}
+		r.balanceOccReady = false
+		return nil
+	}
+	if attempts == nil {
+		var err error
+		attempts, err = db.ListAttempts(ctx, "")
+		if err != nil {
+			return err
+		}
+	}
+	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, r.now())
+	if err != nil {
+		return err
+	}
+	r.balanceOcc = occ
+	r.balanceOccReady = true
+	return nil
+}
+
+func (r *Runner) attachBalanceOccupancy(policy *route.SubscriptionPolicy) *route.SubscriptionPolicy {
+	if policy == nil || !balanceAdmissionOn(policy) || r == nil || !r.balanceOccReady {
+		return policy
+	}
+	cloned := *policy
+	cloned.PoolInFlight = maps.Clone(r.balanceOcc.PoolInFlight)
+	cloned.PoolReserved = map[string]map[string]float64{}
+	for pool, windows := range r.balanceOcc.PoolReserved {
+		cloned.PoolReserved[pool] = maps.Clone(windows)
+	}
+	return &cloned
+}
+
+func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, channels []model.Channel, attempts []model.Attempt, policy *route.SubscriptionPolicy, now time.Time) (BalanceOccupancy, error) {
+	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
+	if !balanceAdmissionOn(policy) {
+		return occ, nil
+	}
+	cards, err := db.ListCards(ctx, "")
+	if err != nil {
+		return occ, err
+	}
+	byCard := make(map[string]model.Card, len(cards))
+	for _, card := range cards {
+		byCard[card.ID] = card
+	}
+	byChannel := make(map[string]model.Channel, len(channels))
+	for _, ch := range channels {
+		byChannel[ch.ID] = ch
+	}
+	shots := map[string]model.SingleShot{}
+	grace := settleGraceOf(policy)
+	for _, attempt := range attempts {
+		if skipBalanceAttempt(attempt) {
+			continue
+		}
+		card := byCard[attempt.Card]
+		if card.ID == "" {
+			got, getErr := db.GetCard(ctx, attempt.Card)
+			if getErr != nil {
+				continue
+			}
+			card = got
+			byCard[card.ID] = card
+		}
+		shot, seen := shots[card.ID]
+		if !seen {
+			shot, err = db.SingleShot(ctx, card.ID)
+			if err != nil {
+				return occ, err
+			}
+			shots[card.ID] = shot
+		}
+		if shot.Enabled() && shot.Stopped && !shot.HostClaimed {
+			continue
+		}
+		poolID := attemptBalancePool(policy, attempt, byChannel)
+		if poolID == "" {
+			continue
+		}
+		if !attemptHoldsBalanceReserve(attempt, policy, grace) {
+			continue
+		}
+		reserved, costOK := attemptBalanceCosts(policy, poolID, card, attempt, shot)
+		if !costOK {
+			occ.PoolInFlight[poolID]++
+			continue
+		}
+		occ.Add(poolID, reserved)
+	}
+	return occ, nil
+}
+
+func skipBalanceAttempt(attempt model.Attempt) bool {
+	if attempt.Outcome == model.OutcomeLaunchFailed {
+		return true
+	}
+	return attempt.Usage.Source == "strict_budget_no_send"
+}
+
+func attemptHoldsBalanceReserve(attempt model.Attempt, policy *route.SubscriptionPolicy, grace time.Duration) bool {
+	if attemptOpen(attempt) {
+		return true
+	}
+	if attempt.EndedAt.IsZero() {
+		return true
+	}
+	sig := quota.SubscriptionSignal{}
+	if policy != nil {
+		sig = policy.Signals[attempt.Route.Channel]
+	}
+	if sig.State != quota.SignalUsable && sig.UnknownWhy == quota.ReasonStale {
+		return false
+	}
+	if sig.CapturedAt.IsZero() {
+		return true
+	}
+	return !sig.CapturedAt.After(attempt.EndedAt.Add(grace))
+}
+
+func attemptBalancePool(policy *route.SubscriptionPolicy, attempt model.Attempt, channels map[string]model.Channel) string {
+	if policy == nil || policy.Balance == nil {
+		return ""
+	}
+	if rec := attempt.RouteReason.Balance; rec != nil && rec.ChosenPool != "" && rec.ChosenPool != "unmanaged" {
+		return rec.ChosenPool
+	}
+	ch := channels[attempt.Route.Channel]
+	provider := ""
+	if policy.Signals != nil {
+		provider = policy.Signals[attempt.Route.Channel].Provider
+	}
+	name := route.SubscriptionModelName(attempt.Route.Model, attempt.Route.Channel)
+	for _, pool := range policy.Balance.Pools {
+		if quota.MatchBalancePool(quota.BalancePoolMatch{
+			Channels: pool.Match.Channels, Provider: pool.Match.Provider, Models: pool.Match.Models,
+		}, attempt.Route.Channel, provider, name) {
+			return pool.ID
+		}
+	}
+	_ = ch
+	return ""
+}
+
+func attemptBalanceCosts(policy *route.SubscriptionPolicy, poolID string, card model.Card, attempt model.Attempt, shot model.SingleShot) (map[string]float64, bool) {
+	pool, ok := balancePoolByID(policy, poolID)
+	if !ok {
+		return nil, false
+	}
+	tier := attemptBalanceTier(card, attempt, shot)
+	out := map[string]float64{}
+	known := false
+	for _, window := range pool.Windows {
+		cost := windowBalanceCost(window, tier)
+		if cost <= 0 {
+			continue
+		}
+		known = true
+		if window.ID != "" {
+			out[window.ID] = cost
+		}
+		if window.Period != "" {
+			out[window.Period] = cost
+		}
+	}
+	return out, known
+}
+
+func attemptBalanceTier(card model.Card, attempt model.Attempt, shot model.SingleShot) model.Tier {
+	if shot.Enabled() {
+		if card.Tier.Valid() && card.Tier != model.TierNone {
+			return card.Tier
+		}
+		return model.DefaultTier(model.KindSpike)
+	}
+	if attempt.RouteReason.ActualTier.Valid() && attempt.RouteReason.ActualTier != model.TierNone {
+		return attempt.RouteReason.ActualTier
+	}
+	if attempt.RouteReason.Dispatch != nil && attempt.RouteReason.Dispatch.ActualTier.Valid() && attempt.RouteReason.Dispatch.ActualTier != model.TierNone {
+		return attempt.RouteReason.Dispatch.ActualTier
+	}
+	if card.Tier.Valid() && card.Tier != model.TierNone {
+		return card.Tier
+	}
+	return model.DefaultTier(card.Kind)
+}
+
+func windowBalanceCost(window route.BalanceWindow, tier model.Tier) float64 {
+	if window.CostByTier != nil {
+		if cost, ok := window.CostByTier[string(tier)]; ok && cost > 0 {
+			return cost
+		}
+	}
+	return window.EstimatedCost
+}
+
+func balancePoolByID(policy *route.SubscriptionPolicy, id string) (route.BalancePool, bool) {
+	if policy == nil || policy.Balance == nil {
+		return route.BalancePool{}, false
+	}
+	for _, pool := range policy.Balance.Pools {
+		if pool.ID == id {
+			return pool, true
+		}
+	}
+	return route.BalancePool{}, false
+}
+
+func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, channels []model.Channel, card model.Card, rt model.Route, reason model.RouteReason, now time.Time) error {
+	policy := r.liveBalancePolicy(channels)
+	if !balanceAdmissionOn(policy) {
+		return nil
+	}
+	if budget, err := db.StrictAttemptPolicy(ctx, card.Objective); err != nil {
+		return err
+	} else if budget != nil {
+		return nil
+	}
+	poolID := ""
+	if reason.Balance != nil && reason.Balance.ChosenPool != "" {
+		poolID = reason.Balance.ChosenPool
+	}
+	if poolID == "" || poolID == "unmanaged" {
+		byChannel := map[string]model.Channel{}
+		for _, ch := range channels {
+			byChannel[ch.ID] = ch
+		}
+		poolID = attemptBalancePool(policy, model.Attempt{Route: rt, RouteReason: reason}, byChannel)
+	}
+	if poolID == "" || poolID == "unmanaged" {
+		return nil
+	}
+	pool, ok := balancePoolByID(policy, poolID)
+	if !ok {
+		return nil
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		return err
+	}
+	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, now)
+	if err != nil {
+		return err
+	}
+	if pool.MaxInflight > 0 && occ.PoolInFlight[poolID] >= pool.MaxInflight {
+		return errPoolReservationChanged
+	}
+	shot, err := db.SingleShot(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	costs, known := attemptBalanceCosts(policy, poolID, card, model.Attempt{Route: rt, RouteReason: reason}, shot)
+	if !known {
+		return errPoolReservationChanged
+	}
+	ch, _ := channelByID(channels, rt.Channel)
+	redline := ch.Redline
+	if redline == 0 {
+		redline = policy.DefaultRedline
+	}
+	sig := policy.Signals[rt.Channel]
+	reserved := occ.PoolReserved[poolID]
+	eval := quota.EvaluatePoolBalance(poolID, sig, redline, poolWindowSpecs(pool), reserved, attemptBalanceTier(card, model.Attempt{RouteReason: reason}, shot), now)
+	if eval.State != quota.SignalUsable {
+		return nil
+	}
+	for _, window := range eval.Windows {
+		if window.State != quota.WindowKnown || window.Remaining == nil {
+			continue
+		}
+		cost := costs[window.ID]
+		if cost <= 0 {
+			cost = costs[window.Period]
+		}
+		if cost <= 0 {
+			return errPoolReservationChanged
+		}
+		inFlight := 0.0
+		if reserved != nil {
+			if v, ok := reserved[window.ID]; ok {
+				inFlight = v
+			} else if v, ok := reserved[window.Period]; ok {
+				inFlight = v
+			}
+		}
+		available := *window.Remaining - window.HardReserve - inFlight
+		if available < cost {
+			return errPoolReservationChanged
+		}
+	}
+	return nil
+}
+
+func poolWindowSpecs(pool route.BalancePool) []quota.WindowReserveSpec {
+	out := make([]quota.WindowReserveSpec, 0, len(pool.Windows))
+	for _, window := range pool.Windows {
+		out = append(out, quota.WindowReserveSpec{
+			ID: window.ID, Period: window.Period, Reserve: window.Reserve, TailRampStart: window.TailRampStart,
+			TailWithin: window.TailWithin, TailReserve: window.TailReserve, EstimatedCost: window.EstimatedCost,
+			CostByTier: window.CostByTier, MinHorizon: window.MinHorizon,
+		})
+	}
+	return out
+}
+
+func (r *Runner) noteBalanceLaunch(card model.Card, rt model.Route, reason model.RouteReason, channels []model.Channel) {
+	if r == nil || !r.balanceOccReady {
+		return
+	}
+	policy := r.liveBalancePolicy(channels)
+	if !balanceAdmissionOn(policy) {
+		return
+	}
+	poolID := ""
+	if reason.Balance != nil {
+		poolID = reason.Balance.ChosenPool
+	}
+	if poolID == "" || poolID == "unmanaged" {
+		byChannel := map[string]model.Channel{}
+		for _, ch := range channels {
+			byChannel[ch.ID] = ch
+		}
+		poolID = attemptBalancePool(policy, model.Attempt{Route: rt, RouteReason: reason}, byChannel)
+	}
+	if poolID == "" || poolID == "unmanaged" {
+		return
+	}
+	shot := model.SingleShot{}
+	costs, ok := attemptBalanceCosts(policy, poolID, card, model.Attempt{Route: rt, RouteReason: reason}, shot)
+	if !ok {
+		r.balanceOcc.ensure()
+		r.balanceOcc.PoolInFlight[poolID]++
+		return
+	}
+	r.balanceOcc.Add(poolID, costs)
+}
+
+func (r *Runner) recordBalanceShadowDiverged(ctx context.Context, db *store.Store, cardID, attemptID string, reason model.RouteReason) {
+	rec := reason.Balance
+	if rec == nil || rec.Applied || rec.Baseline == "" || rec.Chosen == "" || rec.Baseline == rec.Chosen {
+		return
+	}
+	if err := appendRouteEvent(ctx, db, model.Event{
+		TS: r.now(), Entity: "card:" + cardID, Type: "route_balance_shadow_diverged",
+		Data: balanceEventJSON(map[string]string{
+			"attempt": attemptID, "baseline": rec.Baseline, "chosen": rec.Chosen, "mode": rec.Mode,
+		}),
+	}, cardID, rec.Baseline, rec.Chosen); err != nil {
+		r.noteTickError(ctx, db, "subscription_routing", "card", cardID, err)
+	}
+}
+
+func balanceEventJSON(v any) []byte {
+	raw, _ := json.Marshal(v)
+	return raw
+}
+
+func bypassStrictBudgetBalance(reason *model.RouteReason) {
+	if reason == nil {
+		return
+	}
+	reason.Balance = &model.BalanceRecord{
+		Version: "v1", Applied: false, FallbackReason: "strict_attempt_budget", Confidence: "unknown",
+	}
+}
+
+func (r *Runner) strictBudgetBalanceBypass(ctx context.Context, db *store.Store, card model.Card, policy *route.SubscriptionPolicy) (*route.SubscriptionPolicy, bool, error) {
+	if policy == nil || policy.Balance == nil || balanceMode(policy) == "off" {
+		return policy, false, nil
+	}
+	budget, err := db.StrictAttemptPolicy(ctx, card.Objective)
+	if err != nil || budget == nil {
+		return policy, false, err
+	}
+	cloned := *policy
+	cloned.Balance = nil
+	return &cloned, true, nil
+}

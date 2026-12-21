@@ -12,7 +12,7 @@ import (
 // A channel stored for a same-channel retry is the pin recorded on that
 // retry, which is empty when the card was not limited.
 func CardUserChannel(card model.Card, events []model.Event) string {
-	if channel, pin, ok := latestAutoRoute(events, card.ID); ok && card.Channel == channel {
+	if channel, pin, modelName, ok := latestAutoRoute(events, card.ID); ok && card.Channel == channel && (card.Model == "" || modelName == "" || card.Model == modelName) {
 		return pin
 	}
 	if _, replaced := ReleasedPinForReplacement(card, events); replaced {
@@ -106,7 +106,7 @@ func LatestAutoSelection(events []model.Event, cardID string) AutoSelection {
 	return choice
 }
 
-func latestAutoRoute(events []model.Event, cardID string) (channel, pin string, ok bool) {
+func latestAutoRoute(events []model.Event, cardID string) (channel, pin, modelName string, ok bool) {
 	for _, event := range events {
 		if event.Type != "auto_route" || event.Entity != "card:"+cardID {
 			continue
@@ -114,13 +114,27 @@ func latestAutoRoute(events []model.Event, cardID string) (channel, pin string, 
 		var data struct {
 			Channel string `json:"channel"`
 			Pin     string `json:"pin"`
+			Model   string `json:"model"`
 		}
 		if json.Unmarshal(event.Data, &data) != nil {
 			continue
 		}
-		channel, pin, ok = data.Channel, data.Pin, true
+		channel, pin, modelName, ok = data.Channel, data.Pin, data.Model, true
 	}
-	return channel, pin, ok
+	return channel, pin, modelName, ok
+}
+
+// CardAutomaticModel is the model written by the latest automatic failover.
+// An empty card model still matches that generation so older rows keep working.
+func CardAutomaticModel(card model.Card, events []model.Event) string {
+	channel, _, modelName, ok := latestAutoRoute(events, card.ID)
+	if !ok || card.Channel != channel {
+		return ""
+	}
+	if card.Model != "" && modelName != "" && card.Model != modelName {
+		return ""
+	}
+	return modelName
 }
 
 // retryUserPin is the user channel captured before a same-channel retry

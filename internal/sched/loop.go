@@ -94,6 +94,10 @@ type Runner struct {
 	// Live local launchers are not durable executor ownership.
 	nativeLaunchers sync.Map                                                                    // attempt ID -> live launch token
 	spawnNative     func(context.Context, string, string, string) (int, <-chan struct{}, error) // defaults to startDetached
+	// balanceOcc is this tick's in-flight projection. It stays empty when
+	// balance.mode is omitted or off so dispatch matches the existing baseline.
+	balanceOcc      BalanceOccupancy
+	balanceOccReady bool
 }
 
 // New returns the production runner for home with loop.Dispose installed.
@@ -786,6 +790,9 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	}
 	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	r.prepareRouteInputs(ctx, db, channels)
+	if err := r.ensureBalanceOccupancy(ctx, db, channels, attempts); err != nil {
+		return nil, err
+	}
 	for _, card := range ready {
 		if live[card.ID] {
 			continue
@@ -869,6 +876,11 @@ func lessCard(a, b model.Card, objs map[string]model.Objective) bool {
 func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas) (string, error) {
 	if held, err := merge.HoldLegacyReadyTail(ctx, db, &card); err != nil || held {
 		return "", err
+	}
+	if !r.balanceOccReady {
+		if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
+			return "", err
+		}
 	}
 	shot, err := db.SingleShot(ctx, card.ID)
 	if err != nil || shot.Stopped || shot.AttemptID != "" {
@@ -1303,7 +1315,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 				workspace.Git{}.DropStrictLaunch(gitCheckCtx, strictOwner, req, wt.Path, scratch.branch, scratch.base)
 			}
 			_ = os.Remove(dir)
-			if errors.Is(err, errStrictAdmissionChanged) {
+			if errors.Is(err, errStrictAdmissionChanged) || errors.Is(err, errPoolReservationChanged) {
 				return "", nil
 			}
 			return "", err
@@ -1348,6 +1360,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if err := db.ReserveStrictBudget(ctx, current, attempt); err != nil {
 				return err
 			}
+			if err := r.verifyPoolAdmissionTx(ctx, db, channels, current, rt, reason, r.now()); err != nil {
+				return err
+			}
 			if err := db.CreateAttempt(ctx, &attempt); err != nil {
 				return err
 			}
@@ -1369,6 +1384,13 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		if errors.Is(err, errStrictAdmissionChanged) {
 			// A newer operator or scheduler owns the card. Retain any shared
 			// Git state instead of guessing at checkout ownership here.
+			return "", nil
+		}
+		if errors.Is(err, errPoolReservationChanged) {
+			if ctx.Err() == nil {
+				workspace.Git{}.DropLaunch(gitCheckCtx, scratch.repo, scratch.worktree, scratch.branch, scratch.base, scratch.dropWorktree, false)
+			}
+			_ = os.RemoveAll(dir)
 			return "", nil
 		}
 		if errors.Is(err, store.ErrStrictBudgetBlocked) {
@@ -1416,10 +1438,12 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	} else if !started {
 		if inUse != nil && rt.Channel != "" && r.nativeLaunchPending(attempt.ID) {
 			inUse[rt.Channel]++
+			r.noteBalanceLaunch(card, rt, reason, channels)
 		}
 		return "", nil
 	}
 	reportServeEvent(ctx, "transition state=attempt_started")
+	r.recordBalanceShadowDiverged(ctx, db, card.ID, attempt.ID, reason)
 	if shadow := reason.Shadow; shadow != nil && shadow.Baseline != shadow.Chosen {
 		data, _ := json.Marshal(struct {
 			Attempt     string   `json:"attempt"`
@@ -1436,6 +1460,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if inUse != nil && rt.Channel != "" {
 		inUse[rt.Channel]++
 	}
+	r.noteBalanceLaunch(card, rt, reason, channels)
 	return rt.Channel, nil
 }
 

@@ -1,0 +1,484 @@
+package sched
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/prompt"
+	"github.com/OttoPrua/Cardex/internal/route"
+	"github.com/OttoPrua/Cardex/internal/store"
+)
+
+func TestProjectBalanceOccupancyCoversReserveWindows(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	if policy == nil || policy.Balance == nil {
+		t.Fatal("missing balanced policy")
+	}
+
+	running := model.Card{ID: "run", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+	if err := db.CreateCard(ctx, &running); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "run-a", Card: running.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{ChosenPool: "alpha"}},
+		StartedAt:   now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ended := model.Card{ID: "ended", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &ended); err != nil {
+		t.Fatal(err)
+	}
+	endedAt := now.Add(-30 * time.Second)
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "ended-a", Card: ended.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{ActualTier: model.TierT2},
+		StartedAt:   endedAt.Add(-time.Minute), EndedAt: endedAt, Outcome: model.OutcomeTestsFailed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	covered := model.Card{ID: "covered", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &covered); err != nil {
+		t.Fatal(err)
+	}
+	coveredEnd := now.Add(-10 * time.Minute)
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "covered-a", Card: covered.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: coveredEnd.Add(-time.Minute), EndedAt: coveredEnd, Outcome: model.OutcomePassed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	failed := model.Card{ID: "failed", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &failed); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "failed-a", Card: failed.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: now.Add(-time.Minute), EndedAt: now, Outcome: model.OutcomeLaunchFailed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nosend := model.Card{ID: "nosend", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &nosend); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "nosend-a", Card: nosend.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		Usage: model.Usage{Source: "strict_budget_no_send"}, StartedAt: now.Add(-time.Minute), EndedAt: now, Outcome: model.OutcomeLaunchFailed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["alpha"] != 2 {
+		t.Fatalf("running + uncovered ended should occupy alpha, got %+v", occ)
+	}
+	if occ.PoolReserved["alpha"]["alpha-week"] != 0.10 {
+		t.Fatalf("reserved cost %+v", occ.PoolReserved)
+	}
+
+	later := now.Add(3 * time.Minute)
+	writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", later, 0.70)
+	policy = r.liveBalancePolicy(channels)
+	occ, err = r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["alpha"] != 1 {
+		t.Fatalf("snapshot after settle grace should drop the ended attempt, got %+v", occ)
+	}
+}
+
+func TestProjectBalanceOccupancySingleShotStoppedVsClaimed(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "cursor", Runner: model.RunnerCursor, Family: "cursor", SourceGroup: "cursor", Health: model.HealthOK, Models: []string{"workhorse"}, Tier: model.TierT2, Concurrency: 2}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreatePositioning(ctx, &model.Positioning{ID: "pos-cursor", Model: "workhorse", Family: "cursor", Tiers: []model.Tier{model.TierT2}}); err != nil {
+		t.Fatal(err)
+	}
+	writeBalanceWindow(t, r.Home, db, "cursor", "alpha-week", now, 0.80)
+	writeOccupancyConfig(t, r.Home, true)
+
+	stopped := model.Card{ID: "stopped", Objective: obj, Title: "stopped", Kind: model.KindSpike, Status: model.CardReady, Channel: ch.ID, Model: "workhorse", Acceptance: []string{"true"}}
+	if err := db.CreateSingleShotCard(ctx, &stopped, 15*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.ReserveSingleShot(ctx, stopped, "stopped-a", now); err != nil || !ok {
+		t.Fatalf("reserve stopped: %v %v", ok, err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{ID: "stopped-a", Card: stopped.ID, Route: model.Route{Channel: ch.ID, Model: "workhorse"}, StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.StopSingleShot(ctx, stopped.ID, "stopped-a", "stopped before send", now); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed := model.Card{ID: "claimed", Objective: obj, Title: "claimed", Kind: model.KindSpike, Status: model.CardReady, Channel: ch.ID, Model: "workhorse", Acceptance: []string{"true"}}
+	if err := db.CreateSingleShotCard(ctx, &claimed, 15*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.ReserveSingleShot(ctx, claimed, "claimed-a", now); err != nil || !ok {
+		t.Fatalf("reserve claimed: %v %v", ok, err)
+	}
+	claimed.Status = model.CardRunning
+	if err := db.UpdateCard(ctx, &claimed); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{ID: "claimed-a", Card: claimed.ID, Route: model.Route{Channel: ch.ID, Model: "workhorse"}, StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := db.GetAttempt(ctx, "claimed-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.IssueSingleShotLaunch(ctx, attempt, now); err != nil || !ok {
+		t.Fatalf("issue claimed: %v %v", ok, err)
+	}
+	if ok, err := db.ClaimSingleShotHost(ctx, &attempt, 42, now); err != nil || !ok {
+		t.Fatalf("claim host: %v %v", ok, err)
+	}
+
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["alpha"] != 1 {
+		t.Fatalf("stopped unclaimed shot must release, claimed shot must occupy: %+v", occ)
+	}
+	if occ.PoolReserved["alpha"]["alpha-week"] <= 0 {
+		t.Fatalf("claimed spike cost must not be zero: %+v", occ.PoolReserved)
+	}
+}
+
+func TestBalanceSameTickDispatchHonorsReserveAndInflight(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	writeOccupancyConfig(t, r.Home, true)
+	subscriptionCard(t, db, obj, "one", model.TierT2, model.KindDev, "")
+	subscriptionCard(t, db, obj, "two", model.TierT2, model.KindDev, "")
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := subscriptionAttempt(t, db, "one")
+	second := subscriptionAttempt(t, db, "two")
+	if first.Route.Channel == second.Route.Channel {
+		t.Fatalf("second card reused the occupied pool: %+v %+v", first.Route, second.Route)
+	}
+	if first.Outcome == model.OutcomeLaunchFailed || second.Outcome == model.OutcomeLaunchFailed {
+		t.Fatalf("reserve refusal became launch_failed: %+v %+v", first, second)
+	}
+	_ = now
+}
+
+func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardA := model.Card{ID: "a", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	cardB := model.Card{ID: "b", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &cardA); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	rt := model.Route{Channel: "alpha", Model: "workhorse"}
+	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{ChosenPool: "alpha"}}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	started := make([]bool, 2)
+	wg.Add(2)
+	for i, card := range []model.Card{cardA, cardB} {
+		go func(i int, card model.Card) {
+			defer wg.Done()
+			errs[i] = db.WithWriteTx(ctx, func(tx context.Context) error {
+				if err := r.verifyPoolAdmissionTx(tx, db, channels, card, rt, reason, now); err != nil {
+					return err
+				}
+				attempt := model.Attempt{ID: "att-" + card.ID, Card: card.ID, Route: rt, RouteReason: reason, StartedAt: now}
+				if err := db.CreateAttempt(tx, &attempt); err != nil {
+					return err
+				}
+				started[i] = true
+				return nil
+			})
+		}(i, card)
+	}
+	wg.Wait()
+	ok, refused := 0, 0
+	for i := range errs {
+		if errs[i] == nil && started[i] {
+			ok++
+			continue
+		}
+		if errors.Is(errs[i], errPoolReservationChanged) {
+			refused++
+			continue
+		}
+		t.Fatalf("writer %d: started=%v err=%v", i, started[i], errs[i])
+	}
+	if ok != 1 || refused != 1 {
+		t.Fatalf("want one admit and one refuse, got ok=%d refused=%d errs=%v", ok, refused, errs)
+	}
+	for _, id := range []string{"a", "b"} {
+		attempts, err := db.ListAttempts(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, attempt := range attempts {
+			if attempt.Outcome == model.OutcomeLaunchFailed {
+				t.Fatalf("admission refusal wrote launch_failed: %+v", attempt)
+			}
+		}
+		card, err := db.GetCard(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if card.Status == model.CardWaiting {
+			t.Fatalf("admission refusal backed off card %s: %+v", id, card)
+		}
+	}
+}
+
+func TestFillHonorsFamilyReserveAndMaxInflight(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	writeOccupancyConfig(t, r.Home, true)
+	soon := now.Add(30 * time.Minute)
+	for _, id := range []string{"alpha", "beta"} {
+		ch, err := db.GetChannel(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.QuotaWindows = []model.QuotaWindow{{
+			Name: "5h", ResetRule: "rolling", LimitTokens: 100, UsedTokens: 10, Remaining: 0.9, Confidence: 1, ResetAt: soon,
+		}}
+		ch.Redline = 0.1
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	holder := model.Card{ID: "holder", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning, Channel: "alpha"}
+	if err := db.CreateCard(ctx, &holder); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{ChosenPool: "alpha"}}, StartedAt: now, PID: 9,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backlog := model.Card{ID: "backlog", Objective: obj, Kind: model.KindBacklog, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &backlog); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, backlog.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range attempts {
+		if attempt.Route.Channel == "alpha" {
+			t.Fatalf("fill launched onto the reserved/full pool: %+v", attempt)
+		}
+	}
+}
+
+func occupancyFixture(t *testing.T) (*Runner, *store.Store, string, time.Time) {
+	t.Helper()
+	r, db, obj, nowPtr := subscriptionDispatch(t)
+	now := *nowPtr
+	addPinChannel(t, db, pinChannel{id: "alpha", modelName: "workhorse", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "beta", modelName: "sidekick", pref: 1})
+	writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", now, 0.80)
+	writeBalanceWindow(t, r.Home, db, "beta", "beta-week", now, 0.80)
+	writeOccupancyConfig(t, r.Home, true)
+	return r, db, obj, now
+}
+
+func writeOccupancyConfig(t *testing.T, home string, inflightLimit bool) {
+	t.Helper()
+	max := 0
+	if inflightLimit {
+		max = 1
+	}
+	cfg := map[string]any{
+		"schedules": []any{},
+		"subscription_routing": map[string]any{
+			"balance": map[string]any{
+				"mode": "balanced",
+				"pools": []any{
+					map[string]any{"id": "alpha", "weight": 4, "max_inflight": max, "match": map[string]any{"channels": []string{"alpha", "cursor"}, "models": []string{"workhorse"}},
+						"windows": []any{map[string]any{"id": "alpha-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.05}}},
+					map[string]any{"id": "beta", "weight": 1, "max_inflight": max, "match": map[string]any{"channels": []string{"beta"}, "models": []string{"sidekick"}},
+						"windows": []any{map[string]any{"id": "beta-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.05}}},
+					map[string]any{"id": "cursor", "weight": 1, "match": map[string]any{"channels": []string{"cursor"}, "models": []string{"workhorse"}},
+						"windows": []any{map[string]any{"id": "alpha-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.07}}},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBalanceOffSkipsOccupancyProjection(t *testing.T) {
+	r, db, _, now := occupancyFixture(t)
+	writeOccupancyConfigMode(t, r.Home, "off")
+	channels, err := db.ListChannels(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	occ, err := r.projectBalanceOccupancy(t.Context(), db, channels, nil, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(occ.PoolInFlight) != 0 || len(occ.PoolReserved) != 0 {
+		t.Fatalf("off mode projected occupancy: %+v", occ)
+	}
+	if err := r.verifyPoolAdmissionTx(t.Context(), db, channels, model.Card{ID: "x"}, model.Route{Channel: "alpha", Model: "workhorse"}, model.RouteReason{}, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeOccupancyConfigMode(t *testing.T, home, mode string) {
+	t.Helper()
+	cfg := map[string]any{
+		"schedules": []any{},
+		"subscription_routing": map[string]any{
+			"balance": map[string]any{"mode": mode},
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailoverLaunchKeepsSelectedModel(t *testing.T) {
+	home, db, repo := newHome(t)
+	ctx := context.Background()
+	_, objID := seedRepo(t, db, repo, "true")
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := model.Channel{ID: "first", Runner: model.RunnerFake, Family: "first", SourceGroup: "first", Models: []string{"scarce-high", "workhorse"}, Health: model.HealthOK, Concurrency: 2, Tier: model.TierT2}
+	second := model.Channel{ID: "second", Runner: model.RunnerFake, Family: "second", SourceGroup: "second", Models: []string{"scarce-high", "workhorse"}, Health: model.HealthOK, Concurrency: 2, Tier: model.TierT2}
+	for _, ch := range []model.Channel{first, second} {
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []model.Positioning{
+		{ID: "p1", Model: "scarce-high", Family: "first", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		{ID: "p2", Model: "workhorse", Family: "first", Tiers: []model.Tier{model.TierT2}, Preference: 2},
+		{ID: "p3", Model: "scarce-high", Family: "second", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		{ID: "p4", Model: "workhorse", Family: "second", Tiers: []model.Tier{model.TierT2}, Preference: 2},
+	} {
+		if err := db.CreatePositioning(ctx, &row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"schedules":[],"subscription_routing":{"manual_only_models":["scarce-high"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c", Objective: obj.ID, Kind: model.KindDev, Status: model.CardReady, Tier: model.TierT2, Channel: "second", Model: "workhorse"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := db.CreateAttempt(ctx, &model.Attempt{ID: "failed", Card: card.ID, Route: model.Route{Channel: "first", Model: "workhorse"}, Outcome: model.OutcomeTransport, EndedAt: now.Add(-time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: "auto_route", TS: now, Data: []byte(`{"channel":"second","model":"workhorse","exclude":"first","attempt":"failed","pin":"","model_pin":""}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := route.CardUserChannel(card, []model.Event{{Entity: "card:c", Type: "auto_route", Data: []byte(`{"channel":"second","model":"workhorse","pin":""}`)}}); got != "" {
+		t.Fatalf("auto-written model became a user pin: %q", got)
+	}
+	r := New(home)
+	r.Now = func() time.Time { return now }
+	r.Prompt = func(context.Context, prompt.Input) (string, error) { return "synthetic", nil }
+	r.Launch = func(ctx context.Context, _, id string) (int, error) {
+		a, err := db.GetAttempt(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		a.PID = os.Getpid()
+		return a.PID, db.UpdateAttempt(ctx, &a)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := r.launchCard(ctx, db, card, obj, channels, rows, map[string]int{}, nil)
+	if err != nil || started != "second" {
+		t.Fatalf("launch %q %v", started, err)
+	}
+	attempts, err := db.ListAttempts(ctx, card.ID)
+	if err != nil || len(attempts) != 2 {
+		t.Fatalf("attempts %+v %v", attempts, err)
+	}
+	if attempts[1].Route.Model != "workhorse" {
+		t.Fatalf("failover launch used %q, want workhorse", attempts[1].Route.Model)
+	}
+	if attempts[1].Route.Model == "scarce-high" {
+		t.Fatal("failover hit a manual_only model")
+	}
+}

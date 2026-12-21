@@ -103,7 +103,7 @@ func TestFollowupR6ReviewSelect(t *testing.T) {
 
 func TestFollowupR6LaterModelPin(t *testing.T) {
 	ma := "ma"
-	mb := "mb"
+	sidekick := "sidekick"
 	cases := []struct {
 		name        string
 		startModel  string
@@ -119,7 +119,7 @@ func TestFollowupR6LaterModelPin(t *testing.T) {
 		{name: "later card model keeps the only provider", cardModel: &ma, wantA: true, wantChannel: "ch-a", wantModel: "ma"},
 		{name: "later objective model keeps the only provider", objModel: &ma, wantA: true, wantChannel: "ch-a", wantModel: "ma"},
 		{name: "no later model keeps the exclusion", wantA: false, wantChannel: "ch-b", wantModel: "mb"},
-		{name: "card model the excluded channel cannot serve stays excluded", cardModel: &mb, objModel: &ma, wantA: false, wantChannel: "ch-b", wantModel: "mb"},
+		{name: "card model the excluded channel cannot serve stays excluded", cardModel: &sidekick, objModel: &ma, wantA: false, wantChannel: "ch-b", wantModel: "sidekick"},
 		{name: "rewriting the recorded card model does not restore the channel", startModel: "ma", cardModel: &ma, wantA: false, wantErr: true},
 		{name: "unchanged objective model stays excluded", presetObj: true, wantA: false, wantChannel: "ch-b", wantModel: "mb"},
 		{name: "channel written after the switch is kept", cardChannel: "ch-a", wantA: true, wantChannel: "ch-a", wantModel: "ma"},
@@ -128,9 +128,10 @@ func TestFollowupR6LaterModelPin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFx(t, model.ModeManual)
 			a := f.channel("ch-a", "fam-a", "ma")
-			b := f.channel("ch-b", "fam-b", "mb")
+			b := f.channel("ch-b", "fam-b", "mb", "sidekick")
 			f.position("ma", "fam-a", model.TierT2)
 			f.position("mb", "fam-b", model.TierT2)
+			f.position("sidekick", "fam-b", model.TierT2)
 			if tc.presetObj {
 				obj := f.objective()
 				obj.Channel = a.ID
@@ -143,7 +144,7 @@ func TestFollowupR6LaterModelPin(t *testing.T) {
 			f.attempt(card, 0, model.OutcomeNoOutput, a.ID, "")
 			f.step()
 			got := f.mustCard("c")
-			if got.Channel != b.ID || got.Model != "" {
+			if got.Channel != b.ID || got.Model != "mb" {
 				t.Fatalf("switch %+v", got)
 			}
 			if tc.cardModel != nil {
@@ -151,6 +152,9 @@ func TestFollowupR6LaterModelPin(t *testing.T) {
 			}
 			if tc.cardChannel != "" {
 				got.Channel = tc.cardChannel
+				if tc.cardChannel == a.ID {
+					got.Model = "ma"
+				}
 			}
 			if err := f.db.UpdateCard(f.ctx, &got); err != nil {
 				t.Fatal(err)

@@ -125,6 +125,13 @@ func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v st
 		if err := db.ReserveStrictBudget(ctx, current, *attempt); err != nil {
 			return err
 		}
+		channels, err := db.ListChannels(ctx)
+		if err != nil {
+			return err
+		}
+		if err := r.verifyPoolAdmissionTx(ctx, db, channels, current, rt, attempt.RouteReason, r.now()); err != nil {
+			return err
+		}
 		if err := db.CreateAttempt(ctx, attempt); err != nil {
 			return err
 		}

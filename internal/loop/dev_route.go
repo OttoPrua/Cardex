@@ -54,6 +54,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	obj := objective
 	after := lastPassingAttempt(attempts, card.ID)
 	auto := latestAutoChoice(events, card.ID, after)
+	laterModel := laterPinnedModel(card, objective, auto)
 	excluded := autoExcludedSince(events, card.ID, after)
 	policy := LoadSubscriptionPolicy(ctx, channels, now)
 	if deciding {
@@ -77,8 +78,14 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		// including a failure from an earlier automatic switch.
 		if auto.channel != "" && probe.Channel == auto.channel {
 			probe.Channel = ""
+			if auto.model != "" && (probe.Model == "" || probe.Model == auto.model) {
+				probe.Model = ""
+			}
 			if auto.pin != "" && !excluded[auto.pin] {
 				probe.Channel = auto.pin
+				if auto.hasModelPin {
+					probe.Model = auto.modelPin
+				}
 			}
 		}
 		// A channel written after the automatic switch stays, even when an
@@ -113,7 +120,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	// A model written after the switch keeps every channel that can serve it,
 	// including one this card's earlier failure removed.
 	if !deciding && omit != "" {
-		if name := laterPinnedModel(probe, obj, auto); name != "" && channelsOffer(channels, omit, name) {
+		if laterModel != "" && channelsOffer(channels, omit, laterModel) {
 			omit = ""
 		}
 	}
@@ -238,11 +245,22 @@ func matchesAutomaticTarget(events []model.Event, card model.Card, auto autoChoi
 			next[model.Route{Channel: release.PinChannel, Model: release.PinModel}] = model.Route{Channel: release.Channel, Model: release.Model}
 		}
 	}
-	target := model.Route{Channel: auto.channel}
+	target := model.Route{Channel: auto.channel, Model: auto.model}
 	for i := 0; i <= len(next); i++ {
 		step, ok := next[target]
+		if !ok && target.Model != "" {
+			step, ok = next[model.Route{Channel: target.Channel}]
+		}
+		if !ok && target.Channel != "" {
+			for from, to := range next {
+				if from.Channel == target.Channel && (from.Model == "" || target.Model == "" || from.Model == target.Model) {
+					step, ok = to, true
+					break
+				}
+			}
+		}
 		if !ok {
-			return target == (model.Route{Channel: card.Channel, Model: card.Model})
+			return target.Channel == card.Channel && (card.Model == "" || target.Model == "" || card.Model == target.Model)
 		}
 		target = step
 	}
@@ -300,6 +318,7 @@ type autoChoice struct {
 	channel          string
 	pin              string
 	exclude          string
+	model            string
 	modelPin         string
 	hasModelPin      bool
 	objectiveChannel string
@@ -316,6 +335,7 @@ func latestAutoChoice(events []model.Event, cardID string, after time.Time) auto
 		}
 		var data struct {
 			Channel          string  `json:"channel"`
+			Model            string  `json:"model"`
 			Pin              string  `json:"pin"`
 			Exclude          string  `json:"exclude"`
 			Attempt          string  `json:"attempt"`
@@ -326,7 +346,7 @@ func latestAutoChoice(events []model.Event, cardID string, after time.Time) auto
 		if json.Unmarshal(event.Data, &data) != nil {
 			continue
 		}
-		last = autoChoice{id: event.ID, at: event.TS, attempt: data.Attempt, channel: data.Channel, pin: data.Pin, exclude: data.Exclude}
+		last = autoChoice{id: event.ID, at: event.TS, attempt: data.Attempt, channel: data.Channel, pin: data.Pin, exclude: data.Exclude, model: data.Model}
 		if data.ModelPin != nil {
 			last.modelPin = *data.ModelPin
 			last.hasModelPin = true
@@ -352,10 +372,14 @@ func laterPinnedModel(card model.Card, obj model.Objective, auto autoChoice) str
 		return ""
 	}
 	if strings.TrimSpace(card.Model) != "" {
-		if auto.hasModelPin && strings.TrimSpace(card.Model) != auto.modelPin {
-			return strings.TrimSpace(card.Model)
+		name := strings.TrimSpace(card.Model)
+		automatic := auto.model != "" && name == auto.model
+		if !automatic && auto.hasModelPin && name != auto.modelPin {
+			return name
 		}
-		return ""
+		if !automatic && !auto.hasModelPin {
+			return name
+		}
 	}
 	if auto.hasObjModel {
 		if m := strings.TrimSpace(obj.Model); m != "" && m != auto.objectiveModel {

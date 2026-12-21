@@ -31,7 +31,9 @@ type WindowReserveSpec struct {
 	Reserve       float64
 	TailRampStart time.Duration
 	TailWithin    time.Duration
-	TailReserve   float64
+	// TailReserve is nil when omitted. An omitted value keeps the family
+	// reserve at Reserve for the whole window; it is never treated as 0.
+	TailReserve   *float64
 	EstimatedCost float64
 	CostByTier    map[string]float64
 	MinHorizon    time.Duration
@@ -68,9 +70,11 @@ type PoolBalanceEval struct {
 }
 
 // EffectiveHardReserve is max(channelRedline, rampedReserve(now)).
-// The ramp is linear from spec.Reserve at TailRampStart to spec.TailReserve
-// at TailWithin, and stays at TailReserve inside TailWithin. A missing or
-// zero TailRampStart or ResetAt leaves the reserve at spec.Reserve.
+// When TailReserve is omitted, the family reserve stays at spec.Reserve.
+// When TailReserve is set, the ramp is linear from spec.Reserve at
+// TailRampStart to that tail reserve at TailWithin, and stays there inside
+// TailWithin. A missing or zero TailRampStart or ResetAt leaves the reserve
+// at spec.Reserve.
 func EffectiveHardReserve(spec WindowReserveSpec, channelRedline float64, resetAt, now time.Time) float64 {
 	ramped := rampedReserve(spec, resetAt, now)
 	if channelRedline > ramped {
@@ -92,12 +96,16 @@ func rampedReserve(spec WindowReserveSpec, resetAt, now time.Time) float64 {
 	if tailWithin < 0 {
 		tailWithin = 0
 	}
+	tail := reserve
+	if spec.TailReserve != nil {
+		tail = *spec.TailReserve
+	}
 	if ttl <= tailWithin {
-		return spec.TailReserve
+		return tail
 	}
 	span := spec.TailRampStart - tailWithin
 	if span <= 0 {
-		return spec.TailReserve
+		return tail
 	}
 	frac := float64(spec.TailRampStart-ttl) / float64(span)
 	if frac < 0 {
@@ -106,7 +114,7 @@ func rampedReserve(spec WindowReserveSpec, resetAt, now time.Time) float64 {
 	if frac > 1 {
 		frac = 1
 	}
-	return reserve + frac*(spec.TailReserve-reserve)
+	return reserve + frac*(tail-reserve)
 }
 
 // EvaluatePoolBalance is a pure function. Unknown, missing, stale, unconfirmed,

@@ -82,7 +82,8 @@ type BalanceWindow struct {
 	Reserve       float64
 	TailRampStart time.Duration
 	TailWithin    time.Duration
-	TailReserve   float64
+	// TailReserve is nil when omitted so an unset tail floor is not read as 0.
+	TailReserve   *float64
 	EstimatedCost float64
 	CostByTier    map[string]float64
 	MinHorizon    time.Duration

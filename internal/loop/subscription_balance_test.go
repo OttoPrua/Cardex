@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
 func TestManualOnlyAndBalanceConfig(t *testing.T) {
@@ -38,7 +39,7 @@ func TestManualOnlyAndBalanceConfig(t *testing.T) {
 		t.Fatalf("policy should attach manual-only models: %+v", policy)
 	}
 
-	cfg = write(`{"subscription_routing":{"balance":{"mode":"balanced","unmanaged_policy":"fallback_only","min_horizon_hours":{"weekly":6},"pools":[{"id":"alpha","weight":1,"match":{"channels":["ch"],"models":["alpha-*"]},"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"8h","tail_reserve":0.4}]},{"id":"beta","match":{"channels":["ch"],"models":["beta-*"]},"windows":[{"id":"beta-week","period":"weekly","reserve":0.1,"estimated_cost":0.04}]}]}}}`)
+	cfg = write(`{"subscription_routing":{"balance":{"mode":"balanced","unmanaged_policy":"fallback_only","min_horizon_hours":{"weekly":6},"pools":[{"id":"alpha","weight":1,"match":{"channels":["ch"],"models":["alpha-*"]},"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"8h","tail_reserve":0.1}]},{"id":"beta","match":{"channels":["ch"],"models":["beta-*"]},"windows":[{"id":"beta-week","period":"weekly","reserve":0.1,"estimated_cost":0.04}]}]}}}`)
 	if len(cfg.Warnings) != 0 || cfg.SubscriptionRouting.Balance.Mode != "balanced" || len(cfg.SubscriptionRouting.Balance.Pools) != 2 {
 		t.Fatalf("legal balance %+v warnings %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
 	}
@@ -61,6 +62,73 @@ func TestManualOnlyAndBalanceConfig(t *testing.T) {
 	cfg = write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"bad","windows":[{"period":"weekly","reserve":2,"estimated_cost":0.1}]}]}}}`)
 	if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), "invalid subscription_routing.balance") {
 		t.Fatalf("invalid balance did not fail safe: %+v %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
+	}
+}
+
+func TestBalanceTailReserveOmittedAndExplicit(t *testing.T) {
+	home := t.TempDir()
+	write := func(raw string) Config {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(home)
+	}
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	eval := func(t *testing.T, cfg Config, ttl time.Duration) float64 {
+		t.Helper()
+		if cfg.SubscriptionRouting.Balance.Mode != "balanced" || len(cfg.SubscriptionRouting.Balance.Pools) != 1 {
+			t.Fatalf("balance config %+v warnings %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
+		}
+		specs := cfg.SubscriptionRouting.Balance.Pools[0].specs()
+		if len(specs) != 1 {
+			t.Fatalf("specs %+v", specs)
+		}
+		return quota.EffectiveHardReserve(specs[0], 0, now.Add(ttl), now)
+	}
+
+	omitted := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h"}]}]}}}`)
+	if omitted.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve != nil {
+		t.Fatalf("omitted tail_reserve was stored as %v", omitted.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve)
+	}
+	for _, ttl := range []time.Duration{49 * time.Hour, 30 * time.Hour, 12 * time.Hour, 0} {
+		if got := eval(t, omitted, ttl); got < 0.15-1e-9 || got > 0.15+1e-9 {
+			t.Fatalf("omitted tail_reserve at %s = %v, want 0.15", ttl, got)
+		}
+	}
+
+	explicit := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"24h","tail_reserve":0.05}]}]}}}`)
+	for _, tc := range []struct {
+		ttl  time.Duration
+		want float64
+	}{
+		{49 * time.Hour, 0.15},
+		{48 * time.Hour, 0.15},
+		{36 * time.Hour, 0.10},
+		{24 * time.Hour, 0.05},
+		{0, 0.05},
+	} {
+		if got := eval(t, explicit, tc.ttl); got < tc.want-1e-9 || got > tc.want+1e-9 {
+			t.Fatalf("explicit tail_reserve at %s = %v, want %v", tc.ttl, got, tc.want)
+		}
+	}
+
+	zero := write(`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_ramp_start":"48h","tail_within":"24h","tail_reserve":0}]}]}}}`)
+	if zero.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve == nil || *zero.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve != 0 {
+		t.Fatalf("explicit zero tail_reserve %+v", zero.SubscriptionRouting.Balance.Pools[0].Windows[0].TailReserve)
+	}
+	if got := eval(t, zero, 12*time.Hour); got < -1e-9 || got > 1e-9 {
+		t.Fatalf("explicit tail_reserve 0 at 12h = %v", got)
+	}
+
+	for _, raw := range []string{
+		`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_reserve":-0.01}]}]}}}`,
+		`{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"family","windows":[{"id":"week","period":"weekly","reserve":0.15,"estimated_cost":0.05,"tail_reserve":0.16}]}]}}}`,
+	} {
+		cfg := write(raw)
+		if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), "invalid subscription_routing.balance") {
+			t.Fatalf("illegal tail_reserve did not fail safe: %+v %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
+		}
 	}
 }
 

@@ -11,7 +11,7 @@ import (
 func TestEffectiveHardReserveRamp(t *testing.T) {
 	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
 	spec := WindowReserveSpec{
-		Reserve: 0.20, TailRampStart: 48 * time.Hour, TailWithin: 8 * time.Hour, TailReserve: 0.40,
+		Reserve: 0.20, TailRampStart: 48 * time.Hour, TailWithin: 8 * time.Hour, TailReserve: ptr(0.40),
 	}
 	cases := []struct {
 		name     string
@@ -46,6 +46,46 @@ func TestEffectiveHardReserveRamp(t *testing.T) {
 				t.Fatalf("EffectiveHardReserve=%v want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestEffectiveHardReserveOmittedTailReserveHoldsFloor(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	spec := WindowReserveSpec{Reserve: 0.15, TailRampStart: 48 * time.Hour}
+	for _, ttl := range []time.Duration{49 * time.Hour, 30 * time.Hour, 12 * time.Hour, 0} {
+		got := EffectiveHardReserve(spec, 0, now.Add(ttl), now)
+		if math.Abs(got-0.15) > 1e-9 {
+			t.Fatalf("omitted tail_reserve at %s = %v, want 0.15", ttl, got)
+		}
+	}
+}
+
+func TestEffectiveHardReserveExplicitTailReserveRamp(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	spec := WindowReserveSpec{
+		Reserve: 0.15, TailRampStart: 48 * time.Hour, TailWithin: 24 * time.Hour, TailReserve: ptr(0.05),
+	}
+	cases := []struct {
+		ttl  time.Duration
+		want float64
+	}{
+		{48 * time.Hour, 0.15},
+		{49 * time.Hour, 0.15},
+		{36 * time.Hour, 0.10},
+		{24 * time.Hour, 0.05},
+		{12 * time.Hour, 0.05},
+		{0, 0.05},
+	}
+	for _, tc := range cases {
+		got := EffectiveHardReserve(spec, 0, now.Add(tc.ttl), now)
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Fatalf("explicit tail_reserve at %s = %v, want %v", tc.ttl, got, tc.want)
+		}
+	}
+	zero := spec
+	zero.TailReserve = ptr(0)
+	if got := EffectiveHardReserve(zero, 0, now.Add(12*time.Hour), now); math.Abs(got) > 1e-9 {
+		t.Fatalf("explicit tail_reserve 0 = %v", got)
 	}
 }
 

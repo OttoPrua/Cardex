@@ -57,7 +57,9 @@ type BalanceWindowConfig struct {
 	Reserve       float64
 	TailRampStart time.Duration
 	TailWithin    time.Duration
-	TailReserve   float64
+	// TailReserve is nil when the JSON field is omitted. Omitted means the
+	// family reserve stays at Reserve; it is not coerced to 0.
+	TailReserve   *float64
 	EstimatedCost float64
 	CostByTier    map[string]float64
 	MinHorizon    time.Duration
@@ -282,10 +284,11 @@ func parseBalanceWindow(raw json.RawMessage, horizons map[string]float64) (Balan
 		w.Reserve = *body.Reserve
 	}
 	if body.TailReserve != nil {
-		if *body.TailReserve < 0 || *body.TailReserve > 1 {
+		if *body.TailReserve < 0 || *body.TailReserve > w.Reserve {
 			return BalanceWindowConfig{}, false
 		}
-		w.TailReserve = *body.TailReserve
+		tail := *body.TailReserve
+		w.TailReserve = &tail
 	}
 	if body.TailRampStart != "" {
 		d, err := time.ParseDuration(body.TailRampStart)
@@ -352,7 +355,7 @@ func (c BalancePoolConfig) specs() []quota.WindowReserveSpec {
 	for _, w := range c.Windows {
 		out = append(out, quota.WindowReserveSpec{
 			ID: w.ID, Period: w.Period, Reserve: w.Reserve, TailRampStart: w.TailRampStart,
-			TailWithin: w.TailWithin, TailReserve: w.TailReserve, EstimatedCost: w.EstimatedCost,
+			TailWithin: w.TailWithin, TailReserve: cloneFloatPtr(w.TailReserve), EstimatedCost: w.EstimatedCost,
 			CostByTier: w.CostByTier, MinHorizon: w.MinHorizon,
 		})
 	}
@@ -377,13 +380,21 @@ func balancePolicyFrom(c BalanceConfig) *route.BalancePolicy {
 		for _, w := range pool.Windows {
 			item.Windows = append(item.Windows, route.BalanceWindow{
 				ID: w.ID, Period: w.Period, Reserve: w.Reserve, TailRampStart: w.TailRampStart,
-				TailWithin: w.TailWithin, TailReserve: w.TailReserve, EstimatedCost: w.EstimatedCost,
+				TailWithin: w.TailWithin, TailReserve: cloneFloatPtr(w.TailReserve), EstimatedCost: w.EstimatedCost,
 				CostByTier: mapsCloneFloat(w.CostByTier), MinHorizon: w.MinHorizon,
 			})
 		}
 		p.Pools = append(p.Pools, item)
 	}
 	return p
+}
+
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
 }
 
 func mapsCloneFloat(in map[string]float64) map[string]float64 {

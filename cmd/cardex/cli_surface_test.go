@@ -15,6 +15,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/importer"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/positioning"
@@ -1844,4 +1845,230 @@ func problemLines(out string) []string {
 		}
 	}
 	return problems
+}
+
+func TestCLINodeReopenMarksSystemPausesAndRestoresNormalize(t *testing.T) {
+	home, obj := seedNodeHome(t)
+	ctx := context.Background()
+	withDB(t, home, func(db *store.Store) {
+		node := model.DesignNode{ID: "n1", Objective: obj, Layer: model.LayerModule, Status: model.NodeFrozen}
+		if err := db.CreateNode(ctx, &node); err != nil {
+			t.Fatal(err)
+		}
+		src := model.Card{ID: "src", Objective: obj, Node: "n1", Kind: model.KindDesign, Title: "src", Body: "src", Tier: model.TierT3, Status: model.CardWaiting, WaitReason: "normalize:norm"}
+		norm := model.Card{ID: "norm", Objective: obj, Node: "n1", Kind: model.KindNormalize, Title: "norm", Body: "norm", Tier: model.TierT3, Status: model.CardReady, Deps: []string{"src"}}
+		hand := model.Card{ID: "hand", Objective: obj, Node: "n1", Kind: model.KindNormalize, Title: "hand", Body: "hand", Tier: model.TierT3, Status: model.CardPaused}
+		ordinary := model.Card{ID: "ordinary", Objective: obj, Node: "n1", Kind: model.KindDev, Title: "ordinary", Body: "ordinary", Tier: model.TierT3, Status: model.CardReady}
+		for _, card := range []*model.Card{&src, &norm, &hand, &ordinary} {
+			if err := db.CreateCard(ctx, card); err != nil {
+				t.Fatal(err)
+			}
+		}
+		attempt := model.Attempt{Card: "src", EndedAt: time.Now().UTC(), Outcome: model.OutcomeResultUnparsable}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mustHome(t, home, "node", "reopen", "n1")
+	var replanID string
+	withDB(t, home, func(db *store.Store) {
+		if got := cardStatusCLI(t, db, "src"); got != model.CardPaused {
+			t.Fatalf("source after CLI reopen %s", got)
+		}
+		if got := cardStatusCLI(t, db, "norm"); got != model.CardPaused {
+			t.Fatalf("normalize after CLI reopen %s", got)
+		}
+		if got := cardStatusCLI(t, db, "ordinary"); got != model.CardPaused {
+			t.Fatalf("ordinary after CLI reopen %s", got)
+		}
+		if got := cardStatusCLI(t, db, "hand"); got != model.CardPaused {
+			t.Fatalf("manual pause after CLI reopen %s", got)
+		}
+		if !hasNodePauseOp(t, db, "src", "pause") || !hasNodePauseOp(t, db, "norm", "pause") {
+			t.Fatal("CLI reopen did not record loop.node_pause")
+		}
+		if hasNodePauseOp(t, db, "hand", "pause") {
+			t.Fatal("manual pause was marked as a system pause")
+		}
+		replanID = onlyNodeReplan(t, db, obj, "n1")
+		notes := reopenNotes(t, db, "n1")
+		if len(notes) == 0 || notes[len(notes)-1].Replan != replanID {
+			t.Fatalf("reopen notes %+v replan %s", notes, replanID)
+		}
+		worktree := t.TempDir()
+		if err := os.WriteFile(filepath.Join(worktree, ".cardex-result.md"), []byte("## 结论\n保持现有卡\n## 新卡\n[]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		attempt := model.Attempt{Card: replanID, EndedAt: time.Now().UTC(), Outcome: model.OutcomePassed, Worktree: worktree}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Setenv("CARDEX_HOME", home)
+	if err := loop.DevStep(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	withDB(t, home, func(db *store.Store) {
+		if got := cardStatusCLI(t, db, "norm"); got != model.CardReady {
+			t.Fatalf("normalize after recovery replan %s", got)
+		}
+		src, err := db.GetCard(ctx, "src")
+		if err != nil || src.Status != model.CardWaiting || src.WaitReason != "normalize:norm" {
+			t.Fatalf("source after recovery %+v %v", src, err)
+		}
+		if got := cardStatusCLI(t, db, "hand"); got != model.CardPaused {
+			t.Fatalf("manual pause restored %s", got)
+		}
+		if got := cardStatusCLI(t, db, "ordinary"); got != model.CardPaused {
+			t.Fatalf("ordinary restored %s", got)
+		}
+	})
+}
+
+func TestCLINodeReopenKeepsWaitingReplanNormalization(t *testing.T) {
+	home, obj := seedNodeHome(t)
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var normID string
+	withDB(t, home, func(db *store.Store) {
+		node := model.DesignNode{ID: "n1", Objective: obj, Layer: model.LayerModule, Status: model.NodeFrozen}
+		if err := db.CreateNode(ctx, &node); err != nil {
+			t.Fatal(err)
+		}
+		seedNodeCard(t, db, "replan", obj, "n1", model.KindReplan, model.CardHarvesting)
+		seedNodeCard(t, db, "ordinary", obj, "n1", model.KindDev, model.CardReady)
+		attempt := model.Attempt{Card: "replan", EndedAt: now, Outcome: model.OutcomePassed}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if err := loop.AbsorbDisposed(ctx, loop.Deps{Store: db}, attempt.ID, model.OutcomePassed, "## 可冻结\n仍需讨论\n"); err != nil {
+			t.Fatal(err)
+		}
+		cards, err := db.ListCards(ctx, obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, card := range cards {
+			if card.Kind == model.KindNormalize && card.Status == model.CardReady {
+				normID = card.ID
+			}
+		}
+		if normID == "" {
+			t.Fatal("missing ready normalizer")
+		}
+		hand := model.Card{ID: "hand", Objective: obj, Node: "n1", Kind: model.KindNormalize, Title: "hand", Body: "hand", Tier: model.TierT3, Status: model.CardPaused}
+		if err := db.CreateCard(ctx, &hand); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for range 2 {
+		mustHome(t, home, "node", "reopen", "n1")
+	}
+	withDB(t, home, func(db *store.Store) {
+		replan, err := db.GetCard(ctx, "replan")
+		if err != nil || replan.Status != model.CardWaiting {
+			t.Fatalf("replan %+v %v", replan, err)
+		}
+		if got := cardStatusCLI(t, db, normID); got != model.CardReady {
+			t.Fatalf("normalizer %s", got)
+		}
+		if got := cardStatusCLI(t, db, "ordinary"); got != model.CardPaused {
+			t.Fatalf("ordinary %s", got)
+		}
+		if got := cardStatusCLI(t, db, "hand"); got != model.CardPaused {
+			t.Fatalf("manual pause %s", got)
+		}
+		if hasNodePauseOp(t, db, "hand", "pause") {
+			t.Fatal("manual pause was marked as a system pause")
+		}
+		if onlyNodeReplan(t, db, obj, "n1") != "replan" {
+			t.Fatal("CLI reopen created a duplicate replan")
+		}
+		notes := reopenNotes(t, db, "n1")
+		if len(notes) == 0 {
+			t.Fatal("missing reopen notes")
+		}
+		for _, note := range notes {
+			if note.Replan != "replan" {
+				t.Fatalf("reopen notes=%+v", notes)
+			}
+		}
+	})
+}
+
+func TestCLINodeReopenDoesNotDuplicateReadyWaitingOrPausedReplan(t *testing.T) {
+	for _, status := range []model.CardStatus{model.CardReady, model.CardWaiting, model.CardPaused} {
+		t.Run(string(status), func(t *testing.T) {
+			home, obj := seedNodeHome(t)
+			withDB(t, home, func(db *store.Store) {
+				node := model.DesignNode{ID: "n1", Objective: obj, Layer: model.LayerModule, Status: model.NodeFrozen}
+				if err := db.CreateNode(context.Background(), &node); err != nil {
+					t.Fatal(err)
+				}
+				seedNodeCard(t, db, "existing-replan", obj, "n1", model.KindReplan, status)
+				seedNodeCard(t, db, "ordinary", obj, "n1", model.KindDev, model.CardReady)
+			})
+			mustHome(t, home, "node", "reopen", "n1")
+			mustHome(t, home, "node", "reopen", "n1")
+			withDB(t, home, func(db *store.Store) {
+				if onlyNodeReplan(t, db, obj, "n1") != "existing-replan" {
+					t.Fatal("CLI reopen created a duplicate replan")
+				}
+				got := cardStatusCLI(t, db, "existing-replan")
+				if got != status {
+					t.Fatalf("existing replan %s, want %s", got, status)
+				}
+				if cardStatusCLI(t, db, "ordinary") != model.CardPaused {
+					t.Fatal("ordinary card was not paused")
+				}
+			})
+		})
+	}
+}
+
+func cardStatusCLI(t *testing.T, db *store.Store, id string) model.CardStatus {
+	t.Helper()
+	card, err := db.GetCard(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return card.Status
+}
+
+func hasNodePauseOp(t *testing.T, db *store.Store, cardID, op string) bool {
+	t.Helper()
+	events, err := db.ListEvents(context.Background(), "card:"+cardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type != "loop.node_pause" || len(event.Data) == 0 {
+			continue
+		}
+		var mark struct {
+			Op string `json:"op"`
+		}
+		if json.Unmarshal(event.Data, &mark) == nil && mark.Op == op {
+			return true
+		}
+	}
+	return false
+}
+
+func onlyNodeReplan(t *testing.T, db *store.Store, objective, nodeID string) string {
+	t.Helper()
+	cards, err := db.ListCards(context.Background(), objective)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, card := range cards {
+		if card.Node == nodeID && card.Kind == model.KindReplan {
+			ids = append(ids, card.ID)
+		}
+	}
+	if len(ids) != 1 {
+		t.Fatalf("replans %v", ids)
+	}
+	return ids[0]
 }

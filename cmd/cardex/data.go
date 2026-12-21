@@ -162,6 +162,8 @@ func cmdObjective(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	switch args[0] {
 	case "add":
 		return objectiveAdd(home, asJSON, args[1:], stdout, stderr)
+	case "budget":
+		return budgetReport(home, args[1:], true, stdout, stderr)
 	case "list":
 		return objectiveList(home, asJSON, args[1:], stdout, stderr)
 	case "show":
@@ -193,6 +195,8 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	fs.Var(soft, "soft-tokens", "soft token budget")
 	fs.Var(hard, "hard-tokens", "hard token budget")
 	fs.Var(priority, "priority", "priority")
+	attemptBudget := fs.Int64("strict-attempt-tokens", 0, "hard non-cache tokens per attempt (requires --strict-objective-tokens)")
+	objectiveBudget := fs.Int64("strict-objective-tokens", 0, "total non-cache budget (requires --strict-attempt-tokens)")
 	mode := fs.String("mode", string(model.ModeAuto), "auto or manual")
 	freeze := fs.String("freeze-mode", string(model.FreezeSafe), "safe or fast")
 	originFlag := fs.String("origin", "", "origin session kind:id; a present flag wins over CARDEX_ORIGIN")
@@ -204,6 +208,11 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (defaults to on with --origin; otherwise inherits the project)")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
+	}
+	strictBudget := flagSeen(fs, "strict-attempt-tokens") || flagSeen(fs, "strict-objective-tokens")
+	if strictBudget && (*attemptBudget <= 0 || *objectiveBudget <= 0) {
+		fmt.Fprintln(stderr, "both strict budgets must be explicitly set to positive token counts")
+		return 2
 	}
 	origin := resolvedOrigin(args)
 	if origin != "" && strings.TrimSpace(*originFlag) != "" && !flagSeen(fs, "events") {
@@ -281,6 +290,11 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	err = db.WithTx(context.Background(), func(ctx context.Context) error {
 		if err := db.CreateObjective(ctx, &o); err != nil {
 			return err
+		}
+		if strictBudget {
+			if err := db.ConfigureStrictAttemptBudget(ctx, o.ID, model.StrictAttemptBudget{AttemptTokens: *attemptBudget, ObjectiveTokens: *objectiveBudget}); err != nil {
+				return err
+			}
 		}
 		if len(reasons) == 0 {
 			return nil
@@ -434,6 +448,8 @@ func cmdCard(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		return cardList(home, asJSON, args[1:], stdout, stderr)
 	case "show":
 		return cardShow(home, asJSON, args[1:], stdout, stderr)
+	case "usage":
+		return budgetReport(home, args[1:], false, stdout, stderr)
 	case "update":
 		return cardUpdate(home, asJSON, args[1:], stdout, stderr)
 	case "cancel", "retry", "pause", "resume", "revive":
@@ -469,6 +485,7 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 	sandboxMode := fs.String("sandbox", "", "on or off; empty inherits the project default (on unless the project says off); fixed once the card exists")
 	cardReview := fs.String("review", "", "review mode after a passed dev card: auto, off, check, review; empty inherits objective then project")
 	strict := fs.Bool("strict-comparison", false, "run a standalone research comparison with no channel/model fallback")
+	singleShotDuration := fs.Duration("single-shot-duration", 0, "wall-clock limit for one standalone manual spike with no retry or fallback")
 	compareChannel := fs.String("channel", "", "explicit channel pin for this card")
 	compareModel := fs.String("model", "", "explicit model pin for this card")
 	status := fs.String("status", string(model.CardReady), "status")
@@ -485,8 +502,17 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, "--objective is required")
 		return 2
 	}
+	singleShot := flagSeen(fs, "single-shot-duration")
+	if singleShot && (*strict || *singleShotDuration <= 0 || !flagSeen(fs, "kind") || *kind != string(model.KindSpike)) {
+		fmt.Fprintln(stderr, "--single-shot-duration requires a positive duration and --kind spike; it cannot be combined with --strict-comparison")
+		return 2
+	}
 	if slices.Contains(requires, model.RequireStrictComparison) {
 		fmt.Fprintln(stderr, "use --strict-comparison --channel ID --model ID together for strict comparisons")
+		return 2
+	}
+	if singleShot && (strings.TrimSpace(*compareChannel) == "" || strings.TrimSpace(*compareModel) == "") {
+		fmt.Fprintln(stderr, "--single-shot-duration requires --channel and --model")
 		return 2
 	}
 	if *strict {
@@ -564,7 +590,13 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		return 1
 	}
 	if err := db.WithTx(ctx, func(ctx context.Context) error {
-		if err := db.CreateCard(ctx, &c); err != nil {
+		var err error
+		if singleShot {
+			err = db.CreateSingleShotCard(ctx, &c, *singleShotDuration)
+		} else {
+			err = db.CreateCard(ctx, &c)
+		}
+		if err != nil {
 			return err
 		}
 		return saveCardOrigin(ctx, db, c.ID, origin)

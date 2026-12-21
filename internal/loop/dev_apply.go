@@ -83,6 +83,17 @@ func (st *step) decideHarvest(card model.Card, attempt model.Attempt) error {
 	if card.StrictComparison() || attempt.StrictComparison() {
 		return nil
 	}
+	if shot, err := st.db.SingleShot(st.ctx, card.ID); err != nil {
+		return err
+	} else if shot.Enabled() {
+		fresh, err := disposeSingleShot(st.ctx, st.db, card, attempt.ID, harvest.Result{
+			Outcome: attempt.Outcome, ErrorClass: attempt.ErrorClass, Excerpt: attempt.ErrorExcerpt,
+		})
+		if err == nil {
+			st.snap.putCard(fresh)
+		}
+		return err
+	}
 	if designOriginal(card.Kind) || card.Kind == model.KindNormalize {
 		d := Deps{Store: st.db}
 		current, err := d.currentAttemptID(st.ctx, card.ID)
@@ -657,6 +668,13 @@ func (st *step) releaseBackoff() error {
 	for _, card := range append([]model.Card{}, st.snap.cards...) {
 		until, ok := backoffDeadline(card.WaitReason)
 		if !ok || card.Status != model.CardWaiting || until.After(st.now) {
+			continue
+		}
+		shot, err := st.db.SingleShot(st.ctx, card.ID)
+		if err != nil {
+			return err
+		}
+		if shot.Enabled() {
 			continue
 		}
 		card.Status = model.CardReady

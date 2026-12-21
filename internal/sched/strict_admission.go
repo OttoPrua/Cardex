@@ -122,6 +122,9 @@ func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v st
 				return errStrictAdmissionChanged
 			}
 		}
+		if err := db.ReserveStrictBudget(ctx, current, *attempt); err != nil {
+			return err
+		}
 		if err := db.CreateAttempt(ctx, attempt); err != nil {
 			return err
 		}

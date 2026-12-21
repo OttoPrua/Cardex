@@ -70,6 +70,14 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	if card.StrictComparison() || (attempt != nil && attempt.StrictComparison()) {
 		return "", ctx.Err()
 	}
+	shot, err := db.SingleShot(ctx, card.ID)
+	if err != nil {
+		return "", err
+	}
+	if shot.Enabled() {
+		reason := "single-shot " + step + " failed: " + clipSummary(cause.Error())
+		return "", db.StopSingleShot(ctx, card.ID, shot.AttemptID, reason, r.now())
+	}
 	if card.StrictDeps {
 		return r.failStrictLaunch(ctx, db, card, attempt, step, cause, rt, scratch)
 	}
@@ -91,7 +99,7 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	var failure model.Attempt
 	var changed, strict bool
 	prior := 0
-	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+	err = db.WithWriteTx(ctx, func(tx context.Context) error {
 		var err error
 		fresh, err = db.GetCard(tx, card.ID)
 		if err != nil || !reflect.DeepEqual(fresh, *card) || !canDispatch(fresh) {

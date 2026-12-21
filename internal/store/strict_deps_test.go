@@ -148,6 +148,13 @@ func dropStrictRuntimeFixture(t *testing.T, db *Store) {
 	for _, stmt := range []string{
 		`DROP TRIGGER strict_card_insert`, `DROP TRIGGER strict_card_update`,
 		`DROP TRIGGER strict_attempt_insert`, `DROP TRIGGER strict_attempt_update`,
+		`DROP TRIGGER IF EXISTS single_shot_attempt_fence`, `DROP TRIGGER IF EXISTS single_shot_host_fence`,
+		`DROP TRIGGER IF EXISTS single_shot_attempt_identity`, `DROP TRIGGER IF EXISTS single_shot_attempt_keep`,
+		`DROP TRIGGER IF EXISTS single_shot_card_definition`, `DROP TRIGGER IF EXISTS single_shot_card_keep`,
+		`DROP TRIGGER IF EXISTS single_shot_card_status`, `DROP TRIGGER IF EXISTS single_shot_pass_fence`,
+		`DROP TRIGGER IF EXISTS single_shot_terminal_fence`, `DROP TABLE IF EXISTS single_shot_spikes`,
+		`DROP TRIGGER IF EXISTS require_strict_attempt_reservation`,
+		`DROP TABLE IF EXISTS strict_attempt_policies`, `DROP TABLE IF EXISTS strict_attempt_reservations`,
 		`ALTER TABLE attempts DROP COLUMN strict_runtime_rev`,
 	} {
 		if _, err := db.db.ExecContext(t.Context(), stmt); err != nil {

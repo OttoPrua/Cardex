@@ -52,6 +52,28 @@ func (r *Runner) classifyBeforeRoute(ctx context.Context, db *store.Store, card 
 		card.Tier = model.DefaultTier(card.Kind)
 		return card, card.Tier, db.UpdateCard(ctx, &card)
 	}
+	policy, err := db.StrictAttemptPolicy(ctx, card.Objective)
+	if err != nil {
+		return card, "", err
+	}
+	if policy != nil {
+		err := db.WithWriteTx(ctx, func(ctx context.Context) error {
+			fresh, err := observedStrictCard(ctx, db, card)
+			if err != nil {
+				return err
+			}
+			if !canDispatch(fresh) {
+				return errStrictAdmissionChanged
+			}
+			fresh.Tier = model.DefaultTier(fresh.Kind)
+			if err := db.UpdateCard(ctx, &fresh); err != nil {
+				return err
+			}
+			card = fresh
+			return nil
+		})
+		return card, card.Tier, err
+	}
 	var call classify.Call
 	if r != nil {
 		call = r.Classify

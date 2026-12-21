@@ -387,7 +387,7 @@ func ExecuteAcceptanceResume(ctx context.Context, in Input, pending model.Accept
 	if werr := writeEvidence(in.Home, in.Attempt.ID, in.Attempt.PromptPath, accLog, result != resultMissing, []byte(raw)); werr != nil {
 		res.EvidenceErr = werr
 	}
-	acceptance := acceptanceResults(ctx, in.Home, dir, in.Attempt.BaseCommit, runs, env, scratchRoot)
+	acceptance := acceptanceResults(ctx, in.Home, dir, in.Attempt.BaseCommit, runs, env, scratchRoot, true)
 	sum := buildSummary(ctx, in, dir, in.Attempt.BaseCommit, acceptance, raw, result != resultMissing)
 	sum.TimeoutSource = timeoutSource
 	// The replacement summary keeps the clean checkout proof that verify

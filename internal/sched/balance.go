@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -171,7 +172,7 @@ func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, c
 		if poolID == "" {
 			continue
 		}
-		if !attemptHoldsBalanceReserve(attempt, policy, grace) {
+		if !attemptHoldsBalanceReserve(attempt, policy, grace, now) {
 			continue
 		}
 		reserved, costOK := attemptBalanceCosts(policy, poolID, card, attempt, shot)
@@ -191,7 +192,7 @@ func skipBalanceAttempt(attempt model.Attempt) bool {
 	return attempt.Usage.Source == "strict_budget_no_send"
 }
 
-func attemptHoldsBalanceReserve(attempt model.Attempt, policy *route.SubscriptionPolicy, grace time.Duration) bool {
+func attemptHoldsBalanceReserve(attempt model.Attempt, policy *route.SubscriptionPolicy, grace time.Duration, now time.Time) bool {
 	if attemptOpen(attempt) {
 		return true
 	}
@@ -206,7 +207,7 @@ func attemptHoldsBalanceReserve(attempt model.Attempt, policy *route.Subscriptio
 		return false
 	}
 	if sig.CapturedAt.IsZero() {
-		return true
+		return now.Sub(attempt.EndedAt) <= grace
 	}
 	return !sig.CapturedAt.After(attempt.EndedAt.Add(grace))
 }
@@ -215,7 +216,7 @@ func attemptBalancePool(policy *route.SubscriptionPolicy, attempt model.Attempt,
 	if policy == nil || policy.Balance == nil {
 		return ""
 	}
-	if rec := attempt.RouteReason.Balance; rec != nil && rec.ChosenPool != "" && rec.ChosenPool != "unmanaged" {
+	if rec := attempt.RouteReason.Balance; rec != nil && rec.Applied && rec.ChosenPool != "" && rec.ChosenPool != "unmanaged" {
 		return rec.ChosenPool
 	}
 	ch := channels[attempt.Route.Channel]
@@ -309,17 +310,10 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	} else if budget != nil {
 		return nil
 	}
-	poolID := ""
-	if reason.Balance != nil && reason.Balance.ChosenPool != "" {
-		poolID = reason.Balance.ChosenPool
+	if skipBalanceAdmission(ctx, db, policy, card, rt, reason) {
+		return nil
 	}
-	if poolID == "" || poolID == "unmanaged" {
-		byChannel := map[string]model.Channel{}
-		for _, ch := range channels {
-			byChannel[ch.ID] = ch
-		}
-		poolID = attemptBalancePool(policy, model.Attempt{Route: rt, RouteReason: reason}, byChannel)
-	}
+	poolID := admissionPoolID(policy, channels, rt, reason)
 	if poolID == "" || poolID == "unmanaged" {
 		return nil
 	}
@@ -404,17 +398,7 @@ func (r *Runner) noteBalanceLaunch(card model.Card, rt model.Route, reason model
 	if !balanceAdmissionOn(policy) {
 		return
 	}
-	poolID := ""
-	if reason.Balance != nil {
-		poolID = reason.Balance.ChosenPool
-	}
-	if poolID == "" || poolID == "unmanaged" {
-		byChannel := map[string]model.Channel{}
-		for _, ch := range channels {
-			byChannel[ch.ID] = ch
-		}
-		poolID = attemptBalancePool(policy, model.Attempt{Route: rt, RouteReason: reason}, byChannel)
-	}
+	poolID := admissionPoolID(policy, channels, rt, reason)
 	if poolID == "" || poolID == "unmanaged" {
 		return
 	}
@@ -448,12 +432,118 @@ func balanceEventJSON(v any) []byte {
 	return raw
 }
 
-func bypassStrictBudgetBalance(reason *model.RouteReason) {
+func bypassStrictBudgetBalance(reason *model.RouteReason, mode string) {
 	if reason == nil {
 		return
 	}
+	if mode == "" {
+		mode = "off"
+	}
 	reason.Balance = &model.BalanceRecord{
-		Version: "v1", Applied: false, FallbackReason: "strict_attempt_budget", Confidence: "unknown",
+		Version: "v1", Mode: mode, Applied: false, FallbackReason: "strict_attempt_budget", Confidence: "unknown",
+	}
+}
+
+func admissionPoolID(policy *route.SubscriptionPolicy, channels []model.Channel, rt model.Route, reason model.RouteReason) string {
+	if rec := reason.Balance; rec != nil && rec.Applied && rec.ChosenPool != "" {
+		return rec.ChosenPool
+	}
+	byChannel := map[string]model.Channel{}
+	for _, ch := range channels {
+		byChannel[ch.ID] = ch
+	}
+	return attemptBalancePool(policy, model.Attempt{Route: rt, RouteReason: reason}, byChannel)
+}
+
+func skipBalanceAdmission(ctx context.Context, db *store.Store, policy *route.SubscriptionPolicy, card model.Card, rt model.Route, reason model.RouteReason) bool {
+	if policy == nil || policy.Balance == nil {
+		return true
+	}
+	if balanceManualPin(ctx, db, card, reason) {
+		return true
+	}
+	if reason.Balance != nil && reason.Balance.FallbackReason == "ineligible" {
+		return true
+	}
+	tier := card.Tier
+	if reason.ActualTier.Valid() && reason.ActualTier != model.TierNone {
+		tier = reason.ActualTier
+	}
+	if !balanceCardEligible(policy, card, tier) {
+		return true
+	}
+	if reason.Balance == nil || !reason.Balance.Applied {
+		return true
+	}
+	if reason.Balance.ChosenPool == "" || reason.Balance.ChosenPool == "unmanaged" {
+		return true
+	}
+	return false
+}
+
+func balanceCardEligible(policy *route.SubscriptionPolicy, card model.Card, tier model.Tier) bool {
+	if policy == nil || policy.Balance == nil {
+		return false
+	}
+	if len(policy.Balance.EligibleKinds) > 0 && !slices.Contains(policy.Balance.EligibleKinds, string(card.Kind)) {
+		return false
+	}
+	if len(policy.Balance.EligibleTiers) > 0 && !slices.Contains(policy.Balance.EligibleTiers, string(tier)) {
+		return false
+	}
+	return true
+}
+
+func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, reason model.RouteReason) bool {
+	if reason.PinSelected != nil && *reason.PinSelected {
+		return true
+	}
+	if card.ManualChannel != "" || card.ManualModel != "" {
+		return true
+	}
+	if db == nil {
+		return card.Channel != "" || card.Model != ""
+	}
+	events, err := db.ListEvents(ctx, "card:"+card.ID)
+	if err != nil {
+		return card.Channel != "" || card.Model != ""
+	}
+	if route.CardUserChannel(card, events) != "" {
+		return true
+	}
+	if card.Model != "" && route.CardAutomaticModel(card, events) == "" {
+		return true
+	}
+	if card.Channel == "" && card.Model == "" && card.Objective != "" {
+		obj, err := db.GetObjective(ctx, card.Objective)
+		if err == nil && (obj.Channel != "" || obj.Model != "") {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runner) precheckPoolAdmission(ctx context.Context, db *store.Store, channels []model.Channel, card model.Card, rt model.Route, reason model.RouteReason) error {
+	return r.verifyPoolAdmissionTx(ctx, db, channels, card, rt, reason, r.now())
+}
+
+func (r *Runner) noteBalanceAdmissionConflict(ctx context.Context, db *store.Store, card model.Card, rt model.Route, reason model.RouteReason, channels []model.Channel) {
+	if r == nil || db == nil || ctx.Err() != nil {
+		return
+	}
+	policy := r.liveBalancePolicy(channels)
+	poolID := admissionPoolID(policy, channels, rt, reason)
+	if poolID == "" {
+		poolID = "unmanaged"
+	}
+	if err := appendRouteEvent(ctx, db, model.Event{
+		TS: r.now(), Entity: "card:" + card.ID, Type: "route_balance_admission_conflict",
+		Data: balanceEventJSON(map[string]string{
+			"pool": poolID, "channel": rt.Channel, "model": rt.Model,
+			"error": errPoolReservationChanged.Error(), "reason": errPoolReservationChanged.Error(),
+		}),
+	}, card.ID, poolID, rt.Channel, rt.Model, errPoolReservationChanged.Error()); err != nil {
+		r.noteTickError(ctx, db, "subscription_routing", "card", card.ID, err)
 	}
 }
 

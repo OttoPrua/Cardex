@@ -258,6 +258,10 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 			return BalancePoolConfig{}, false
 		}
 	}
+	if !balanceMatchHasCriterion(pool.Match) {
+		*warnings = append(*warnings, "invalid subscription_routing.balance pool match")
+		return BalancePoolConfig{}, false
+	}
 	if len(body.Windows) == 0 {
 		return BalancePoolConfig{}, false
 	}
@@ -353,6 +357,23 @@ func parseBalanceWindow(raw json.RawMessage, horizons map[string]float64) (Balan
 		w.MinHorizon = time.Duration(hours * float64(time.Hour))
 	}
 	return w, true
+}
+
+func balanceMatchHasCriterion(match BalancePoolMatch) bool {
+	if strings.TrimSpace(match.Provider) != "" {
+		return true
+	}
+	for _, channel := range match.Channels {
+		if strings.TrimSpace(channel) != "" {
+			return true
+		}
+	}
+	for _, pattern := range match.Models {
+		if strings.TrimSpace(pattern) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func validBalanceKind(kind string) bool {

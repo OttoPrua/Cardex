@@ -93,6 +93,19 @@ func TestRouteSimulationSingleShotAndStrictBudgetPaths(t *testing.T) {
 	if err != nil || got.Path != "strict_attempt_budget" || got.Current != nil || got.Balanced != nil {
 		t.Fatalf("strict budget path %+v: %v", got, err)
 	}
+
+	got, err = r.SimulateRoute(t.Context(), db, "strict", "current")
+	if err != nil || got.Path == "strict_attempt_budget" || got.Current == nil {
+		t.Fatalf("current policy should preview strict-budget cards: %+v %v", got, err)
+	}
+	got, err = r.SimulateRoute(t.Context(), db, "strict", "full")
+	if err != nil || got.Path == "strict_attempt_budget" || got.Current == nil || got.Full == nil {
+		t.Fatalf("full policy should preview strict-budget cards: %+v %v", got, err)
+	}
+	got, err = r.SimulateRoute(t.Context(), db, shot.ID, "current")
+	if err != nil || got.Path == "single_shot" {
+		t.Fatalf("current policy should not take the balanced single-shot bypass: %+v %v", got, err)
+	}
 }
 
 func writeBalanceFixture(t *testing.T, r *Runner, db *store.Store, obj string, now time.Time) {

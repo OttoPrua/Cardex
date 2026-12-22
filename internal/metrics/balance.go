@@ -106,7 +106,7 @@ func BalanceMetricDefinitions() BalanceDefinitions {
 		UnknownOrFallback:         "balance records whose confidence is unknown, chosen pool is unmanaged, or fallback_reason is set.",
 		FamilyReserve:             "blocks count filtered candidates or excluded pools with reason balance_reserve. breaches count a chosen managed pool whose known remaining minus hard reserve is below the recorded estimated cost, or whose chosen pool is excluded for balance_reserve.",
 		ManualOnly:                "exclusions count filtered candidates with reason manual_only. mis-selections count a chosen route that was also filtered as manual_only.",
-		AdmissionRecheckConflicts: "counts stored events whose type or payload records a balance pool reservation change. Dispatch currently returns that conflict without writing an event, so the counter stays null when no such event exists.",
+		AdmissionRecheckConflicts: "counts stored events whose type or payload records a balance pool reservation change. The counter stays null when no such event exists.",
 		ShadowRollout:             "shadow divergence counts BalanceRecord trials in mode shadow whose baseline and chosen routes differ, plus route_balance_shadow_diverged events. Observed days is the span of those shadow attempts. Baseline and balanced distributions count chosen pools, using unmanaged when the trial stayed off the allowlist.",
 		UnknownQuotaRatio:         "for each pool, unknown or excluded-unknown observations divided by observations of that pool. The ratio stays null when the pool has no observations.",
 		QualityGate:               "tier_borrow_rate, tokens_per_frozen_node, and no_progress_attempt_rate are copied from Compute. Unavailable values stay null.",
@@ -164,6 +164,7 @@ func ComputeBalance(ctx context.Context, db *store.Store, filter Filter) (Balanc
 		}
 		report.ByMode[mode]++
 		countFiltered(&report, attempt.RouteReason)
+		countReservePools(&report, attempt.RouteReason)
 		if rec == nil {
 			continue
 		}
@@ -289,6 +290,28 @@ func countFiltered(report *BalanceReport, reason model.RouteReason) {
 		case reasonBalanceReserve:
 			report.FamilyReserveBlocks++
 		}
+	}
+}
+
+func countReservePools(report *BalanceReport, reason model.RouteReason) {
+	rec := reason.Balance
+	if rec == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for _, filtered := range reason.Filtered {
+		if filtered.Reason == reasonBalanceReserve {
+			seen[filtered.Channel+"/"+filtered.Model] = true
+		}
+	}
+	for _, pool := range rec.Pools {
+		if pool.ExcludeReason != reasonBalanceReserve {
+			continue
+		}
+		if pool.TopCandidate != "" && seen[pool.TopCandidate] {
+			continue
+		}
+		report.FamilyReserveBlocks++
 	}
 }
 
@@ -424,7 +447,7 @@ func countReservationConflicts(events []model.Event, filter Filter, cards map[st
 }
 
 func reservationConflictEvent(event model.Event) bool {
-	if strings.Contains(event.Type, "reservation_changed") || strings.Contains(event.Type, "pool_reservation") {
+	if strings.Contains(event.Type, "reservation_changed") || strings.Contains(event.Type, "pool_reservation") || strings.Contains(event.Type, "admission_conflict") {
 		return true
 	}
 	payload := strings.ToLower(string(event.Data))

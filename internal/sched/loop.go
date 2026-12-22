@@ -1110,6 +1110,13 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if r.holdFakeDesign(ctx, db, card, rt, channels) {
 		return "", nil
 	}
+	if err := r.precheckPoolAdmission(ctx, db, channels, card, rt, reason); err != nil {
+		if errors.Is(err, errPoolReservationChanged) {
+			r.noteBalanceAdmissionConflict(ctx, db, card, rt, reason, channels)
+			return "", nil
+		}
+		return "", err
+	}
 	strictView := strictLaunchView{card: card, obj: obj, project: project}
 	if rel.released && !card.StrictDeps {
 		card.Channel = rt.Channel
@@ -1315,7 +1322,11 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 				workspace.Git{}.DropStrictLaunch(gitCheckCtx, strictOwner, req, wt.Path, scratch.branch, scratch.base)
 			}
 			_ = os.Remove(dir)
-			if errors.Is(err, errStrictAdmissionChanged) || errors.Is(err, errPoolReservationChanged) {
+			if errors.Is(err, errPoolReservationChanged) {
+				r.noteBalanceAdmissionConflict(ctx, db, card, rt, reason, channels)
+				return "", nil
+			}
+			if errors.Is(err, errStrictAdmissionChanged) {
 				return "", nil
 			}
 			return "", err
@@ -1391,6 +1402,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 				workspace.Git{}.DropLaunch(gitCheckCtx, scratch.repo, scratch.worktree, scratch.branch, scratch.base, scratch.dropWorktree, false)
 			}
 			_ = os.RemoveAll(dir)
+			r.noteBalanceAdmissionConflict(ctx, db, card, rt, reason, channels)
 			return "", nil
 		}
 		if errors.Is(err, store.ErrStrictBudgetBlocked) {

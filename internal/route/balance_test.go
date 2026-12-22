@@ -585,3 +585,118 @@ func filteredHas(reason model.RouteReason, channel, why string) bool {
 	}
 	return false
 }
+
+func TestBalancePrefersLowerBandWhenHigherBandReserved(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	req.Channels = []model.Channel{
+		{ID: "alpha", Family: "fam-a", Health: model.HealthOK, Models: []string{"workhorse"}},
+		{ID: "beta", Family: "fam-b", Health: model.HealthOK, Models: []string{"sidekick"}},
+	}
+	req.Positioning = []model.Positioning{
+		{Model: "workhorse", Family: "fam-a", Tiers: []model.Tier{model.TierT2}, Preference: 0},
+		{Model: "sidekick", Family: "fam-b", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+	}
+	req.SubscriptionPolicy.Balance.Pools = []BalancePool{
+		poolFixture("alpha", "alpha", "alpha-week", 1),
+		poolFixture("beta", "beta", "beta-week", 1),
+	}
+	req.SubscriptionPolicy.Balance.Pools[1].Match.Models = []string{"sidekick"}
+	setRemain(req, "alpha", 0.12)
+	got, reason, err := Select(context.Background(), req)
+	if err != nil || got.Channel != "beta" || got.Model != "sidekick" {
+		t.Fatalf("reserved pref0 should yield pref1: %+v %+v %v", got, reason.Filtered, err)
+	}
+	if got.Channel == "alpha" {
+		t.Fatal("selected the reserve-filtered pref0 candidate")
+	}
+	if reason.Balance == nil || reason.Balance.Chosen != "beta/sidekick" {
+		t.Fatalf("chosen %+v", reason.Balance)
+	}
+}
+
+func TestBalanceBoostLowerBandBeatsOrdinaryPref0(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	req.Channels = []model.Channel{
+		{ID: "boost0", Family: "fam-0", Health: model.HealthOK, Models: []string{"workhorse"}},
+		{ID: "boost1", Family: "fam-1", Health: model.HealthOK, Models: []string{"sidekick"}},
+		{ID: "normal", Family: "fam-n", Health: model.HealthOK, Models: []string{"workhorse"}},
+	}
+	req.Positioning = []model.Positioning{
+		{Model: "workhorse", Family: "fam-0", Tiers: []model.Tier{model.TierT2}, Preference: 0},
+		{Model: "sidekick", Family: "fam-1", Tiers: []model.Tier{model.TierT2}, Preference: 1},
+		{Model: "workhorse", Family: "fam-n", Tiers: []model.Tier{model.TierT2}, Preference: 0},
+	}
+	req.SubscriptionPolicy.Balance.Pools = []BalancePool{
+		poolFixture("boost0", "boost0", "b0-week", 1),
+		poolFixture("boost1", "boost1", "b1-week", 1),
+		poolFixture("normal", "normal", "n-week", 8),
+	}
+	req.SubscriptionPolicy.Balance.Pools[1].Match.Models = []string{"sidekick"}
+	req.SubscriptionPolicy.Signals = map[string]quota.SubscriptionSignal{
+		"boost0": knownSignal(now, "b0-week", 0.12),
+		"boost1": knownSignal(now, "b1-week", 0.80),
+		"normal": knownSignal(now, "n-week", 0.90),
+	}
+	req.SubscriptionPolicy.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+		"boost0": {"workhorse": {{Mode: "on", Action: RuleBoost, Channel: "boost0", Model: "workhorse"}}},
+		"boost1": {"sidekick": {{Mode: "on", Action: RuleBoost, Channel: "boost1", Model: "sidekick"}}},
+	}
+	got, reason, err := Select(context.Background(), req)
+	if err != nil || got.Channel != "boost1" || got.Model != "sidekick" {
+		t.Fatalf("boost pref1 lost to ordinary pref0: %+v %+v %v", got, reason.Balance, err)
+	}
+}
+
+func TestBalanceAllReservedReturnsNoCandidate(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	setRemain(req, "alpha", 0.12)
+	setRemain(req, "beta", 0.12)
+	got, reason, err := Select(context.Background(), req)
+	if !errors.Is(err, ErrNoCandidate) {
+		t.Fatalf("all reserved should be ErrNoCandidate, got %+v %v", got, err)
+	}
+	if got.Channel != "" {
+		t.Fatalf("filtered candidate returned: %+v", got)
+	}
+	if reason.Balance == nil || reason.Balance.Chosen != "" {
+		t.Fatalf("chosen leaked %+v", reason.Balance)
+	}
+}
+
+func TestBalanceIneligibleAlignsChosenPoolToBaseline(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	req.Card.Kind = model.KindResearch
+	req.SubscriptionPolicy.Balance.EligibleKinds = []string{string(model.KindDev)}
+	req.SubscriptionPolicy.Balance.Pools[0].Weight = 1
+	req.SubscriptionPolicy.Balance.Pools[1].Weight = 8
+	setRemain(req, "alpha", 0.40)
+	setRemain(req, "beta", 0.90)
+	got, reason, err := Select(context.Background(), req)
+	if err != nil || reason.Balance == nil {
+		t.Fatalf("ineligible select %+v %+v %v", got, reason.Balance, err)
+	}
+	if reason.Balance.Applied || reason.Balance.FallbackReason != "ineligible" {
+		t.Fatalf("ineligible record %+v", reason.Balance)
+	}
+	if reason.Balance.Chosen != reason.Balance.Baseline || rankedRoute(got) != reason.Balance.Baseline {
+		t.Fatalf("baseline mismatch got %+v record %+v", got, reason.Balance)
+	}
+	wantPool := "alpha"
+	if got.Channel == "beta" {
+		wantPool = "beta"
+	}
+	if reason.Balance.ChosenPool != wantPool {
+		t.Fatalf("chosen_pool %q want %q for baseline route %+v (trial leftover)", reason.Balance.ChosenPool, wantPool, got)
+	}
+	if reason.Balance.ChosenPool == "beta" && got.Channel == "alpha" {
+		t.Fatal("ineligible record kept the trial pool")
+	}
+}
+
+func rankedRoute(rt model.Route) string {
+	return rt.Channel + "/" + rt.Model
+}

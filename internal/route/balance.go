@@ -43,6 +43,7 @@ func applyBalance(req Request, kept []ranked, reason *model.RouteReason, now tim
 		record.Applied = false
 		record.Chosen = record.Baseline
 		record.FallbackReason = "ineligible"
+		alignChosenToRoute(req, policy, record, baseline, baseline[0], now)
 		reason.Balance = record
 		return baseline, nil
 	}
@@ -121,40 +122,55 @@ func fallbackGroup(req Request, policy *BalancePolicy, group []ranked, now time.
 	if len(group) == 0 {
 		return ranked{}, nil, nil, false
 	}
-	pools, filtered := aggregatePools(req, policy, group, now, true)
-	excluded := filteredKeys(filtered)
-	for _, item := range group {
-		if excluded[rankedKey(item)] {
-			continue
-		}
-		id := poolIDFor(req, policy, item)
-		if id == "" {
-			return item, pools, filtered, true
-		}
-		pool := poolByID(pools, id)
-		if pool != nil && pool.State == "unknown" && unknownPolicy(policy, id) == "fallback_only" {
-			return item, pools, filtered, true
+	var pools []model.BalancePoolCandidate
+	var filtered []model.FilteredCandidate
+	for _, band := range preferenceBands(group) {
+		bandPools, bandFiltered := aggregatePools(req, policy, band, now, true)
+		pools = mergePoolRecords(pools, bandPools)
+		filtered = append(filtered, bandFiltered...)
+		excluded := filteredKeys(bandFiltered)
+		for _, item := range band {
+			if excluded[rankedKey(item)] {
+				continue
+			}
+			id := poolIDFor(req, policy, item)
+			if id == "" {
+				return item, pools, uniqueFiltered(filtered), true
+			}
+			pool := poolByID(bandPools, id)
+			if pool != nil && pool.State == "unknown" && unknownPolicy(policy, id) == "fallback_only" {
+				return item, pools, uniqueFiltered(filtered), true
+			}
 		}
 	}
-	return ranked{}, pools, filtered, false
+	return ranked{}, pools, uniqueFiltered(filtered), false
 }
 
 func balanceGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
 	if len(group) == 0 {
 		return ranked{}, nil, nil, false
 	}
-	band := preferenceBand(group)
-	pools, filtered := aggregatePools(req, policy, band, now, true)
-	winnerPool, ok := pickWeightedPool(req, pools)
-	if !ok {
-		return ranked{}, pools, filtered, false
-	}
-	for _, item := range band {
-		if poolIDFor(req, policy, item) == winnerPool {
-			return item, pools, filtered, true
+	var pools []model.BalancePoolCandidate
+	var filtered []model.FilteredCandidate
+	for _, band := range preferenceBands(group) {
+		bandPools, bandFiltered := aggregatePools(req, policy, band, now, true)
+		pools = mergePoolRecords(pools, bandPools)
+		filtered = append(filtered, bandFiltered...)
+		winnerPool, ok := pickWeightedPool(req, bandPools)
+		if !ok {
+			continue
+		}
+		excluded := filteredKeys(bandFiltered)
+		for _, item := range band {
+			if excluded[rankedKey(item)] {
+				continue
+			}
+			if poolIDFor(req, policy, item) == winnerPool {
+				return item, pools, uniqueFiltered(filtered), true
+			}
 		}
 	}
-	return ranked{}, pools, filtered, false
+	return ranked{}, pools, uniqueFiltered(filtered), false
 }
 
 func fallbackBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool, string) {
@@ -180,13 +196,35 @@ func fallbackBalance(req Request, policy *BalancePolicy, kept []ranked, now time
 	if found {
 		return fallback, pools, filtered, false, "known_pools_unavailable"
 	}
-	if len(kept) > 0 && len(filtered) == len(uniqueKeys(kept)) {
-		return ranked{}, pools, filtered, false, ReasonBalanceReserve
+	for _, item := range kept {
+		if excluded[rankedKey(item)] {
+			continue
+		}
+		return item, pools, filtered, false, "known_pools_unavailable"
 	}
 	if len(kept) > 0 {
-		return kept[0], pools, filtered, false, "known_pools_unavailable"
+		return ranked{}, pools, filtered, false, exclusionFallbackReason(filtered)
 	}
 	return ranked{}, pools, filtered, false, "known_pools_unavailable"
+}
+
+func exclusionFallbackReason(filtered []model.FilteredCandidate) string {
+	if len(filtered) == 0 {
+		return ReasonBalanceReserve
+	}
+	reason := filtered[0].Reason
+	for _, item := range filtered[1:] {
+		if item.Reason != reason {
+			if reason == ReasonBalanceReserve || item.Reason == ReasonBalanceReserve {
+				return ReasonBalanceReserve
+			}
+			return reason
+		}
+	}
+	if reason == "" {
+		return ReasonBalanceReserve
+	}
+	return reason
 }
 
 func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time.Time, enforce bool) ([]model.BalancePoolCandidate, []model.FilteredCandidate) {
@@ -346,6 +384,7 @@ func assignShares(pools []model.BalancePoolCandidate) {
 }
 
 func fillChosen(req Request, policy *BalancePolicy, record *model.BalanceRecord, chosen ranked, pools []model.BalancePoolCandidate, now time.Time) {
+	clearChosenBottleneck(record)
 	record.Chosen = rankedKey(chosen)
 	id := poolIDFor(req, policy, chosen)
 	if id == "" {
@@ -427,7 +466,9 @@ func fillPoolEval(cand *model.BalancePoolCandidate, eval quota.PoolBalanceEval, 
 func reorderKept(baseline []ranked, chosen ranked, filtered []model.FilteredCandidate) []ranked {
 	skip := filteredKeys(filtered)
 	out := make([]ranked, 0, len(baseline))
-	out = append(out, chosen)
+	if chosen.ch.ID != "" && !skip[rankedKey(chosen)] {
+		out = append(out, chosen)
+	}
 	for _, item := range baseline {
 		key := rankedKey(item)
 		if key == rankedKey(chosen) || skip[key] {
@@ -450,19 +491,72 @@ func splitBoost(kept []ranked) (boosted, ordinary []ranked) {
 }
 
 func preferenceBand(items []ranked) []ranked {
-	minPref := items[0].pref
-	for _, item := range items[1:] {
-		if item.pref < minPref {
-			minPref = item.pref
-		}
+	bands := preferenceBands(items)
+	if len(bands) == 0 {
+		return nil
 	}
-	var band []ranked
+	return bands[0]
+}
+
+func preferenceBands(items []ranked) [][]ranked {
+	if len(items) == 0 {
+		return nil
+	}
+	order := []int{}
+	seen := map[int]bool{}
 	for _, item := range items {
-		if item.pref == minPref {
-			band = append(band, item)
+		if seen[item.pref] {
+			continue
 		}
+		seen[item.pref] = true
+		order = append(order, item.pref)
 	}
-	return band
+	slices.Sort(order)
+	out := make([][]ranked, 0, len(order))
+	for _, pref := range order {
+		var band []ranked
+		for _, item := range items {
+			if item.pref == pref {
+				band = append(band, item)
+			}
+		}
+		out = append(out, band)
+	}
+	return out
+}
+
+func alignChosenToRoute(req Request, policy *BalancePolicy, record *model.BalanceRecord, kept []ranked, chosen ranked, now time.Time) {
+	pools := record.Pools
+	id := poolIDFor(req, policy, chosen)
+	if id == "" {
+		id = "unmanaged"
+	}
+	if poolByID(pools, id) == nil {
+		extra, _ := aggregatePools(req, policy, []ranked{chosen}, now, false)
+		pools = mergePoolRecords(pools, extra)
+		record.Pools = pools
+	} else if len(pools) == 0 && len(kept) > 0 {
+		pools, _ = aggregatePools(req, policy, kept, now, false)
+		record.Pools = pools
+	}
+	fillChosen(req, policy, record, chosen, pools, now)
+}
+
+func clearChosenBottleneck(record *model.BalanceRecord) {
+	if record == nil {
+		return
+	}
+	record.ChosenPool = ""
+	record.BottleneckWindow = ""
+	record.Remaining = nil
+	record.HardReserve = nil
+	record.InFlightReserved = nil
+	record.Available = nil
+	record.EstimatedCost = nil
+	record.HoursUntilReset = nil
+	record.Weight = nil
+	record.Share = nil
+	record.Confidence = "unknown"
 }
 
 func poolIDFor(req Request, policy *BalancePolicy, item ranked) string {

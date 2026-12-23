@@ -119,7 +119,11 @@ func expand(paths []string, scanChildren bool) []string {
 			if coveredBy(target, out) {
 				continue
 			}
-			add(target)
+			// Seatbelt may check either the alias or the resolved path, so a
+			// safe relocated child has to keep both forms on the allowlist.
+			for _, form := range pathForms(target) {
+				add(form)
+			}
 		}
 	}
 	return out
@@ -200,6 +204,10 @@ func isSymlink(path string, entry os.DirEntry) bool {
 }
 
 func coveredBy(path string, allowed []string) bool {
+	// A location is already writable when any of its forms sits under any
+	// form of an allowed path. Callers still emit every form of a newly
+	// accepted target, because Seatbelt does not treat those forms as
+	// interchangeable.
 	for _, p := range pathForms(path) {
 		for _, root := range allowed {
 			for _, r := range pathForms(root) {

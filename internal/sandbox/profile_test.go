@@ -180,6 +180,67 @@ func TestExpandPathsIgnoresAncestorSymlinksThroughAlias(t *testing.T) {
 	}
 }
 
+// TestExpandPathsKeepsAliasAndCanonicalRelocatedChild reproduces the macOS
+// wrap-test layout on every Unix host: the relocated child is reached through
+// a symlink alias of the real directory (like /var/tmp -> /private/var/tmp).
+// Seatbelt checks the canonical target, so expandPaths must keep both forms.
+func TestExpandPathsKeepsAliasAndCanonicalRelocatedChild(t *testing.T) {
+	skipWindowsSymlink(t)
+
+	realBase := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(realBase); err == nil {
+		realBase = resolved
+	}
+	aliasParent := t.TempDir()
+	aliasBase := filepath.Join(aliasParent, "alias")
+	if err := os.Symlink(realBase, aliasBase); err != nil {
+		t.Fatal(err)
+	}
+
+	realWritable := filepath.Join(realBase, "writable")
+	realOutside := filepath.Join(realBase, "outside")
+	if err := os.Mkdir(realWritable, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(realOutside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasWritable := filepath.Join(aliasBase, "writable")
+	aliasOutside := filepath.Join(aliasBase, "outside")
+
+	if err := os.Symlink(aliasOutside, filepath.Join(realWritable, "sessions")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, writable := range []string{aliasWritable, realWritable} {
+		got := expandPaths([]string{writable})
+		if !containsExact(got, aliasOutside) {
+			t.Fatalf("expanded paths missing alias relocated child %s via writable %s: %v", aliasOutside, writable, got)
+		}
+		if !containsExact(got, realOutside) {
+			t.Fatalf("expanded paths missing canonical relocated child %s via writable %s: %v", realOutside, writable, got)
+		}
+
+		profile := Profile([]string{writable})
+		if !profileAllows(profile, aliasOutside) {
+			t.Fatalf("profile missing alias relocated child %s via writable %s\n%s", aliasOutside, writable, profile)
+		}
+		if !profileAllows(profile, realOutside) {
+			t.Fatalf("profile missing canonical relocated child %s via writable %s\n%s", realOutside, writable, profile)
+		}
+	}
+}
+
+func containsExact(paths []string, want string) bool {
+	want = filepath.Clean(want)
+	for _, p := range paths {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestExpandPathsSymlinkLoop(t *testing.T) {
 	skipWindowsSymlink(t)
 	writable := t.TempDir()

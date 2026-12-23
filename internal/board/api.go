@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -38,10 +39,29 @@ const logTailBytes = 32 * 1024
 // the database is {home}/cardex.db. Home is --home, else CARDEX_HOME, else
 // the user directory's .cardex, then the v1-data check.
 func Handler() http.Handler {
-	return http.HandlerFunc(serve)
+	return &handler{}
 }
 
-func serve(w http.ResponseWriter, r *http.Request) {
+// HandlerWithStore returns a read-only board handler bound to the caller's
+// home and open store. It never uses cachedDB, os.Args, or os.Getenv, and it
+// never closes db.
+func HandlerWithStore(home string, db *store.Store) http.Handler {
+	return &handler{home: home, db: db}
+}
+
+type handler struct {
+	home string
+	db   *store.Store
+}
+
+func (h *handler) resolveDB() (*store.Store, string, error) {
+	if h != nil && h.db != nil {
+		return h.db, h.home, nil
+	}
+	return openDB()
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -50,7 +70,7 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
 	case path == "/":
-		serveCurrent(w, r, false)
+		h.serveCurrent(w, r, false)
 	case path == "/favicon.ico":
 		serveStatic(w, r, "static/favicon.ico", "image/x-icon")
 	case path == "/favicon.svg":
@@ -58,43 +78,43 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	case path == "/apple-touch-icon.png":
 		serveStatic(w, r, "static/apple-touch-icon.png", "image/png")
 	case path == "/api/work":
-		serveCurrent(w, r, true)
+		h.serveCurrent(w, r, true)
 	case path == "/channels":
-		serveChannels(w, r, false)
+		h.serveChannels(w, r, false)
 	case path == "/api/channels":
-		serveChannels(w, r, true)
+		h.serveChannels(w, r, true)
 	case path == "/history":
-		serveHistory(w, r, false)
+		h.serveHistory(w, r, false)
 	case path == "/api/history":
-		serveHistory(w, r, true)
+		h.serveHistory(w, r, true)
 	case strings.HasPrefix(path, "/cards/"):
 		id := strings.TrimPrefix(path, "/cards/")
 		if !safeID(id) {
 			http.NotFound(w, r)
 			return
 		}
-		serveCard(w, r, id, false)
+		h.serveCard(w, r, id, false)
 	case strings.HasPrefix(path, "/api/cards/"):
 		id := strings.TrimPrefix(path, "/api/cards/")
 		if !safeID(id) {
 			http.NotFound(w, r)
 			return
 		}
-		serveCard(w, r, id, true)
+		h.serveCard(w, r, id, true)
 	case strings.HasPrefix(path, "/attempts/") && strings.HasSuffix(path, "/output.log"):
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/attempts/"), "/output.log")
 		if !safeID(id) {
 			http.NotFound(w, r)
 			return
 		}
-		serveLog(w, r, id)
+		h.serveLog(w, r, id)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func serveCurrent(w http.ResponseWriter, r *http.Request, asJSON bool) {
-	db, _, err := openDB()
+func (h *handler) serveCurrent(w http.ResponseWriter, r *http.Request, asJSON bool) {
+	db, _, err := h.resolveDB()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -167,12 +187,16 @@ func markSVG(which string) template.HTML {
 	return template.HTML(s)
 }
 
-func serveChannels(w http.ResponseWriter, r *http.Request, asJSON bool) {
+func (h *handler) serveChannels(w http.ResponseWriter, r *http.Request, asJSON bool) {
 	if r.URL.Query().Get("tab") == "ranking" {
+		if h != nil && h.db != nil {
+			h.serveRankingWithStore(w, r, asJSON)
+			return
+		}
 		serveRanking(w, r, asJSON)
 		return
 	}
-	db, home, err := openDB()
+	db, home, err := h.resolveDB()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -193,8 +217,25 @@ func serveChannels(w http.ResponseWriter, r *http.Request, asJSON bool) {
 	render(w, pageData{Title: "模型与额度", View: "status", Channels: view})
 }
 
-func serveCard(w http.ResponseWriter, r *http.Request, id string, asJSON bool) {
-	db, _, err := openDB()
+func (h *handler) serveRankingWithStore(w http.ResponseWriter, r *http.Request, asJSON bool) {
+	view := &channelsView{Tab: "ranking", Channels: []channelView{}, Models: []modelActivity{}, Ranking: unknownRanking()}
+	ctx, now := r.Context(), time.Now()
+	if stored, err := h.db.ListChannels(ctx); err == nil {
+		channels := make([]channelView, 0, len(stored))
+		for _, c := range stored {
+			channels = append(channels, channelView{Models: c.Models})
+		}
+		view.Ranking = loadRanking(ctx, h.home, h.db, channels, now)
+	}
+	if asJSON {
+		writeJSON(w, view)
+		return
+	}
+	render(w, pageData{Title: "排名与证据", View: "status", Channels: view})
+}
+
+func (h *handler) serveCard(w http.ResponseWriter, r *http.Request, id string, asJSON bool) {
+	db, _, err := h.resolveDB()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -215,8 +256,8 @@ func serveCard(w http.ResponseWriter, r *http.Request, id string, asJSON bool) {
 	render(w, pageData{Title: view.Title, View: "status", Card: view})
 }
 
-func serveHistory(w http.ResponseWriter, r *http.Request, asJSON bool) {
-	db, _, err := openDB()
+func (h *handler) serveHistory(w http.ResponseWriter, r *http.Request, asJSON bool) {
+	db, _, err := h.resolveDB()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -235,8 +276,8 @@ func serveHistory(w http.ResponseWriter, r *http.Request, asJSON bool) {
 	render(w, pageData{Title: "历史", View: "status", History: view})
 }
 
-func serveLog(w http.ResponseWriter, r *http.Request, id string) {
-	db, home, err := openDB()
+func (h *handler) serveLog(w http.ResponseWriter, r *http.Request, id string) {
+	db, home, err := h.resolveDB()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

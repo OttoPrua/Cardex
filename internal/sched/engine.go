@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,30 +26,39 @@ import (
 // serve keeps ticking.
 func (r *Runner) productionEngine(ctx context.Context, objectiveID string) error {
 	ctx = runner.WithCompatibleCredentialEnv(ctx, r.Home)
-	return withCardexHome(r.Home, func() error {
-		db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
-		if err != nil {
-			return r.noteDesignFailure(ctx, nil, objectiveID, err)
-		}
+	ctx = loop.WithHome(ctx, r.Home)
+	db, owned, err := r.acquireStore()
+	if err != nil {
+		return r.noteDesignFailure(ctx, nil, objectiveID, err)
+	}
+	if owned {
 		defer db.Close()
-		eng := loop.New(db, workspace.Git{}, r.designDeliverer())
-		if err := eng.Step(ctx, objectiveID); err != nil {
-			if noteErr := r.noteDesignFailure(ctx, db, objectiveID, err); noteErr != nil {
-				return noteErr
-			}
+	}
+	ctx = loop.WithStore(ctx, db)
+	eng := loop.New(db, workspace.Git{}, r.designDelivererWithStore(db))
+	if err := eng.Step(ctx, objectiveID); err != nil {
+		if noteErr := r.noteDesignFailure(ctx, db, objectiveID, err); noteErr != nil {
+			return noteErr
 		}
-		if err := devStep(ctx, objectiveID); err != nil && !errors.Is(err, loop.ErrNotImplemented) {
-			return err
-		}
-		return nil
-	})
+	}
+	if err := devStep(ctx, objectiveID); err != nil && !errors.Is(err, loop.ErrNotImplemented) {
+		return err
+	}
+	return nil
 }
 
 func (r *Runner) designDeliverer() notify.Deliverer {
+	return r.designDelivererWithStore(nil)
+}
+
+func (r *Runner) designDelivererWithStore(db *store.Store) notify.Deliverer {
 	if r == nil || r.mail == nil {
 		r.ensureMail()
 	}
-	return homeDeliverer{runner: r, home: r.Home, inner: r.mail}
+	if db == nil && r != nil {
+		db = r.boundDB
+	}
+	return homeDeliverer{runner: r, home: r.Home, db: db, inner: r.mail}
 }
 
 func (r *Runner) ensureMail() {
@@ -63,15 +71,27 @@ func (r *Runner) ensureMail() {
 type homeDeliverer struct {
 	runner *Runner
 	home   string
+	db     *store.Store
 	inner  notify.Deliverer
 }
 
 func (h homeDeliverer) Deliver(ctx context.Context, msg notify.Message) error {
-	db, err := h.openDB()
-	if err != nil {
-		return err
+	db := h.db
+	if db == nil && h.runner != nil {
+		db = h.runner.boundDB
 	}
-	defer db.Close()
+	owned := false
+	if db == nil {
+		var err error
+		db, err = h.openDB()
+		if err != nil {
+			return err
+		}
+		owned = true
+	}
+	if owned {
+		defer db.Close()
+	}
 	if h.runner != nil {
 		if err := h.runner.fillDelivery(ctx, db, &msg); err != nil {
 			return err
@@ -108,12 +128,14 @@ func (r *Runner) noteDesignFailure(ctx context.Context, db *store.Store, objecti
 	}
 	reportServeError(ctx, "design", cause)
 	if db == nil {
-		opened, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+		opened, owned, err := r.acquireStore()
 		if err != nil {
 			return err
 		}
 		db = opened
-		defer db.Close()
+		if owned {
+			defer db.Close()
+		}
 	}
 	raw, err := json.Marshal(map[string]string{
 		"error":     cause.Error(),
@@ -217,19 +239,4 @@ func designFamilyKind(kind model.CardKind) bool {
 	default:
 		return false
 	}
-}
-
-func withCardexHome(home string, fn func() error) error {
-	prev, had := os.LookupEnv("CARDEX_HOME")
-	if err := os.Setenv("CARDEX_HOME", home); err != nil {
-		return err
-	}
-	defer func() {
-		if had {
-			_ = os.Setenv("CARDEX_HOME", prev)
-			return
-		}
-		_ = os.Unsetenv("CARDEX_HOME")
-	}()
-	return fn()
 }

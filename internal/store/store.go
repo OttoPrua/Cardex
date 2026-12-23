@@ -41,6 +41,17 @@ type Store struct {
 	db                   *sql.DB
 	path                 string
 	singleShotProjection bool
+	lifecycleWake        func()
+}
+
+// SetLifecycleWake installs a non-blocking callback fired after a transaction
+// commits pending lifecycle outbox rows. It must be called once before the
+// store is used concurrently. When unset, PublishCardNote runs synchronously.
+func (s *Store) SetLifecycleWake(fn func()) {
+	if s == nil {
+		return
+	}
+	s.lifecycleWake = fn
 }
 
 // Open opens or creates the database at path and applies migrations.
@@ -437,6 +448,12 @@ func (s *Store) runTx(ctx context.Context, conn execer, fn func(context.Context)
 	}
 	if err := commit(); err != nil {
 		return err
+	}
+	if s.lifecycleWake != nil {
+		if len(immediate) != 0 || len(later) != 0 {
+			s.lifecycleWake()
+		}
+		return nil
 	}
 	publish := PublishCardNote
 	if publish == nil {

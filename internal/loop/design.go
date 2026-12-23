@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 
@@ -465,7 +464,7 @@ func (d Deps) createChild(ctx context.Context, obj model.Objective, parent model
 	if parent.DesignHoldReason != "" {
 		return false, nil
 	}
-	if maxNodes := LoadConfig(os.Getenv("CARDEX_HOME")).MaxNodes; maxNodes > 0 && len(nodes) >= maxNodes {
+	if maxNodes := LoadConfig(HomeFrom(ctx)).MaxNodes; maxNodes > 0 && len(nodes) >= maxNodes {
 		return false, d.holdDesign(ctx, &parent, designNodesLimit)
 	}
 	child := &model.DesignNode{

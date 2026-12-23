@@ -59,6 +59,17 @@ func WithHome(ctx context.Context, home string) context.Context {
 	return context.WithValue(ctx, disposeHomeKey, home)
 }
 
+// HomeFrom returns the CARDEX_HOME attached via WithHome, falling back to the
+// CARDEX_HOME environment variable when unset.
+func HomeFrom(ctx context.Context) string {
+	if ctx != nil {
+		if home, ok := ctx.Value(disposeHomeKey).(string); ok && strings.TrimSpace(home) != "" {
+			return strings.TrimSpace(home)
+		}
+	}
+	return strings.TrimSpace(os.Getenv("CARDEX_HOME"))
+}
+
 // WithAttempt tells Dispose which harvested attempt to apply.
 func WithAttempt(ctx context.Context, attemptID string) context.Context {
 	if ctx == nil {
@@ -115,11 +126,8 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 	if card == nil || strings.TrimSpace(card.ID) == "" {
 		return fmt.Errorf("loop: Dispose: card required")
 	}
-	home, _ := ctx.Value(disposeHomeKey).(string)
-	if strings.TrimSpace(home) == "" {
-		home = os.Getenv("CARDEX_HOME")
-	}
-	if strings.TrimSpace(home) == "" {
+	home := HomeFrom(ctx)
+	if home == "" {
 		return fmt.Errorf("CARDEX_HOME is not set")
 	}
 	if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {

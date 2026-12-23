@@ -115,15 +115,16 @@ func notifierFrom(ctx context.Context, home string) Notifier {
 	} else {
 		inner = FileNotifier{Dir: filepath.Join(home, "notifications")}
 	}
-	return ackNotifier{inner: inner, home: home}
+	db, _ := ctx.Value(disposeStoreKey).(*store.Store)
+	return ackNotifier{inner: inner, home: home, db: db}
 }
 
 // ackNotifier records a successful delivery so a later DevStep does not send it again.
-// The mark uses its own connection because Dispose delivers after its transaction
-// and that file is outside this lane.
+// When db is supplied (e.g. from Serve via WithStore), it is reused without opening a new pool.
 type ackNotifier struct {
 	inner Notifier
 	home  string
+	db    *store.Store
 }
 
 func (a ackNotifier) Deliver(ctx context.Context, n Notice) error {
@@ -132,6 +133,9 @@ func (a ackNotifier) Deliver(ctx context.Context, n Notice) error {
 	}
 	if !redeliverableKind(n.Kind) || n.QuestionID == "" || a.home == "" {
 		return nil
+	}
+	if a.db != nil {
+		return markNoticeDelivered(ctx, a.db, n)
 	}
 	db, err := store.Open(filepath.Join(a.home, "cardex.db"))
 	if err != nil {
@@ -204,16 +208,18 @@ func devStep(ctx context.Context, objectiveID string) error {
 	if objectiveID == "" {
 		return fmt.Errorf("objective id required")
 	}
-	home := os.Getenv("CARDEX_HOME")
+	home := HomeFrom(ctx)
 	if home == "" {
 		return fmt.Errorf("CARDEX_HOME is not set")
 	}
 	ctx = runner.WithCompatibleCredentialEnv(ctx, home)
-	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	db, owned, err := disposeStore(ctx, home)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	if owned {
+		defer db.Close()
+	}
 	cfg := LoadConfig(home)
 	s, err := loadSnap(ctx, db, objectiveID)
 	if err != nil {

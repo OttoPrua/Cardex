@@ -2,6 +2,7 @@ package sched
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/board"
+	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
@@ -50,10 +52,22 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return err
 	}
-	if err := serveStartup(home); err != nil {
+	db, err := serveOpenStore(home)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "serve: %s\n", err)
 		return err
 	}
+	// Close the shared store last, after Tick, in-flight HTTP, and workers stop.
+	defer db.Close()
+
+	wake := make(chan struct{}, 1)
+	db.SetLifecycleWake(func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -62,31 +76,54 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 		ln.Close()
 		return err
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	// The board is read-only and unauthenticated; bounded timeouts keep a slow
 	// or idle client from pinning connections when it is exposed beyond loopback.
 	srv := &http.Server{
-		Handler:           board.Handler(),
+		Handler:           board.HandlerWithStore(home, db),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	go func() { _ = srv.Serve(ln) }()
-	defer func() {
-		shut, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shut)
-		board.CloseDB()
+	serverErr := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+			cancel()
+		}
 	}()
 	if w := serveWriter(ctx); w != nil {
 		fmt.Fprintf(w, "serve listening %s\n", ln.Addr())
 	}
 	runner := New(home)
-	stopBackup := startBackupSchedule(ctx, home, now)
-	defer stopBackup()
-	stopJobs := startNativeSchedules(ctx, home)
-	defer stopJobs()
-	return serveTicks(ctx, runner, now, wait, os.Stderr)
+	runner.bindStore(db)
+	stopBackup := startBackupScheduleWithStore(runCtx, home, db, now)
+	stopJobs := startNativeSchedulesWithStore(runCtx, home, db)
+	stopLifecycle := startLifecycleWorker(runCtx, db, wake)
+
+	// Graceful shutdown order: stop Tick -> Shutdown HTTP (wait in-flight) ->
+	// stop background workers (Backup / NativeSchedule / Lifecycle) -> db.Close().
+	tickErr := serveTicks(runCtx, runner, now, wait, os.Stderr)
+	cancel()
+	shut, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(shut)
+	shutCancel()
+	stopBackup()
+	stopJobs()
+	stopLifecycle()
+
+	select {
+	case err := <-serverErr:
+		if err != nil {
+			reportServeError(ctx, "http_server", err)
+			return err
+		}
+	default:
+	}
+	return tickErr
 }
 
 func waitServeTick(ctx context.Context) bool {
@@ -167,20 +204,45 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 // serveStartup checks config.json before opening the database so corrupt
 // configuration cannot bypass backup protection during migration.
 func serveStartup(home string) error {
+	db, err := serveOpenStore(home)
+	if err != nil {
+		return err
+	}
+	return db.Close()
+}
+
+func serveOpenStore(home string) (*store.Store, error) {
 	if _, err := roots.LoadChecked(home); err != nil {
-		return fmt.Errorf("config: %w", err)
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	db, err := store.Open(filepath.Join(home, "cardex.db"))
 	if err != nil {
-		return fmt.Errorf("database: %w", err)
+		return nil, fmt.Errorf("database: %w", err)
 	}
-	db.Close()
-	return nil
+	return db, nil
+}
+
+func startLifecycleWorker(ctx context.Context, db *store.Store, wake <-chan struct{}) func() {
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = notify.RunLifecycleWorker(runCtx, db, wake)
+	}()
+	return func() {
+		cancel()
+		wg.Wait()
+	}
 }
 
 const serveBackupCheckInterval = 10 * time.Minute
 
 func startBackupSchedule(ctx context.Context, home string, now func() time.Time) func() {
+	return startBackupScheduleWithStore(ctx, home, nil, now)
+}
+
+func startBackupScheduleWithStore(ctx context.Context, home string, shared *store.Store, now func() time.Time) func() {
 	if now == nil {
 		now = time.Now
 	}
@@ -190,13 +252,21 @@ func startBackupSchedule(ctx context.Context, home string, now func() time.Time)
 	go func() {
 		defer wg.Done()
 		runBackupCheck := func() {
-			db, err := store.Open(filepath.Join(home, "cardex.db"))
-			if err != nil {
-				logBackupDegraded(runCtx, err)
-				return
+			db := shared
+			owned := false
+			if db == nil {
+				var err error
+				db, err = store.Open(filepath.Join(home, "cardex.db"))
+				if err != nil {
+					logBackupDegraded(runCtx, err)
+					return
+				}
+				owned = true
 			}
-			_, err = db.BackupIfDue(runCtx, now())
-			_ = db.Close()
+			_, err := db.BackupIfDue(runCtx, now())
+			if owned {
+				_ = db.Close()
+			}
 			if err != nil && runCtx.Err() == nil {
 				logBackupDegraded(runCtx, err)
 			}

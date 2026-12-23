@@ -46,6 +46,10 @@ type NativeReport struct {
 func NativeJob(name string) bool { return name == UsageImportJob || name == ModelCheckJob }
 
 func startNativeSchedules(parent context.Context, home string) func() {
+	return startNativeSchedulesWithStore(parent, home, nil)
+}
+
+func startNativeSchedulesWithStore(parent context.Context, home string, db *store.Store) func() {
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
 	for _, job := range []string{UsageImportJob, ModelCheckJob} {
@@ -58,7 +62,7 @@ func startNativeSchedules(parent context.Context, home string) func() {
 				cfg := loop.LoadConfig(home)
 				if job == UsageImportJob && cfg.ScheduledJobs.UsageImport.Enabled ||
 					job == ModelCheckJob && cfg.ScheduledJobs.ModelCheck.Enabled {
-					_, _ = runNativeSchedule(ctx, home, job, cfg, false)
+					_, _ = runNativeScheduleWithStore(ctx, home, db, job, cfg, false)
 				}
 				select {
 				case <-ctx.Done():
@@ -111,6 +115,10 @@ func RunNativeSchedule(ctx context.Context, home, job string) (NativeReport, err
 }
 
 func runNativeSchedule(ctx context.Context, home, job string, cfg loop.Config, force bool) (NativeReport, error) {
+	return runNativeScheduleWithStore(ctx, home, nil, job, cfg, force)
+}
+
+func runNativeScheduleWithStore(ctx context.Context, home string, db *store.Store, job string, cfg loop.Config, force bool) (NativeReport, error) {
 	if !NativeJob(job) {
 		return NativeReport{}, errors.New("unknown built-in schedule")
 	}
@@ -139,11 +147,18 @@ func runNativeSchedule(ctx context.Context, home, job string, cfg loop.Config, f
 	if job == ModelCheckJob && !force && !usageDue(now, previous.At, cfg.ScheduledJobs.ModelCheck.Every) {
 		return previous, nil
 	}
-	db, err := store.Open(filepath.Join(home, "cardex.db"))
-	if err != nil {
-		return NativeReport{}, err
+	owned := false
+	if db == nil {
+		var openErr error
+		db, openErr = store.Open(filepath.Join(home, "cardex.db"))
+		if openErr != nil {
+			return NativeReport{}, openErr
+		}
+		owned = true
 	}
-	defer db.Close()
+	if owned {
+		defer db.Close()
+	}
 	channels, err := db.ListChannels(ctx)
 	if err != nil {
 		return NativeReport{}, err

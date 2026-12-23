@@ -98,6 +98,30 @@ type Runner struct {
 	// balance.mode is omitted or off so dispatch matches the existing baseline.
 	balanceOcc      BalanceOccupancy
 	balanceOccReady bool
+	// boundDB is the shared store owned by Serve. Runner never closes it.
+	boundDB *store.Store
+}
+
+// bindStore attaches a caller-owned store (e.g. from Serve) so Tick,
+// productionEngine, classify, and deliveries reuse it without opening new pools.
+func (r *Runner) bindStore(db *store.Store) {
+	if r == nil {
+		return
+	}
+	r.boundDB = db
+}
+
+// acquireStore returns the bound store (owned=false) when present, or opens a
+// new store for r.Home (owned=true).
+func (r *Runner) acquireStore() (*store.Store, bool, error) {
+	if r != nil && r.boundDB != nil {
+		return r.boundDB, false, nil
+	}
+	db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		return nil, false, err
+	}
+	return db, true, nil
 }
 
 // New returns the production runner for home with loop.Dispose installed.
@@ -147,6 +171,23 @@ func (r *Runner) Tick(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if r.boundDB != nil {
+		return r.tickWithStore(ctx, r.boundDB, true)
+	}
+	db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		reportServeError(ctx, "store", err)
+		fmt.Fprintf(os.Stderr, "tick_error step=%s object=%s error=%s\n", "store", "tick", clipSummary(err.Error()))
+		return err
+	}
+	defer db.Close()
+	return r.tickWithStore(ctx, db, false)
+}
+
+func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecycle bool) error {
 	ctx = runner.WithCompatibleCredentialEnv(ctx, r.Home)
 	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	var first error
@@ -162,32 +203,11 @@ func (r *Runner) Tick(ctx context.Context) error {
 		}
 		return false
 	}
-	var reconcileErr error
-	if err := host.Reconcile(ctx, r.Home); err != nil {
+	if err := host.ReconcileWithStore(ctx, db, r.Home); err != nil {
 		if keep(err) {
 			return ctx.Err()
 		}
-		reconcileErr = err
-	}
-	db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if reconcileErr != nil {
-			reportServeError(ctx, "reconcile", reconcileErr)
-			fmt.Fprintf(os.Stderr, "tick_error step=%s object=%s error=%s\n", "reconcile", "tick", clipSummary(reconcileErr.Error()))
-		}
-		reportServeError(ctx, "store", err)
-		fmt.Fprintf(os.Stderr, "tick_error step=%s object=%s error=%s\n", "store", "tick", clipSummary(err.Error()))
-		if first == nil {
-			first = err
-		}
-		return first
-	}
-	defer db.Close()
-	if reconcileErr != nil {
-		r.noteTickError(ctx, db, "reconcile", "", "", reconcileErr)
+		r.noteTickError(ctx, db, "reconcile", "", "", err)
 	}
 	if err := r.harvest(ctx, db); err != nil {
 		if keep(err) {
@@ -214,7 +234,7 @@ func (r *Runner) Tick(ctx context.Context) error {
 		}
 	}
 	// A stored 批准 from question.New is applied here, before dispatch, so this tick routes with the new table.
-	if err := loop.FollowRanking(loop.WithHome(ctx, r.Home), db); err != nil {
+	if err := loop.FollowRanking(loop.WithStore(loop.WithHome(ctx, r.Home), db), db); err != nil {
 		if keep(err) {
 			return ctx.Err()
 		}
@@ -243,11 +263,13 @@ func (r *Runner) Tick(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := notify.FlushLifecycle(ctx, db); err != nil {
-		if keep(err) {
-			return ctx.Err()
+	if !asyncLifecycle {
+		if err := notify.FlushLifecycle(ctx, db); err != nil {
+			if keep(err) {
+				return ctx.Err()
+			}
+			r.noteTickError(ctx, db, "lifecycle", "", "", err)
 		}
-		r.noteTickError(ctx, db, "lifecycle", "", "", err)
 	}
 	return first
 }

@@ -558,12 +558,7 @@ func AbsorbRanking(ctx context.Context, d Deps, card model.Card, text string) er
 
 // rankingDir is the home Dispose was given, then CARDEX_HOME.
 func rankingDir(ctx context.Context) string {
-	if ctx != nil {
-		if home, ok := ctx.Value(disposeHomeKey).(string); ok && strings.TrimSpace(home) != "" {
-			return strings.TrimSpace(home)
-		}
-	}
-	return strings.TrimSpace(os.Getenv("CARDEX_HOME"))
+	return HomeFrom(ctx)
 }
 
 func (d Deps) absorbRanking(ctx context.Context, card model.Card, text string) error {
@@ -584,17 +579,12 @@ func (d Deps) absorbRanking(ctx context.Context, card model.Card, text string) e
 		if handled {
 			return nil
 		}
-		table, err := positioning.Open(home)
-		if err != nil {
-			return err
-		}
+		table := positioning.Inspect(home, d.Store)
 		current, err = table.Current(ctx)
 		if err != nil {
-			table.Close()
 			return err
 		}
 		prop, err = table.Propose(ctx, parsed.entries)
-		table.Close()
 		if err != nil {
 			return err
 		}
@@ -669,7 +659,7 @@ func (d Deps) rankingAlreadyHandled(ctx context.Context, home string, card model
 	}
 	handled := openMatch
 	if !handled && terminalMatch {
-		same, err := rankingLiveMatches(ctx, home, want)
+		same, err := rankingLiveMatches(ctx, d.Store, home, want)
 		if err != nil {
 			return false, err
 		}
@@ -691,12 +681,18 @@ func rankingProposalTerminal(status string) bool {
 }
 
 // rankingLiveMatches reports whether the published positioning table still has these entries.
-func rankingLiveMatches(ctx context.Context, home, want string) (bool, error) {
-	table, err := positioning.Open(home)
-	if err != nil {
-		return false, err
+func rankingLiveMatches(ctx context.Context, db *store.Store, home, want string) (bool, error) {
+	var table *positioning.Home
+	if db != nil {
+		table = positioning.Inspect(home, db)
+	} else {
+		var err error
+		table, err = positioning.Open(home)
+		if err != nil {
+			return false, err
+		}
+		defer table.Close()
 	}
-	defer table.Close()
 	current, err := table.Current(ctx)
 	if err != nil {
 		return false, err

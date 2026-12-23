@@ -44,25 +44,55 @@ type noCandidateExplanation struct {
 	Hint   string `json:"hint"`
 }
 
-type subscriptionNoCandidate struct {
+type routeRefusal struct {
+	cause  error
 	reason model.RouteReason
 	tier   model.Tier
 }
 
-func (e subscriptionNoCandidate) Error() string { return route.ErrNoCandidate.Error() }
-func (e subscriptionNoCandidate) Unwrap() error { return route.ErrNoCandidate }
+// subscriptionNoCandidate is kept as an alias for existing callers and tests.
+type subscriptionNoCandidate = routeRefusal
+
+func (e routeRefusal) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return route.ErrNoCandidate.Error()
+}
+
+func (e routeRefusal) Unwrap() error {
+	if e.cause != nil {
+		return e.cause
+	}
+	return route.ErrNoCandidate
+}
+
+func cardTierOrDefault(card model.Card, classified model.Tier) model.Tier {
+	tier := card.Tier
+	if !tier.Valid() || tier == model.TierNone {
+		tier = classified
+	}
+	if !tier.Valid() || tier == model.TierNone {
+		tier = model.DefaultTier(card.Kind)
+	}
+	return tier
+}
+
+func newRouteRefusal(cause error, reason model.RouteReason, card model.Card, classified model.Tier) error {
+	if cause == nil {
+		cause = route.ErrNoCandidate
+	}
+	return routeRefusal{
+		cause:  cause,
+		reason: reason,
+		tier:   cardTierOrDefault(card, classified),
+	}
+}
 
 func subscriptionRefusal(reason model.RouteReason, card model.Card, classified model.Tier) error {
 	for _, f := range reason.Filtered {
 		if f.Reason == route.ReasonSubscriptionRedline || f.Reason == route.ReasonExhaustionPool {
-			tier := card.Tier
-			if !tier.Valid() || tier == model.TierNone {
-				tier = classified
-			}
-			if !tier.Valid() || tier == model.TierNone {
-				tier = model.DefaultTier(card.Kind)
-			}
-			return subscriptionNoCandidate{reason, tier}
+			return newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
 		}
 	}
 	return nil
@@ -144,8 +174,14 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 			} else {
 				h = "channel " + f.Channel + " is " + health[f.Channel] + ": check it with cardex channel check " + f.Channel
 			}
-		case route.ReasonRedline, route.ReasonCutoff, route.ReasonBlocked:
-			h = "channel " + f.Channel + " is out of quota for now; it is retried after the reset, or add another channel"
+		case route.ReasonRedline:
+			h = "channel " + f.Channel + " remaining quota is at or below its redline; it is retried after the reset, or adjust redline / add another channel"
+		case route.ReasonCutoff:
+			h = "channel " + f.Channel + " exceeded the automatic dispatch cutoff (>98% used); wait for reset or add another channel"
+		case route.ReasonBlocked:
+			h = "channel " + f.Channel + " is currently blocked by an observed quota limit; it is retried after the reset or retry_after time"
+		case route.ReasonInvalidRedline:
+			h = "channel " + f.Channel + " has an invalid redline config (must be finite and in [0, 1)): fix it with cardex channel set -id " + f.Channel + " -redline <value>"
 		case route.ReasonExhaustionPool:
 			h = "refresh subscription usage, wait for the pool reset, or run cardex channel clear-exhaustion-pool --id " + f.Channel
 		case route.ReasonSubscriptionRedline:
@@ -177,7 +213,7 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 		case route.ReasonCompatibleRuntime:
 			h = model.CompatibleRuntimeHold
 		case route.ReasonUnknownQuota:
-			h = "channel " + f.Channel + " has no quota data and unknown_quota is exclude"
+			h = "channel " + f.Channel + " has no usable quota evidence and policy excludes unknown quota for it"
 		}
 		if h != "" && !seen["hint:"+h] {
 			seen["hint:"+h] = true
@@ -223,15 +259,22 @@ func (r *Runner) noteNoCandidate(ctx context.Context, db *store.Store, card mode
 		r.tickMu.Unlock()
 		return
 	}
-	r.noCand[card.ID] = key
 	r.tickMu.Unlock()
-	reportServeEvent(ctx, "transition state=route_unavailable")
-	fmt.Fprintf(os.Stderr, "route_no_candidate card=%s tier=%s reason=%s hint=%s\n", ex.Card, ex.Tier, ex.Reason, ex.Hint)
 	data, err := json.Marshal(ex)
 	if err != nil {
 		return
 	}
-	_ = db.AppendEvent(ctx, &model.Event{TS: r.now().UTC(), Entity: "card:" + card.ID, Type: EventRouteNoCandidate, Data: data})
+	if err := db.AppendEvent(ctx, &model.Event{TS: r.now().UTC(), Entity: "card:" + card.ID, Type: EventRouteNoCandidate, Data: data}); err != nil {
+		return
+	}
+	r.tickMu.Lock()
+	if r.noCand == nil {
+		r.noCand = map[string]string{}
+	}
+	r.noCand[card.ID] = key
+	r.tickMu.Unlock()
+	reportServeEvent(ctx, "transition state=route_unavailable")
+	fmt.Fprintf(os.Stderr, "route_no_candidate card=%s tier=%s reason=%s hint=%s\n", ex.Card, ex.Tier, ex.Reason, ex.Hint)
 }
 
 // ensureStarter offers the starter positioning proposal on a fresh install,

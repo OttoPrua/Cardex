@@ -697,7 +697,7 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 	family := fs.String("family", "", "model family")
 	redline := &softNumber{name: "redline", kind: numberFloat}
 	concurrency := &softNumber{name: "concurrency", kind: numberInt}
-	fs.Var(redline, "redline", "redline from 0 to 1 inclusive")
+	fs.Var(redline, "redline", "redline in [0, 1)")
 	fs.Var(concurrency, "concurrency", "concurrency limit")
 	health := fs.String("health", "", "ok, auth_failed, or degraded")
 	var windows, models, addModels, removeModels stringsFlag
@@ -814,10 +814,18 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 			}
 			ch.Family = name
 		}
-		if redline.ok {
+		if flagSeen(fs, "redline") {
+			if len(redline.bad) > 0 {
+				return invalidSet("invalid redline: must be a finite number in [0, 1)")
+			}
+			if !redline.ok {
+				return invalidSet("invalid redline: must be a finite number in [0, 1)")
+			}
+			if err := model.ValidateRedline(redline.f64); err != nil {
+				return invalidSet(err.Error())
+			}
 			ch.Redline = redline.f64
 		}
-		notes = append(notes, redline.bad...)
 		if concurrency.ok {
 			ch.Concurrency = concurrency.n
 		}

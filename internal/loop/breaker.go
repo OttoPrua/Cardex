@@ -53,6 +53,8 @@ type Config struct {
 	SubscriptionRouting  SubscriptionRoutingConfig
 	ScheduledJobs        ScheduledJobsConfig
 	ReviewModelSelection ReviewModelSelectionConfig
+	UnknownQuota         string
+	ChannelBilling       map[string]string
 }
 
 // RetryHandoffDirection is one allowed cold-start redispatch, from the
@@ -167,6 +169,8 @@ func LoadConfig(home string) Config {
 		}
 	}
 	applyNotify(&cfg, top)
+	applyUnknownQuota(&cfg, top["unknown_quota"])
+	applyChannelBilling(&cfg, top["channel_billing"])
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyReviewModelSelection(&cfg, top["review_model_selection"])
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
@@ -371,9 +375,57 @@ func applyBlockedReviewRecovery(cfg *Config, raw json.RawMessage) {
 	cfg.BlockedReviewRecovery = value == "on"
 }
 
+func applyUnknownQuota(cfg *Config, raw json.RawMessage) {
+	if len(bytesTrim(raw)) == 0 || string(bytesTrim(raw)) == "null" {
+		return
+	}
+	var mode string
+	if err := json.Unmarshal(raw, &mode); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "unknown_quota unparsable")
+		return
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "", "auto", "exclude", "allow":
+		cfg.UnknownQuota = mode
+	default:
+		cfg.Warnings = append(cfg.Warnings, "unknown_quota invalid: "+mode)
+	}
+}
+
+func applyChannelBilling(cfg *Config, raw json.RawMessage) {
+	if len(bytesTrim(raw)) == 0 || string(bytesTrim(raw)) == "null" {
+		return
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "channel_billing unparsable")
+		return
+	}
+	if len(m) == 0 {
+		return
+	}
+	out := make(map[string]string, len(m))
+	for chID, mode := range m {
+		chID = strings.TrimSpace(chID)
+		mode = strings.ToLower(strings.TrimSpace(mode))
+		if chID == "" {
+			continue
+		}
+		if mode != "subscription" && mode != "metered_api" {
+			cfg.Warnings = append(cfg.Warnings, "channel_billing invalid for "+chID+": "+mode)
+			continue
+		}
+		out[chID] = mode
+	}
+	if len(out) > 0 {
+		cfg.ChannelBilling = out
+	}
+}
+
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
+	case "loop", "positioning", "engines", "unknown_quota", "channel_billing", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
 		return true
 	default:
 		return false

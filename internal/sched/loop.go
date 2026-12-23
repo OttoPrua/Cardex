@@ -2913,74 +2913,33 @@ func detachHead(ctx context.Context, worktree string) error {
 }
 
 // quotaView is the estimator dispatch and fill both pass to routing.
-// Limited windows use configured caps, each unreset snapshot on its own window,
-// finished-attempt usage counted once, and the still-valid quota-hit reset.
-// A window with no token or request limit stays unknown.
+// It delegates snapshot + local attempt + quota_block replay to quota.BuildLedger
+// so dispatch, failover, and route simulation share the exact same facts.
 func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []model.Channel) (route.Quotas, error) {
-	led := quota.New()
-	led.SetClock(func() time.Time { return r.now() })
 	now := r.now().UTC()
 	attempts, err := db.ListAttempts(ctx, "")
 	if err != nil {
 		return nil, err
 	}
-	omitted := map[string]int64{}
-	for _, ch := range channels {
-		led.Configure(ch)
-		n, err := r.seedChannel(ctx, led, ch, attempts, now)
-		if err != nil {
-			return nil, err
-		}
-		if n > 0 {
-			omitted[ch.ID] = n
-		}
-	}
-	return uncertainView{Ledger: led, omitted: omitted}, nil
-}
-
-// uncertainView is the ledger dispatch and fill read.
-// A snapshot charge that could not be placed keeps represented usage and
-// marks the unexpressed part uncertain instead of a confidence-1 full window.
-type uncertainView struct {
-	*quota.Ledger
-	omitted map[string]int64
-}
-
-func (v uncertainView) Remaining(ctx context.Context, channelID string) (quota.Estimate, error) {
-	est, err := v.Ledger.Remaining(ctx, channelID)
-	if err != nil || v.omitted[channelID] <= 0 || est.Confidence < 1 {
-		return est, err
-	}
-	est.Confidence = 0
-	if est.UsedTokens == 0 {
-		est.Unknown = true
-	}
-	return est, nil
-}
-
-func (r *Runner) seedChannel(ctx context.Context, led *quota.Ledger, ch model.Channel, attempts []model.Attempt, now time.Time) (int64, error) {
-	omitted, err := recordSnapshot(ctx, led, ch, now)
+	events, err := db.ListEventsByTypes(ctx, "quota_block")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var hits []quotaHit
+	blocks := loop.QuotaBlockObservations(events)
+	chByID := make(map[string]model.Channel, len(channels))
+	for _, ch := range channels {
+		chByID[ch.ID] = ch
+	}
 	for i := range attempts {
 		a := attempts[i]
-		if a.Route.Channel != ch.ID || !attemptFinished(a) {
+		if !attemptFinished(a) {
 			continue
 		}
-		usage := a.Usage
-		if usage.Tokens > 0 && strings.TrimSpace(usage.Source) == "" {
-			usage.Source = "attempt"
-		}
-		ended := a.EndedAt
-		if ended.IsZero() {
-			ended = a.StartedAt
-		}
-		if err := led.Record(ctx, ch.ID, usage, a.StartedAt, ended); err != nil {
-			return 0, err
-		}
 		if a.Outcome != model.OutcomeQuotaHit && a.ErrorClass != model.ErrorQuotaHit {
+			continue
+		}
+		ch, ok := chByID[a.Route.Channel]
+		if !ok {
 			continue
 		}
 		if ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
@@ -2990,20 +2949,25 @@ func (r *Runner) seedChannel(ctx context.Context, led *quota.Ledger, ch model.Ch
 		if !ok {
 			continue
 		}
-		observed := a.EndedAt
-		if observed.IsZero() {
-			observed = a.StartedAt
+		obs := a.EndedAt
+		if obs.IsZero() {
+			obs = a.StartedAt
 		}
-		hits = append(hits, quotaHit{observed: observed, reset: reset})
+		resetUTC := reset.UTC()
+		blocks = append(blocks, quota.LimitObservation{
+			Channel:    ch.ID,
+			AttemptID:  a.ID,
+			ObservedAt: obs.UTC(),
+			ResetAt:    &resetUTC,
+			Source:     "attempt_quota_hit",
+		})
 	}
-	reset, ok := effectiveQuotaBlock(hits, now)
-	if !ok {
-		return omitted, nil
-	}
-	if err := led.ObserveLimit(ctx, ch.ID, reset); err != nil {
-		return 0, err
-	}
-	return omitted, nil
+	return quota.BuildLedger(ctx, quota.BuildInput{
+		Channels: channels,
+		Attempts: attempts,
+		Blocks:   blocks,
+		Now:      now,
+	})
 }
 
 func attemptFinished(a model.Attempt) bool {

@@ -29,7 +29,42 @@ const (
 	ReasonManualOnly          = "manual_only"
 	ReasonBalanceReserve      = "balance_reserve"
 	ReasonPoolConcurrency     = "pool_concurrency"
+	ReasonInvalidRedline      = "invalid_redline"
 )
+
+// BillingMode classifies a channel's billing boundary for unknown-quota routing.
+// No model or vendor names are hardcoded here.
+type BillingMode string
+
+const (
+	BillingSubscription BillingMode = "subscription"
+	BillingMeteredAPI   BillingMode = "metered_api"
+	BillingUnknown      BillingMode = "unknown"
+	BillingSynthetic    BillingMode = "synthetic"
+)
+
+// ClassifyChannelBilling determines a channel's billing mode using pure
+// structural signals and explicit channel_billing config. Precedence:
+//  1. RunnerFake -> synthetic (allow)
+//  2. EngineProfile != "" or explicit "metered_api" -> metered_api (exclude)
+//  3. Explicit "subscription" or valid subscription confirmation -> subscription (allow)
+//  4. Otherwise -> unknown (exclude, fail-closed D-09)
+func ClassifyChannelBilling(ch model.Channel, channelBilling map[string]string, hasSubscriptionConfirmation bool) BillingMode {
+	if ch.Runner == model.RunnerFake {
+		return BillingSynthetic
+	}
+	configured := ""
+	if channelBilling != nil {
+		configured = channelBilling[ch.ID]
+	}
+	if ch.EngineProfile != "" || configured == string(BillingMeteredAPI) {
+		return BillingMeteredAPI
+	}
+	if configured == string(BillingSubscription) || hasSubscriptionConfirmation {
+		return BillingSubscription
+	}
+	return BillingUnknown
+}
 
 // ErrPinnedUnavailable means the explicit channel is missing or not healthy.
 // Select does not fall through to automatic selection.
@@ -56,9 +91,10 @@ type Request struct {
 	Positioning   []model.Positioning // 当前定位表。
 	InUse         map[string]int      // 渠道 id → 正在使用的并发数。
 	Quota         Quotas              // 余量；nil 表示全部未知。
-	Classified    model.Tier          // 入队分级结果。卡上已有 tier 时不用。
-	UnknownQuota  string              // allow 或 exclude，空为 allow。
-	Now           time.Time           // 判断封锁和 Pace 的时刻；零值用 time.Now。
+	Classified     model.Tier        // 入队分级结果。卡上已有 tier 时不用。
+	UnknownQuota   string            // ""/"auto" 按通道区分，allow 放宽，exclude 全拦截。
+	ChannelBilling map[string]string // channel id -> "subscription" | "metered_api"。
+	Now            time.Time         // 判断封锁和 Pace 的时刻；零值用 time.Now。
 	AttemptIndex  int                 // 本卡已有 attempts 数，供均衡哈希分散重试。
 
 	SubscriptionPolicy *SubscriptionPolicy

@@ -201,6 +201,10 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 		_ = db.Close()
 		return nil, fmt.Errorf("busy_timeout=%d", busy)
 	}
+	if err := s.ensureV20Indexes(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 

@@ -869,38 +869,27 @@ func rowsWithModel(rows []model.Positioning) []model.Positioning {
 }
 
 func (st *step) blockQuota(ch model.Channel, excerpt string) error {
-	reset := resetTime(excerpt, ch, st.now)
-	led := quota.New()
-	led.SetClock(func() time.Time { return st.now })
-	led.Configure(ch)
-	if err := led.ObserveLimit(st.ctx, ch.ID, reset); err != nil {
-		return err
+	payload := map[string]string{
+		"channel":     ch.ID,
+		"observed_at": st.now.UTC().Format(time.RFC3339Nano),
 	}
-	est, err := led.Remaining(st.ctx, ch.ID)
-	if err != nil {
-		return err
+	if reset, ok := quota.FindReset(excerpt); ok && reset.UTC().After(st.now.UTC()) {
+		resetUTC := reset.UTC()
+		payload["reset"] = resetUTC.Format(time.RFC3339Nano)
+		payload["source"] = "runner_error"
+		ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked until "+resetUTC.Format(time.RFC3339Nano))
+	} else {
+		retryAfter := st.now.UTC().Add(5 * time.Minute)
+		payload["reset"] = ""
+		payload["retry_after"] = retryAfter.Format(time.RFC3339Nano)
+		payload["source"] = "unknown_reset"
+		ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked (reset unknown; retry after "+retryAfter.Format(time.RFC3339Nano)+")")
 	}
-	if !est.Blocked {
-		return fmt.Errorf("quota block did not apply to %s", ch.ID)
-	}
-	if len(ch.QuotaWindows) == 0 {
-		ch.QuotaWindows = []model.QuotaWindow{{
-			Name: "5h", ResetRule: "rolling", LimitTokens: 1, UsedTokens: 1,
-		}}
-	}
-	for i := range ch.QuotaWindows {
-		ch.QuotaWindows[i].ResetAt = reset
-		ch.QuotaWindows[i].Remaining = 0
-	}
-	ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked until "+reset.Format(time.RFC3339Nano))
 	if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
 		return err
 	}
 	st.snap.putChannel(ch)
-	return st.event("channel:"+ch.ID, "quota_block", map[string]string{
-		"channel": ch.ID,
-		"reset":   reset.Format(time.RFC3339Nano),
-	})
+	return st.event("channel:"+ch.ID, "quota_block", payload)
 }
 
 func resetTime(excerpt string, ch model.Channel, now time.Time) time.Time {

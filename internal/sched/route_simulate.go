@@ -155,7 +155,11 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
-	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse, AttemptIndex: len(cardAttempts)}, card, now))
+	homeCfg := loop.LoadConfig(r.Home)
+	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{
+		Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse,
+		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
+	}, card, now))
 	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {
 		req.SubscriptionPolicy = loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
 		picked, reason, err := route.Select(ctx, req)

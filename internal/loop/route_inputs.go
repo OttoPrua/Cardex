@@ -19,13 +19,16 @@ type RouteInputs struct {
 	AvoidChannels      map[string]bool
 	SubscriptionPolicy *route.SubscriptionPolicy
 	AttemptIndex       int
+	UnknownQuota       string
+	ChannelBilling     map[string]string
 }
 
 func BuildRouteRequest(view RouteInputs, card model.Card, now time.Time) route.Request {
 	return route.Request{Card: card, Objective: view.Objective, AuthorFamily: card.AuthorFamily,
 		Channels: view.Channels, Positioning: view.Positioning, InUse: view.InUse, Quota: view.Quota,
 		Classified: view.Classified, AvoidChannels: view.AvoidChannels, Now: now, AttemptIndex: view.AttemptIndex,
-		SubscriptionPolicy: view.SubscriptionPolicy}
+		SubscriptionPolicy: view.SubscriptionPolicy,
+		UnknownQuota:       view.UnknownQuota, ChannelBilling: view.ChannelBilling}
 }
 
 type subscriptionTickKey struct{}

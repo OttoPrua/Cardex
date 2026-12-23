@@ -92,7 +92,17 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 				return model.Route{}, reason, ErrNoCandidate
 			}
 		}
-		est, _ := fetchEst(ctx, req.Quota, ch.ID)
+		est, known := fetchEst(ctx, req.Quota, ch.ID)
+		if !manualCardPin(req) {
+			if err := model.ValidateRedline(ch.Redline); err != nil {
+				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonInvalidRedline})
+				return model.Route{}, reason, ErrNoCandidate
+			}
+			if !known && excludeUnknown(req, ch) {
+				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonUnknownQuota})
+				return model.Route{}, reason, ErrNoCandidate
+			}
+		}
 		cand := model.RouteCandidate{
 			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
 		}
@@ -727,16 +737,19 @@ func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) 
 	if c.ch.Concurrency > 0 && inUse >= c.ch.Concurrency {
 		return ReasonConcurrency
 	}
+	if err := model.ValidateRedline(c.ch.Redline); err != nil {
+		return ReasonInvalidRedline
+	}
 	if c.known && belowRedline(c.est, c.ch.Redline) {
 		return ReasonRedline
 	}
-	if c.est.Blocked && !c.est.Reset.IsZero() && now.Before(c.est.Reset) {
+	if c.est.Blocked && ((!c.est.Reset.IsZero() && now.Before(c.est.Reset)) || (!c.est.RetryAfter.IsZero() && now.Before(c.est.RetryAfter))) {
 		return ReasonBlocked
 	}
 	if c.known && overUsed(c.est, 98) {
 		return ReasonCutoff
 	}
-	if !c.known && excludeUnknown(req) {
+	if !c.known && excludeUnknown(req, c.ch) {
 		return ReasonUnknownQuota
 	}
 	if subscriptionBlocked {
@@ -745,8 +758,29 @@ func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) 
 	return ""
 }
 
-func excludeUnknown(req Request) bool {
-	return strings.EqualFold(strings.TrimSpace(req.UnknownQuota), "exclude")
+func excludeUnknown(req Request, ch model.Channel) bool {
+	switch strings.ToLower(strings.TrimSpace(req.UnknownQuota)) {
+	case "exclude":
+		return true
+	case "allow":
+		return false
+	default:
+		// "" / "auto" / unrecognized: classify by channel billing mode (decision #5, D-09).
+		hasConf := false
+		if req.SubscriptionPolicy != nil {
+			key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+			if req.SubscriptionPolicy.Confirmations != nil && req.SubscriptionPolicy.Confirmations[key] != nil {
+				hasConf = true
+			}
+			if !hasConf && req.SubscriptionPolicy.Signals != nil {
+				if sig, ok := req.SubscriptionPolicy.Signals[ch.ID]; ok && sig.Provider != "" {
+					hasConf = true
+				}
+			}
+		}
+		mode := ClassifyChannelBilling(ch, req.ChannelBilling, hasConf)
+		return mode != BillingSynthetic && mode != BillingSubscription
+	}
 }
 
 func routeSurface(name, channel string) string {

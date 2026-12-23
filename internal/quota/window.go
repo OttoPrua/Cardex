@@ -3,7 +3,16 @@ package quota
 import (
 	"strings"
 	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
+
+type windowSnapshot struct {
+	ObservedAt   *time.Time
+	UsedTokens   int64
+	UsedRequests *int64
+	Confidence   float64
+}
 
 type windowSpec struct {
 	Name     string
@@ -11,6 +20,20 @@ type windowSpec struct {
 	Anchor   time.Time
 	Limit    int64
 	Requests int64
+	Snapshot windowSnapshot
+}
+
+// WindowBounds returns the half-open [start, end) interval containing now for w.
+// It is the single canonical window boundary implementation shared across quota,
+// route, loop, and sched.
+func WindowBounds(w model.QuotaWindow, now time.Time) (start, end time.Time, ok bool) {
+	return windowSpec{
+		Name:     canonName(w.Name),
+		Rule:     canonRule(w.ResetRule),
+		Anchor:   w.ResetAt.UTC(),
+		Limit:    w.LimitTokens,
+		Requests: w.LimitRequests,
+	}.bounds(now)
 }
 
 func canonName(name string) string {

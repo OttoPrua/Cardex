@@ -69,8 +69,8 @@ func Load(home string) (Config, bool, error) {
 // Validate checks every URL so a typo fails loudly instead of silently
 // sending traffic direct.
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.URL) == "" && strings.TrimSpace(c.SOCKS) == "" {
-		return fmt.Errorf("proxy: url or socks is required")
+	if strings.TrimSpace(c.URL) == "" && strings.TrimSpace(c.SOCKS) == "" && len(c.Channels) == 0 {
+		return fmt.Errorf("proxy: url, socks or channels is required")
 	}
 	for _, raw := range []string{c.URL, c.SOCKS} {
 		if err := checkURL(raw); err != nil {
@@ -78,6 +78,7 @@ func (c Config) Validate() error {
 		}
 	}
 	for ch, v := range c.Channels {
+		v = strings.TrimSpace(v)
 		if v == Direct || v == "" {
 			continue
 		}
@@ -123,6 +124,9 @@ func (c Config) For(channel string) Route {
 	case v == Direct:
 		return Route{Direct: true}
 	case v == "":
+		if r.HTTP == "" && r.SOCKS == "" {
+			return Route{Direct: true}
+		}
 	case strings.HasPrefix(v, "socks"):
 		r.HTTP, r.SOCKS = "", v
 	default:

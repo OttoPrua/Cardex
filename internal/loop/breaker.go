@@ -53,8 +53,51 @@ type Config struct {
 	SubscriptionRouting  SubscriptionRoutingConfig
 	ScheduledJobs        ScheduledJobsConfig
 	ReviewModelSelection ReviewModelSelectionConfig
+	ObjectiveCompletion  ObjectiveCompletionConfig
 	UnknownQuota         string
 	ChannelBilling       map[string]string
+}
+
+const (
+	// CompletionIntegrationManual leaves approved objectives as done_candidate
+	// until the operator confirms local integration.
+	CompletionIntegrationManual = "manual"
+	// CompletionIntegrationAutoAfterApproval fast-forwards the primary branch
+	// to the approved fixed integration SHA when it is not checked out.
+	CompletionIntegrationAutoAfterApproval = "auto_after_approval"
+	// DefaultObjectiveAcceptanceTimeout is the default D-13 acceptance command budget.
+	DefaultObjectiveAcceptanceTimeout = 10 * time.Minute
+)
+
+// ObjectiveCompletionConfig holds per-project completion integration settings.
+type ObjectiveCompletionConfig struct {
+	Projects map[string]ProjectCompletionConfig
+}
+
+// ProjectCompletionConfig configures completion for one project ID.
+type ProjectCompletionConfig struct {
+	Integration       string
+	PrimaryBranch     string
+	AcceptanceTimeout time.Duration
+}
+
+// ObjectiveCompletionFor returns the normalized completion config for projectID.
+// Missing or unrecognized integration modes fail closed to manual.
+func (c Config) ObjectiveCompletionFor(projectID string) ProjectCompletionConfig {
+	p := ProjectCompletionConfig{
+		Integration:       CompletionIntegrationManual,
+		AcceptanceTimeout: DefaultObjectiveAcceptanceTimeout,
+	}
+	if cfg, ok := c.ObjectiveCompletion.Projects[projectID]; ok {
+		if cfg.Integration == CompletionIntegrationAutoAfterApproval {
+			p.Integration = CompletionIntegrationAutoAfterApproval
+		}
+		p.PrimaryBranch = strings.TrimSpace(cfg.PrimaryBranch)
+		if cfg.AcceptanceTimeout > 0 {
+			p.AcceptanceTimeout = cfg.AcceptanceTimeout
+		}
+	}
+	return p
 }
 
 // RetryHandoffDirection is one allowed cold-start redispatch, from the
@@ -171,6 +214,7 @@ func LoadConfig(home string) Config {
 	applyNotify(&cfg, top)
 	applyUnknownQuota(&cfg, top["unknown_quota"])
 	applyChannelBilling(&cfg, top["channel_billing"])
+	applyObjectiveCompletion(&cfg, top["objective_completion"])
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyReviewModelSelection(&cfg, top["review_model_selection"])
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
@@ -423,9 +467,63 @@ func applyChannelBilling(cfg *Config, raw json.RawMessage) {
 	}
 }
 
+func applyObjectiveCompletion(cfg *Config, raw json.RawMessage) {
+	if len(bytesTrim(raw)) == 0 || string(bytesTrim(raw)) == "null" {
+		return
+	}
+	var section struct {
+		Projects map[string]struct {
+			Integration       string `json:"integration"`
+			PrimaryBranch     string `json:"primary_branch"`
+			AcceptanceTimeout string `json:"acceptance_timeout"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(raw, &section); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "objective_completion unparsable")
+		return
+	}
+	if len(section.Projects) == 0 {
+		return
+	}
+	out := make(map[string]ProjectCompletionConfig, len(section.Projects))
+	for projectID, rawProj := range section.Projects {
+		projectID = strings.TrimSpace(projectID)
+		if projectID == "" {
+			continue
+		}
+		pc := ProjectCompletionConfig{
+			Integration:       CompletionIntegrationManual,
+			PrimaryBranch:     strings.TrimSpace(rawProj.PrimaryBranch),
+			AcceptanceTimeout: DefaultObjectiveAcceptanceTimeout,
+		}
+		mode := strings.ToLower(strings.TrimSpace(rawProj.Integration))
+		switch mode {
+		case "", CompletionIntegrationManual:
+			pc.Integration = CompletionIntegrationManual
+		case CompletionIntegrationAutoAfterApproval:
+			pc.Integration = CompletionIntegrationAutoAfterApproval
+		default:
+			cfg.Warnings = append(cfg.Warnings, "objective_completion.projects."+projectID+".integration invalid: "+mode)
+			pc.Integration = CompletionIntegrationManual
+		}
+		if rawTimeout := strings.TrimSpace(rawProj.AcceptanceTimeout); rawTimeout != "" {
+			d, err := time.ParseDuration(rawTimeout)
+			if err != nil || d <= 0 {
+				cfg.Warnings = append(cfg.Warnings, "objective_completion.projects."+projectID+".acceptance_timeout invalid: "+rawTimeout)
+			} else {
+				pc.AcceptanceTimeout = d
+			}
+		}
+		out[projectID] = pc
+	}
+	if len(out) > 0 {
+		cfg.ObjectiveCompletion.Projects = out
+	}
+}
+
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "channel_billing", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
+	case "loop", "positioning", "engines", "unknown_quota", "channel_billing", "objective_completion", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
 		return true
 	default:
 		return false

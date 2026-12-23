@@ -18,20 +18,24 @@ const (
 )
 
 // acceptanceBackoffKey is one deterministic acceptance failure.
-// A new integration commit, acceptance contract, or scratch root is a new key
-// and is verified on the next tick.
+// A new integration commit, acceptance contract, scratch root, or scope digest
+// is a new key and is verified on the next tick.
 type acceptanceBackoffKey struct {
 	oid      string
 	contract string
 	env      string
+	scope    string
 }
 
 func (k acceptanceBackoffKey) episode(streak string) string {
-	sum := sha256.Sum256([]byte(k.oid + "\n" + k.contract + "\n" + k.env + "\n" + streak))
+	sum := sha256.Sum256([]byte(k.oid + "\n" + k.contract + "\n" + k.env + "\n" + k.scope + "\n" + streak))
 	return hex.EncodeToString(sum[:])
 }
 
 func (k acceptanceBackoffKey) matches(rec acceptanceBackoffRecord) bool {
+	if rec.ScopeDigest != "" && k.scope != "" && rec.ScopeDigest != k.scope {
+		return false
+	}
 	return rec.IntegrationOID == k.oid && rec.ContractDigest == k.contract && rec.EnvDigest == k.env
 }
 
@@ -43,6 +47,7 @@ type acceptanceBackoffRecord struct {
 	IntegrationOID string `json:"integration_oid,omitempty"`
 	ContractDigest string `json:"contract_digest,omitempty"`
 	EnvDigest      string `json:"env_digest,omitempty"`
+	ScopeDigest    string `json:"scope_digest,omitempty"`
 	FailureClass   string `json:"failure_class,omitempty"`
 	FailureCount   int    `json:"failure_count,omitempty"`
 	RetryAfter     string `json:"retry_after,omitempty"`
@@ -146,14 +151,10 @@ func (st *step) runObjectiveAcceptance(repo, branch string, commands []string, s
 	return acceptancePasses(st.ctx, repo, branch, commands, scratch)
 }
 
-// objectiveAcceptanceHeld is true only inside a configured window for the
-// same objective, integration SHA, acceptance contract, and scratch root.
-func (st *step) objectiveAcceptanceHeld(obj model.Objective) bool {
-	if st.cfg.ObjectiveAcceptanceBackoff <= 0 || len(obj.Acceptance.Commands) == 0 {
-		return false
-	}
-	key, ok := st.currentAcceptanceBackoffKey(obj)
-	if !ok {
+// objectiveAcceptanceHeldWithKey is true only inside a configured window for the
+// same objective, fixed integration SHA, acceptance contract, scratch root, and scope.
+func (st *step) objectiveAcceptanceHeldWithKey(obj model.Objective, key acceptanceBackoffKey) bool {
+	if st.cfg.ObjectiveAcceptanceBackoff <= 0 || len(obj.Acceptance.Commands) == 0 || key.oid == "" {
 		return false
 	}
 	prev, found := st.latestAcceptanceBackoff()
@@ -167,12 +168,8 @@ func (st *step) objectiveAcceptanceHeld(obj model.Objective) bool {
 	return until.After(st.now)
 }
 
-func (st *step) noteObjectiveAcceptanceFailure(obj model.Objective) error {
-	if st.cfg.ObjectiveAcceptanceBackoff <= 0 {
-		return nil
-	}
-	key, ok := st.currentAcceptanceBackoffKey(obj)
-	if !ok {
+func (st *step) noteObjectiveAcceptanceFailureWithKey(obj model.Objective, key acceptanceBackoffKey, endedAt time.Time) error {
+	if st.cfg.ObjectiveAcceptanceBackoff <= 0 || key.oid == "" {
 		return nil
 	}
 	count := 1
@@ -186,11 +183,15 @@ func (st *step) noteObjectiveAcceptanceFailure(obj model.Objective) error {
 		streak = ts.Format(time.RFC3339Nano)
 	}
 	// Count the delay from the end of the failed check, not from the step start.
-	until := clockFrom(st.ctx).UTC().Add(acceptanceBackoffWait(st.cfg.ObjectiveAcceptanceBackoff, count))
+	if endedAt.IsZero() {
+		endedAt = clockFrom(st.ctx).UTC()
+	}
+	until := endedAt.UTC().Add(acceptanceBackoffWait(st.cfg.ObjectiveAcceptanceBackoff, count))
 	rec := acceptanceBackoffRecord{
 		IntegrationOID: key.oid,
 		ContractDigest: key.contract,
 		EnvDigest:      key.env,
+		ScopeDigest:    key.scope,
 		FailureClass:   acceptanceFailureTest,
 		FailureCount:   count,
 		RetryAfter:     until.Format(time.RFC3339Nano),
@@ -204,6 +205,22 @@ func (st *step) noteObjectiveAcceptanceFailure(obj model.Objective) error {
 	}
 	text := fmt.Sprintf("objective acceptance failed for %s; next retry at %s", key.oid, rec.RetryAfter)
 	return st.noticeEpisode(objectiveAcceptanceNoticeID(st.snap.obj.ID), objectiveAcceptanceBackoffEvent, text, key.episode(streak))
+}
+
+func (st *step) objectiveAcceptanceHeld(obj model.Objective) bool {
+	key, ok := st.currentAcceptanceBackoffKey(obj)
+	if !ok {
+		return false
+	}
+	return st.objectiveAcceptanceHeldWithKey(obj, key)
+}
+
+func (st *step) noteObjectiveAcceptanceFailure(obj model.Objective) error {
+	key, ok := st.currentAcceptanceBackoffKey(obj)
+	if !ok {
+		return nil
+	}
+	return st.noteObjectiveAcceptanceFailureWithKey(obj, key, clockFrom(st.ctx).UTC())
 }
 
 func (st *step) clearObjectiveAcceptanceBackoff() error {

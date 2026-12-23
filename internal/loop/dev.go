@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -252,9 +253,6 @@ func devStep(ctx context.Context, objectiveID string) error {
 		if err := st.budgetLines(); err != nil {
 			return err
 		}
-		if err := st.complete(); err != nil {
-			return err
-		}
 		if err := st.queueRedelivery(); err != nil {
 			return err
 		}
@@ -270,7 +268,558 @@ func devStep(ctx context.Context, objectiveID string) error {
 			return err
 		}
 	}
+	return evaluateObjectiveCompletion(ctx, db, home, objectiveID, cfg, clockFrom(ctx))
+}
+
+// ResumeOrdinaryCandidate is the scheduler-only continuation for an ordinary
+// done_candidate objective. It integrates ONLY when the project explicitly
+// enables auto_after_approval and an exact bound candidate approval exists.
+// Old un-bound approvals never auto-integrate.
+func ResumeOrdinaryCandidate(ctx context.Context, db *store.Store, obj model.Objective) error {
+	if obj.Mode != model.ModeAuto || obj.Status != model.ObjectiveDoneCandidate {
+		return nil
+	}
+	home := db.Home()
+	cfg := LoadConfig(home)
+	return resumeOrdinaryCandidate(ctx, db, home, obj.ID, cfg, true, clockFrom(ctx))
+}
+
+func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, objectiveID string, cfg Config, now time.Time) error {
+	s, err := loadSnap(ctx, db, objectiveID)
+	if err != nil {
+		return err
+	}
+	obj := s.obj
+	if obj.Status == model.ObjectiveDone || s.hasEvent("objective:"+obj.ID, EventObjectiveMergedLocal) ||
+		s.hasEvent("objective:"+obj.ID, model.EventOptionalManualIntegration) ||
+		s.hasEvent("objective:"+obj.ID, model.EventOptionalManualNoChange) {
+		return nil
+	}
+	if s.comparisonNeedsReconciliation(ctx, db) {
+		return comparisonResumeDiagnostic(obj)
+	}
+	previous, alreadyGated := s.comparisonCompletionReceipt()
+	if alreadyGated && obj.Status == model.ObjectiveDoneCandidate {
+		return runOptionalComparisonCandidate(ctx, db, obj, false)
+	}
+	if obj.Status == model.ObjectiveDoneCandidate {
+		return resumeOrdinaryCandidate(ctx, db, home, obj.ID, cfg, false, now)
+	}
+	if obj.Status != model.ObjectiveActive {
+		return nil
+	}
+	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: now}
+	if !st.allFrozen() {
+		return nil
+	}
+	unfinished, excluded, err := st.anyUnfinished()
+	if err != nil || unfinished {
+		return err
+	}
+	if alreadyGated && previous.Question == "" {
+		return nil
+	}
+	custody, known := s.comparisonCustodyReceipt(previous)
+	if !known {
+		return nil
+	}
+	safe, err := st.comparisonCardsSafe(custody)
+	if err != nil || !safe {
+		return err
+	}
+	// Comparison lane: run testComparisonAcceptance OUTSIDE any SQLite write tx.
+	if len(excluded) != 0 || alreadyGated {
+		if alreadyGated {
+			var lateObserved bool
+			err := db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+				fresh, err := loadSnap(tx, db, objectiveID)
+				if err != nil {
+					return err
+				}
+				fst := &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: now, completionReserved: true}
+				fPrev, fGated := fresh.comparisonCompletionReceipt()
+				if !fGated || fresh.obj.Status != model.ObjectiveActive {
+					return nil
+				}
+				fCustody, fKnown := fresh.comparisonCustodyReceipt(fPrev)
+				if !fKnown {
+					return nil
+				}
+				fUnfin, fExcl, err := fst.anyUnfinished()
+				if err != nil || fUnfin {
+					return err
+				}
+				lateObserved, err = fst.observeLateComparisonExemptions(fCustody, fExcl)
+				return err
+			})
+			if err != nil || lateObserved {
+				return err
+			}
+			// Reload after potential observation.
+			s, err = loadSnap(ctx, db, objectiveID)
+			if err != nil {
+				return err
+			}
+			st = &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: now}
+			previous, alreadyGated = s.comparisonCompletionReceipt()
+			custody, known = s.comparisonCustodyReceipt(previous)
+			if !known || !s.comparisonNewSubjectsPresent(previous, custody) {
+				return nil
+			}
+			unfinished, excluded, err = st.anyUnfinished()
+			if err != nil || unfinished {
+				return err
+			}
+		}
+		scope, err := st.storedComparisonScope()
+		if err != nil {
+			return err
+		}
+		pin, state := st.currentComparisonAcceptance(scope)
+		if state != comparisonRefExact {
+			return nil
+		}
+		seqBefore, err := db.OptionalCompletionEventSequence(ctx, obj.ID)
+		if err != nil {
+			return err
+		}
+		projCfg := cfg.ObjectiveCompletionFor(obj.Project)
+		disps := s.activeCompletionDispositions()
+		scopeBefore := completionScopeDigest(s, scope.Ref, st.acceptanceScratch(), disps, projCfg)
+		// Run strict isolated acceptance checkout OUTSIDE SQLite writer.
+		accCtx, cancel := context.WithTimeout(ctx, projCfg.AcceptanceTimeout)
+		st.ctx = accCtx
+		outcome, err := st.testComparisonAcceptance(pin)
+		cancel()
+		st.ctx = ctx
+		if err != nil || outcome != comparisonQualificationPassed {
+			return err
+		}
+		// Short write tx: re-verify sequence, graph, cards, deps, scope, and ref.
+		var notices []Notice
+		err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+			fresh, err := loadSnap(tx, db, objectiveID)
+			if err != nil {
+				return err
+			}
+			if fresh.obj.Status != model.ObjectiveActive {
+				return nil
+			}
+			seqAfter, err := db.OptionalCompletionEventSequence(tx, obj.ID)
+			if err != nil {
+				return err
+			}
+			if !comparisonEventSequencesEqual(seqBefore, seqAfter) {
+				return nil
+			}
+			fst := &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: now, completionReserved: true}
+			if !fst.allFrozen() {
+				return nil
+			}
+			fPrev, fGated := fresh.comparisonCompletionReceipt()
+			fCustody, fKnown := fresh.comparisonCustodyReceipt(fPrev)
+			if !fKnown || (fGated && fPrev.Question == "") {
+				return nil
+			}
+			fSafe, err := fst.comparisonCardsSafe(fCustody)
+			if err != nil || !fSafe {
+				return err
+			}
+			fUnfin, fExcl, err := fst.anyUnfinished()
+			if err != nil || fUnfin {
+				return err
+			}
+			fDisps := fresh.activeCompletionDispositions()
+			fScopeDigest := completionScopeDigest(fresh, scope.Ref, fst.acceptanceScratch(), fDisps, projCfg)
+			if fScopeDigest != scopeBefore {
+				return nil
+			}
+			fScope, err := fst.storedComparisonScope()
+			if err != nil {
+				return err
+			}
+			fPin, fState := fst.currentComparisonAcceptance(fScope)
+			if fState != comparisonRefExact || fPin != pin {
+				return nil
+			}
+			if err := fst.openComparisonCandidate(pin, fExcl, fCustody); err != nil {
+				return err
+			}
+			notices = append(notices, fst.notices...)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		n := notifierFrom(ctx, home)
+		for _, notice := range notices {
+			if err := n.Deliver(ctx, notice); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Ordinary completion lane (Decision #3 & #7).
+	projCfg := cfg.ObjectiveCompletionFor(obj.Project)
+	scratch := st.acceptanceScratch()
+	integrationRef := model.ComparisonIntegrationRef(obj.IntegrationBranch)
+	integrationSHA, hasSHA := st.integrationOID(obj.IntegrationBranch)
+	if !hasSHA && len(obj.Acceptance.Commands) > 0 {
+		// Cannot verify acceptance without a valid integration branch SHA.
+		return nil
+	}
+	disps := s.activeCompletionDispositions()
+	scopeDigest := completionScopeDigest(s, integrationRef, scratch, disps, projCfg)
+	acceptanceDigest := acceptanceContractDigest(obj.Acceptance)
+	key := acceptanceBackoffKey{
+		oid:      integrationSHA,
+		contract: acceptanceDigest,
+		env:      acceptanceEnvDigest(scratch),
+		scope:    scopeDigest,
+	}
+	if st.objectiveAcceptanceHeldWithKey(obj, key) {
+		return nil
+	}
+
+	// Capture primary branch starting point when repo exists.
+	primaryRef, primaryBefore := "", ""
+	if s.project.RepoPath != "" {
+		if pref, err := resolvePrimaryRef(ctx, s.project.RepoPath, projCfg.PrimaryBranch); err == nil {
+			primaryRef = pref
+			if out, err := acceptGit(ctx, s.project.RepoPath, "rev-parse", "--verify", "--quiet", primaryRef); err == nil {
+				primaryBefore = strings.TrimSpace(out)
+			}
+		}
+	}
+
+	// Run acceptance OUTSIDE any SQLite write transaction with timeout + process-group cleanup.
+	accCtx, cancel := context.WithTimeout(ctx, projCfg.AcceptanceTimeout)
+	st.ctx = accCtx
+	ok, err := st.runObjectiveAcceptance(s.project.RepoPath, obj.IntegrationBranch, obj.Acceptance.Commands, scratch)
+	cancel()
+	st.ctx = ctx
+	endedAt := clockFrom(ctx).UTC()
+	if err != nil {
+		return err
+	}
+
+	// Re-check integration SHA unchanged after acceptance finished.
+	if hasSHA {
+		afterSHA, stillThere := st.integrationOID(obj.IntegrationBranch)
+		if !stillThere || afterSHA != integrationSHA {
+			// Integration branch moved while acceptance ran; discard without backoff or candidate.
+			return nil
+		}
+	}
+
+	// Short TopLevelWriteTx: re-check status, frozen, unfinished, and ScopeDigest.
+	var notices []Notice
+	err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+		fresh, err := loadSnap(tx, db, objectiveID)
+		if err != nil {
+			return err
+		}
+		if fresh.obj.Status != model.ObjectiveActive {
+			return nil
+		}
+		if fresh.hasEvent("objective:"+fresh.obj.ID, EventObjectiveMergedLocal) ||
+			fresh.hasEvent("objective:"+fresh.obj.ID, model.EventOptionalManualNoChange) {
+			return nil
+		}
+		fst := &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: now, completionReserved: true}
+		if !fst.allFrozen() {
+			return nil
+		}
+		fUnfin, fExcl, err := fst.anyUnfinished()
+		if err != nil || fUnfin || len(fExcl) != 0 {
+			return err
+		}
+		fSafe, err := fst.comparisonCardsSafe(comparisonExemption{})
+		if err != nil || !fSafe {
+			return err
+		}
+		fDisps := fresh.activeCompletionDispositions()
+		fScopeDigest := completionScopeDigest(fresh, integrationRef, scratch, fDisps, projCfg)
+		if fScopeDigest != scopeDigest {
+			// Scope changed while acceptance ran: invalidate old acceptance without counting as failure.
+			return nil
+		}
+		if !ok {
+			if err := fst.noteObjectiveAcceptanceFailureWithKey(fresh.obj, key, endedAt); err != nil {
+				return err
+			}
+			notices = append(notices, fst.notices...)
+			return nil
+		}
+		if err := fst.clearObjectiveAcceptanceBackoff(); err != nil {
+			return err
+		}
+		fresh.obj.Status = model.ObjectiveDoneCandidate
+		fst.snap = fresh
+		if err := fst.saveObjective(); err != nil {
+			return err
+		}
+		candID := randomHexID("cand-")
+		text := fmt.Sprintf("objective is a done candidate for %s; approve to merge the integration branch locally (%s)", integrationSHA, projCfg.Integration)
+		if fresh.obj.Mode == model.ModeAuto {
+			text += fst.doneReport()
+		}
+		qID, err := fst.openFreshQuestion(model.QuestionDone, fresh.obj.ID, "objective", text, true)
+		if err != nil {
+			return err
+		}
+		cand := CompletionCandidate{
+			Version:          1,
+			CandidateID:      candID,
+			QuestionID:       qID,
+			ObjectiveID:      fresh.obj.ID,
+			IntegrationRef:   integrationRef,
+			IntegrationSHA:   integrationSHA,
+			PrimaryRef:       primaryRef,
+			PrimaryBefore:    primaryBefore,
+			ScopeDigest:      scopeDigest,
+			AcceptanceDigest: acceptanceDigest,
+			IntegrationMode:  projCfg.Integration,
+		}
+		if err := fst.event("objective:"+fresh.obj.ID, EventObjectiveCompletionCandidate, cand); err != nil {
+			return err
+		}
+		notices = append(notices, fst.notices...)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	n := notifierFrom(ctx, home)
+	for _, notice := range notices {
+		if err := n.Deliver(ctx, notice); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func resumeOrdinaryCandidate(ctx context.Context, db *store.Store, home, objectiveID string, cfg Config, automatic bool, now time.Time) error {
+	s, err := loadSnap(ctx, db, objectiveID)
+	if err != nil {
+		return err
+	}
+	if s.obj.Status != model.ObjectiveDoneCandidate {
+		return nil
+	}
+	if _, marked := s.comparisonCompletionReceipt(); marked {
+		if automatic {
+			// Comparison candidates are handled exclusively by ResumeOptionalComparisonCandidate.
+			return nil
+		}
+		return runOptionalComparisonCandidate(ctx, db, s.obj, automatic)
+	}
+	projCfg := cfg.ObjectiveCompletionFor(s.obj.Project)
+	if projCfg.Integration != CompletionIntegrationAutoAfterApproval {
+		// Default manual mode: never auto-integrate.
+		return nil
+	}
+	if automatic && s.obj.Mode != model.ModeAuto {
+		return nil
+	}
+	cand, ok := s.latestCompletionCandidate()
+	if !ok || cand.IntegrationMode != CompletionIntegrationAutoAfterApproval {
+		// Old un-bound approvals never auto-integrate.
+		return nil
+	}
+	var approvedQ model.Question
+	foundQ := false
+	for _, q := range s.questions {
+		if q.ID == cand.QuestionID && q.Kind == model.QuestionDone && q.Objective == s.obj.ID {
+			approvedQ = q
+			foundQ = true
+			break
+		}
+	}
+	if !foundQ || !approved(approvedQ.Answer) {
+		return nil
+	}
+	if s.project.RepoPath == "" || cand.IntegrationSHA == "" {
+		return nil
+	}
+	// Verify card safety, scope digest, and integration SHA unchanged (outside write tx).
+	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: now}
+	if !st.allFrozen() {
+		return nil
+	}
+	unfinished, excluded, err := st.anyUnfinished()
+	if err != nil || unfinished || len(excluded) != 0 {
+		return err
+	}
+	safe, err := st.comparisonCardsSafe(comparisonExemption{})
+	if err != nil || !safe {
+		return err
+	}
+	scratch := st.acceptanceScratch()
+	disps := s.activeCompletionDispositions()
+	curScope := completionScopeDigest(s, cand.IntegrationRef, scratch, disps, projCfg)
+	if curScope != cand.ScopeDigest {
+		return nil
+	}
+	curSHA, hasSHA := st.integrationOID(s.obj.IntegrationBranch)
+	if !hasSHA || curSHA != cand.IntegrationSHA {
+		return nil
+	}
+	primaryRef := cand.PrimaryRef
+	if primaryRef == "" {
+		primaryRef, err = resolvePrimaryRef(ctx, s.project.RepoPath, projCfg.PrimaryBranch)
+		if err != nil {
+			return err
+		}
+	}
+	// D-15: primary branch checked out in any worktree -> refuse update-ref, stay done_candidate.
+	checkedOut, err := primaryBranchCheckedOut(ctx, s.project.RepoPath, primaryRef)
+	if err != nil {
+		return err
+	}
+	if checkedOut {
+		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "primary_checked_out", primaryRef, now)
+	}
+	primaryOut, err := acceptGit(ctx, s.project.RepoPath, "rev-parse", "--verify", "--quiet", primaryRef)
+	if err != nil {
+		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "primary_ref_missing", primaryRef, now)
+	}
+	primaryBefore := cand.PrimaryBefore
+	if primaryBefore == "" {
+		primaryBefore = strings.TrimSpace(primaryOut)
+	}
+	currentPrimary := strings.TrimSpace(primaryOut)
+	if currentPrimary != primaryBefore {
+		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "primary_advanced", currentPrimary, now)
+	}
+	// D-14: fast-forward only.
+	isFF, err := isGitAncestor(ctx, s.project.RepoPath, primaryBefore, cand.IntegrationSHA)
+	if err != nil {
+		return err
+	}
+	if !isFF {
+		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "non_ff", primaryBefore, now)
+	}
+
+	// Commit objective_integration_intent BEFORE writing ref.
+	opID := randomHexID("int-")
+	committedIntent := false
+	err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+		fresh, err := loadSnap(tx, db, objectiveID)
+		if err != nil {
+			return err
+		}
+		if fresh.obj.Status != model.ObjectiveDoneCandidate {
+			return nil
+		}
+		latest, ok := fresh.latestCompletionCandidate()
+		if !ok || latest.CandidateID != cand.CandidateID || latest.IntegrationMode != CompletionIntegrationAutoAfterApproval {
+			return nil
+		}
+		stillApproved := false
+		for _, q := range fresh.questions {
+			if q.ID == cand.QuestionID && q.Kind == model.QuestionDone && q.Objective == fresh.obj.ID && approved(q.Answer) {
+				stillApproved = true
+				break
+			}
+		}
+		if !stillApproved {
+			return nil
+		}
+		fst := &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: now}
+		fScope := completionScopeDigest(fresh, cand.IntegrationRef, scratch, fresh.activeCompletionDispositions(), projCfg)
+		if fScope != cand.ScopeDigest {
+			return nil
+		}
+		intent := ObjectiveIntegrationIntent{
+			Version:        1,
+			OperationID:    opID,
+			CandidateID:    cand.CandidateID,
+			QuestionID:     cand.QuestionID,
+			IntegrationSHA: cand.IntegrationSHA,
+			PrimaryRef:     primaryRef,
+			PrimaryBefore:  primaryBefore,
+			ScopeDigest:    cand.ScopeDigest,
+		}
+		if err := fst.event("objective:"+fresh.obj.ID, EventObjectiveIntegrationIntent, intent); err != nil {
+			return err
+		}
+		committedIntent = true
+		return nil
+	})
+	if err != nil || !committedIntent {
+		return err
+	}
+
+	// Single atomic CAS ref update OUTSIDE SQLite write tx.
+	if err := updateRefCAS(ctx, s.project.RepoPath, primaryRef, cand.IntegrationSHA, primaryBefore); err != nil {
+		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "update_ref_failed", err.Error(), now)
+	}
+
+	// Finalize objective state in short TopLevelWriteTx.
+	return db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+		fresh, err := loadSnap(tx, db, objectiveID)
+		if err != nil {
+			return err
+		}
+		if fresh.obj.Status == model.ObjectiveDone {
+			return nil
+		}
+		fresh.obj.Status = model.ObjectiveDone
+		if err := db.UpdateObjective(tx, &fresh.obj); err != nil {
+			return err
+		}
+		receipt := map[string]any{
+			"branch":          fresh.obj.IntegrationBranch,
+			"repo":            fresh.project.RepoPath,
+			"candidate_id":    cand.CandidateID,
+			"operation_id":    opID,
+			"integration_sha": cand.IntegrationSHA,
+			"primary_ref":     primaryRef,
+		}
+		raw, err := json.Marshal(receipt)
+		if err != nil {
+			return err
+		}
+		return db.AppendEvent(tx, &model.Event{
+			Entity: "objective:" + fresh.obj.ID,
+			Type:   EventObjectiveMergedLocal,
+			Data:   raw,
+			TS:     now.UTC(),
+		})
+	})
+}
+
+func recordIntegrationDiagnostic(ctx context.Context, db *store.Store, objectiveID, candidateID, reason, detail string, now time.Time) error {
+	return db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+		raw, err := json.Marshal(map[string]string{
+			"candidate_id": candidateID,
+			"reason":       reason,
+			"detail":       detail,
+		})
+		if err != nil {
+			return err
+		}
+		return db.AppendEvent(tx, &model.Event{
+			Entity: "objective:" + objectiveID,
+			Type:   EventObjectiveIntegrationDiagnostic,
+			Data:   raw,
+			TS:     now.UTC(),
+		})
+	})
+}
+
+func comparisonEventSequencesEqual(a, b []model.Event) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Type != b[i].Type {
+			return false
+		}
+	}
+	return true
 }
 
 func comparisonResumeDiagnostic(obj model.Objective) error {
@@ -281,15 +830,23 @@ func comparisonResumeDiagnostic(obj model.Objective) error {
 }
 
 type step struct {
-	ctx                  context.Context
-	db                   *store.Store
-	home                 string
-	cfg                  Config
-	snap                 *snap
-	notices              []Notice
-	now                  time.Time
-	completionReserved   bool
-	comparisonDiagnostic error
+	ctx                   context.Context
+	db                    *store.Store
+	home                  string
+	cfg                   Config
+	snap                  *snap
+	notices               []Notice
+	now                   time.Time
+	completionReserved    bool
+	comparisonDiagnostic  error
+	pendingComparisonTest **pendingComparisonRequalification
+}
+
+type pendingComparisonRequalification struct {
+	approvalID string
+	pin        comparisonAcceptancePin
+	custody    comparisonExemption
+	excluded   []string
 }
 
 type snap struct {

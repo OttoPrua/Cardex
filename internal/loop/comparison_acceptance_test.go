@@ -317,7 +317,7 @@ fi`
 	original := gitSHA(t, repo, "integration")
 	q := pendingComparisonApproval(t, f, original, "")
 	approveComparisonFixture(t, f, q)
-	newOID := changeComparisonIntegration(t, repo, "changed-acceptance", "fixture\n")
+	_ = changeComparisonIntegration(t, repo, "changed-acceptance", "fixture\n")
 	f.step() // Persist old approval invalidation first.
 	release := func() { _ = os.WriteFile(resume, []byte("release"), 0o600) }
 	defer release()
@@ -342,16 +342,18 @@ fi`
 		t.Fatal(err)
 	}
 	db := api2OpenFixtureDatabase(t, f.home)
-	_, err = db.ExecContext(ctx, "UPDATE cards SET deps=? WHERE id=?", string(raw), dependent.ID)
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "locked") {
-		t.Fatalf("concurrent graph writer bypassed the requalification reservation: %v", err)
+	if _, err = db.ExecContext(ctx, "UPDATE cards SET deps=? WHERE id=?", string(raw), dependent.ID); err != nil {
+		t.Fatalf("concurrent graph writer was blocked by out-of-tx requalification acceptance: %v", err)
 	}
 	release()
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	if pending := pendingComparisonApproval(t, f, newOID, q.ID); pending.Answer != "" || gitSHA(t, repo, "main") != main {
-		t.Fatal("exact acceptance itself merged or required no fresh answer")
+	if gitSHA(t, repo, "main") != main {
+		t.Fatal("invalidated acceptance merged main")
+	}
+	if len(questionsKind(f, model.QuestionDone)) != 1 {
+		t.Fatalf("concurrent deps edit did not invalidate stale acceptance result: questions=%d", len(questionsKind(f, model.QuestionDone)))
 	}
 }
 

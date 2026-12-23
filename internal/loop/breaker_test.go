@@ -669,7 +669,7 @@ func TestDevStepDone(t *testing.T) {
 		}
 	})
 
-	t.Run("approval merges the integration branch locally and never pushes", func(t *testing.T) {
+	t.Run("manual default leaves approved candidate for operator confirmation", func(t *testing.T) {
 		repo, mainSHA := integrationRepo(t)
 		f := readyDone(t, repo)
 		f.step()
@@ -679,6 +679,9 @@ func TestDevStepDone(t *testing.T) {
 		got := questionsKind(f, model.QuestionDone)
 		if len(got) != 1 || got[0].Answer != "" || got[0].Scope != f.obj.ID {
 			t.Fatalf("questions %+v", got)
+		}
+		if len(f.events(EventObjectiveCompletionCandidate)) != 1 {
+			t.Fatalf("expected 1 completion candidate event, got %d", len(f.events(EventObjectiveCompletionCandidate)))
 		}
 		if gitSHA(t, repo, "main") != mainSHA {
 			t.Fatal("main moved before approval")
@@ -709,12 +712,67 @@ func TestDevStepDone(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.step()
+		if f.objective().Status != model.ObjectiveDoneCandidate || len(f.events("merged_local")) != 0 {
+			t.Fatalf("manual default auto-merged: status %s events %+v", f.objective().Status, f.events("merged_local"))
+		}
+		if gitSHA(t, repo, "main") != mainSHA {
+			t.Fatal("manual default moved main")
+		}
+		// Operator confirmation before integrating fails ancestry check (D-16).
+		if _, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, "", "operator"); err == nil {
+			t.Fatal("confirm succeeded before approved SHA was integrated into main")
+		}
+		// Operator merges locally, then confirms.
+		gitRun(t, repo, "checkout", "main")
+		gitRun(t, repo, "merge", "--no-edit", f.obj.IntegrationBranch)
+		if _, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, "", "operator"); err != nil {
+			t.Fatalf("confirm after manual merge failed: %v", err)
+		}
 		if f.objective().Status != model.ObjectiveDone || len(f.events("merged_local")) != 1 {
 			t.Fatalf("status %s events %+v", f.objective().Status, f.events("merged_local"))
 		}
-		if gitSHA(t, repo, "main") == mainSHA {
-			t.Fatal("approved merge left main unchanged")
+		marker, err := os.ReadFile(filepath.Join(repo, "marker"))
+		if err != nil || !strings.Contains(string(marker), "ok") {
+			t.Fatalf("marker %q %v", marker, err)
 		}
+	})
+
+	t.Run("auto_after_approval fast-forwards detached primary branch and never pushes", func(t *testing.T) {
+		repo, mainSHA := integrationRepo(t)
+		f := readyDone(t, repo)
+		// Detach HEAD in repo so refs/heads/main is not checked out in any worktree (D-15).
+		gitRun(t, repo, "checkout", "--detach", mainSHA)
+		cfgBody := `{"objective_completion":{"projects":{"` + f.obj.Project + `":{"integration":"auto_after_approval","primary_branch":"main","acceptance_timeout":"2m"}}}}`
+		if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.step()
+		if f.objective().Status != model.ObjectiveDoneCandidate {
+			t.Fatalf("status %s", f.objective().Status)
+		}
+		got := questionsKind(f, model.QuestionDone)
+		if len(got) != 1 || got[0].Answer != "" {
+			t.Fatalf("questions %+v", got)
+		}
+		if gitSHA(t, repo, "main") != mainSHA {
+			t.Fatal("main moved before approval")
+		}
+		q := got[0]
+		q.Answer = "approve"
+		if err := f.db.UpdateQuestion(f.ctx, &q); err != nil {
+			t.Fatal(err)
+		}
+		f.step()
+		if f.objective().Status != model.ObjectiveDone || len(f.events("merged_local")) != 1 {
+			t.Fatalf("status %s events %+v", f.objective().Status, f.events("merged_local"))
+		}
+		if len(f.events(EventObjectiveIntegrationIntent)) != 1 {
+			t.Fatalf("expected 1 integration intent event, got %d", len(f.events(EventObjectiveIntegrationIntent)))
+		}
+		if gitSHA(t, repo, "main") != gitSHA(t, repo, f.obj.IntegrationBranch) {
+			t.Fatalf("main %s != integration %s", gitSHA(t, repo, "main"), gitSHA(t, repo, f.obj.IntegrationBranch))
+		}
+		gitRun(t, repo, "checkout", "main")
 		marker, err := os.ReadFile(filepath.Join(repo, "marker"))
 		if err != nil || !strings.Contains(string(marker), "ok") {
 			t.Fatalf("marker %q %v", marker, err)

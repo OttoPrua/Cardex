@@ -146,7 +146,10 @@ func probeNativeModel(ctx context.Context, adapter runner.Runner, name string) s
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(modelProbePrompt + "\n")
 	cmd.Env = proc.CompatibleChildEnv(call, append(os.Environ(), env...))
-	wrapped, err := sandbox.Wrap(cmd, append([]string{dir}, adapter.WritablePaths()...))
+	wrapped, err := sandbox.WrapScoped(cmd, sandbox.Scope{
+		FixedRoots:  []string{dir},
+		RunnerRoots: adapter.WritablePaths(),
+	})
 	if err != nil {
 		return "probe_sandbox_unavailable"
 	}

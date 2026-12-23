@@ -3,6 +3,7 @@ package sandbox
 import (
 	"encoding/json"
 	"os/exec"
+	"runtime"
 	"sync"
 )
 
@@ -29,25 +30,37 @@ func Consume(cmd *exec.Cmd) []Event {
 	return ev
 }
 
-// Skip returns cmd unchanged and records one sandbox_skipped event.
-// Non-macOS Wrap calls this.
+// Skip returns cmd unchanged and records one structured sandbox_skipped event.
+// Non-macOS Wrap and WrapScoped call this.
 func Skip(cmd *exec.Cmd) (*exec.Cmd, error) {
-	return skipWith(cmd, "sandbox skipped: not macOS")
+	return skipWith(cmd, map[string]any{
+		"message":             "sandbox skipped: not macOS",
+		"platform":            runtime.GOOS,
+		"requested_isolation": "cardex",
+		"effective_isolation": "none",
+		"degraded":            true,
+		"reason":              "platform_unsupported",
+	})
 }
 
 // Off returns cmd unchanged for a card created with sandbox off and records one
-// sandbox_skipped event saying so.
+// structured sandbox_skipped event saying so.
 func Off(cmd *exec.Cmd) (*exec.Cmd, error) {
-	return skipWith(cmd, "sandbox off: card runs outside the Cardex sandbox")
+	return skipWith(cmd, map[string]any{
+		"message":             "sandbox off: card runs outside the Cardex sandbox",
+		"platform":            runtime.GOOS,
+		"requested_isolation": "off",
+		"effective_isolation": "none",
+		"degraded":            false,
+		"reason":              "explicit_off",
+	})
 }
 
-func skipWith(cmd *exec.Cmd, message string) (*exec.Cmd, error) {
+func skipWith(cmd *exec.Cmd, fields map[string]any) (*exec.Cmd, error) {
 	if cmd == nil {
 		return nil, osErrNil
 	}
-	payload, _ := json.Marshal(map[string]string{
-		"message": message,
-	})
+	payload, _ := json.Marshal(fields)
 	note(cmd, Event{Type: "sandbox_skipped", Data: string(payload)})
 	return cmd, nil
 }

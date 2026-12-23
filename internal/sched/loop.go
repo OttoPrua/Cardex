@@ -354,8 +354,11 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				excerpt = "host lost"
 			}
 			res := harvest.Result{Outcome: model.OutcomeNoOutput, Excerpt: excerpt}
-			if attempt.ErrorClass == model.ErrorSubscriptionExhausted {
+			switch attempt.ErrorClass {
+			case model.ErrorSubscriptionExhausted:
 				res.Outcome, res.ErrorClass = model.OutcomeSubscriptionExhausted, attempt.ErrorClass
+			case model.ErrorLaunchFailed:
+				res.Outcome, res.ErrorClass = model.OutcomeLaunchFailed, attempt.ErrorClass
 			}
 			if err := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, card, attempt, 1, nil)); err != nil {
 				_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, err)

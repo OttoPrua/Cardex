@@ -31,6 +31,7 @@ const (
 	ActionContinue        Action = "continue"
 	ActionVoid            Action = "void"
 	ActionAbsorb          Action = "absorb"
+	ActionLaunchBackoff   Action = "launch_backoff"
 )
 
 // noOutputQuestion opens the question after a second no-output attempt.
@@ -42,6 +43,7 @@ type History struct {
 	NoOutput           int
 	SameChannelRetries int
 	BudgetLimited      int
+	LaunchFailures     int
 }
 
 // Decision is the pure disposition for one attempt. Applying it is DevStep's job.
@@ -156,6 +158,20 @@ func Decide(card model.Card, outcome model.Outcome, excerpt string, reworkLimit,
 			QuestionText: "attempt voided after a hard-line violation",
 			NeedsInput:   true,
 		}
+	case model.OutcomeLaunchFailed:
+		if hist.LaunchFailures+1 >= 3 {
+			text := "launch failed 3 consecutive times"
+			if s := strings.TrimSpace(excerpt); s != "" {
+				text += ": " + s
+			}
+			return Decision{
+				Action:       ActionQuestion,
+				QuestionKind: model.QuestionCustom,
+				QuestionText: text,
+				NeedsInput:   true,
+			}
+		}
+		return Decision{Action: ActionLaunchBackoff}
 	default:
 		return Decision{}
 	}

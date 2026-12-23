@@ -56,7 +56,7 @@ func OpenForWrite(path string) (*Store, error) {
 }
 
 func open(path string, backupBeforeWrite bool) (*Store, error) {
-	return openWithSnapshot(path, backupBeforeWrite, (*Store).backup)
+	return openStore(path, backupBeforeWrite, false, nil)
 }
 
 func openWithSnapshot(path string, backupBeforeWrite bool, snapshot func(*Store, context.Context, string) error) (*Store, error) {
@@ -71,8 +71,10 @@ func OpenTierUpgrade(path string) (*Store, error) {
 	} else if !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, errors.New("tier upgrade requires an initialized database")
 	}
-	return openStore(path, false, true, (*Store).backup)
+	return openStore(path, false, true, nil)
 }
+
+type migrationBackupFunc func(ctx context.Context, fromSchema, toSchema int, reason string) error
 
 func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*Store, context.Context, string) error) (*Store, error) {
 
@@ -86,6 +88,10 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return nil, err
 	}
+	layout, err := roots.LoadChecked(filepath.Dir(abs))
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
 	// SQLite can return SQLITE_BUSY immediately while the new file and WAL mode are created, before busy_timeout applies. Hold an exclusive lock across that setup.
 	lockPath := abs + ".lock"
 	unlock, err := lockExclusive(lockPath)
@@ -98,7 +104,7 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 		}
 	}()
 
-	backupDir := roots.Load(filepath.Dir(abs)).BackupsDir
+	backupDir := layout.BackupsDir
 	if tierUpgrade && backupDir == "" {
 		backupDir = filepath.Join(filepath.Dir(abs), "backups")
 	}
@@ -126,11 +132,16 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
 	s := &Store{db: db, path: abs}
-	var migrationBackup func(context.Context) error
+	var migrationBackup migrationBackupFunc
 	var backedUp bool
 	if backupDir != "" {
-		migrationBackup = func(ctx context.Context) error {
-			err := snapshot(s, ctx, backupDir)
+		migrationBackup = func(ctx context.Context, fromSchema, toSchema int, reason string) error {
+			var err error
+			if snapshot != nil {
+				err = snapshot(s, ctx, backupDir)
+			} else {
+				_, err = s.createBackup(ctx, backupDir, migrationBackupPrefix(fromSchema, toSchema, reason), time.Now().UTC(), systemBackupPersistence())
+			}
 			backedUp = err == nil
 			return err
 		}
@@ -143,9 +154,16 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	if backupBeforeWrite && backupDir != "" && !backedUp {
 		// A normal online backup does not need the exclusive setup lock
 		// or a SQLite write lock during copy, verification, or file sync.
+		// Release <abs>.lock before acquiring <abs>.backup.lock.
 		unlock()
 		unlock = nil
-		if err := snapshot(s, context.Background(), backupDir); err != nil {
+		var err error
+		if snapshot != nil {
+			err = snapshot(s, context.Background(), backupDir)
+		} else {
+			_, err = s.backupIfDue(context.Background(), backupDir, time.Now().UTC(), systemBackupPersistence())
+		}
+		if err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("backup before database write: %w", err)
 		}
@@ -443,7 +461,7 @@ func (s *Store) q(ctx context.Context) execer {
 	return s.db
 }
 
-func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Context) error, tierUpgrade bool) error {
+func (s *Store) migrate(ctx context.Context, beforeMigration migrationBackupFunc, tierUpgrade bool) error {
 	// BEGIN IMMEDIATE takes the write lock before the version is read again, so a
 	// later opener skips DDL that an earlier opener already committed.
 	conn, err := s.db.Conn(ctx)
@@ -510,7 +528,13 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 		}
 	}
 	if (current < latestSchema || missingScratch || scratchOnlyV8 || missingStrictFence) && beforeMigration != nil {
-		if err := beforeMigration(ctx); err != nil {
+		reason := ""
+		if tierUpgrade {
+			reason = "tier"
+		} else if current == latestSchema && (missingScratch || scratchOnlyV8 || missingStrictFence) {
+			reason = "repair"
+		}
+		if err := beforeMigration(ctx, current, latestSchema, reason); err != nil {
 			return fmt.Errorf("backup before schema write: %w", err)
 		}
 	}

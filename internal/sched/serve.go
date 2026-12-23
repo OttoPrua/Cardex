@@ -2,16 +2,17 @@ package sched
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/board"
+	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -81,6 +82,8 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 		fmt.Fprintf(w, "serve listening %s\n", ln.Addr())
 	}
 	runner := New(home)
+	stopBackup := startBackupSchedule(ctx, home, now)
+	defer stopBackup()
 	stopJobs := startNativeSchedules(ctx, home)
 	defer stopJobs()
 	return serveTicks(ctx, runner, now, wait, os.Stderr)
@@ -161,24 +164,66 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 	return nil
 }
 
-// serveStartup opens the database and, when config.json exists, checks that
-// it parses. A missing config file keeps the current default-schedule path.
+// serveStartup checks config.json before opening the database so corrupt
+// configuration cannot bypass backup protection during migration.
 func serveStartup(home string) error {
+	if _, err := roots.LoadChecked(home); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	db, err := store.Open(filepath.Join(home, "cardex.db"))
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
 	db.Close()
-	path := filepath.Join(home, "config.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("config: %w", err)
-	}
-	if !json.Valid(data) {
-		return fmt.Errorf("config: cannot parse %s", path)
-	}
 	return nil
+}
+
+const serveBackupCheckInterval = 10 * time.Minute
+
+func startBackupSchedule(ctx context.Context, home string, now func() time.Time) func() {
+	if now == nil {
+		now = time.Now
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runBackupCheck := func() {
+			db, err := store.Open(filepath.Join(home, "cardex.db"))
+			if err != nil {
+				logBackupDegraded(runCtx, err)
+				return
+			}
+			_, err = db.BackupIfDue(runCtx, now())
+			_ = db.Close()
+			if err != nil && runCtx.Err() == nil {
+				logBackupDegraded(runCtx, err)
+			}
+		}
+		runBackupCheck()
+		ticker := time.NewTicker(serveBackupCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				runBackupCheck()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+func logBackupDegraded(ctx context.Context, err error) {
+	line := fmt.Sprintf("serve backup state=degraded err=%v\n", err)
+	if w := serveWriter(ctx); w != nil {
+		fmt.Fprint(w, line)
+	} else {
+		fmt.Fprint(os.Stderr, line)
+	}
 }

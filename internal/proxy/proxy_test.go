@@ -129,3 +129,42 @@ func TestCheck(t *testing.T) {
 		t.Fatal("direct must not be dialed")
 	}
 }
+
+func TestChannelsOnlyConfig(t *testing.T) {
+	home := writeConfig(t, `{"proxy":{"channels":{"agy":"http://10.0.0.2:7890","grok":"socks5://10.0.0.3:1080"}}}`)
+	t.Setenv("HTTPS_PROXY", "http://inherited:9999")
+	t.Setenv("https_proxy", "http://inherited:9999")
+
+	agy := envMap(mustEnv(t, home, "agy"))
+	if agy["HTTPS_PROXY"] != "http://10.0.0.2:7890" || agy["ALL_PROXY"] != "http://10.0.0.2:7890" {
+		t.Fatalf("agy override: %v", agy)
+	}
+	grok := envMap(mustEnv(t, home, "grok"))
+	if grok["HTTPS_PROXY"] != "socks5://10.0.0.3:1080" || grok["ALL_PROXY"] != "socks5://10.0.0.3:1080" {
+		t.Fatalf("grok socks override: %v", grok)
+	}
+
+	unlisted := mustEnv(t, home, "codex")
+	if len(unlisted) != 8 {
+		t.Fatalf("unlisted direct must set all 8 keys, got %v", unlisted)
+	}
+	for k, v := range envMap(unlisted) {
+		if v != "" {
+			t.Fatalf("unlisted channel must clear %s, got %q", k, v)
+		}
+	}
+
+	def := mustEnv(t, home, "")
+	for k, v := range envMap(def) {
+		if v != "" {
+			t.Fatalf("default route without top-level proxy must clear %s, got %q", k, v)
+		}
+	}
+	cfg, ok, err := Load(home)
+	if err != nil || !ok {
+		t.Fatalf("Load ok=%v err=%v", ok, err)
+	}
+	if got := cfg.For("codex").Describe(); got != "direct" {
+		t.Fatalf("unlisted describe=%q, want direct", got)
+	}
+}

@@ -128,7 +128,7 @@ func (h *Home) currentLocked(ctx context.Context) ([]model.Positioning, error) {
 	if err != nil {
 		return nil, err
 	}
-	var content, versioned []model.Positioning
+	var content []model.Positioning
 	err = h.db.WithTx(ctx, func(ctx context.Context) error {
 		var err error
 		content, err = h.db.ListPositioning(ctx)
@@ -138,24 +138,12 @@ func (h *Home) currentLocked(ctx context.Context) ([]model.Positioning, error) {
 		if currentAfterContent != nil {
 			currentAfterContent()
 		}
-		versioned, err = h.db.ListPositioning(ctx)
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return h.rowsFromSnapshot(sharedSnapshot(content, versioned), published)
-}
-
-// sharedSnapshot is one committed positioning table. The two reads share a
-// transaction. If they still disagree, the earlier read is kept whole so older
-// rows are not stamped with a newer version and a pre-publish row read is not
-// paired with a post-publish version.
-func sharedSnapshot(content, versioned []model.Positioning) []model.Positioning {
-	if samePositioningSnapshot(content, versioned) {
-		return versioned
-	}
-	return content
+	return h.rowsFromSnapshot(content, published)
 }
 
 func samePositioningSnapshot(a, b []model.Positioning) bool {

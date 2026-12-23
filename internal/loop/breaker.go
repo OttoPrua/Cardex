@@ -373,7 +373,7 @@ func applyBlockedReviewRecovery(cfg *Config, raw json.RawMessage) {
 
 func knownTop(key string) bool {
 	switch key {
-	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection":
+	case "loop", "positioning", "engines", "unknown_quota", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
 		return true
 	default:
 		return false

@@ -21,20 +21,35 @@ var deviceLiterals = []string{
 	"/dev/stderr",
 }
 
-// Profile is the seatbelt profile for writable paths.
+// Profile is the seatbelt profile for writable paths, treating all of them as
+// fixed roots (no child symlink expansion).
 // Read is allowed by default, network is allowed, and writes are limited to
-// writable, TMPDIR, /tmp, and the /dev nodes above. Paths are expanded through
-// symlinks so a /tmp alias and its /private/tmp target are both covered.
-// Immediate symlink children of an existing writable directory are followed
-// one level so a relocated subdirectory remains writable.
+// writable, TMPDIR, /tmp, and the /dev nodes above.
 func Profile(writable []string) string {
+	return formatProfile(profileWritePathsScoped(Scope{FixedRoots: writable}))
+}
+
+// ProfileScoped builds the seatbelt profile for scope.
+// FixedRoots are never scanned for child symlinks, and any FixedRoot whose own
+// final path component is a symlink is rejected (system prefix aliases such as
+// /var -> /private/var remain allowed).
+// RunnerRoots expand only explicit Relocations verified by the filesystem and
+// protectedWriteTarget.
+func ProfileScoped(scope Scope) (string, error) {
+	if err := checkFixedRoots(scope.FixedRoots); err != nil {
+		return "", err
+	}
+	return formatProfile(profileWritePathsScoped(scope)), nil
+}
+
+func formatProfile(paths []string) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
 	b.WriteString("(allow default)\n")
 	b.WriteString("(allow file-read*)\n")
 	b.WriteString("(allow network*)\n")
 	b.WriteString("(deny file-write*)\n")
-	for _, p := range profileWritePaths(writable) {
+	for _, p := range paths {
 		fmt.Fprintf(&b, "(allow file-write* (subpath %s))\n", sbString(p))
 	}
 	for _, dev := range deviceLiterals {
@@ -45,7 +60,24 @@ func Profile(writable []string) string {
 	return b.String()
 }
 
-func profileWritePaths(writable []string) []string {
+func checkFixedRoots(roots []string) error {
+	for _, p := range roots {
+		if p == "" {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			continue
+		}
+		info, err := os.Lstat(abs)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("sandbox: fixed root %q is a symlink", p)
+		}
+	}
+	return nil
+}
+
+func profileWritePathsScoped(scope Scope) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(paths []string) {
@@ -57,12 +89,106 @@ func profileWritePaths(writable []string) []string {
 			out = append(out, p)
 		}
 	}
-	// Scan declared writable roots for relocated children. TMPDIR and /tmp
-	// stay on root expansion only: they are large, and a symlink planted
-	// there must not widen the write list.
-	add(expandPaths(writable))
-	add(expandRoots(append([]string{}, os.TempDir(), "/tmp")))
+	add(expandRoots(scope.FixedRoots))
+	add(expandRoots(scope.RunnerRoots))
+	home := userHomeDir()
+	for _, rel := range scope.Relocations {
+		if forms, ok := resolveApprovedRelocation(rel, scope.RunnerRoots, scope.FixedRoots, scope.CardexHome, home); ok {
+			add(forms)
+		}
+	}
+	add(expandRoots([]string{os.TempDir(), "/tmp"}))
 	return out
+}
+
+func profileWritePaths(writable []string) []string {
+	return profileWritePathsScoped(Scope{FixedRoots: writable})
+}
+
+func resolveApprovedRelocation(rel Relocation, runnerRoots, fixedRoots []string, cardexHome, userHome string) ([]string, bool) {
+	if rel.Source == "" || rel.Target == "" {
+		return nil, false
+	}
+	if !filepath.IsAbs(rel.Source) || !filepath.IsAbs(rel.Target) {
+		return nil, false
+	}
+	srcClean := filepath.Clean(rel.Source)
+	tgtClean := filepath.Clean(rel.Target)
+	srcForms := pathForms(srcClean)
+	matchedRoot := matchingRunnerRoot(srcForms, runnerRoots)
+	if matchedRoot == "" {
+		return nil, false
+	}
+	if overlapsAnyRoot(srcForms, fixedRoots) {
+		return nil, false
+	}
+	info, err := os.Lstat(srcClean)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return nil, false
+	}
+	realSrc, err := filepath.EvalSymlinks(srcClean)
+	if err != nil {
+		return nil, false
+	}
+	realTgt, err := filepath.EvalSymlinks(tgtClean)
+	if err != nil {
+		return nil, false
+	}
+	srcStat, err := os.Stat(realSrc)
+	if err != nil {
+		return nil, false
+	}
+	tgtStat, err := os.Stat(realTgt)
+	if err != nil || !tgtStat.IsDir() {
+		return nil, false
+	}
+	if !os.SameFile(srcStat, tgtStat) {
+		return nil, false
+	}
+	if protectedWriteTarget(realTgt, matchedRoot, cardexHome, userHome) {
+		return nil, false
+	}
+	return pathForms(realTgt), true
+}
+
+func matchingRunnerRoot(srcForms, runnerRoots []string) string {
+	for _, root := range runnerRoots {
+		if root == "" {
+			continue
+		}
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		for _, rf := range pathForms(abs) {
+			for _, sf := range srcForms {
+				if isSameOrUnder(sf, rf) {
+					return abs
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func overlapsAnyRoot(srcForms, roots []string) bool {
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		for _, rf := range pathForms(abs) {
+			for _, sf := range srcForms {
+				if isSameOrUnder(sf, rf) || isSameOrUnder(rf, sf) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func expandPaths(paths []string) []string {
@@ -220,25 +346,37 @@ func coveredBy(path string, allowed []string) bool {
 	return false
 }
 
-func unsafeWritableTarget(target, root, home string) bool {
-	targetForms := pathForms(target)
+func protectedWriteTarget(candidate, sourceRoot, cardexHome, userHome string) bool {
+	targetForms := pathForms(candidate)
 	if len(targetForms) == 0 {
 		return true
 	}
-	rootForms := pathForms(root)
-	homeForms := pathForms(home)
-	protectedForms := protectedRootForms()
+	var rootForms []string
+	if sourceRoot != "" {
+		rootForms = pathForms(sourceRoot)
+	}
+	homeForms := pathForms(userHome)
+	exactBanned := protectedExactForms()
+	subtreeBanned := protectedSubtreeForms(userHome, cardexHome)
 	for _, t := range targetForms {
 		if t == "" || t == string(filepath.Separator) {
 			return true
 		}
-		for _, banned := range protectedForms {
+		if isVolumeRoot(t) {
+			return true
+		}
+		for _, banned := range exactBanned {
 			if t == banned {
 				return true
 			}
 		}
 		for _, h := range homeForms {
 			if t == h {
+				return true
+			}
+		}
+		for _, banned := range subtreeBanned {
+			if isSameOrUnder(t, banned) {
 				return true
 			}
 		}
@@ -251,7 +389,19 @@ func unsafeWritableTarget(target, root, home string) bool {
 	return false
 }
 
-func protectedRootForms() []string {
+// isVolumeRoot matches /Volumes/<single-volume-name> using exact equality semantics.
+// Subdirectories such as /Volumes/Storage/CardexData must remain allowed.
+func isVolumeRoot(p string) bool {
+	clean := filepath.Clean(p)
+	const prefix = "/Volumes/"
+	if !strings.HasPrefix(clean, prefix) {
+		return false
+	}
+	rest := clean[len(prefix):]
+	return rest != "" && !strings.ContainsRune(rest, filepath.Separator)
+}
+
+func protectedExactForms() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, p := range []string{string(filepath.Separator), "/Users", "/Volumes"} {
@@ -264,6 +414,32 @@ func protectedRootForms() []string {
 		}
 	}
 	return out
+}
+
+func protectedSubtreeForms(userHome, cardexHome string) []string {
+	raw := []string{"/System", "/Library", "/etc", "/private/etc"}
+	if userHome != "" {
+		raw = append(raw, filepath.Join(userHome, ".ssh"))
+	}
+	if cardexHome != "" {
+		raw = append(raw, cardexHome)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range raw {
+		for _, form := range pathForms(p) {
+			if form == "" || seen[form] {
+				continue
+			}
+			seen[form] = true
+			out = append(out, form)
+		}
+	}
+	return out
+}
+
+func unsafeWritableTarget(target, root, home string) bool {
+	return protectedWriteTarget(target, root, "", home)
 }
 
 func isAncestorOrSame(ancestor, path string) bool {

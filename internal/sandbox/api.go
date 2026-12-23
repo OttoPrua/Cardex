@@ -25,17 +25,27 @@ func outerSandbox() bool {
 	return testingTesting() && os.Getenv("CARDEX_OUTER_SANDBOX") == "1"
 }
 
-// Wrap returns cmd restricted to the writable paths.
+// Wrap returns cmd restricted to the writable paths, treating all of them as
+// fixed roots (no child symlink expansion).
 // On non-macOS the command is not wrapped and one sandbox_skipped event is recorded.
 // A test process with CARDEX_OUTER_SANDBOX=1 takes that same path. A production binary ignores the variable.
 func Wrap(cmd *exec.Cmd, writable []string) (*exec.Cmd, error) {
+	return WrapScoped(cmd, Scope{FixedRoots: writable})
+}
+
+// WrapScoped returns cmd restricted according to scope.
+// FixedRoots never expand child symlinks; RunnerRoots expand only explicit
+// Relocations verified against the filesystem and protection rules.
+// On Darwin, normal wrapping records zero events.
+// On non-macOS the command is not wrapped and one structured sandbox_skipped event is recorded.
+func WrapScoped(cmd *exec.Cmd, scope Scope) (*exec.Cmd, error) {
 	if cmd == nil {
 		return nil, errors.New("sandbox: nil command")
 	}
 	if outerSandbox() {
 		return Skip(cmd)
 	}
-	return wrapOS(cmd, writable)
+	return wrapOSScoped(cmd, scope)
 }
 
 // SkipDenialTest skips a test that asserts real sandbox-exec denial while this

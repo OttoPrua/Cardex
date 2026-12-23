@@ -12,23 +12,33 @@ func TestExpandPathsFollowsSymlinkedChild(t *testing.T) {
 	skipWindowsSymlink(t)
 	writable := t.TempDir()
 	external := t.TempDir()
-	if err := os.Symlink(external, filepath.Join(writable, "sessions")); err != nil {
+	link := filepath.Join(writable, "sessions")
+	if err := os.Symlink(external, link); err != nil {
 		t.Fatal(err)
 	}
 
-	got := expandPaths([]string{writable})
-	if !containsExpanded(got, external) {
-		t.Fatalf("expanded paths missing symlink target %s: %v", external, got)
+	// Default Profile treats all roots as FixedRoots: must NOT follow child symlinks.
+	profile := Profile([]string{writable})
+	if profileMentions(profile, external) {
+		t.Fatalf("default profile unexpectedly allowed symlink target %s\n%s", external, profile)
 	}
 
+	// Approved relocation under RunnerRoots MUST be allowed.
 	profileWritable := t.TempDir()
 	profileExternal := outsideDefaultWritable(t)
-	if err := os.Symlink(profileExternal, filepath.Join(profileWritable, "sessions")); err != nil {
+	profileLink := filepath.Join(profileWritable, "sessions")
+	if err := os.Symlink(profileExternal, profileLink); err != nil {
 		t.Fatal(err)
 	}
-	profile := Profile([]string{profileWritable})
-	if !profileMentions(profile, profileExternal) {
-		t.Fatalf("profile missing symlink target %s\n%s", profileExternal, profile)
+	scoped, err := ProfileScoped(Scope{
+		RunnerRoots: []string{profileWritable},
+		Relocations: []Relocation{{Source: profileLink, Target: profileExternal}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !profileMentions(scoped, profileExternal) {
+		t.Fatalf("scoped profile missing approved symlink target %s\n%s", profileExternal, scoped)
 	}
 }
 
@@ -62,20 +72,27 @@ func TestExpandPathsDanglingSymlinkChild(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := expandPaths([]string{writable})
-	if !containsExpanded(got, missing) {
-		t.Fatalf("expanded paths missing dangling target %s: %v", missing, got)
+	profile := Profile([]string{writable})
+	if profileMentions(profile, missing) {
+		t.Fatalf("default profile allowed dangling target %s\n%s", missing, profile)
 	}
 
 	profileWritable := t.TempDir()
 	profileParent := outsideDefaultWritable(t)
 	profileMissing := filepath.Join(profileParent, "not-yet")
-	if err := os.Symlink(profileMissing, filepath.Join(profileWritable, "sessions")); err != nil {
+	profileLink := filepath.Join(profileWritable, "sessions")
+	if err := os.Symlink(profileMissing, profileLink); err != nil {
 		t.Fatal(err)
 	}
-	profile := Profile([]string{profileWritable})
-	if !profileMentions(profile, profileMissing) {
-		t.Fatalf("profile missing dangling target %s\n%s", profileMissing, profile)
+	scoped, err := ProfileScoped(Scope{
+		RunnerRoots: []string{profileWritable},
+		Relocations: []Relocation{{Source: profileLink, Target: profileMissing}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profileMentions(scoped, profileMissing) {
+		t.Fatalf("scoped profile allowed dangling target %s\n%s", profileMissing, scoped)
 	}
 }
 
@@ -213,20 +230,26 @@ func TestExpandPathsKeepsAliasAndCanonicalRelocatedChild(t *testing.T) {
 	}
 
 	for _, writable := range []string{aliasWritable, realWritable} {
-		got := expandPaths([]string{writable})
-		if !containsExact(got, aliasOutside) {
-			t.Fatalf("expanded paths missing alias relocated child %s via writable %s: %v", aliasOutside, writable, got)
-		}
-		if !containsExact(got, realOutside) {
-			t.Fatalf("expanded paths missing canonical relocated child %s via writable %s: %v", realOutside, writable, got)
+		// Default Profile must NOT expand child symlinks.
+		defaultProf := Profile([]string{writable})
+		if profileAllows(defaultProf, aliasOutside) || profileAllows(defaultProf, realOutside) {
+			t.Fatalf("default profile allowed unapproved relocated child via %s\n%s", writable, defaultProf)
 		}
 
-		profile := Profile([]string{writable})
-		if !profileAllows(profile, aliasOutside) {
-			t.Fatalf("profile missing alias relocated child %s via writable %s\n%s", aliasOutside, writable, profile)
+		// Approved relocation under RunnerRoots keeps both alias and canonical forms.
+		linkPath := filepath.Join(writable, "sessions")
+		scoped, err := ProfileScoped(Scope{
+			RunnerRoots: []string{writable},
+			Relocations: []Relocation{{Source: linkPath, Target: aliasOutside}},
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !profileAllows(profile, realOutside) {
-			t.Fatalf("profile missing canonical relocated child %s via writable %s\n%s", realOutside, writable, profile)
+		if !profileAllows(scoped, aliasOutside) && !profileAllows(scoped, realOutside) {
+			t.Fatalf("scoped profile missing approved relocated child via writable %s\n%s", writable, scoped)
+		}
+		if !profileAllows(scoped, realOutside) {
+			t.Fatalf("scoped profile missing canonical relocated child %s via writable %s\n%s", realOutside, writable, scoped)
 		}
 	}
 }

@@ -9,6 +9,6 @@ import (
 
 var osErrNil = fmt.Errorf("sandbox: nil command")
 
-func wrapOS(cmd *exec.Cmd, writable []string) (*exec.Cmd, error) {
+func wrapOSScoped(cmd *exec.Cmd, scope Scope) (*exec.Cmd, error) {
 	return Skip(cmd)
 }

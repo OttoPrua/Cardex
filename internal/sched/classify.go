@@ -2,6 +2,8 @@ package sched
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/classify"
@@ -49,8 +51,28 @@ func (r *Runner) classifyBeforeRoute(ctx context.Context, db *store.Store, card 
 	}
 	if card.StrictComparison() {
 		// Do not send an explicit comparison's input to a side classifier.
-		card.Tier = model.DefaultTier(card.Kind)
-		return card, card.Tier, db.UpdateCard(ctx, &card)
+		err := db.WithWriteTx(ctx, func(ctx context.Context) error {
+			fresh, err := observedCard(ctx, db, card)
+			if err != nil {
+				return err
+			}
+			if !canDispatch(fresh) {
+				return errStrictAdmissionChanged
+			}
+			tier := model.DefaultTier(fresh.Kind)
+			if changed, err := db.SetUnassignedTier(ctx, fresh.ID, fresh.Status, tier); err != nil {
+				return err
+			} else if !changed {
+				return errStrictAdmissionChanged
+			}
+			fresh.Tier = tier
+			card = fresh
+			return nil
+		})
+		if err != nil {
+			return card, "", err
+		}
+		return card, card.Tier, nil
 	}
 	policy, err := db.StrictAttemptPolicy(ctx, card.Objective)
 	if err != nil {
@@ -58,22 +80,36 @@ func (r *Runner) classifyBeforeRoute(ctx context.Context, db *store.Store, card 
 	}
 	if policy != nil {
 		err := db.WithWriteTx(ctx, func(ctx context.Context) error {
-			fresh, err := observedStrictCard(ctx, db, card)
+			fresh, err := observedCard(ctx, db, card)
 			if err != nil {
 				return err
 			}
 			if !canDispatch(fresh) {
 				return errStrictAdmissionChanged
 			}
-			fresh.Tier = model.DefaultTier(fresh.Kind)
-			if err := db.UpdateCard(ctx, &fresh); err != nil {
+			currentPolicy, err := db.StrictAttemptPolicy(ctx, fresh.Objective)
+			if err != nil {
 				return err
 			}
+			if currentPolicy == nil {
+				return errStrictAdmissionChanged
+			}
+			tier := model.DefaultTier(fresh.Kind)
+			if changed, err := db.SetUnassignedTier(ctx, fresh.ID, fresh.Status, tier); err != nil {
+				return err
+			} else if !changed {
+				return errStrictAdmissionChanged
+			}
+			fresh.Tier = tier
 			card = fresh
 			return nil
 		})
-		return card, card.Tier, err
+		if err != nil {
+			return card, "", err
+		}
+		return card, card.Tier, nil
 	}
+	before := card
 	var call classify.Call
 	if r != nil {
 		call = r.Classify
@@ -84,20 +120,53 @@ func (r *Runner) classifyBeforeRoute(ctx context.Context, db *store.Store, card 
 			return card, "", err
 		}
 	}
-	res, err := classify.Classify(withClassifyCard(ctx, card.ID), card, classify.Options{
+	res, err := classify.Classify(withClassifyCard(ctx, card.ID), before, classify.Options{
 		Channel: channelID,
 		Call:    call,
 	})
 	if err != nil {
-		return card, "", err
+		return before, "", err
 	}
 	tier := res.Tier
 	if !tier.Valid() || tier == model.TierNone {
-		tier = model.DefaultTier(card.Kind)
+		tier = model.DefaultTier(before.Kind)
 	}
-	card.Tier = tier
-	if err := db.UpdateCard(ctx, &card); err != nil {
-		return card, "", err
+	err = db.WithWriteTx(ctx, func(ctx context.Context) error {
+		fresh, err := observedCard(ctx, db, before)
+		if err != nil {
+			return err
+		}
+		if !canDispatch(fresh) {
+			return errStrictAdmissionChanged
+		}
+		obj, err := db.GetObjective(ctx, fresh.Objective)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errStrictAdmissionChanged
+		}
+		if err != nil {
+			return err
+		}
+		if obj.Status != model.ObjectiveActive {
+			return errStrictAdmissionChanged
+		}
+		currentPolicy, err := db.StrictAttemptPolicy(ctx, fresh.Objective)
+		if err != nil {
+			return err
+		}
+		if currentPolicy != nil {
+			return errStrictAdmissionChanged
+		}
+		if changed, err := db.SetUnassignedTier(ctx, fresh.ID, fresh.Status, tier); err != nil {
+			return err
+		} else if !changed {
+			return errStrictAdmissionChanged
+		}
+		fresh.Tier = tier
+		card = fresh
+		return nil
+	})
+	if err != nil {
+		return before, "", err
 	}
 	return card, tier, nil
 }

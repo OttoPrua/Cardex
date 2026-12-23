@@ -384,7 +384,49 @@ func (s *Store) SetUnassignedStrictTier(ctx context.Context, id string, tier mod
 	if tier == model.TierNone || !tier.Valid() {
 		return false, invalid("tier", tier)
 	}
-	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET tier=? WHERE id=? AND strict_deps=1 AND tier=''`, wireTier(tier), id)
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET tier=?, changed_at=? WHERE id=? AND strict_deps=1 AND tier=''`, wireTier(tier), formatTime(time.Now()), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := write.RowsAffected()
+	return n == 1, err
+}
+
+// SetUnassignedTier only updates the tier of a card still in expectedStatus
+// with an empty tier. It leaves claims and manual pins untouched.
+func (s *Store) SetUnassignedTier(ctx context.Context, id string, expectedStatus model.CardStatus, tier model.Tier) (bool, error) {
+	if tier == model.TierNone || !tier.Valid() {
+		return false, invalid("tier", tier)
+	}
+	if !expectedStatus.Valid() {
+		return false, invalid("card status", expectedStatus)
+	}
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET tier=?, changed_at=? WHERE id=? AND status=? AND tier=''`, wireTier(tier), formatTime(time.Now()), id, string(expectedStatus))
+	if err != nil {
+		return false, err
+	}
+	n, err := write.RowsAffected()
+	return n == 1, err
+}
+
+// FillEmptyCardBudget only fills soft/hard token budgets on a card still in
+// expectedStatus whose budgets are both zero. It leaves claims and manual pins untouched.
+func (s *Store) FillEmptyCardBudget(ctx context.Context, id string, expectedStatus model.CardStatus, budget model.Budget) (bool, error) {
+	if !expectedStatus.Valid() {
+		return false, invalid("card status", expectedStatus)
+	}
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET soft_tokens=?, hard_tokens=?, changed_at=? WHERE id=? AND status=? AND soft_tokens=0 AND hard_tokens=0`, budget.SoftTokens, budget.HardTokens, formatTime(time.Now()), id, string(expectedStatus))
+	if err != nil {
+		return false, err
+	}
+	n, err := write.RowsAffected()
+	return n == 1, err
+}
+
+// ReleaseCardBackoff promotes a waiting card back to ready only when its
+// wait_reason still matches expectedReason. It leaves claims and manual pins untouched.
+func (s *Store) ReleaseCardBackoff(ctx context.Context, id string, expectedReason string) (bool, error) {
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET status='ready', wait_reason='', wait_question_id='', changed_at=? WHERE id=? AND status='waiting' AND wait_reason=?`, formatTime(time.Now()), id, expectedReason)
 	if err != nil {
 		return false, err
 	}

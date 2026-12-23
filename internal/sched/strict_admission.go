@@ -14,9 +14,9 @@ import (
 
 var errStrictAdmissionChanged = errors.New("strict launch snapshot changed")
 
-// observedStrictCard verifies the complete definition (including claims,
+// observedCard verifies the complete definition (including claims,
 // prerequisites and stored status) while the caller holds the SQLite writer.
-func observedStrictCard(ctx context.Context, db *store.Store, before model.Card) (model.Card, error) {
+func observedCard(ctx context.Context, db *store.Store, before model.Card) (model.Card, error) {
 	current, err := db.GetCard(ctx, before.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return current, errStrictAdmissionChanged
@@ -24,14 +24,27 @@ func observedStrictCard(ctx context.Context, db *store.Store, before model.Card)
 	if err != nil {
 		return current, err
 	}
-	if !current.StrictDeps || !reflect.DeepEqual(current, before) {
+	if !reflect.DeepEqual(current, before) {
 		return current, errStrictAdmissionChanged
 	}
 	return current, nil
 }
 
-// writeObservedCard preserves the normal legacy write path. A strict
-// scheduler transition instead compares and writes under one writer lock.
+// observedStrictCard verifies the complete definition and requires StrictDeps
+// while the caller holds the SQLite writer.
+func observedStrictCard(ctx context.Context, db *store.Store, before model.Card) (model.Card, error) {
+	current, err := observedCard(ctx, db, before)
+	if err != nil {
+		return current, err
+	}
+	if !current.StrictDeps {
+		return current, errStrictAdmissionChanged
+	}
+	return current, nil
+}
+
+// writeObservedCard compares and writes under one SQLite writer lock so a
+// stale snapshot cannot overwrite a concurrent edit.
 func writeObservedCard(ctx context.Context, db *store.Store, before model.Card, after *model.Card) (bool, error) {
 	return withObservedCard(ctx, db, before, func(ctx context.Context) error {
 		return db.UpdateCard(ctx, after)
@@ -39,12 +52,15 @@ func writeObservedCard(ctx context.Context, db *store.Store, before model.Card, 
 }
 
 func withObservedCard(ctx context.Context, db *store.Store, before model.Card, write func(context.Context) error) (bool, error) {
-	if !before.StrictDeps {
-		return true, write(ctx)
-	}
 	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
-		if _, err := observedStrictCard(ctx, db, before); err != nil {
-			return err
+		if before.StrictDeps {
+			if _, err := observedStrictCard(ctx, db, before); err != nil {
+				return err
+			}
+		} else {
+			if _, err := observedCard(ctx, db, before); err != nil {
+				return err
+			}
 		}
 		return write(ctx)
 	})

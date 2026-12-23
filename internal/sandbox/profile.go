@@ -119,10 +119,32 @@ func expand(paths []string, scanChildren bool) []string {
 			if coveredBy(target, out) {
 				continue
 			}
-			add(target)
+			// Seatbelt may check either the alias or the resolved path, so a
+			// safe relocated child has to keep both forms on the allowlist.
+			for _, form := range pathForms(target) {
+				add(form)
+			}
 		}
 	}
 	return out
+}
+
+// pathForms returns the cleaned path and, when it can be resolved, the
+// canonical form. Ancestor, home, and coverage checks compare every form so a
+// /var alias and its /private/var target cannot slip past each other.
+func pathForms(p string) []string {
+	p = filepath.Clean(p)
+	if p == "" || p == "." {
+		return nil
+	}
+	forms := []string{p}
+	if real, ok := resolveExisting(p); ok {
+		real = filepath.Clean(real)
+		if real != "" && real != p {
+			forms = append(forms, real)
+		}
+	}
+	return forms
 }
 
 // symlinkChildTargets lists resolved targets of immediate symlink children.
@@ -182,39 +204,66 @@ func isSymlink(path string, entry os.DirEntry) bool {
 }
 
 func coveredBy(path string, allowed []string) bool {
-	path = filepath.Clean(path)
-	for _, root := range allowed {
-		if isSameOrUnder(path, root) {
-			return true
+	// A location is already writable when any of its forms sits under any
+	// form of an allowed path. Callers still emit every form of a newly
+	// accepted target, because Seatbelt does not treat those forms as
+	// interchangeable.
+	for _, p := range pathForms(path) {
+		for _, root := range allowed {
+			for _, r := range pathForms(root) {
+				if isSameOrUnder(p, r) {
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
 func unsafeWritableTarget(target, root, home string) bool {
-	target = filepath.Clean(target)
-	if target == "" || target == string(filepath.Separator) {
+	targetForms := pathForms(target)
+	if len(targetForms) == 0 {
 		return true
 	}
-	if target == "/Users" || target == "/Volumes" {
-		return true
-	}
-	if home != "" {
-		home = filepath.Clean(home)
-		if target == home {
+	rootForms := pathForms(root)
+	homeForms := pathForms(home)
+	protectedForms := protectedRootForms()
+	for _, t := range targetForms {
+		if t == "" || t == string(filepath.Separator) {
 			return true
 		}
-		if real, ok := resolveExisting(home); ok && target == real {
-			return true
+		for _, banned := range protectedForms {
+			if t == banned {
+				return true
+			}
 		}
-	}
-	if isAncestorOrSame(target, root) {
-		return true
-	}
-	if real, ok := resolveExisting(root); ok && isAncestorOrSame(target, real) {
-		return true
+		for _, h := range homeForms {
+			if t == h {
+				return true
+			}
+		}
+		for _, r := range rootForms {
+			if isAncestorOrSame(t, r) {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+func protectedRootForms() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range []string{string(filepath.Separator), "/Users", "/Volumes"} {
+		for _, form := range pathForms(p) {
+			if form == "" || seen[form] {
+				continue
+			}
+			seen[form] = true
+			out = append(out, form)
+		}
+	}
+	return out
 }
 
 func isAncestorOrSame(ancestor, path string) bool {

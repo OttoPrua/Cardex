@@ -15,7 +15,11 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
-const defaultSettleGrace = 2 * time.Minute
+const (
+	defaultSettleGrace   = 2 * time.Minute
+	defaultReserveMaxAge = 10 * time.Minute
+	maxReserveMaxAge     = 15 * time.Minute
+)
 
 // BalanceOccupancy is the live in-flight projection for one dispatch tick.
 // Unknown quota is never stored here as 0 or 1; reserved costs come only
@@ -36,17 +40,22 @@ func (o *BalanceOccupancy) ensure() {
 	}
 }
 
-// Add records one newly started attempt against its pool so the next card
-// in the same tick sees the updated N_p and I_pw.
-func (o *BalanceOccupancy) Add(poolID string, reserved map[string]float64) {
+// AddOpen records one live open attempt against its pool's concurrency count.
+func (o *BalanceOccupancy) AddOpen(poolID string) {
 	if o == nil || poolID == "" || poolID == "unmanaged" {
 		return
 	}
 	o.ensure()
 	o.PoolInFlight[poolID]++
-	if len(reserved) == 0 {
+}
+
+// AddReserve records estimated in-flight or settling quota costs against a pool
+// without occupying a concurrency slot.
+func (o *BalanceOccupancy) AddReserve(poolID string, reserved map[string]float64) {
+	if o == nil || poolID == "" || poolID == "unmanaged" || len(reserved) == 0 {
 		return
 	}
+	o.ensure()
 	if o.PoolReserved[poolID] == nil {
 		o.PoolReserved[poolID] = map[string]float64{}
 	}
@@ -56,6 +65,13 @@ func (o *BalanceOccupancy) Add(poolID string, reserved map[string]float64) {
 		}
 		o.PoolReserved[poolID][key] += cost
 	}
+}
+
+// Add records one newly started attempt against its pool so the next card
+// in the same tick sees the updated N_p and I_pw.
+func (o *BalanceOccupancy) Add(poolID string, reserved map[string]float64) {
+	o.AddOpen(poolID)
+	o.AddReserve(poolID, reserved)
 }
 
 func balanceMode(policy *route.SubscriptionPolicy) string {
@@ -79,6 +95,17 @@ func settleGraceOf(policy *route.SubscriptionPolicy) time.Duration {
 	return defaultSettleGrace
 }
 
+func reserveMaxAgeOf(grace time.Duration) time.Duration {
+	base := defaultReserveMaxAge
+	if grace > base {
+		base = grace
+	}
+	if base > maxReserveMaxAge {
+		return maxReserveMaxAge
+	}
+	return base
+}
+
 func (r *Runner) liveBalancePolicy(channels []model.Channel) *route.SubscriptionPolicy {
 	if r == nil || r.Home == "" {
 		return nil
@@ -96,14 +123,13 @@ func (r *Runner) ensureBalanceOccupancy(ctx context.Context, db *store.Store, ch
 		r.balanceOccReady = false
 		return nil
 	}
+	var occ BalanceOccupancy
+	var err error
 	if attempts == nil {
-		var err error
-		attempts, err = db.ListAttempts(ctx, "")
-		if err != nil {
-			return err
-		}
+		occ, err = r.projectBalanceOccupancyLive(ctx, db, channels, policy, r.now())
+	} else {
+		occ, err = r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, r.now())
 	}
-	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, r.now())
 	if err != nil {
 		return err
 	}
@@ -125,6 +151,87 @@ func (r *Runner) attachBalanceOccupancy(policy *route.SubscriptionPolicy) *route
 	return &cloned
 }
 
+func (r *Runner) projectBalanceOccupancyLive(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, now time.Time) (BalanceOccupancy, error) {
+	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
+	if !balanceAdmissionOn(policy) {
+		return occ, nil
+	}
+	grace := settleGraceOf(policy)
+	maxAge := reserveMaxAgeOf(grace)
+	rows, err := db.ListBalanceAttempts(ctx, now.Add(-maxAge))
+	if err != nil {
+		return occ, err
+	}
+	return projectBalanceOccupancyRows(channels, rows, policy, now), nil
+}
+
+func projectBalanceOccupancyRows(channels []model.Channel, rows []store.BalanceAttemptRow, policy *route.SubscriptionPolicy, now time.Time) BalanceOccupancy {
+	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
+	if !balanceAdmissionOn(policy) {
+		return occ
+	}
+	byChannel := make(map[string]model.Channel, len(channels))
+	for _, ch := range channels {
+		byChannel[ch.ID] = ch
+	}
+	grace := settleGraceOf(policy)
+	maxAge := reserveMaxAgeOf(grace)
+	for _, row := range rows {
+		var exitPtr *int
+		if row.Exited {
+			v := 0
+			exitPtr = &v
+		}
+		attempt := model.Attempt{
+			ID:          row.AttemptID,
+			Card:        row.CardID,
+			Route:       model.Route{Channel: row.Channel, Model: row.Model},
+			RouteReason: row.RouteReason,
+			Outcome:     row.Outcome,
+			EndedAt:     row.EndedAt,
+			Exit:        exitPtr,
+			Usage:       model.Usage{Source: row.UsageSource},
+		}
+		if skipBalanceAttempt(attempt) {
+			continue
+		}
+		if !row.CardFound {
+			continue
+		}
+		if row.SingleShotEnabled && row.SingleShotStopped && !row.SingleShotHostClaimed {
+			continue
+		}
+		poolID := attemptBalancePool(policy, attempt, byChannel)
+		if poolID == "" {
+			continue
+		}
+		sig := quota.SubscriptionSignal{}
+		if policy != nil {
+			sig = policy.Signals[attempt.Route.Channel]
+		}
+		open, reserve := balanceAttemptHold(attempt, sig, grace, maxAge, now)
+		if !open && !reserve {
+			continue
+		}
+		card := model.Card{ID: row.CardID, Kind: row.Kind, Tier: row.Tier}
+		shot := model.SingleShot{}
+		if row.SingleShotEnabled {
+			shot.AttemptID = row.AttemptID
+			shot.Route = attempt.Route
+			shot.Stopped = row.SingleShotStopped
+			shot.HostClaimed = row.SingleShotHostClaimed
+		}
+		reserved, costOK := attemptBalanceCosts(policy, poolID, card, attempt, shot)
+		if open {
+			occ.AddOpen(poolID)
+		}
+		if reserve && costOK {
+			occ.AddReserve(poolID, reserved)
+		}
+	}
+	return occ
+}
+
 func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, channels []model.Channel, attempts []model.Attempt, policy *route.SubscriptionPolicy, now time.Time) (BalanceOccupancy, error) {
 	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
 	if !balanceAdmissionOn(policy) {
@@ -144,6 +251,7 @@ func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, c
 	}
 	shots := map[string]model.SingleShot{}
 	grace := settleGraceOf(policy)
+	maxAge := reserveMaxAgeOf(grace)
 	for _, attempt := range attempts {
 		if skipBalanceAttempt(attempt) {
 			continue
@@ -172,15 +280,21 @@ func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, c
 		if poolID == "" {
 			continue
 		}
-		if !attemptHoldsBalanceReserve(attempt, policy, grace, now) {
+		sig := quota.SubscriptionSignal{}
+		if policy != nil {
+			sig = policy.Signals[attempt.Route.Channel]
+		}
+		open, reserve := balanceAttemptHold(attempt, sig, grace, maxAge, now)
+		if !open && !reserve {
 			continue
 		}
 		reserved, costOK := attemptBalanceCosts(policy, poolID, card, attempt, shot)
-		if !costOK {
-			occ.PoolInFlight[poolID]++
-			continue
+		if open {
+			occ.AddOpen(poolID)
 		}
-		occ.Add(poolID, reserved)
+		if reserve && costOK {
+			occ.AddReserve(poolID, reserved)
+		}
 	}
 	return occ, nil
 }
@@ -192,24 +306,26 @@ func skipBalanceAttempt(attempt model.Attempt) bool {
 	return attempt.Usage.Source == "strict_budget_no_send"
 }
 
-func attemptHoldsBalanceReserve(attempt model.Attempt, policy *route.SubscriptionPolicy, grace time.Duration, now time.Time) bool {
+func balanceAttemptHold(attempt model.Attempt, sig quota.SubscriptionSignal, grace, maxAge time.Duration, now time.Time) (open, reserve bool) {
 	if attemptOpen(attempt) {
-		return true
+		return true, true
 	}
 	if attempt.EndedAt.IsZero() {
-		return true
+		return false, false
 	}
-	sig := quota.SubscriptionSignal{}
-	if policy != nil {
-		sig = policy.Signals[attempt.Route.Channel]
+	if maxAge > 0 && !now.Before(attempt.EndedAt.Add(maxAge)) {
+		return false, false
 	}
 	if sig.State != quota.SignalUsable && sig.UnknownWhy == quota.ReasonStale {
-		return false
+		return false, false
 	}
 	if sig.CapturedAt.IsZero() {
-		return now.Sub(attempt.EndedAt) <= grace
+		return false, now.Before(attempt.EndedAt.Add(grace))
 	}
-	return !sig.CapturedAt.After(attempt.EndedAt.Add(grace))
+	if sig.State == quota.SignalUsable && sig.CapturedAt.After(attempt.EndedAt.Add(grace)) {
+		return false, false
+	}
+	return false, true
 }
 
 func attemptBalancePool(policy *route.SubscriptionPolicy, attempt model.Attempt, channels map[string]model.Channel) string {
@@ -300,8 +416,7 @@ func balancePoolByID(policy *route.SubscriptionPolicy, id string) (route.Balance
 	return route.BalancePool{}, false
 }
 
-func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, channels []model.Channel, card model.Card, rt model.Route, reason model.RouteReason, now time.Time) error {
-	policy := r.liveBalancePolicy(channels)
+func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, card model.Card, rt model.Route, reason model.RouteReason, now time.Time) error {
 	if !balanceAdmissionOn(policy) {
 		return nil
 	}
@@ -321,11 +436,7 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	if !ok {
 		return nil
 	}
-	attempts, err := db.ListAttempts(ctx, "")
-	if err != nil {
-		return err
-	}
-	occ, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, now)
+	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)
 	if err != nil {
 		return err
 	}
@@ -390,11 +501,10 @@ func poolWindowSpecs(pool route.BalancePool) []quota.WindowReserveSpec {
 	return out
 }
 
-func (r *Runner) noteBalanceLaunch(card model.Card, rt model.Route, reason model.RouteReason, channels []model.Channel) {
+func (r *Runner) noteBalanceLaunch(policy *route.SubscriptionPolicy, card model.Card, rt model.Route, reason model.RouteReason, channels []model.Channel) {
 	if r == nil || !r.balanceOccReady {
 		return
 	}
-	policy := r.liveBalancePolicy(channels)
 	if !balanceAdmissionOn(policy) {
 		return
 	}
@@ -524,7 +634,8 @@ func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rea
 }
 
 func (r *Runner) precheckPoolAdmission(ctx context.Context, db *store.Store, channels []model.Channel, card model.Card, rt model.Route, reason model.RouteReason) error {
-	return r.verifyPoolAdmissionTx(ctx, db, channels, card, rt, reason, r.now())
+	policy := r.liveBalancePolicy(channels)
+	return r.verifyPoolAdmissionTx(ctx, db, channels, policy, card, rt, reason, r.now())
 }
 
 func (r *Runner) noteBalanceAdmissionConflict(ctx context.Context, db *store.Store, card model.Card, rt model.Route, reason model.RouteReason, channels []model.Channel) {

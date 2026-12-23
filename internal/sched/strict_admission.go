@@ -7,8 +7,10 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -124,7 +126,7 @@ func (v strictLaunchView) verify(ctx context.Context, db *store.Store) (model.Ca
 
 // prepareStrictAttempt installs the attempt, review pin, route release and
 // Running state atomically after checking the exact inputs to Git preparation.
-func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v strictLaunchView, history []model.Attempt, card *model.Card, attempt *model.Attempt, pin model.PinnedReviewSubject, rel pinRelease, rt model.Route) error {
+func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v strictLaunchView, history []model.Attempt, card *model.Card, attempt *model.Attempt, pin model.PinnedReviewSubject, rel pinRelease, rt model.Route, policy *route.SubscriptionPolicy, now time.Time) error {
 	return db.WithWriteTx(ctx, func(ctx context.Context) error {
 		current, prior, err := v.verify(ctx, db)
 		if err != nil {
@@ -145,7 +147,7 @@ func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v st
 		if err != nil {
 			return err
 		}
-		if err := r.verifyPoolAdmissionTx(ctx, db, channels, current, rt, attempt.RouteReason, r.now()); err != nil {
+		if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, current, rt, attempt.RouteReason, now); err != nil {
 			return err
 		}
 		if err := db.CreateAttempt(ctx, attempt); err != nil {

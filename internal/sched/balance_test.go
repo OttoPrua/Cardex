@@ -96,8 +96,8 @@ func TestProjectBalanceOccupancyCoversReserveWindows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if occ.PoolInFlight["alpha"] != 2 {
-		t.Fatalf("running + uncovered ended should occupy alpha, got %+v", occ)
+	if occ.PoolInFlight["alpha"] != 1 {
+		t.Fatalf("only running attempt should occupy alpha inflight, got %+v", occ)
 	}
 	if occ.PoolReserved["alpha"]["alpha-week"] != 0.10 {
 		t.Fatalf("reserved cost %+v", occ.PoolReserved)
@@ -111,7 +111,10 @@ func TestProjectBalanceOccupancyCoversReserveWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	if occ.PoolInFlight["alpha"] != 1 {
-		t.Fatalf("snapshot after settle grace should drop the ended attempt, got %+v", occ)
+		t.Fatalf("snapshot after settle grace should keep only running attempt inflight, got %+v", occ)
+	}
+	if occ.PoolReserved["alpha"]["alpha-week"] != 0.05 {
+		t.Fatalf("snapshot after settle grace should drop ended attempt reserve, got %+v", occ.PoolReserved)
 	}
 }
 
@@ -225,6 +228,7 @@ func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
 	}
 	rt := model.Route{Channel: "alpha", Model: "workhorse"}
 	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}}
+	policy := r.liveBalancePolicy(channels)
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	started := make([]bool, 2)
@@ -233,7 +237,7 @@ func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
 		go func(i int, card model.Card) {
 			defer wg.Done()
 			errs[i] = db.WithWriteTx(ctx, func(tx context.Context) error {
-				if err := r.verifyPoolAdmissionTx(tx, db, channels, card, rt, reason, now); err != nil {
+				if err := r.verifyPoolAdmissionTx(tx, db, channels, policy, card, rt, reason, now); err != nil {
 					return err
 				}
 				attempt := model.Attempt{ID: "att-" + card.ID, Card: card.ID, Route: rt, RouteReason: reason, StartedAt: now}
@@ -305,7 +309,7 @@ func TestFillHonorsFamilyReserveAndMaxInflight(t *testing.T) {
 	}
 	if err := db.CreateAttempt(ctx, &model.Attempt{
 		ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
-		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{ChosenPool: "alpha"}}, StartedAt: now, PID: 9,
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{ChosenPool: "alpha"}}, StartedAt: now, PID: os.Getpid(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +389,7 @@ func TestBalanceOffSkipsOccupancyProjection(t *testing.T) {
 	if len(occ.PoolInFlight) != 0 || len(occ.PoolReserved) != 0 {
 		t.Fatalf("off mode projected occupancy: %+v", occ)
 	}
-	if err := r.verifyPoolAdmissionTx(t.Context(), db, channels, model.Card{ID: "x"}, model.Route{Channel: "alpha", Model: "workhorse"}, model.RouteReason{}, now); err != nil {
+	if err := r.verifyPoolAdmissionTx(t.Context(), db, channels, policy, model.Card{ID: "x"}, model.Route{Channel: "alpha", Model: "workhorse"}, model.RouteReason{}, now); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -541,7 +545,7 @@ func TestBalanceIneligibleOccupancyUsesActualRoute(t *testing.T) {
 	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{
 		Mode: "balanced", Applied: false, FallbackReason: "ineligible", ChosenPool: "beta",
 	}}
-	if err := r.verifyPoolAdmissionTx(ctx, db, channels, card, model.Route{Channel: "beta", Model: "sidekick"}, reason, now); err != nil {
+	if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, card, model.Route{Channel: "beta", Model: "sidekick"}, reason, now); err != nil {
 		t.Fatalf("ineligible admission used trial pool: %v", err)
 	}
 }
@@ -773,7 +777,7 @@ func TestFinishedAttemptWithoutSnapshotReleasesAfterSettleGrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.verifyPoolAdmissionTx(ctx, db, channels, next, model.Route{Channel: "nosnap", Model: "workhorse"}, reason, now); err != nil {
+	if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, next, model.Route{Channel: "nosnap", Model: "workhorse"}, reason, now); err != nil {
 		t.Fatalf("new card blocked by pool_concurrency after settle_grace: %v", err)
 	}
 	if err := r.Tick(ctx); err != nil {
@@ -790,5 +794,173 @@ func TestStrictBudgetBypassKeepsBalanceMode(t *testing.T) {
 	bypassStrictBudgetBalance(&reason, "balanced")
 	if reason.Balance == nil || reason.Balance.Mode != "balanced" || reason.Balance.FallbackReason != "strict_attempt_budget" {
 		t.Fatalf("bypass record %+v", reason.Balance)
+	}
+}
+
+func TestPR5FinishedAttemptsReleaseInflight(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	for _, id := range []string{"f1", "f2"} {
+		card := model.Card{ID: id, Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		endedAt := now.Add(-30 * time.Second)
+		if err := db.CreateAttempt(ctx, &model.Attempt{
+			ID: "att-" + id, Card: card.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+			RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
+			StartedAt:   endedAt.Add(-time.Minute), EndedAt: endedAt, Outcome: model.OutcomePassed,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["alpha"] != 0 {
+		t.Fatalf("finished attempts must not occupy inflight: %+v", occ)
+	}
+	if occ.PoolReserved["alpha"]["alpha-week"] != 0.10 {
+		t.Fatalf("finished attempts must keep settling reserve: %+v", occ.PoolReserved)
+	}
+}
+
+func TestPR5ClosedWithoutEndDoesNotOccupy(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	for _, spec := range []struct {
+		id      string
+		outcome model.Outcome
+		exited  bool
+	}{
+		{id: "closed-outcome", outcome: model.OutcomeTestsFailed},
+		{id: "closed-exit", exited: true},
+	} {
+		card := model.Card{ID: spec.id, Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		att := model.Attempt{
+			ID: "att-" + spec.id, Card: card.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+			RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
+			StartedAt:   now.Add(-time.Minute), Outcome: spec.outcome,
+		}
+		if spec.exited {
+			v := 1
+			att.Exit = &v
+		}
+		if err := db.CreateAttempt(ctx, &att); err != nil {
+			t.Fatal(err)
+		}
+	}
+	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["alpha"] != 0 || occ.PoolReserved["alpha"]["alpha-week"] != 0 {
+		t.Fatalf("closed attempt without ended_at must not occupy slot or reserve: %+v", occ)
+	}
+}
+
+func TestPR5ReserveExpiresAtHardLimit(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	card := model.Card{ID: "stale", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	endedAt := now.Add(-11 * time.Minute)
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "att-stale", Card: card.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
+		StartedAt:   endedAt.Add(-time.Minute), EndedAt: endedAt, Outcome: model.OutcomePassed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occ.PoolInFlight["alpha"] != 0 || occ.PoolReserved["alpha"]["alpha-week"] != 0 {
+		t.Fatalf("reserve past hard limit must expire: %+v", occ)
+	}
+}
+
+func TestPR5ConcurrentAdmissionTwoStores(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	db2, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := r.liveBalancePolicy(channels)
+	cardA := model.Card{ID: "c2-a", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	cardB := model.Card{ID: "c2-b", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &cardA); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	rt := model.Route{Channel: "alpha", Model: "workhorse"}
+	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}}
+
+	stores := []*store.Store{db, db2}
+	cards := []model.Card{cardA, cardB}
+	errs := make([]error, 2)
+	started := make([]bool, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := range 2 {
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = stores[i].WithWriteTx(ctx, func(tx context.Context) error {
+				if err := r.verifyPoolAdmissionTx(tx, stores[i], channels, policy, cards[i], rt, reason, now); err != nil {
+					return err
+				}
+				attempt := model.Attempt{ID: "att2-" + cards[i].ID, Card: cards[i].ID, Route: rt, RouteReason: reason, StartedAt: now}
+				if err := stores[i].CreateAttempt(tx, &attempt); err != nil {
+					return err
+				}
+				started[i] = true
+				return nil
+			})
+		}(i)
+	}
+	wg.Wait()
+	ok, refused := 0, 0
+	for i := range 2 {
+		if errs[i] == nil && started[i] {
+			ok++
+		} else if errors.Is(errs[i], errPoolReservationChanged) {
+			refused++
+		} else {
+			t.Fatalf("store %d: started=%v err=%v", i, started[i], errs[i])
+		}
+	}
+	if ok != 1 || refused != 1 {
+		t.Fatalf("want 1 admit and 1 refuse across two stores, got ok=%d refused=%d errs=%v", ok, refused, errs)
 	}
 }

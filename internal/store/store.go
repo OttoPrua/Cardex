@@ -877,11 +877,44 @@ func (s *Store) migrate(ctx context.Context, beforeMigration migrationBackupFunc
 		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, attemptBudgetSchema, formatTime(time.Now())); err != nil {
 			return err
 		}
+		current = attemptBudgetSchema
+	}
+	if current >= attemptBudgetSchema {
+		if err := verifyAttemptBudgetSchema(ctx, conn); err != nil {
+			return err
+		}
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
 	committed = true
+	return nil
+}
+
+// verifyAttemptBudgetSchema confirms that a v20 database still carries the
+// strict attempt policy/reservation tables and the BEFORE INSERT enforcement
+// trigger. Missing objects are refused rather than silently rebuilt empty.
+func verifyAttemptBudgetSchema(ctx context.Context, conn *sql.Conn) error {
+	for _, table := range []string{"strict_attempt_policies", "strict_attempt_reservations"} {
+		var exists int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?`, table).Scan(&exists); err != nil {
+			return err
+		}
+		if exists != 1 {
+			return fmt.Errorf("database is missing required attempt budget table %q", table)
+		}
+	}
+	var triggerSQL sql.NullString
+	err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='require_strict_attempt_reservation'`).Scan(&triggerSQL)
+	if errors.Is(err, sql.ErrNoRows) || !triggerSQL.Valid {
+		return errors.New("database is missing required trigger require_strict_attempt_reservation")
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(strings.ToUpper(triggerSQL.String), "BEFORE INSERT ON ATTEMPTS") {
+		return errors.New("database trigger require_strict_attempt_reservation has unexpected definition")
+	}
 	return nil
 }
 

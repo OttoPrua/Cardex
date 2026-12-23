@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -116,13 +117,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *handler) serveCurrent(w http.ResponseWriter, r *http.Request, asJSON bool) {
 	db, _, err := h.resolveDB()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "current_open_db", err)
 		return
 	}
 	includePaused := includePausedQuery(r)
 	view, err := loadCurrentInbox(r.Context(), db, includePaused)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "current_load", err)
 		return
 	}
 	if asJSON {
@@ -198,12 +199,12 @@ func (h *handler) serveChannels(w http.ResponseWriter, r *http.Request, asJSON b
 	}
 	db, home, err := h.resolveDB()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "channels_open_db", err)
 		return
 	}
 	view, err := loadChannels(r.Context(), db, home)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "channels_load", err)
 		return
 	}
 	view.Tab = "models"
@@ -237,7 +238,7 @@ func (h *handler) serveRankingWithStore(w http.ResponseWriter, r *http.Request, 
 func (h *handler) serveCard(w http.ResponseWriter, r *http.Request, id string, asJSON bool) {
 	db, _, err := h.resolveDB()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "card_open_db", err)
 		return
 	}
 	view, err := loadCard(r.Context(), db, id)
@@ -246,7 +247,7 @@ func (h *handler) serveCard(w http.ResponseWriter, r *http.Request, id string, a
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "card_load", err)
 		return
 	}
 	if asJSON {
@@ -259,14 +260,14 @@ func (h *handler) serveCard(w http.ResponseWriter, r *http.Request, id string, a
 func (h *handler) serveHistory(w http.ResponseWriter, r *http.Request, asJSON bool) {
 	db, _, err := h.resolveDB()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "history_open_db", err)
 		return
 	}
 	q := r.URL.Query()
 	page := parsePage(q.Get("page"))
 	view, err := loadHistory(r.Context(), db, q.Get("q"), q.Get("status"), page)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "history_load", err)
 		return
 	}
 	if asJSON {
@@ -279,7 +280,7 @@ func (h *handler) serveHistory(w http.ResponseWriter, r *http.Request, asJSON bo
 func (h *handler) serveLog(w http.ResponseWriter, r *http.Request, id string) {
 	db, home, err := h.resolveDB()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "log_open_db", err)
 		return
 	}
 	attempt, err := db.GetAttempt(r.Context(), id)
@@ -288,7 +289,7 @@ func (h *handler) serveLog(w http.ResponseWriter, r *http.Request, id string) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "log_get_attempt", err)
 		return
 	}
 	dir := roots.AttemptDir(home, id, attempt.PromptPath)
@@ -301,11 +302,35 @@ func (h *handler) serveLog(w http.ResponseWriter, r *http.Request, id string) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, r, "log_read_tail", err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(body)
+}
+
+func internalError(w http.ResponseWriter, r *http.Request, operation string, err error) {
+	msg := ""
+	if err != nil {
+		msg = strings.Join(strings.Fields(err.Error()), " ")
+		if len(msg) > 240 {
+			msg = msg[:240]
+		}
+	}
+	path := ""
+	if r != nil && r.URL != nil {
+		path = r.URL.Path
+	}
+	log.Printf("cardex board error op=%s path=%s err=%q", operation, path, msg)
+	if strings.HasPrefix(path, "/api/") {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("{\"error\":\"internal_error\"}\n"))
+		return
+	}
+	http.Error(w, "Unable to load board data.", http.StatusInternalServerError)
 }
 
 func render(w http.ResponseWriter, page pageData) {
@@ -314,7 +339,7 @@ func render(w http.ResponseWriter, page pageData) {
 		// Diagnostics are for the local operator, not the browser. A template
 		// failure must not publish the partial HTML or start two responses.
 		log.Printf("cardex board render failed: %.240q", strings.Join(strings.Fields(err.Error()), " "))
-		http.Error(w, "board rendering failed", http.StatusInternalServerError)
+		http.Error(w, "Unable to load board data.", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -322,11 +347,14 @@ func render(w http.ResponseWriter, page pageData) {
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	enc := json.NewEncoder(w)
-	if err := enc.Encode(v); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	body, err := json.Marshal(v)
+	if err != nil {
+		internalError(w, &http.Request{URL: &url.URL{Path: "/api/"}}, "json_marshal", err)
+		return
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(append(body, '\n'))
 }
 
 func safeID(id string) bool {
@@ -362,14 +390,18 @@ func readTail(dir string, n int) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, os.ErrNotExist
 	}
+	if n <= 0 {
+		return []byte{}, nil
+	}
+	size := info.Size()
 	start := int64(0)
-	if info.Size() > int64(n) {
-		start = info.Size() - int64(n)
+	if size > int64(n) {
+		start = size - int64(n)
 	}
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
 		return nil, err
 	}
-	return io.ReadAll(f)
+	return io.ReadAll(io.LimitReader(f, size-start))
 }
 
 var (

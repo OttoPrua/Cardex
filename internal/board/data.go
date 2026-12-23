@@ -438,11 +438,15 @@ func loadCurrent(ctx context.Context, db *store.Store) (*currentView, error) {
 }
 
 func loadCurrentInbox(ctx context.Context, db *store.Store, includePaused bool) (*currentView, error) {
-	objectives, err := db.ListObjectives(ctx, "")
+	attempts, err := db.ListAttempts(ctx, "")
 	if err != nil {
 		return nil, err
 	}
-	attempts, err := db.ListAttempts(ctx, "")
+	return loadCurrentInboxWithAttempts(ctx, db, includePaused, attempts)
+}
+
+func loadCurrentInboxWithAttempts(ctx context.Context, db *store.Store, includePaused bool, attempts []model.Attempt) (*currentView, error) {
+	objectives, err := db.ListObjectives(ctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -536,16 +540,26 @@ func loadCurrentInbox(ctx context.Context, db *store.Store, includePaused bool) 
 		}
 		view.RunningAttempts = append(view.RunningAttempts, run)
 	}
+	var qCardIDs []string
+	for _, q := range questions {
+		if q.Answer == "" && pendingQuestionStatus(objStatus[q.Objective]) && q.ScopeKind == "card" && q.Scope != "" {
+			qCardIDs = append(qCardIDs, q.Scope)
+		}
+	}
+	cardScopes, err := db.ListQuestionCardScopes(ctx, qCardIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, q := range questions {
 		if q.Answer != "" || !pendingQuestionStatus(objStatus[q.Objective]) {
 			continue
 		}
-		b := briefQuestion(ctx, db, q, objByID)
+		b := briefQuestion(ctx, db, q, objByID, cardScopes)
 		view.PendingQuestions = append(view.PendingQuestions, b)
-		if staleQuestion(ctx, db, q) {
+		if staleQuestion(q, cardScopes) {
 			continue
 		}
-		paused := pausedInboxQuestion(ctx, db, q, objStatus[q.Objective])
+		paused := pausedInboxQuestion(q, objStatus[q.Objective], cardScopes)
 		if paused {
 			view.PausedQuestionCount++
 			if !includePaused {
@@ -633,12 +647,12 @@ func openCards(o objectiveView) int {
 }
 
 // staleQuestion mirrors the scheduler's rule for questions it stops delivering.
-func staleQuestion(ctx context.Context, db *store.Store, q model.Question) bool {
+func staleQuestion(q model.Question, scopes map[string]store.CardScope) bool {
 	if q.ScopeKind != "card" || q.Scope == "" {
 		return false
 	}
-	c, err := db.GetCard(ctx, q.Scope)
-	if err != nil {
+	c, ok := scopes[q.Scope]
+	if !ok {
 		return false
 	}
 	switch c.Status {
@@ -652,7 +666,7 @@ func staleQuestion(ctx context.Context, db *store.Store, q model.Question) bool 
 
 // briefQuestion adds the plain-language reason and the titles a person needs
 // to tell what the question is about.
-func briefQuestion(ctx context.Context, db *store.Store, q model.Question, objs map[string]model.Objective) questionBrief {
+func briefQuestion(ctx context.Context, db *store.Store, q model.Question, objs map[string]model.Objective, scopes map[string]store.CardScope) questionBrief {
 	q = loop.PresentManualQuestion(ctx, db, q)
 	b := questionBrief{ID: q.ID, Objective: q.Objective, Text: q.Text, Human: humanQuestion(q.Text),
 		Options: q.Options, Scope: q.Scope, ScopeKind: q.ScopeKind}
@@ -663,7 +677,7 @@ func briefQuestion(ctx context.Context, db *store.Store, q model.Question, objs 
 		b.ObjectiveTitle, b.Project = o.Title, o.Project
 	}
 	if q.ScopeKind == "card" && q.Scope != "" {
-		if c, err := db.GetCard(ctx, q.Scope); err == nil {
+		if c, ok := scopes[q.Scope]; ok {
 			b.ScopeTitle = c.Title
 		}
 	}
@@ -685,15 +699,15 @@ func pendingQuestionStatus(status model.ObjectiveStatus) bool {
 // pausedInboxQuestion reports whether an unanswered question belongs to a
 // paused objective or a paused card. Those questions stay in PendingQuestions
 // and are counted, but the default Inbox omits them.
-func pausedInboxQuestion(ctx context.Context, db *store.Store, q model.Question, status model.ObjectiveStatus) bool {
+func pausedInboxQuestion(q model.Question, status model.ObjectiveStatus, scopes map[string]store.CardScope) bool {
 	if status == model.ObjectivePaused {
 		return true
 	}
 	if q.ScopeKind != "card" || q.Scope == "" {
 		return false
 	}
-	c, err := db.GetCard(ctx, q.Scope)
-	if err != nil {
+	c, ok := scopes[q.Scope]
+	if !ok {
 		return false
 	}
 	return c.Status == model.CardPaused
@@ -736,12 +750,14 @@ func loadChannels(ctx context.Context, db *store.Store, home string) (*channelsV
 	}
 	occupied := map[string]int{}
 	for _, a := range attempts {
-		if a.EndedAt.IsZero() && a.Route.Channel != "" {
+		// Align Occupied with PR 5 open-attempt semantics: only attempts with no
+		// outcome, no exit code, and no ended_at occupy a channel slot.
+		if a.Outcome == "" && a.Exit == nil && a.EndedAt.IsZero() && a.Route.Channel != "" {
 			occupied[a.Route.Channel]++
 		}
 	}
 	view := &channelsView{Channels: []channelView{}}
-	current, err := loadCurrent(ctx, db)
+	current, err := loadCurrentInboxWithAttempts(ctx, db, false, attempts)
 	if err != nil {
 		return nil, err
 	}
@@ -867,9 +883,12 @@ func loadCardSnapshot(ctx context.Context, db *store.Store, id string) (*cardVie
 		objs[obj.ID] = obj
 	}
 	if qs, err := db.ListQuestions(ctx, card.Objective); err == nil {
+		scopes := map[string]store.CardScope{
+			card.ID: {ID: card.ID, Title: card.Title, Status: card.Status},
+		}
 		for _, q := range qs {
 			if q.Answer == "" && q.ScopeKind == "card" && q.Scope == card.ID {
-				view.Questions = append(view.Questions, briefQuestion(ctx, db, q, objs))
+				view.Questions = append(view.Questions, briefQuestion(ctx, db, q, objs, scopes))
 			}
 		}
 	}

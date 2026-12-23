@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -221,4 +222,115 @@ func (s *Store) ObjectiveOpenAttemptCard(ctx context.Context, objectiveID string
 		return "", nil
 	}
 	return id, err
+}
+
+func (s *Store) listAttemptsQuery(ctx context.Context, query string, args ...any) ([]model.Attempt, error) {
+	rows, err := s.q(ctx).QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Attempt{}
+	for rows.Next() {
+		item, err := scanAttempt(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ListLiveHostAttempts returns attempts that still have a live host PID and
+// have neither exited nor ended. Hits attempts_live_host_v20.
+func (s *Store) ListLiveHostAttempts(ctx context.Context) ([]model.Attempt, error) {
+	return s.listAttemptsQuery(ctx, attemptSelect+` WHERE pid > 0 AND exited = 0 AND ended_at = '' ORDER BY pid, id`)
+}
+
+// ListHarvestableAttempts returns un-harvested attempts that have ended or
+// exited. Ordered by ended_at then id. Hits attempts_harvest_v20.
+func (s *Store) ListHarvestableAttempts(ctx context.Context) ([]model.Attempt, error) {
+	return s.listAttemptsQuery(ctx, attemptSelect+` WHERE outcome = '' AND (ended_at <> '' OR exited <> 0) ORDER BY ended_at, id`)
+}
+
+// ListOpenAttempts returns attempts with no outcome, not exited, and no
+// ended_at. Hits attempts_open_v20.
+func (s *Store) ListOpenAttempts(ctx context.Context) ([]model.Attempt, error) {
+	return s.listAttemptsQuery(ctx, attemptSelect+` WHERE outcome = '' AND exited = 0 AND ended_at = '' ORDER BY id`)
+}
+
+const attemptSelectAliased = `SELECT a.id, a.card_id, a.attempt_index, a.channel, a.model, a.route_reason, a.worktree, a.branch, a.base_commit, a.head_commit, a.pid, a.started_at, a.ended_at, a.exit_code, a.exited, a.usage, a.outcome, a.error_class, a.error_excerpt, a.prompt_path FROM attempts AS a`
+
+// ListAttemptsForObjective returns all attempts belonging to cards of the
+// given objective, ordered by card_id then attempt id. Hits
+// cards_objective_status_v20.
+func (s *Store) ListAttemptsForObjective(ctx context.Context, objectiveID string) ([]model.Attempt, error) {
+	if objectiveID == "" {
+		return []model.Attempt{}, nil
+	}
+	return s.listAttemptsQuery(ctx, attemptSelectAliased+` JOIN cards AS c ON c.id = a.card_id WHERE c.objective_id = ? ORDER BY a.card_id, a.id`, objectiveID)
+}
+
+// ListAttemptsForBranch returns all attempts (open and historical) targeting
+// either the short branch name or refs/heads/<branch>. Hits attempts_branch_v20.
+func (s *Store) ListAttemptsForBranch(ctx context.Context, branch string) ([]model.Attempt, error) {
+	short := strings.TrimPrefix(branch, "refs/heads/")
+	if short == "" {
+		return []model.Attempt{}, nil
+	}
+	return s.listAttemptsQuery(ctx, attemptSelect+` WHERE branch = ? OR branch = ? ORDER BY id`, short, "refs/heads/"+short)
+}
+
+// RoutingUsageRow is the narrow projection of ended attempts needed for
+// quota window replay and reset inspection without scanning full route_reason.
+type RoutingUsageRow struct {
+	ID           string
+	Card         string
+	Channel      string
+	Model        string
+	StartedAt    time.Time
+	EndedAt      time.Time
+	Exited       bool
+	Outcome      model.Outcome
+	ErrorClass   model.ErrorClass
+	ErrorExcerpt string
+	PromptPath   string
+	Usage        model.Usage
+}
+
+// ListRoutingUsage returns ended attempts with ended_at >= since, ordered by
+// ended_at then id. Hits attempts_ended_v20.
+func (s *Store) ListRoutingUsage(ctx context.Context, since time.Time) ([]RoutingUsageRow, error) {
+	sinceKey := strings.TrimSuffix(formatTime(since), "Z")
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT id, card_id, channel, model, started_at, ended_at, exited, outcome, error_class, error_excerpt, prompt_path, usage
+		FROM attempts
+		WHERE ended_at <> '' AND rtrim(ended_at, 'Z') >= ?
+		ORDER BY rtrim(ended_at, 'Z'), id`, sinceKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RoutingUsageRow{}
+	for rows.Next() {
+		var r RoutingUsageRow
+		var started, ended, outcome, class, usage string
+		var exited int
+		if err := rows.Scan(&r.ID, &r.Card, &r.Channel, &r.Model, &started, &ended, &exited, &outcome, &class, &r.ErrorExcerpt, &r.PromptPath, &usage); err != nil {
+			return nil, err
+		}
+		if r.StartedAt, err = parseTime(started); err != nil {
+			return nil, err
+		}
+		if r.EndedAt, err = parseTime(ended); err != nil {
+			return nil, err
+		}
+		if err := parseJSON(usage, &r.Usage); err != nil {
+			return nil, err
+		}
+		r.Exited = exited != 0
+		r.Outcome = model.Outcome(outcome)
+		r.ErrorClass = model.ErrorClass(class)
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

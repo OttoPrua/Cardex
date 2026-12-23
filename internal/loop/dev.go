@@ -890,12 +890,17 @@ func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, 
 	if err != nil {
 		return nil, err
 	}
+	allAttempts, err := db.ListAttemptsForObjective(ctx, objectiveID)
+	if err != nil {
+		return nil, err
+	}
+	for _, attempt := range allAttempts {
+		s.attempts[attempt.Card] = append(s.attempts[attempt.Card], attempt)
+	}
 	for _, card := range s.cards {
-		attempts, err := db.ListAttempts(ctx, card.ID)
-		if err != nil {
-			return nil, err
+		if _, ok := s.attempts[card.ID]; !ok {
+			s.attempts[card.ID] = []model.Attempt{}
 		}
-		s.attempts[card.ID] = attempts
 	}
 	s.questions, err = db.ListQuestions(ctx, objectiveID)
 	if err != nil {

@@ -28,7 +28,7 @@ func ReconcileWithStore(ctx context.Context, db *store.Store, home string) error
 	if err != nil {
 		return err
 	}
-	attempts, err := db.ListAttempts(ctx, "")
+	attempts, err := db.ListLiveHostAttempts(ctx)
 	if err != nil {
 		return err
 	}
@@ -48,7 +48,7 @@ func reconcile(ctx context.Context, home string) error {
 		return err
 	}
 	defer db.Close()
-	attempts, err := db.ListAttempts(ctx, "")
+	attempts, err := db.ListLiveHostAttempts(ctx)
 	if err != nil {
 		return err
 	}

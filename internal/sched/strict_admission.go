@@ -260,7 +260,7 @@ func strictGitPreparation(ctx context.Context, db *store.Store, v strictLaunchVi
 		if branch == "" {
 			return nil
 		}
-		all, err := db.ListAttempts(ctx, "")
+		all, err := db.ListAttemptsForBranch(ctx, branch)
 		if err != nil {
 			return err
 		}

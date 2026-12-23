@@ -35,7 +35,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	if len(rows) == 0 {
 		channels, rows = candidatesFromChannels(channels, LoadConfig(rankingDir(ctx)).SubscriptionRouting)
 	}
-	inUse, attempts, err := globalOccupancy(ctx, db)
+	inUse, attempts, err := globalOccupancy(ctx, db, channels, card.ID, now)
 	if err != nil {
 		return route.Request{}, err
 	}
@@ -271,22 +271,20 @@ func matchesAutomaticTarget(events []model.Event, card model.Card, auto autoChoi
 	return false
 }
 
-func globalOccupancy(ctx context.Context, db *store.Store) (map[string]int, []model.Attempt, error) {
+func globalOccupancy(ctx context.Context, db *store.Store, channels []model.Channel, cardID string, now time.Time) (map[string]int, []model.Attempt, error) {
 	cards, err := db.ListCards(ctx, "")
 	if err != nil {
 		return nil, nil, err
 	}
 	inUse := map[string]int{}
-	seen := map[string]bool{}
-	var attempts []model.Attempt
 	for _, card := range cards {
 		if card.Status == model.CardRunning && card.Channel != "" {
 			inUse[card.Channel]++
 		}
-		list, err := db.ListAttempts(ctx, card.ID)
-		if err != nil {
-			return nil, nil, err
-		}
+	}
+	seen := map[string]bool{}
+	var attempts []model.Attempt
+	appendUnique := func(list []model.Attempt) {
 		for _, attempt := range list {
 			if attempt.ID == "" || seen[attempt.ID] {
 				continue
@@ -295,7 +293,61 @@ func globalOccupancy(ctx context.Context, db *store.Store) (map[string]int, []mo
 			attempts = append(attempts, attempt)
 		}
 	}
+	open, err := db.ListOpenAttempts(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	appendUnique(open)
+	if cardID != "" {
+		own, err := db.ListAttempts(ctx, cardID)
+		if err != nil {
+			return nil, nil, err
+		}
+		appendUnique(own)
+	}
+	if since, ok := earliestWindowStart(channels, now); ok {
+		usageRows, err := db.ListRoutingUsage(ctx, since)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, r := range usageRows {
+			if r.ID == "" || seen[r.ID] {
+				continue
+			}
+			seen[r.ID] = true
+			attempts = append(attempts, model.Attempt{
+				ID:           r.ID,
+				Card:         r.Card,
+				Route:        model.Route{Channel: r.Channel, Model: r.Model},
+				StartedAt:    r.StartedAt,
+				EndedAt:      r.EndedAt,
+				Outcome:      r.Outcome,
+				ErrorClass:   r.ErrorClass,
+				ErrorExcerpt: r.ErrorExcerpt,
+				PromptPath:   r.PromptPath,
+				Usage:        r.Usage,
+			})
+		}
+	}
 	return inUse, attempts, nil
+}
+
+func earliestWindowStart(channels []model.Channel, now time.Time) (time.Time, bool) {
+	var earliest time.Time
+	found := false
+	for _, ch := range channels {
+		for _, w := range ch.QuotaWindows {
+			start, _, ok := quota.WindowBounds(w, now)
+			if !ok {
+				continue
+			}
+			if !found || start.Before(earliest) {
+				earliest = start
+				found = true
+			}
+		}
+	}
+	return earliest, found
 }
 
 // withoutChannel preserves the readback projection's omission of the most

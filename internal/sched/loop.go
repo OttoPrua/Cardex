@@ -98,6 +98,8 @@ type Runner struct {
 	// balance.mode is omitted or off so dispatch matches the existing baseline.
 	balanceOcc      BalanceOccupancy
 	balanceOccReady bool
+	// quotaResetCache memoizes parsed output.log reset timestamps by attempt ID.
+	quotaResetCache map[string]cachedQuotaReset
 	// boundDB is the shared store owned by Serve. Runner never closes it.
 	boundDB *store.Store
 }
@@ -275,7 +277,7 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 }
 
 func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
-	attempts, err := db.ListAttempts(ctx, "")
+	attempts, err := db.ListHarvestableAttempts(ctx)
 	if err != nil {
 		return err
 	}
@@ -711,7 +713,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	if err != nil {
 		return nil, err
 	}
-	attempts, err := db.ListAttempts(ctx, "")
+	attempts, err := db.ListOpenAttempts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -814,6 +816,9 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 	}
 	sortCards(ready, objByID)
+	if len(ready) == 0 && !r.starterNeeded(ctx, db) {
+		return used, nil
+	}
 	channels, err := db.ListChannels(ctx)
 	if err != nil {
 		return nil, err
@@ -2955,9 +2960,43 @@ func detachHead(ctx context.Context, worktree string) error {
 // so dispatch, failover, and route simulation share the exact same facts.
 func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []model.Channel) (route.Quotas, error) {
 	now := r.now().UTC()
-	attempts, err := db.ListAttempts(ctx, "")
-	if err != nil {
-		return nil, err
+	var earliest time.Time
+	hasWindow := false
+	for _, ch := range channels {
+		for _, w := range ch.QuotaWindows {
+			start, _, ok := quota.WindowBounds(w, now)
+			if !ok {
+				continue
+			}
+			if !hasWindow || start.Before(earliest) {
+				earliest = start
+				hasWindow = true
+			}
+		}
+	}
+	var attempts []model.Attempt
+	if hasWindow {
+		rows, err := db.ListRoutingUsage(ctx, earliest)
+		if err != nil {
+			return nil, err
+		}
+		attempts = make([]model.Attempt, 0, len(rows))
+		for _, row := range rows {
+			attempts = append(attempts, model.Attempt{
+				ID:           row.ID,
+				Card:         row.Card,
+				Route:        model.Route{Channel: row.Channel, Model: row.Model},
+				StartedAt:    row.StartedAt,
+				EndedAt:      row.EndedAt,
+				Outcome:      row.Outcome,
+				ErrorClass:   row.ErrorClass,
+				ErrorExcerpt: row.ErrorExcerpt,
+				PromptPath:   row.PromptPath,
+				Usage:        row.Usage,
+			})
+		}
+	} else {
+		attempts = []model.Attempt{}
 	}
 	events, err := db.ListEventsByTypes(ctx, "quota_block")
 	if err != nil {
@@ -2983,7 +3022,7 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 		if ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
 			continue
 		}
-		reset, ok := quotaReset(r.Home, a)
+		reset, ok := r.quotaResetCached(a)
 		if !ok {
 			continue
 		}
@@ -3006,6 +3045,52 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 		Blocks:   blocks,
 		Now:      now,
 	})
+}
+
+type cachedQuotaReset struct {
+	reset time.Time
+	ok    bool
+}
+
+func (r *Runner) quotaResetCached(a model.Attempt) (time.Time, bool) {
+	if t, ok := quota.FindReset(a.ErrorExcerpt); ok {
+		return t, true
+	}
+	if a.ID != "" {
+		r.tickMu.Lock()
+		if cached, hit := r.quotaResetCache[a.ID]; hit {
+			r.tickMu.Unlock()
+			return cached.reset, cached.ok
+		}
+		r.tickMu.Unlock()
+	}
+	reset, ok := quotaReset(r.Home, a)
+	if a.ID != "" {
+		r.tickMu.Lock()
+		if r.quotaResetCache == nil {
+			r.quotaResetCache = map[string]cachedQuotaReset{}
+		}
+		r.quotaResetCache[a.ID] = cachedQuotaReset{reset: reset, ok: ok}
+		r.tickMu.Unlock()
+	}
+	return reset, ok
+}
+
+func (r *Runner) starterNeeded(ctx context.Context, db *store.Store) bool {
+	if r == nil {
+		return false
+	}
+	r.tickMu.Lock()
+	recent := !r.starterAt.IsZero() && r.now().Sub(r.starterAt) < 10*time.Minute
+	r.tickMu.Unlock()
+	if recent {
+		return false
+	}
+	objs, err := db.ListObjectives(ctx, "")
+	if err != nil {
+		return false
+	}
+	return len(objs) == 0
 }
 
 func attemptFinished(a model.Attempt) bool {

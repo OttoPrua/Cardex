@@ -293,15 +293,125 @@ func (s *Store) listCards(ctx context.Context, objectiveID string, since *time.T
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	for i := range out {
-		claims, err := s.claimsFor(ctx, out[i].ID)
-		if err != nil {
-			return nil, err
-		}
-		out[i].Claims = claims
+	if err := s.loadClaimsForCards(ctx, out); err != nil {
+		return nil, err
 	}
 	if err := s.loadManualPins(ctx, out); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+const idBatchSize = 400
+
+func (s *Store) loadClaimsForCards(ctx context.Context, cards []model.Card) error {
+	if len(cards) == 0 {
+		return nil
+	}
+	byID := make(map[string][]model.Claim, len(cards))
+	for start := 0; start < len(cards); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(cards) {
+			end = len(cards)
+		}
+		batch := cards[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, c := range batch {
+			placeholders[i] = "?"
+			args[i] = c.ID
+		}
+		query := `SELECT id, card_id, path, symbol FROM claims WHERE card_id IN (` + strings.Join(placeholders, ",") + `) ORDER BY card_id, id`
+		rows, err := s.q(ctx).QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, cardID, path, symbol string
+			if err := rows.Scan(&id, &cardID, &path, &symbol); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			byID[cardID] = append(byID[cardID], model.Claim{Path: path, Symbol: symbol})
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+	for i := range cards {
+		if claims, ok := byID[cards[i].ID]; ok {
+			cards[i].Claims = claims
+		} else {
+			cards[i].Claims = []model.Claim{}
+		}
+	}
+	return nil
+}
+
+// CardScope is the narrow projection needed by board question rendering.
+type CardScope struct {
+	ID     string
+	Title  string
+	Status model.CardStatus
+}
+
+// ListQuestionCardScopes loads id, title, and status for the requested card IDs
+// in batches of up to 400 IDs.
+func (s *Store) ListQuestionCardScopes(ctx context.Context, ids []string) (map[string]CardScope, error) {
+	out := make(map[string]CardScope, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	for start := 0; start < len(unique); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		batch := unique[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := `SELECT id, title, status FROM cards WHERE id IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := s.q(ctx).QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var scope CardScope
+			var status string
+			if err := rows.Scan(&scope.ID, &scope.Title, &status); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			scope.Status = model.CardStatus(status)
+			out[scope.ID] = scope
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

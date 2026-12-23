@@ -557,27 +557,31 @@ func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card,
 		return err
 	}
 	var receipt loop.DispositionReceipt
-	ctx = loop.WithDispositionReceipt(loop.WithStore(loop.WithAttempt(ctx, attempt.ID), db), &receipt)
+	ctx = loop.WithAtomicAttempt(loop.WithDispositionReceipt(loop.WithStore(loop.WithAttempt(ctx, attempt.ID), db), &receipt), attempt)
 	if err := r.Dispose(ctx, card, res); err != nil {
 		return err
 	}
 	if receipt.HeldAttempt {
 		return nil
 	}
-	attempt.Outcome = res.Outcome
-	if res.ErrorClass != "" {
-		attempt.ErrorClass = res.ErrorClass
-	}
-	if attempt.ErrorExcerpt == "" {
-		attempt.ErrorExcerpt = res.Excerpt
+	if !receipt.PersistedAttempt {
+		attempt.Outcome = res.Outcome
+		if res.ErrorClass != "" {
+			attempt.ErrorClass = res.ErrorClass
+		}
+		if attempt.ErrorExcerpt == "" {
+			attempt.ErrorExcerpt = res.Excerpt
+		}
 	}
 	if !receipt.IgnoredStale && !receipt.PersistedCard {
 		if err := db.UpdateCard(ctx, card); err != nil {
 			return err
 		}
 	}
-	if err := db.UpdateAttempt(ctx, attempt); err != nil {
-		return err
+	if !receipt.PersistedAttempt {
+		if err := db.UpdateAttempt(ctx, attempt); err != nil {
+			return err
+		}
 	}
 	if card != nil {
 		// Acceptance coordinates only. Integration failures stay on the merge
@@ -652,12 +656,17 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 }
 
 func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
+	q := merge.New(db)
+	var first error
+	if err := q.ReconcilePending(ctx); err != nil {
+		if err := r.keepStep(ctx, db, "merge_reconcile", "store", "", err, &first); err != nil {
+			return err
+		}
+	}
 	objs, err := db.ListObjectives(ctx, "")
 	if err != nil {
 		return err
 	}
-	q := merge.New(db)
-	var first error
 	for _, obj := range objs {
 		if obj.Status != model.ObjectiveActive && obj.Status != model.ObjectiveDoneCandidate {
 			continue

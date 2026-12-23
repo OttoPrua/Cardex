@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ const (
 	disposeAttemptKey
 	disposeStoreKey
 	disposeReceiptKey
+	disposeAtomicAttemptKey
 	designIssueBoundKey
 )
 
@@ -73,12 +75,23 @@ func WithStore(ctx context.Context, db *store.Store) context.Context {
 	return context.WithValue(ctx, disposeStoreKey, db)
 }
 
-// DispositionReceipt tells the synchronous caller whether to skip card
-// writeback because the transaction persisted the card or ignored a stale result.
+// DispositionReceipt tells the synchronous caller whether to skip card or
+// attempt writeback because the transaction persisted them or ignored a stale result.
 type DispositionReceipt struct {
-	IgnoredStale  bool
-	PersistedCard bool
-	HeldAttempt   bool
+	IgnoredStale     bool
+	PersistedCard    bool
+	PersistedAttempt bool
+	HeldAttempt      bool
+}
+
+// WithAtomicAttempt attaches the caller's attempt record so Dispose persists
+// its Outcome/ErrorClass/ErrorExcerpt inside the same write transaction as the
+// disposition and sets DispositionReceipt.PersistedAttempt = true.
+func WithAtomicAttempt(ctx context.Context, attempt *model.Attempt) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, disposeAtomicAttemptKey, attempt)
 }
 
 // WithDispositionReceipt attaches an optional sink for the current Dispose call.
@@ -121,12 +134,32 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 		defer db.Close()
 	}
 	var notices []Notice
+	receipt, _ := ctx.Value(disposeReceiptKey).(*DispositionReceipt)
+	atomicAttempt, _ := ctx.Value(disposeAtomicAttemptKey).(*model.Attempt)
 	err = db.WithWriteTx(ctx, func(ctx context.Context) error {
 		var n []Notice
 		var callErr error
 		n, callErr = disposeTx(ctx, db, home, card, res)
+		if callErr != nil {
+			return callErr
+		}
 		notices = n
-		return callErr
+		if atomicAttempt != nil && (receipt == nil || !receipt.HeldAttempt) {
+			atomicAttempt.Outcome = res.Outcome
+			if res.ErrorClass != "" {
+				atomicAttempt.ErrorClass = res.ErrorClass
+			}
+			if atomicAttempt.ErrorExcerpt == "" {
+				atomicAttempt.ErrorExcerpt = res.Excerpt
+			}
+			if err := db.UpdateAttempt(ctx, atomicAttempt); err != nil {
+				return err
+			}
+			if receipt != nil {
+				receipt.PersistedAttempt = true
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -134,7 +167,9 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 	n := notifierFrom(ctx, home)
 	for _, notice := range notices {
 		if err := n.Deliver(ctx, notice); err != nil {
-			return err
+			// The disposition, card, attempt outcome, and notice_due event are
+			// already committed; log delivery failure so harvest is not re-run.
+			log.Printf("loop: Dispose notice delivery failed for card %s: %v", card.ID, err)
 		}
 	}
 	return nil

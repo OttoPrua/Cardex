@@ -38,29 +38,47 @@ func unchangedMergeRepairQuestionID(cardID string) string {
 	return "q-unchanged-merge-repair-" + cardID
 }
 
+func canStopMergeRepairParent(status model.CardStatus) bool {
+	switch status {
+	case model.CardMergeQueued, model.CardReady, model.CardWaiting, model.CardNeedsInput:
+		return true
+	default:
+		return false
+	}
+}
+
 // EnsureMergeRepairFollow creates the fixed descendant only when absent and
 // moves its parent out of the merge queue in the same transaction.
 func (s *Store) EnsureMergeRepairFollow(ctx context.Context, follow model.Card) error {
+	return s.ensureMergeRepairFollow(ctx, follow, false)
+}
+
+func (s *Store) ensureMergeRepairFollow(ctx context.Context, follow model.Card, allowNeedsInput bool) error {
 	return s.WithWriteTx(ctx, func(ctx context.Context) error {
 		if follow.ID == "" || len(follow.Deps) != 1 || follow.Deps[0] == "" {
 			return errors.New("merge repair follow requires one parent")
 		}
-		_, err := s.GetCard(ctx, follow.ID)
+		parent, err := s.GetCard(ctx, follow.Deps[0])
+		if err != nil {
+			return err
+		}
+		eligible := parent.Status == model.CardMergeQueued || parent.Status == model.CardWaiting ||
+			(allowNeedsInput && parent.Status == model.CardNeedsInput)
+		_, err = s.GetCard(ctx, follow.ID)
 		switch {
 		case err == nil:
 			// An existing descendant is historical state; never rewrite it.
 		case errors.Is(err, sql.ErrNoRows):
+			if !eligible {
+				return nil
+			}
 			if err := s.CreateCard(ctx, &follow); err != nil && !isCardIDConflict(err) {
 				return err
 			}
 		default:
 			return err
 		}
-		parent, err := s.GetCard(ctx, follow.Deps[0])
-		if err != nil {
-			return err
-		}
-		if parent.Status != model.CardMerged {
+		if eligible {
 			parent.Status = model.CardWaiting
 			parent.WaitReason = string(follow.Kind) + " " + follow.ID
 			if err := s.UpdateCard(ctx, &parent); err != nil {
@@ -93,6 +111,9 @@ func (s *Store) StopUnchangedMergeRepair(ctx context.Context, follow model.Card,
 		parent, err := s.GetCard(ctx, parentID)
 		if err != nil {
 			return err
+		}
+		if !canStopMergeRepairParent(parent.Status) {
+			return nil
 		}
 		reason := UnchangedMergeRepairReason(limit)
 		questions, err := s.ListQuestions(ctx, parent.Objective)
@@ -151,7 +172,7 @@ func (s *Store) StopUnchangedMergeRepair(ctx context.Context, follow model.Card,
 }
 
 func (s *Store) keepMergeRepairStopped(ctx context.Context, card model.Card, q model.Question) error {
-	if card.Status == model.CardMerged {
+	if !canStopMergeRepairParent(card.Status) {
 		return nil
 	}
 	card.Status = model.CardNeedsInput
@@ -214,5 +235,5 @@ func (s *Store) ResumeUnchangedMergeRepair(ctx context.Context, q model.Question
 	if follow == nil || follow.ID != prefix+card.ID || len(follow.Deps) != 1 || follow.Deps[0] != card.ID {
 		return errors.New("unchanged merge repair approval has no matching descendant template")
 	}
-	return s.EnsureMergeRepairFollow(ctx, *follow)
+	return s.ensureMergeRepairFollow(ctx, *follow, true)
 }

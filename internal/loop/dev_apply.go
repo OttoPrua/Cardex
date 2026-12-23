@@ -677,11 +677,25 @@ func (st *step) releaseBackoff() error {
 		if shot.Enabled() {
 			continue
 		}
-		card.Status = model.CardReady
-		card.WaitReason = ""
-		if err := st.saveCard(card); err != nil {
+		changed, err := st.db.ReleaseCardBackoff(st.ctx, card.ID, card.WaitReason)
+		if err != nil {
 			return err
 		}
+		if changed {
+			card.Status = model.CardReady
+			card.WaitReason = ""
+			card.WaitQuestionID = ""
+			st.snap.putCard(card)
+			continue
+		}
+		fresh, err := st.db.GetCard(st.ctx, card.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		st.snap.putCard(fresh)
 	}
 	return nil
 }

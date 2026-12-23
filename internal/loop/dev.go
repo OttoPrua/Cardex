@@ -3,7 +3,9 @@ package loop
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -482,10 +484,24 @@ func (st *step) fillCardBudgets() error {
 		if card.Budget.SoftTokens != 0 || card.Budget.HardTokens != 0 {
 			continue
 		}
-		st.fillBudget(&card)
-		if err := st.saveCard(card); err != nil {
+		budget := st.cfg.BudgetFor(card.Kind)
+		changed, err := st.db.FillEmptyCardBudget(st.ctx, card.ID, card.Status, budget)
+		if err != nil {
 			return err
 		}
+		if changed {
+			card.Budget = budget
+			st.snap.putCard(card)
+			continue
+		}
+		fresh, err := st.db.GetCard(st.ctx, card.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		st.snap.putCard(fresh)
 	}
 	return nil
 }

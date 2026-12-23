@@ -121,11 +121,7 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 		defer db.Close()
 	}
 	var notices []Notice
-	write := db.WithTx
-	if designOriginal(card.Kind) || card.Kind == model.KindNormalize {
-		write = db.WithWriteTx
-	}
-	err = write(ctx, func(ctx context.Context) error {
+	err = db.WithWriteTx(ctx, func(ctx context.Context) error {
 		var n []Notice
 		var callErr error
 		n, callErr = disposeTx(ctx, db, home, card, res)
@@ -556,13 +552,22 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 		if saved, ok := st.snap.card(card.ID); ok {
 			*card = saved
 		}
+		if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
+			receipt.IgnoredStale = true
+		}
 		return nil, nil
 	}
 	if err := st.decideHarvest(current, attempt); err != nil {
 		return nil, err
 	}
 	if saved, ok := st.snap.card(card.ID); ok {
+		if err := db.UpdateCard(ctx, &saved); err != nil {
+			return nil, err
+		}
 		*card = saved
+		if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
+			receipt.PersistedCard = true
+		}
 	}
 	notices := append([]Notice(nil), st.notices...)
 	return notices, nil

@@ -460,6 +460,9 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	reserved := occ.PoolReserved[poolID]
 	eval := quota.EvaluatePoolBalance(poolID, sig, redline, poolWindowSpecs(pool), reserved, attemptBalanceTier(card, model.Attempt{RouteReason: reason}, shot), now)
 	if eval.State != quota.SignalUsable {
+		if pool.UnknownPolicy == "exclude" {
+			return errPoolReservationChanged
+		}
 		return nil
 	}
 	for _, window := range eval.Windows {

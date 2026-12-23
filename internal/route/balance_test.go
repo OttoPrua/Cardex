@@ -191,6 +191,7 @@ func TestBalanceBoostFallbackBeatsOrdinaryKnownPool(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 
 	unmanaged := boostVsOrdinaryRequest(now, "balanced")
+	unmanaged.ChannelBilling = map[string]string{"alpha": string(BillingSubscription), "beta": string(BillingSubscription), "gamma": string(BillingSubscription)}
 	unmanaged.Channels = append(unmanaged.Channels, model.Channel{ID: "gamma", Family: "fam-c", Health: model.HealthOK, Models: []string{"sidekick"}})
 	unmanaged.Positioning = append(unmanaged.Positioning, model.Positioning{Model: "sidekick", Family: "fam-c", Tiers: []model.Tier{model.TierT2}, Preference: 1})
 	unmanaged.SubscriptionPolicy.RuleHits = boostHit("gamma", "sidekick")
@@ -251,6 +252,7 @@ func TestBalanceBoostFallbackBeatsOrdinaryKnownPool(t *testing.T) {
 func TestBalanceUnknownAndUnmanagedFallback(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	req := twoPoolRequest(now, "balanced")
+	req.ChannelBilling = map[string]string{"alpha": string(BillingSubscription), "beta": string(BillingSubscription)}
 	req.SubscriptionPolicy.Balance.Pools[1].UnknownPolicy = "exclude"
 	req.SubscriptionPolicy.Signals["beta"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonMissing}
 	got, reason, err := Select(context.Background(), req)
@@ -285,6 +287,7 @@ func TestBalanceUnknownAndUnmanagedFallback(t *testing.T) {
 	}
 
 	req = twoPoolRequest(now, "balanced")
+	req.ChannelBilling["gamma"] = string(BillingSubscription)
 	req.Channels = append(req.Channels, model.Channel{ID: "gamma", Family: "fam-c", Health: model.HealthOK, Models: []string{"sidekick"}})
 	req.Positioning = append(req.Positioning, model.Positioning{Model: "sidekick", Family: "fam-c", Tiers: []model.Tier{model.TierT2}, Preference: 1})
 	got, reason, err = Select(context.Background(), req)
@@ -433,8 +436,9 @@ func assertShadowMatchesOff(t *testing.T, balanced Request) {
 
 func twoPoolRequest(now time.Time, mode string) Request {
 	return Request{
-		Card: model.Card{ID: "card", Kind: model.KindDev, Tier: model.TierT2},
-		Now:  now,
+		Card:           model.Card{ID: "card", Kind: model.KindDev, Tier: model.TierT2},
+		Now:            now,
+		ChannelBilling: map[string]string{"alpha": string(BillingSubscription), "beta": string(BillingSubscription)},
 		Channels: []model.Channel{
 			{ID: "alpha", Family: "fam-a", Health: model.HealthOK, Models: []string{"workhorse"}},
 			{ID: "beta", Family: "fam-b", Health: model.HealthOK, Models: []string{"workhorse"}},

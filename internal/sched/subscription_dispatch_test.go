@@ -762,6 +762,9 @@ func TestSubscriptionGrokExhaustionWaitsForFreshBalance(t *testing.T) {
 	if err := db.UpdateChannel(ctx, &ch); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"grok":"subscription"},"subscription_routing":{"redline_mode":"enforce"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)

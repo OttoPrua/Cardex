@@ -25,6 +25,8 @@ var deviceLiterals = []string{
 // Read is allowed by default, network is allowed, and writes are limited to
 // writable, TMPDIR, /tmp, and the /dev nodes above. Paths are expanded through
 // symlinks so a /tmp alias and its /private/tmp target are both covered.
+// Immediate symlink children of an existing writable directory are followed
+// one level so a relocated subdirectory remains writable.
 func Profile(writable []string) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
@@ -32,7 +34,7 @@ func Profile(writable []string) string {
 	b.WriteString("(allow file-read*)\n")
 	b.WriteString("(allow network*)\n")
 	b.WriteString("(deny file-write*)\n")
-	for _, p := range expandPaths(append(append([]string{}, writable...), os.TempDir(), "/tmp")) {
+	for _, p := range profileWritePaths(writable) {
 		fmt.Fprintf(&b, "(allow file-write* (subpath %s))\n", sbString(p))
 	}
 	for _, dev := range deviceLiterals {
@@ -43,7 +45,35 @@ func Profile(writable []string) string {
 	return b.String()
 }
 
+func profileWritePaths(writable []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(paths []string) {
+		for _, p := range paths {
+			if p == "" || p == "/" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	// Scan declared writable roots for relocated children. TMPDIR and /tmp
+	// stay on root expansion only: they are large, and a symlink planted
+	// there must not widen the write list.
+	add(expandPaths(writable))
+	add(expandRoots(append([]string{}, os.TempDir(), "/tmp")))
+	return out
+}
+
 func expandPaths(paths []string) []string {
+	return expand(paths, true)
+}
+
+func expandRoots(paths []string) []string {
+	return expand(paths, false)
+}
+
+func expand(paths []string, scanChildren bool) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(p string) {
@@ -52,6 +82,15 @@ func expandPaths(paths []string) []string {
 		}
 		seen[p] = true
 		out = append(out, p)
+	}
+	var roots []string
+	rootSeen := map[string]bool{}
+	addRoot := func(p string) {
+		if p == "" || rootSeen[p] {
+			return
+		}
+		rootSeen[p] = true
+		roots = append(roots, p)
 	}
 	for _, p := range paths {
 		if p == "" {
@@ -62,11 +101,144 @@ func expandPaths(paths []string) []string {
 			continue
 		}
 		add(abs)
+		addRoot(abs)
+		if real, ok := resolveExisting(abs); ok {
+			add(real)
+			addRoot(real)
+		}
+	}
+	if !scanChildren {
+		return out
+	}
+	home := userHomeDir()
+	for _, root := range roots {
+		for _, target := range symlinkChildTargets(root) {
+			if unsafeWritableTarget(target, root, home) {
+				continue
+			}
+			if coveredBy(target, out) {
+				continue
+			}
+			add(target)
+		}
+	}
+	return out
+}
+
+// symlinkChildTargets lists resolved targets of immediate symlink children.
+// ReadDir, permission, dangling, and cycle errors are skipped so sandbox
+// setup still succeeds.
+func symlinkChildTargets(dir string) []string {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var targets []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		targets = append(targets, p)
+	}
+	for _, entry := range entries {
+		child := filepath.Join(dir, entry.Name())
+		if !isSymlink(child, entry) {
+			continue
+		}
+		link, err := os.Readlink(child)
+		if err != nil {
+			continue
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(dir, link)
+		}
+		abs, err := filepath.Abs(link)
+		if err != nil {
+			continue
+		}
+		add(abs)
 		if real, ok := resolveExisting(abs); ok {
 			add(real)
 		}
 	}
-	return out
+	return targets
+}
+
+func isSymlink(path string, entry os.DirEntry) bool {
+	if entry.Type()&os.ModeSymlink != 0 {
+		return true
+	}
+	if entry.Type() != 0 {
+		return false
+	}
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+func coveredBy(path string, allowed []string) bool {
+	path = filepath.Clean(path)
+	for _, root := range allowed {
+		if isSameOrUnder(path, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func unsafeWritableTarget(target, root, home string) bool {
+	target = filepath.Clean(target)
+	if target == "" || target == string(filepath.Separator) {
+		return true
+	}
+	if target == "/Users" || target == "/Volumes" {
+		return true
+	}
+	if home != "" {
+		home = filepath.Clean(home)
+		if target == home {
+			return true
+		}
+		if real, ok := resolveExisting(home); ok && target == real {
+			return true
+		}
+	}
+	if isAncestorOrSame(target, root) {
+		return true
+	}
+	if real, ok := resolveExisting(root); ok && isAncestorOrSame(target, real) {
+		return true
+	}
+	return false
+}
+
+func isAncestorOrSame(ancestor, path string) bool {
+	return isSameOrUnder(filepath.Clean(path), filepath.Clean(ancestor))
+}
+
+func isSameOrUnder(path, root string) bool {
+	path = filepath.Clean(path)
+	root = filepath.Clean(root)
+	if path == root {
+		return true
+	}
+	if root == string(filepath.Separator) {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(path, root+sep)
+}
+
+func userHomeDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	return os.Getenv("HOME")
 }
 
 func resolveExisting(p string) (string, bool) {

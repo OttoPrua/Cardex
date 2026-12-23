@@ -142,6 +142,35 @@ func TestWrapDeniesOutsideWrite(t *testing.T) {
 	}
 }
 
+func TestWrapAllowsWriteThroughSymlinkedChild(t *testing.T) {
+	sandbox.SkipDenialTest(t)
+	if runtime.GOOS != "darwin" {
+		t.Skip("sandbox-exec is macOS-only")
+	}
+	inside := t.TempDir()
+	outside := outsideDir(t)
+	link := filepath.Join(inside, "sessions")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `mkdir -p "$LINK/sub" && echo relocated > "$LINK/sub/f"`
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.Env = append(os.Environ(), "LINK="+link)
+	wrapped, err := sandbox.Wrap(cmd, []string{inside})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, runErr := wrapped.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("write through symlinked child failed: %v %s", runErr, out)
+	}
+	body, err := os.ReadFile(filepath.Join(outside, "sub", "f"))
+	if err != nil || string(body) != "relocated\n" {
+		t.Fatalf("relocated write: %q %v %s", body, err, out)
+	}
+}
+
 func TestWrapAllowsLocalNetwork(t *testing.T) {
 	sandbox.SkipDenialTest(t)
 	if runtime.GOOS != "darwin" {

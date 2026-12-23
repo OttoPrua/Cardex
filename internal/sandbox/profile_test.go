@@ -124,6 +124,62 @@ func TestExpandPathsIgnoresAncestorAndHomeSymlinks(t *testing.T) {
 	}
 }
 
+// TestExpandPathsIgnoresAncestorSymlinksThroughAlias reproduces the macOS
+// /var -> /private/var layout on every Unix host: the writable root is reached
+// through a symlink alias, and child links point at the parent via both the
+// alias and the canonical path. Neither parent form may enter expandPaths.
+func TestExpandPathsIgnoresAncestorSymlinksThroughAlias(t *testing.T) {
+	skipWindowsSymlink(t)
+
+	realBase := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(realBase); err == nil {
+		realBase = resolved
+	}
+	aliasParent := t.TempDir()
+	aliasBase := filepath.Join(aliasParent, "alias")
+	if err := os.Symlink(realBase, aliasBase); err != nil {
+		t.Fatal(err)
+	}
+
+	realWritable := filepath.Join(realBase, "writable")
+	if err := os.Mkdir(realWritable, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasWritable := filepath.Join(aliasBase, "writable")
+
+	if err := os.Symlink(aliasBase, filepath.Join(realWritable, "to-alias-parent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBase, filepath.Join(realWritable, "to-real-parent")); err != nil {
+		t.Fatal(err)
+	}
+
+	external := t.TempDir()
+	if err := os.Symlink(external, filepath.Join(realWritable, "sessions")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, writable := range []string{aliasWritable, realWritable} {
+		got := expandPaths([]string{writable})
+		if !containsExpanded(got, writable) {
+			t.Fatalf("expanded paths missing writable root %s: %v", writable, got)
+		}
+		if !containsExpanded(got, external) {
+			t.Fatalf("expanded paths missing relocated child %s via writable %s: %v", external, writable, got)
+		}
+		for _, banned := range []string{aliasBase, realBase, aliasParent} {
+			if containsExpanded(got, banned) {
+				t.Fatalf("expanded paths included unsafe ancestor %s via writable %s: %v", banned, writable, got)
+			}
+			for _, p := range got {
+				if p == banned {
+					t.Fatalf("expanded paths included raw unsafe ancestor %s via writable %s: %v", banned, writable, got)
+				}
+			}
+		}
+	}
+}
+
 func TestExpandPathsSymlinkLoop(t *testing.T) {
 	skipWindowsSymlink(t)
 	writable := t.TempDir()

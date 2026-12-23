@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/roots"
@@ -66,11 +67,15 @@ func WriteCardImport(ctx context.Context, path string, write func(context.Contex
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, path: path, singleShotProjection: true}
-	if backupDir := roots.Load(filepath.Dir(path)).BackupsDir; backupDir != "" {
+	layout, err := roots.LoadChecked(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("load config before card import: %w", err)
+	}
+	if backupDir := layout.BackupsDir; backupDir != "" {
 		if err := s.checkImportSchema(ctx); err != nil {
 			return err
 		}
-		if err := s.backup(ctx, backupDir); err != nil {
+		if _, err := s.backupIfDue(ctx, backupDir, time.Now().UTC(), systemBackupPersistence()); err != nil {
 			return fmt.Errorf("backup before card import: %w", err)
 		}
 	}

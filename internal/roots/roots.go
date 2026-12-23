@@ -8,6 +8,7 @@
 package roots
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -68,6 +69,55 @@ func Load(home string) Layout {
 		l.CustomScratch = true
 	}
 	return l
+}
+
+// LoadChecked reads home/config.json strictly for write and migration paths.
+// A missing config.json keeps the defaults (opt-in contract). An empty file,
+// invalid JSON, non-object top level, non-string directory field, or I/O error
+// returns an error so callers fail closed instead of dropping backup protection.
+func LoadChecked(home string) (Layout, error) {
+	abs := absPath(home)
+	l := Layout{Home: abs, AttemptsDir: filepath.Join(abs, "attempts")}
+	if abs == "" {
+		return l, nil
+	}
+	path := filepath.Join(abs, "config.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return l, nil
+		}
+		return Layout{}, fmt.Errorf("read config.json: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return Layout{}, fmt.Errorf("config.json is empty")
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return Layout{}, fmt.Errorf("parse config.json: %w", err)
+	}
+	if top == nil {
+		return Layout{}, fmt.Errorf("config.json must be a JSON object")
+	}
+	if dir, ok, err := configuredDirChecked(abs, top, "backups_dir"); err != nil {
+		return Layout{}, err
+	} else if ok {
+		l.BackupsDir = dir
+		l.CustomBackups = true
+	}
+	if dir, ok, err := configuredDirChecked(abs, top, "attempts_dir"); err != nil {
+		return Layout{}, err
+	} else if ok && filepath.Clean(dir) != filepath.Clean(l.AttemptsDir) {
+		l.AttemptsDir = dir
+		l.CustomAttempts = true
+	}
+	if dir, ok, err := configuredDirChecked(abs, top, "scratch_dir"); err != nil {
+		return Layout{}, err
+	} else if ok {
+		l.ScratchDir = dir
+		l.CustomScratch = true
+	}
+	return l, nil
 }
 
 // ResolveDir joins a relative configured path to home and cleans it.
@@ -330,6 +380,22 @@ func configuredDir(home string, top map[string]json.RawMessage, key string) (str
 		return "", false
 	}
 	return resolveConfigured(home, value)
+}
+
+func configuredDirChecked(home string, top map[string]json.RawMessage, key string) (string, bool, error) {
+	raw, ok := top[key]
+	if !ok {
+		return "", false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", false, fmt.Errorf("config.json %s must be a string", key)
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false, fmt.Errorf("config.json %s must be a string", key)
+	}
+	dir, configured := resolveConfigured(home, value)
+	return dir, configured, nil
 }
 
 func resolveConfigured(home, raw string) (string, bool) {

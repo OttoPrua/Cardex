@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/store"
 )
@@ -64,20 +65,45 @@ func TestCLIWritePublishesVerifiedPreWriteBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Immediate second write is throttled within the 1h automatic backup window.
 	if code, stderr := run("project", "set", "--id", "sample", "--test-cmd", "third"); code != 0 {
 		t.Fatalf("second write: %d %q", code, stderr)
 	}
 	entries, err = os.ReadDir(backups)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("backup entries: %v %v", entries, err)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected throttled single backup within 1h, got: %v %v", entries, err)
 	}
 	after, err := os.ReadFile(first)
 	if err != nil || !bytes.Equal(after, original) {
 		t.Fatalf("prior backup was replaced: %v", err)
 	}
+
+	// Age the existing snapshot past 1h so the next owner write creates a new backup.
+	oldName := entries[0].Name()
+	agedTS := time.Now().UTC().Add(-61 * time.Minute).Format("20060102T150405.000000000Z")
+	parts := strings.Split(oldName, "-")
+	if len(parts) < 5 || parts[0] != "auto" {
+		t.Fatalf("unexpected auto backup filename: %q", oldName)
+	}
+	parts[2] = agedTS
+	agedPath := filepath.Join(backups, strings.Join(parts, "-"))
+	if err := os.Rename(first, agedPath); err != nil {
+		t.Fatal(err)
+	}
+	if code, stderr := run("project", "set", "--id", "sample", "--test-cmd", "fourth"); code != 0 {
+		t.Fatalf("write after 1h: %d %q", code, stderr)
+	}
+	entries, err = os.ReadDir(backups)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 backups after 1h elapsed, got: %v %v", entries, err)
+	}
+	afterAged, err := os.ReadFile(agedPath)
+	if err != nil || !bytes.Equal(afterAged, original) {
+		t.Fatalf("aged backup was replaced: %v", err)
+	}
 	for _, entry := range entries {
-		if path := filepath.Join(backups, entry.Name()); path != first {
-			checkBefore(path, "second")
+		if path := filepath.Join(backups, entry.Name()); path != agedPath {
+			checkBefore(path, "third")
 		}
 	}
 }

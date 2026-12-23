@@ -30,29 +30,43 @@ func (s *Store) backup(ctx context.Context, dir string) error {
 }
 
 func (s *Store) backupWith(ctx context.Context, dir string, io backupPersistence) error {
+	_, err := s.createBackup(ctx, dir, autoBackupPrefix(backupDBKey(s.path)), time.Now().UTC(), io)
+	return err
+}
+
+func (s *Store) createBackup(ctx context.Context, dir, prefix string, now time.Time, io backupPersistence) (string, error) {
 	if err := io.prepare(dir); err != nil {
-		return fmt.Errorf("prepare durable backup directory: %w", err)
+		return "", fmt.Errorf("prepare durable backup directory: %w", err)
 	}
-	const prefix = ".cardex-backup-"
-	stage, err := os.MkdirTemp(dir, prefix)
+	const stagePrefix = ".cardex-backup-"
+	stage, err := os.MkdirTemp(dir, stagePrefix)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.RemoveAll(stage)
 	path := filepath.Join(stage, filepath.Base(s.path))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return "", err
 	}
 	if err := s.copyBackup(ctx, path); err != nil {
-		return fmt.Errorf("online SQLite backup: %w", err)
+		return "", fmt.Errorf("online SQLite backup: %w", err)
 	}
-	name := time.Now().UTC().Format("20060102T150405.000000000Z") + "-" +
-		filepath.Base(stage)[len(prefix):] + "-" + filepath.Base(s.path)
-	return publishBackupWith(ctx, path, filepath.Join(dir, name), io)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	name := prefix + now.Format(autoBackupTimeLayout) + "-" +
+		filepath.Base(stage)[len(stagePrefix):] + "-" + filepath.Base(s.path)
+	dest := filepath.Join(dir, name)
+	if err := publishBackupWith(ctx, path, dest, io); err != nil {
+		return "", err
+	}
+	return dest, nil
 }
 
 func (s *Store) copyBackup(ctx context.Context, path string) error {

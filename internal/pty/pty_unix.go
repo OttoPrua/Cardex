@@ -9,12 +9,26 @@ import (
 	"unsafe"
 )
 
-func setWinsize(f *os.File, rows, cols uint16) error {
-	ws := struct{ Row, Col, X, Y uint16 }{rows, cols, 0, 0}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(syscall.TIOCSWINSZ), uintptr(unsafe.Pointer(&ws))); errno != 0 {
+func ioctl(f *os.File, request, arg uintptr) error {
+	conn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var errno syscall.Errno
+	if err := conn.Control(func(fd uintptr) {
+		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, fd, request, arg)
+	}); err != nil {
+		return err
+	}
+	if errno != 0 {
 		return errno
 	}
 	return nil
+}
+
+func setWinsize(f *os.File, rows, cols uint16) error {
+	ws := struct{ Row, Col, X, Y uint16 }{rows, cols, 0, 0}
+	return ioctl(f, uintptr(syscall.TIOCSWINSZ), uintptr(unsafe.Pointer(&ws)))
 }
 
 // Start opens a PTY and starts cmd on the slave side.

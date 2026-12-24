@@ -640,6 +640,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		driveErr   error
 		pid        int
 		goalStatus string
+		copyResult waitCopyResult
 		fired      interface{ Load() bool }
 	)
 	// Canceling the card stops this executor the same way the deadline does,
@@ -712,7 +713,7 @@ func run(ctx context.Context, home, attemptID string) error {
 			}
 		}
 		waitErr = session.Wait()
-		waitCopy(copied, stop, killed, pid)
+		copyResult = waitCopy(copied, stop, killed, pid)
 		_ = session.Master.Close()
 	} else {
 		if err := wrapped.Start(); err != nil {
@@ -749,10 +750,22 @@ func run(ctx context.Context, home, attemptID string) error {
 		var killed <-chan struct{}
 		stop, killed, fired = armGroup(execCtx, pid, limit, release)
 		waitErr = wrapped.Wait()
-		waitCopy(copied, stop, killed, pid)
+		copyResult = waitCopy(copied, stop, killed, pid)
 		if logRead != nil {
 			_ = logRead.Close()
 		}
+	}
+	if copyResult.captureTimedOut {
+		appendEvent(context.Background(), db, attempt.ID, "capture_wait_timeout", map[string]any{
+			"pgid":    pid,
+			"wait_ms": postKillWaitBound.Milliseconds(),
+		})
+	}
+	if copyResult.unreapedGroup {
+		appendEvent(context.Background(), db, attempt.ID, "unreaped_group", map[string]any{
+			"pgid":    pid,
+			"wait_ms": postKillWaitBound.Milliseconds(),
+		})
 	}
 	if goalMode {
 		driveErr = noteGoalExit(ctx, db, attempt.ID, goalRunner, waitErr, driveErr, goalStatus != "")

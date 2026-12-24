@@ -282,6 +282,25 @@ func optionalGitWithConfig(ctx context.Context, repo string, configArgs []string
 	return cmd
 }
 
+func normalGitConfigEnv() []string {
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+5)
+	for _, entry := range rawEnv {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, "GIT_CONFIG") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"GIT_GRAFT_FILE="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=",
+		"LC_ALL=C",
+	)
+}
+
 // readSafeLineEndingConfig reads only the effective allowlisted line-ending
 // settings (core.autocrlf, core.eol, core.safecrlf) from the repository's
 // normal Git configuration environment so isolated candidate capture matches
@@ -290,22 +309,7 @@ func optionalGitWithConfig(ctx context.Context, repo string, configArgs []string
 func readSafeLineEndingConfig(ctx context.Context, repo string) []string {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	rawEnv := os.Environ()
-	env := make([]string, 0, len(rawEnv)+4)
-	for _, entry := range rawEnv {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok && strings.EqualFold(key, "GIT_CONFIG") {
-			continue
-		}
-		env = append(env, entry)
-	}
-	env = append(env,
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_NO_LAZY_FETCH=1",
-		"GIT_ALLOW_PROTOCOL=",
-		"LC_ALL=C",
-	)
-	cmd := proc.Git(ctx, env,
+	cmd := proc.Git(ctx, normalGitConfigEnv(),
 		"-C", repo, "--no-replace-objects", "--no-optional-locks",
 		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
 		"config", "--null", "--get-regexp", `^(core\.autocrlf|core\.eol|core\.safecrlf)$`,
@@ -347,6 +351,67 @@ func readSafeLineEndingConfig(ctx context.Context, repo string) []string {
 		}
 	}
 	return configArgs
+}
+
+// readEffectiveAttributesFile resolves the effective user/global attributes
+// file from the repository's normal Git configuration environment (including
+// core.attributesFile with ~ expansion, or Git's default XDG/HOME fallback
+// when core.attributesFile is unset) so pre-stage filter checks detect filter
+// attributes configured outside isolated capture while keeping staging commands
+// config-isolated.
+func readEffectiveAttributesFile(ctx context.Context, repo string) (string, bool) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := proc.Git(ctx, normalGitConfigEnv(),
+		"-C", repo, "--no-replace-objects", "--no-optional-locks",
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+		"config", "--type=path", "--null", "--get", "core.attributesFile",
+	)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false
+	}
+	if err := cmd.Start(); err != nil {
+		return "", false
+	}
+	const limit = 64 << 10
+	raw, readErr := io.ReadAll(io.LimitReader(out, limit+1))
+	if readErr != nil || len(raw) > limit {
+		cancel()
+		_ = cmd.Wait()
+		return "", false
+	}
+	waitErr := cmd.Wait()
+	if waitErr == nil {
+		val := strings.TrimSuffix(string(raw), "\x00")
+		if strings.ContainsRune(val, 0) {
+			return "", false
+		}
+		return val, true
+	}
+	var exit *exec.ExitError
+	if !errors.As(waitErr, &exit) || exit.ExitCode() != 1 {
+		return "", false
+	}
+	return defaultUserAttributesFile()
+}
+
+func defaultUserAttributesFile() (string, bool) {
+	var candidate string
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		candidate = filepath.Join(xdg, "git", "attributes")
+	} else if home := os.Getenv("HOME"); home != "" {
+		candidate = filepath.Join(home, ".config", "git", "attributes")
+	} else if userProfile := os.Getenv("USERPROFILE"); userProfile != "" {
+		candidate = filepath.Join(userProfile, ".config", "git", "attributes")
+	}
+	if candidate == "" {
+		return "", false
+	}
+	if _, err := os.Stat(candidate); err != nil {
+		return "", false
+	}
+	return candidate, true
 }
 
 func validateSafeLineEndingValue(key, raw string, hasVal bool) (string, bool) {

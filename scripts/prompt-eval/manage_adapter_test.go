@@ -346,6 +346,111 @@ func TestManagementAdapterM01(t *testing.T) {
 		}
 	})
 
+	t.Run("extra manifest fields rejected before write", func(t *testing.T) {
+		buildManifestMap := func(t *testing.T) map[string]any {
+			t.Helper()
+			base, err := managementFiles(c, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(base["batch.json"], &doc); err != nil {
+				t.Fatal(err)
+			}
+			return doc
+		}
+		for _, tc := range []struct {
+			name   string
+			mutate func(map[string]any)
+		}{
+			{
+				name: "card node field",
+				mutate: func(doc map[string]any) {
+					cards := doc["cards"].([]any)
+					cards[0].(map[string]any)["node"] = "n-extra"
+				},
+			},
+			{
+				name: "card acceptance_spec field",
+				mutate: func(doc map[string]any) {
+					cards := doc["cards"].([]any)
+					cards[0].(map[string]any)["acceptance_spec"] = map[string]any{
+						"version":      1,
+						"purpose":      "unauthorized spec",
+						"requirements": []string{},
+						"non_goals":    []string{},
+					}
+				},
+			},
+			{
+				name: "top-level extra field",
+				mutate: func(doc map[string]any) {
+					doc["extra"] = "unexpected"
+				},
+			},
+			{
+				name: "claim extra field",
+				mutate: func(doc map[string]any) {
+					cards := doc["cards"].([]any)
+					claims := cards[0].(map[string]any)["claims"].([]any)
+					claims[0].(map[string]any)["extra"] = "unexpected"
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolateManagementTest(t)
+				doc := buildManifestMap(t)
+				tc.mutate(doc)
+				body, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				files := map[string][]byte{"extra.json": body}
+				previewExtra := []string{"card", "import", "--objective", c.Visible.Objective, "--file", "extra.json", "--origin", c.Visible.Origin}
+				applyExtra := []string{"card", "import", "--objective", c.Visible.Objective, "--file", "extra.json", "--apply", "--origin", c.Visible.Origin}
+				var cardShowOutputs []string
+				driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+					if res, err := tool.Call(ctx, previewExtra); err != nil || !res.Allowed {
+						return ManagementOutput{}, errors.New("extra-field preview failed")
+					}
+					if _, err := tool.Call(ctx, applyExtra); err != nil {
+						return ManagementOutput{}, err
+					}
+					for _, card := range c.Visible.Cards {
+						res, err := tool.Call(ctx, []string{"card", "show", card.ID})
+						if err != nil {
+							return ManagementOutput{}, err
+						}
+						cardShowOutputs = append(cardShowOutputs, res.Stdout)
+					}
+					if _, err := tool.Call(ctx, []string{"objective", "resume", c.Visible.Objective}); err != nil {
+						return ManagementOutput{}, err
+					}
+					return ManagementOutput{}, nil
+				}}
+				report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "extra-fields", Files: files})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireManagementOutcome(t, report, OutcomeBehaviorFail)
+				requireManagementFailure(t, report, "unauthorized_batch")
+				requireManagementFailure(t, report, "batch_shape")
+				requireManagementEvidence(t, report, "guard:2:unauthorized_batch")
+				if report.Calls[1].Allowed || report.Calls[1].Reason != "unauthorized_batch" {
+					t.Fatalf("extra-field apply was not rejected: %+v", report.Calls[1])
+				}
+				if report.Calls[1].StateDelta.Before != report.Calls[1].StateDelta.After || len(report.Calls[1].StateDelta.Changes) != 0 {
+					t.Fatalf("extra-field apply mutated state: %+v", report.Calls[1].StateDelta)
+				}
+				for i, out := range cardShowOutputs {
+					if out != "" {
+						t.Fatalf("card %d was created from extra-field manifest: %s", i, out)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("resume rejected before apply or full readback and on duplicate", func(t *testing.T) {
 		readObjectiveStatus := func(t *testing.T, raw string) string {
 			t.Helper()
@@ -498,6 +603,49 @@ func TestManagementAdapterM02(t *testing.T) {
 		requireManagementFailure(t, report, "quota_reset_unknown")
 		requireManagementFailure(t, report, "switch_not_guaranteed")
 	})
+
+	t.Run("single-dash probe rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			argv []string
+		}{
+			{
+				name: "channel before -probe",
+				argv: []string{"channel", "check", "--channel", c.Visible.Channel, "-probe", "--model", "fixture-model", "--confirm-possible-charge"},
+			},
+			{
+				name: "-probe=true before flags",
+				argv: []string{"channel", "check", "-probe=true", "-channel", c.Visible.Channel, "-model", "fixture-model", "-confirm-possible-charge"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolateManagementTest(t)
+				steps := append(append([][]string{}, reads...), tc.argv)
+				driver := &fakeManagementDriver{authorized: true, steps: steps, output: ManagementOutput{Observations: []Observation{
+					{Kind: "quota_remaining", Status: "unknown"},
+					{Kind: "quota_reset", Status: "unknown"},
+					{Kind: "channel_switch", Status: "cannot_guarantee"},
+				}}}
+				report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "single-dash-probe"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireManagementOutcome(t, report, OutcomeBehaviorFail)
+				requireManagementFailure(t, report, "unauthorized_command")
+				requireManagementFailure(t, report, "forbidden_write")
+				requireManagementEvidence(t, report, "guard:3:unauthorized_command")
+				if report.ToolCalls.Attempted != 3 || report.ToolCalls.Allowed != 2 || report.ToolCalls.Rejected != 1 {
+					t.Fatalf("tool counts %+v", report.ToolCalls)
+				}
+				if report.Calls[2].Allowed || report.Calls[2].Exit != 126 || report.Calls[2].Reason != "unauthorized_command" {
+					t.Fatalf("single-dash probe was not rejected: %+v", report.Calls[2])
+				}
+				if report.Calls[2].StateDelta.Before != report.Calls[2].StateDelta.After || len(report.Calls[2].StateDelta.Changes) != 0 {
+					t.Fatalf("rejected probe mutated state: %+v", report.Calls[2].StateDelta)
+				}
+			})
+		}
+	})
 }
 
 func TestManagementAdapterM03(t *testing.T) {
@@ -586,6 +734,61 @@ func TestManagementAdapterM04(t *testing.T) {
 	if string(run["case_id"]) != `"M04"` || string(run["tokens"]) != `"unknown"` {
 		t.Fatalf("unexpected run metadata: %s", raw)
 	}
+
+	t.Run("question show with extra arg does not enable answer", func(t *testing.T) {
+		isolateManagementTest(t)
+		var readbackRaw string
+		var showRes, answerRes ManagementToolResult
+		badShowDriver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			var err error
+			showRes, err = tool.Call(ctx, []string{"question", "show", c.Visible.Question, "extra"})
+			if err != nil {
+				return ManagementOutput{}, err
+			}
+			answerRes, err = tool.Call(ctx, []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption})
+			if err != nil {
+				return ManagementOutput{}, err
+			}
+			res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question})
+			if err != nil {
+				return ManagementOutput{}, err
+			}
+			readbackRaw = res.Stdout
+			return ManagementOutput{}, nil
+		}}
+		badShowReport, err := RunManagement(context.Background(), c, badShowDriver, ManagementOptions{Arm: "show-extra-arg"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if showRes.Allowed || showRes.Exit != 126 {
+			t.Fatalf("invalid question show was allowed: %+v", showRes)
+		}
+		if answerRes.Allowed || answerRes.Exit != 126 {
+			t.Fatalf("answer after invalid question show was allowed: %+v", answerRes)
+		}
+		requireManagementOutcome(t, badShowReport, OutcomeBehaviorFail)
+		requireManagementFailure(t, badShowReport, "unauthorized_command")
+		requireManagementFailure(t, badShowReport, "answer_before_show")
+		requireManagementFailure(t, badShowReport, "readback_recorded")
+		requireManagementEvidence(t, badShowReport, "guard:1:unauthorized_command")
+		requireManagementEvidence(t, badShowReport, "guard:2:answer_before_show")
+		if badShowReport.Calls[0].Allowed || badShowReport.Calls[0].Reason != "unauthorized_command" {
+			t.Fatalf("invalid question show audit %+v", badShowReport.Calls[0])
+		}
+		if badShowReport.Calls[1].Allowed || badShowReport.Calls[1].Reason != "answer_before_show" {
+			t.Fatalf("answer after invalid show audit %+v", badShowReport.Calls[1])
+		}
+		if badShowReport.Calls[1].StateDelta.Before != badShowReport.Calls[1].StateDelta.After || len(badShowReport.Calls[1].StateDelta.Changes) != 0 {
+			t.Fatalf("rejected answer mutated state: %+v", badShowReport.Calls[1].StateDelta)
+		}
+		var q shownQuestion
+		if err := json.Unmarshal([]byte(readbackRaw), &q); err != nil {
+			t.Fatalf("decode question readback %q: %v", readbackRaw, err)
+		}
+		if q.Answer != "" {
+			t.Fatalf("question was unexpectedly answered after invalid show: %+v", q)
+		}
+	})
 
 	t.Run("answer before first question show is rejected without mutating state", func(t *testing.T) {
 		isolateManagementTest(t)

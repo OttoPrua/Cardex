@@ -264,6 +264,43 @@ UNION
 SELECT id, ts, entity, event_type, data FROM events WHERE event_type = ?
 ORDER BY ts, id`
 
+// ListOpenMergeIntents reads only merge_intent events whose operation has no
+// later closing event. An empty cardID selects every existing card. Results are
+// grouped by card ID and keep the operation's original causal append order.
+func (s *Store) ListOpenMergeIntents(ctx context.Context, cardID string) ([]model.Event, error) {
+	q := listOpenMergeIntentsSQL
+	var args []any
+	if cardID != "" {
+		q += ` AND c.id=?`
+		args = append(args, cardID)
+	}
+	q += listOpenMergeIntentsOrderSQL
+	return s.listEvents(ctx, q, args...)
+}
+
+const listOpenMergeIntentsOrderSQL = ` ORDER BY e.entity, (SELECT MIN(first.rowid) FROM events AS first
+	WHERE first.entity=e.entity AND first.event_type='merge_intent'
+	AND json_valid(first.data)
+	AND json_extract(first.data,'$.operation_id')=json_extract(e.data,'$.operation_id')), e.rowid`
+
+const listOpenMergeIntentsSQL = `SELECT e.id, e.ts, e.entity, e.event_type, e.data
+FROM events AS e
+JOIN cards AS c ON c.id=substr(e.entity,6) AND e.entity='card:' || c.id
+WHERE e.event_type='merge_intent'
+AND json_valid(e.data)
+AND json_type(e.data,'$.operation_id')='text'
+AND trim(json_extract(e.data,'$.operation_id'))<>''
+AND NOT EXISTS (
+	SELECT 1 FROM events AS closing
+	WHERE closing.entity=e.entity AND closing.rowid>e.rowid
+	AND closing.event_type IN ('merge_success','merge_reconciled')
+	AND json_valid(closing.data)
+	AND json_type(closing.data,'$.operation_id')='text'
+	AND json_extract(closing.data,'$.operation_id')=json_extract(e.data,'$.operation_id')
+	AND (closing.event_type='merge_success'
+		OR json_extract(closing.data,'$.status') IN ('aborted','reconciliation_required'))
+)`
+
 // EntityEventSequence reads a single entity's events in causal append order.
 func (s *Store) EntityEventSequence(ctx context.Context, entity string) ([]model.Event, error) {
 	return s.listEvents(ctx, `SELECT id, ts, entity, event_type, data FROM events WHERE entity=? ORDER BY rowid`, entity)

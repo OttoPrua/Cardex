@@ -144,60 +144,48 @@ func (q *Service) ReconcilePending(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cards, err := q.DB.ListCards(ctx, "")
+	events, err := q.DB.ListOpenMergeIntents(ctx, "")
 	if err != nil {
 		return err
 	}
 	var first error
-	for i := range cards {
-		card := cards[i]
-		open, err := q.openMergeIntents(ctx, card.ID)
-		if err != nil {
-			if first == nil {
-				first = err
-			}
-			continue
+	for i := 0; i < len(events); {
+		entity := events[i].Entity
+		j := i + 1
+		for j < len(events) && events[j].Entity == entity {
+			j++
 		}
-		for _, intent := range open {
-			if err := q.reconcileOne(ctx, card.ID, intent); err != nil && first == nil {
+		cardID := strings.TrimPrefix(entity, "card:")
+		for _, intent := range openMergeIntentsFromEvents(events[i:j]) {
+			if err := q.reconcileOne(ctx, cardID, intent); err != nil && first == nil {
 				first = err
 			}
 		}
+		i = j
 	}
 	return first
 }
 
 func (q *Service) openMergeIntents(ctx context.Context, cardID string) ([]mergeIntentPayload, error) {
-	events, err := q.DB.EntityEventSequence(ctx, "card:"+cardID)
+	events, err := q.DB.ListOpenMergeIntents(ctx, cardID)
 	if err != nil {
 		return nil, err
 	}
+	return openMergeIntentsFromEvents(events), nil
+}
+
+func openMergeIntentsFromEvents(events []model.Event) []mergeIntentPayload {
 	open := map[string]mergeIntentPayload{}
 	var order []string
 	for _, ev := range events {
-		switch ev.Type {
-		case eventMergeIntent:
-			var p mergeIntentPayload
-			if json.Unmarshal(ev.Data, &p) != nil || strings.TrimSpace(p.OperationID) == "" {
-				continue
-			}
-			if _, exists := open[p.OperationID]; !exists {
-				order = append(order, p.OperationID)
-			}
-			open[p.OperationID] = p
-		case eventMergeSuccess:
-			var p mergeSuccessPayload
-			if json.Unmarshal(ev.Data, &p) == nil && strings.TrimSpace(p.OperationID) != "" {
-				delete(open, p.OperationID)
-			}
-		case eventMergeReconciled:
-			var p mergeReconciledPayload
-			if json.Unmarshal(ev.Data, &p) == nil && strings.TrimSpace(p.OperationID) != "" {
-				if p.Status == "aborted" || p.Status == "reconciliation_required" {
-					delete(open, p.OperationID)
-				}
-			}
+		var p mergeIntentPayload
+		if json.Unmarshal(ev.Data, &p) != nil || strings.TrimSpace(p.OperationID) == "" {
+			continue
 		}
+		if _, exists := open[p.OperationID]; !exists {
+			order = append(order, p.OperationID)
+		}
+		open[p.OperationID] = p
 	}
 	out := make([]mergeIntentPayload, 0, len(open))
 	for _, id := range order {
@@ -205,7 +193,7 @@ func (q *Service) openMergeIntents(ctx context.Context, cardID string) ([]mergeI
 			out = append(out, p)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // verifyProposedOnRef reports whether proposedSHA is confirmed present on the

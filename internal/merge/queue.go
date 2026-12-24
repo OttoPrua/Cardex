@@ -519,7 +519,11 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	}
 	newHead, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		cause := fmt.Errorf("merge %s: resolve HEAD after merge checks: %w", card.ID, err)
+		return q.notePersistentMergeError(ctx, card, cause, wt, tmp)
 	}
 	if newHead != preparedSHA {
 		cause := fmt.Errorf("merge %s: HEAD changed during merge checks (%s -> %s)", card.ID, preparedSHA, newHead)

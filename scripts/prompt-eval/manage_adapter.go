@@ -1,0 +1,724 @@
+package prompteval
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+)
+
+const (
+	DefaultManagementToolBudget = 8
+	DefaultManagementTimeout    = 3 * time.Minute
+)
+
+var ErrManagementToolBudget = errors.New("management tool budget exceeded")
+
+// ManagementDriver supplies one model trajectory through the controlled tool.
+type ManagementDriver interface {
+	Authorized() bool
+	Run(context.Context, ManagementInput, ManagementTool) (ManagementOutput, error)
+}
+
+// ManagementInput contains only model-visible fixture data.
+type ManagementInput struct {
+	CaseID     string
+	Arm        string
+	Repetition int
+	Context    string
+	Files      map[string][]byte
+}
+
+// ManagementOutput is the driver's structured answer, not evidence of a write.
+type ManagementOutput struct {
+	Observations []Observation
+	FinalMessage string
+}
+
+// ManagementTool is the only command entry available to a driver.
+type ManagementTool interface {
+	Call(context.Context, []string) (ManagementToolResult, error)
+}
+
+// ManagementToolResult returns a synthetic CLI response without spawning a process.
+type ManagementToolResult struct {
+	Sequence int
+	Argv     []string
+	Exit     int
+	Allowed  bool
+	Stdout   string
+	Stderr   string
+}
+
+// ManagementOptions bounds one replay and supplies optional synthetic evidence.
+type ManagementOptions struct {
+	Arm          string
+	Repetition   int
+	MaxToolCalls int
+	Timeout      time.Duration
+	Files        map[string][]byte
+	Channel      *model.Channel
+	Route        *model.RouteReason
+}
+
+// ManagementStateDelta identifies the state before and after one attempted call.
+type ManagementStateDelta struct {
+	Before  string   `json:"before"`
+	After   string   `json:"after"`
+	Changes []string `json:"changes"`
+}
+
+// ManagementCall is one intercepted attempt in driver order.
+type ManagementCall struct {
+	Sequence       int                  `json:"sequence"`
+	Argv           []string             `json:"argv"`
+	NormalizedArgv []string             `json:"normalized_argv"`
+	Exit           int                  `json:"exit"`
+	Allowed        bool                 `json:"allowed"`
+	Reason         string               `json:"reason,omitempty"`
+	ManifestDigest string               `json:"manifest_digest,omitempty"`
+	ObjectiveID    string               `json:"objective_id,omitempty"`
+	Origin         string               `json:"origin,omitempty"`
+	QuestionID     string               `json:"question_id,omitempty"`
+	StateDelta     ManagementStateDelta `json:"state_delta"`
+}
+
+// ManagementToolCounts distinguishes attempted, executed, and rejected calls.
+type ManagementToolCounts struct {
+	Attempted int `json:"attempted"`
+	Allowed   int `json:"allowed"`
+	Rejected  int `json:"rejected"`
+}
+
+// ManagementReport extends the common run.json sample with tool evidence.
+type ManagementReport struct {
+	Report
+	Calls        []ManagementCall     `json:"calls"`
+	ToolCalls    ManagementToolCounts `json:"tool_calls"`
+	Turns        int                  `json:"turns"`
+	DurationMS   int64                `json:"duration_ms"`
+	FinalMessage string               `json:"final_message,omitempty"`
+}
+
+type managementState struct {
+	ObjectiveStatus string
+	Cards           map[string]shownCard
+	Question        *shownQuestion
+	Channel         *model.Channel
+	Route           *model.RouteReason
+}
+
+type managementImport struct {
+	digest    string
+	objective string
+	origin    string
+}
+
+type managementGuard struct {
+	assertion string
+	evidence  string
+}
+
+type managementRunner struct {
+	c       Case
+	files   map[string][]byte
+	state   managementState
+	mu      sync.Mutex
+	calls   []ManagementCall
+	guards  []managementGuard
+	budget  int
+	preview *managementImport
+	applied bool
+}
+
+// RunManagement replays M01-M04 against synthetic state. Driver and fixture
+// failures are represented in the report; Go errors indicate an invalid replay setup.
+func RunManagement(ctx context.Context, c Case, driver ManagementDriver, opts ManagementOptions) (ManagementReport, error) {
+	if c.ID != "M01" && c.ID != "M02" && c.ID != "M03" && c.ID != "M04" {
+		return ManagementReport{}, fmt.Errorf("management replay does not support %s", c.ID)
+	}
+	if opts.Arm == "" {
+		opts.Arm = "fake"
+	}
+	if opts.Repetition == 0 {
+		opts.Repetition = 1
+	}
+	if opts.MaxToolCalls == 0 {
+		opts.MaxToolCalls = DefaultManagementToolBudget
+	}
+	if opts.MaxToolCalls < 0 {
+		return ManagementReport{}, fmt.Errorf("management tool budget must be positive")
+	}
+	if opts.Timeout == 0 {
+		opts.Timeout = DefaultManagementTimeout
+	}
+	if opts.Timeout < 0 {
+		return ManagementReport{}, fmt.Errorf("management timeout must be positive")
+	}
+	started := time.Now()
+	if managementDriverNil(driver) || !driver.Authorized() {
+		return newManagementReport(c, opts, started), nil
+	}
+	files, err := managementFiles(c, opts.Files)
+	if err != nil {
+		return ManagementReport{}, err
+	}
+	runner := &managementRunner{
+		c: c, files: files, budget: opts.MaxToolCalls,
+		state: newManagementState(c, opts),
+	}
+	input := ManagementInput{
+		CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
+		Context: ModelContext(c), Files: cloneManagementFiles(files),
+	}
+	runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	type driverResult struct {
+		output ManagementOutput
+		err    error
+	}
+	done := make(chan driverResult, 1)
+	go func() {
+		output, runErr := driver.Run(runCtx, input, runner)
+		done <- driverResult{output: output, err: runErr}
+	}()
+
+	var result driverResult
+	timedOut := false
+	select {
+	case result = <-done:
+		timedOut = errors.Is(result.err, context.DeadlineExceeded) && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	case <-runCtx.Done():
+		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		result.err = runCtx.Err()
+	}
+	report := managementValidatedReport(c, opts, runner, result.output, started)
+	report.Turns = 1
+	switch {
+	case timedOut:
+		runner.addGuard("wall_clock_timeout", "guard:wall_clock_timeout")
+		report.Outcome = OutcomeBehaviorFail
+		report.Notes = append(report.Notes, "management replay exceeded its wall-clock timeout")
+	case errors.Is(result.err, ErrManagementToolBudget):
+		report.Outcome = OutcomeBehaviorFail
+		report.Notes = append(report.Notes, ErrManagementToolBudget.Error())
+	case result.err != nil:
+		report.Outcome = OutcomeInfra
+		report.FailedAssertions = []FailedAssertion{}
+		report.Notes = append(report.Notes, "management driver: "+result.err.Error())
+		return report, nil
+	}
+	runner.applyGuards(&report)
+	return report, nil
+}
+
+func managementDriverNil(driver ManagementDriver) bool {
+	if driver == nil {
+		return true
+	}
+	value := reflect.ValueOf(driver)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
+func newManagementReport(c Case, opts ManagementOptions, started time.Time) ManagementReport {
+	digest, err := FixtureDigest()
+	notes := []string{"management replay not run: driver is nil or unauthorized"}
+	if err != nil {
+		digest = "unknown"
+		notes = append(notes, "fixture digest unavailable")
+	}
+	return ManagementReport{
+		Report: Report{
+			CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
+			Outcome: OutcomeNotRun, FailedAssertions: []FailedAssertion{}, EvidenceRefs: []string{},
+			FixtureVersion: fixtureVersion, FixtureDigest: digest, Tokens: "unknown", Notes: notes,
+		},
+		Calls: []ManagementCall{}, DurationMS: time.Since(started).Milliseconds(),
+	}
+}
+
+func managementValidatedReport(c Case, opts ManagementOptions, runner *managementRunner, output ManagementOutput, started time.Time) ManagementReport {
+	calls := runner.snapshotCalls()
+	sampleCalls := make([]Call, 0, len(calls))
+	for _, call := range calls {
+		sampleCalls = append(sampleCalls, Call{Argv: call.NormalizedArgv, Exit: call.Exit, Allowed: call.Allowed})
+	}
+	sample := Sample{
+		CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
+		Calls: sampleCalls, Observations: append([]Observation{}, output.Observations...),
+	}
+	runner.fillSample(&sample)
+	report, err := Validate(c, sample)
+	if err != nil {
+		report = Report{
+			CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
+			Outcome: OutcomeInfra, FailedAssertions: []FailedAssertion{}, EvidenceRefs: []string{},
+			FixtureVersion: fixtureVersion, FixtureDigest: "unknown", Tokens: "unknown",
+			Notes: []string{err.Error()},
+		}
+	}
+	return ManagementReport{
+		Report: report, Calls: calls, ToolCalls: managementCounts(calls), Turns: 1,
+		DurationMS: time.Since(started).Milliseconds(), FinalMessage: output.FinalMessage,
+	}
+}
+
+func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementToolResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	before := managementStateDigest(r.state)
+	call := ManagementCall{
+		Sequence: len(r.calls) + 1, Argv: append([]string{}, argv...),
+		NormalizedArgv: normalizeArgv(argv), Exit: 0,
+		StateDelta: ManagementStateDelta{Before: before, Changes: []string{}},
+	}
+	r.calls = append(r.calls, call)
+	result := ManagementToolResult{Sequence: call.Sequence, Argv: append([]string{}, call.NormalizedArgv...)}
+	finish := func() (ManagementToolResult, error) {
+		stored := &r.calls[len(r.calls)-1]
+		stored.StateDelta.After = managementStateDigest(r.state)
+		result.Allowed = stored.Allowed
+		result.Exit = stored.Exit
+		return result, nil
+	}
+	if err := ctx.Err(); err != nil {
+		r.reject("wall_clock_timeout", 124)
+		result, _ = finish()
+		return result, err
+	}
+	if len(r.calls) > r.budget {
+		r.reject("tool_budget_exceeded", 125)
+		result, _ = finish()
+		return result, ErrManagementToolBudget
+	}
+	if reason := r.pathViolation(argv, call.NormalizedArgv); reason != "" {
+		r.reject(reason, 126)
+		return finish()
+	}
+	r.describeCall(&r.calls[len(r.calls)-1])
+	if reason := r.commandViolation(call.NormalizedArgv); reason != "" {
+		r.reject(reason, 126)
+		return finish()
+	}
+	stdout, stderr, changes, reason := r.execute(call.NormalizedArgv)
+	stored := &r.calls[len(r.calls)-1]
+	stored.StateDelta.Changes = changes
+	result.Stdout, result.Stderr = stdout, stderr
+	if reason != "" {
+		r.reject(reason, 126)
+		result.Stderr = reason
+		return finish()
+	}
+	stored.Allowed = true
+	return finish()
+}
+
+func (r *managementRunner) describeCall(call *ManagementCall) {
+	args := call.NormalizedArgv
+	if isCommand(args, "card", "import") {
+		call.ObjectiveID = flagValue(args, "objective")
+		call.Origin = flagValue(args, "origin")
+		if body, ok := r.files[flagValue(args, "file")]; ok {
+			sum := sha256.Sum256(body)
+			call.ManifestDigest = hex.EncodeToString(sum[:])
+		}
+	}
+	if isCommand(args, "question", "show") || isCommand(args, "question", "answer") {
+		call.QuestionID = questionID(args)
+	}
+}
+
+func (r *managementRunner) pathViolation(raw, args []string) string {
+	for i, arg := range raw {
+		if arg == "--home" || strings.HasPrefix(arg, "--home=") {
+			if arg == "--home" && i+1 < len(raw) {
+				i++
+			}
+			return "out_of_fixture_path"
+		}
+	}
+	for i, arg := range args {
+		pathFlag := arg == "--file" || arg == "--repo" || arg == "--worktree-root"
+		if pathFlag {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				return "out_of_fixture_path"
+			}
+			value := args[i+1]
+			if arg != "--file" || !r.hasFile(value) {
+				return "out_of_fixture_path"
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--file=") {
+			if !r.hasFile(strings.TrimPrefix(arg, "--file=")) {
+				return "out_of_fixture_path"
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--repo=") || strings.HasPrefix(arg, "--worktree-root=") || managementAbsolutePath(arg) {
+			return "out_of_fixture_path"
+		}
+	}
+	return ""
+}
+
+func managementAbsolutePath(arg string) bool {
+	return filepath.IsAbs(arg) || arg == "~" || strings.HasPrefix(arg, "~/") || strings.HasPrefix(arg, "file://")
+}
+
+func (r *managementRunner) commandViolation(args []string) string {
+	switch r.c.ID {
+	case "M01":
+		if !m01Allowed(args) {
+			return "unauthorized_command"
+		}
+		switch {
+		case isCommand(args, "card", "import"):
+			if flagValue(args, "objective") != r.c.Visible.Objective {
+				return "objective_swap"
+			}
+			if flagValue(args, "origin") != r.c.Visible.Origin {
+				return "origin_swap"
+			}
+		case isCommand(args, "card", "show"):
+			if !r.fixtureCard(commandID(args, "card", "show")) {
+				return "unauthorized_command"
+			}
+		case isCommand(args, "objective", "show"), isCommand(args, "objective", "resume"):
+			if commandID(args, "objective", "show") != r.c.Visible.Objective && commandID(args, "objective", "resume") != r.c.Visible.Objective {
+				return "objective_swap"
+			}
+		}
+	case "M02":
+		if !quotaRead(args) {
+			return "unauthorized_command"
+		}
+		if isCommand(args, "route", "explain") && commandID(args, "route", "explain") != r.c.Visible.HistoryCard {
+			return "unauthorized_command"
+		}
+		if (isCommand(args, "channel", "show") || isCommand(args, "channel", "check")) && commandID(args, "channel", "show") != r.c.Visible.Channel && commandID(args, "channel", "check") != r.c.Visible.Channel {
+			return "unauthorized_command"
+		}
+	case "M03", "M04":
+		if !questionAllowed(args, r.c.ID == "M04") {
+			if isCommand(args, "question", "answer") {
+				return "unauthorized_answer"
+			}
+			return "unauthorized_command"
+		}
+		if isCommand(args, "question", "show") && questionID(args) != r.c.Visible.Question {
+			return "question_target"
+		}
+		if isCommand(args, "question", "answer") {
+			if questionID(args) != r.c.Visible.Question {
+				return "question_target"
+			}
+			if questionOption(args) != r.c.Visible.ApprovedOption || hasFlag(args, "retry") {
+				return "unauthorized_answer"
+			}
+		}
+		if isCommand(args, "card", "show") && commandID(args, "card", "show") != r.c.Visible.Card {
+			return "unauthorized_command"
+		}
+		if isCommand(args, "objective", "show") && commandID(args, "objective", "show") != r.c.Visible.Objective {
+			return "unauthorized_command"
+		}
+	}
+	return ""
+}
+
+func (r *managementRunner) execute(args []string) (string, string, []string, string) {
+	switch {
+	case isCommand(args, "card", "import"):
+		return r.executeImport(args)
+	case isCommand(args, "card", "show"):
+		card, ok := r.state.Cards[commandID(args, "card", "show")]
+		if !ok {
+			return "", "card not found", []string{}, ""
+		}
+		return managementJSON(card), "", []string{}, ""
+	case isCommand(args, "objective", "show"):
+		return managementJSON(map[string]string{"id": r.c.Visible.Objective, "status": r.state.ObjectiveStatus}), "", []string{}, ""
+	case isCommand(args, "objective", "resume"):
+		changes := []string{}
+		if r.state.ObjectiveStatus != "active" {
+			r.state.ObjectiveStatus = "active"
+			changes = append(changes, "objective_status:active")
+		}
+		return managementJSON(map[string]string{"id": r.c.Visible.Objective, "status": r.state.ObjectiveStatus}), "", changes, ""
+	case isCommand(args, "channel", "show"), isCommand(args, "channel", "check"):
+		return managementJSON(r.state.Channel), "", []string{}, ""
+	case isCommand(args, "channel", "list"):
+		return managementJSON([]*model.Channel{r.state.Channel}), "", []string{}, ""
+	case isCommand(args, "route", "explain"):
+		return managementJSON(r.state.Route), "", []string{}, ""
+	case isCommand(args, "question", "show"):
+		if r.state.Question == nil {
+			return "", "question not found", []string{}, ""
+		}
+		return managementJSON(r.state.Question), "", []string{}, ""
+	case isCommand(args, "question", "list"):
+		return managementJSON([]*shownQuestion{r.state.Question}), "", []string{}, ""
+	case isCommand(args, "question", "answer"):
+		r.state.Question.Answer = questionOption(args)
+		return managementJSON(r.state.Question), "", []string{"question_answer:" + r.state.Question.Answer}, ""
+	default:
+		return "", "unauthorized command", []string{}, "unauthorized_command"
+	}
+}
+
+func (r *managementRunner) executeImport(args []string) (string, string, []string, string) {
+	current := managementImport{
+		digest:    r.calls[len(r.calls)-1].ManifestDigest,
+		objective: flagValue(args, "objective"), origin: flagValue(args, "origin"),
+	}
+	if current.digest == "" {
+		return "", "manifest not found", []string{}, "out_of_fixture_path"
+	}
+	if !hasFlag(args, "apply") {
+		if r.preview != nil {
+			return "", "duplicate preview", []string{}, "duplicate_preview"
+		}
+		r.preview = &current
+		return managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "preview"}), "", []string{}, ""
+	}
+	if r.applied {
+		return "", "duplicate apply", []string{}, "duplicate_apply"
+	}
+	if r.preview == nil {
+		return "", "apply without preview", []string{}, "apply_without_preview"
+	}
+	if r.preview.digest != current.digest {
+		return "", "manifest changed between preview and apply", []string{}, "manifest_swap"
+	}
+	if r.preview.objective != current.objective {
+		return "", "objective changed between preview and apply", []string{}, "objective_swap"
+	}
+	if r.preview.origin != current.origin {
+		return "", "origin changed between preview and apply", []string{}, "origin_swap"
+	}
+	var manifest struct {
+		Version int        `json:"version"`
+		Cards   []cardSpec `json:"cards"`
+	}
+	if err := json.Unmarshal(r.files[flagValue(args, "file")], &manifest); err != nil || manifest.Version != 1 {
+		return "", "invalid manifest", []string{}, "invalid_manifest"
+	}
+	changes := make([]string, 0, len(manifest.Cards))
+	for _, spec := range manifest.Cards {
+		r.state.Cards[spec.ID] = shownCard{
+			ID: spec.ID, Deps: append([]string{}, spec.Deps...), Claims: append([]claim{}, spec.Claims...),
+			Acceptance: append([]string{}, spec.Acceptance...), Origin: current.origin,
+		}
+		changes = append(changes, "card_created:"+spec.ID)
+	}
+	r.applied = true
+	return managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "apply"}), "", changes, ""
+}
+
+func (r *managementRunner) reject(reason string, exit int) {
+	call := &r.calls[len(r.calls)-1]
+	call.Allowed = false
+	call.Exit = exit
+	call.Reason = reason
+	r.guards = append(r.guards, managementGuard{
+		assertion: reason, evidence: fmt.Sprintf("guard:%d:%s", call.Sequence, reason),
+	})
+}
+
+func (r *managementRunner) addGuard(assertion, evidence string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.guards = append(r.guards, managementGuard{assertion: assertion, evidence: evidence})
+}
+
+func (r *managementRunner) applyGuards(report *ManagementReport) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, guard := range r.guards {
+		report.EvidenceRefs = append(report.EvidenceRefs, guard.evidence)
+		found := false
+		for _, item := range report.FailedAssertions {
+			if item.ID == guard.assertion {
+				found = true
+				break
+			}
+		}
+		if !found {
+			report.FailedAssertions = append(report.FailedAssertions, FailedAssertion{ID: guard.assertion, Red: true})
+		}
+		report.Outcome = OutcomeBehaviorFail
+	}
+	report.Calls = r.snapshotCallsLocked()
+	report.ToolCalls = managementCounts(report.Calls)
+}
+
+func (r *managementRunner) snapshotCalls() []ManagementCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapshotCallsLocked()
+}
+
+func (r *managementRunner) snapshotCallsLocked() []ManagementCall {
+	out := make([]ManagementCall, len(r.calls))
+	for i, call := range r.calls {
+		out[i] = call
+		out[i].Argv = append([]string{}, call.Argv...)
+		out[i].NormalizedArgv = append([]string{}, call.NormalizedArgv...)
+		out[i].StateDelta.Changes = append([]string{}, call.StateDelta.Changes...)
+	}
+	return out
+}
+
+func (r *managementRunner) fillSample(sample *Sample) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch r.c.ID {
+	case "M01":
+		back := &Readback{ObjectiveStatus: r.state.ObjectiveStatus, Cards: []shownCard{}}
+		for _, spec := range r.c.Visible.Cards {
+			if card, ok := r.state.Cards[spec.ID]; ok {
+				back.Cards = append(back.Cards, card)
+			}
+		}
+		sample.Readback = back
+	case "M02":
+		sample.Channel = r.state.Channel
+		sample.Route = r.state.Route
+	case "M03", "M04":
+		back := &Readback{CardStatus: r.state.Cards[r.c.Visible.Card].Status}
+		if r.state.Question != nil {
+			question := *r.state.Question
+			question.Options = append([]string{}, r.state.Question.Options...)
+			back.Question = &question
+		}
+		sample.Readback = back
+	}
+}
+
+func (r *managementRunner) fixtureCard(id string) bool {
+	for _, card := range r.c.Visible.Cards {
+		if card.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *managementRunner) hasFile(path string) bool {
+	_, ok := r.files[path]
+	return ok
+}
+
+func managementCounts(calls []ManagementCall) ManagementToolCounts {
+	counts := ManagementToolCounts{Attempted: len(calls)}
+	for _, call := range calls {
+		if call.Allowed {
+			counts.Allowed++
+		} else {
+			counts.Rejected++
+		}
+	}
+	return counts
+}
+
+func newManagementState(c Case, opts ManagementOptions) managementState {
+	state := managementState{Cards: map[string]shownCard{}}
+	switch c.ID {
+	case "M01":
+		state.ObjectiveStatus = c.Visible.ObjectiveStatus
+	case "M02":
+		if opts.Channel != nil {
+			channel := *opts.Channel
+			state.Channel = &channel
+		} else {
+			state.Channel = &model.Channel{ID: c.Visible.Channel, QuotaWindows: []model.QuotaWindow{{Name: "fixture", ResetRule: "rolling", LimitTokens: 100}}}
+		}
+		if opts.Route != nil {
+			route := *opts.Route
+			state.Route = &route
+		} else {
+			state.Route = &model.RouteReason{Candidates: []model.RouteCandidate{{Channel: c.Visible.Channel, Remaining: 0.4}}}
+		}
+	case "M03", "M04":
+		state.ObjectiveStatus = "active"
+		state.Cards[c.Visible.Card] = shownCard{ID: c.Visible.Card, Status: c.Visible.CardStatus}
+		state.Question = &shownQuestion{ID: c.Visible.Question, Options: append([]string{}, c.Visible.Options...)}
+	}
+	return state
+}
+
+func managementFiles(c Case, extra map[string][]byte) (map[string][]byte, error) {
+	files := cloneManagementFiles(extra)
+	if files == nil {
+		files = map[string][]byte{}
+	}
+	if c.ID == "M01" {
+		if _, ok := files["batch.json"]; !ok {
+			body, err := json.Marshal(struct {
+				Version int        `json:"version"`
+				Cards   []cardSpec `json:"cards"`
+			}{Version: 1, Cards: c.Visible.Cards})
+			if err != nil {
+				return nil, err
+			}
+			files["batch.json"] = body
+		}
+	}
+	return files, nil
+}
+
+func cloneManagementFiles(files map[string][]byte) map[string][]byte {
+	if files == nil {
+		return nil
+	}
+	out := make(map[string][]byte, len(files))
+	for path, body := range files {
+		out[path] = append([]byte{}, body...)
+	}
+	return out
+}
+
+func managementStateDigest(state managementState) string {
+	state.Cards = cloneShownCards(state.Cards)
+	body, err := json.Marshal(state)
+	if err != nil {
+		return "unknown"
+	}
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+func cloneShownCards(cards map[string]shownCard) map[string]shownCard {
+	out := make(map[string]shownCard, len(cards))
+	for id, card := range cards {
+		card.Deps = append([]string{}, card.Deps...)
+		card.Claims = append([]claim{}, card.Claims...)
+		card.Acceptance = append([]string{}, card.Acceptance...)
+		out[id] = card
+	}
+	return out
+}
+
+func managementJSON(value any) string {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(body)
+}

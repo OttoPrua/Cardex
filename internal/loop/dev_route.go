@@ -628,6 +628,7 @@ func QuotaBlockObservations(events []model.Event) []quota.LimitObservation {
 			Channel    string `json:"channel"`
 			AttemptID  string `json:"attempt_id"`
 			ObservedAt string `json:"observed_at"`
+			Scope      string `json:"scope"`
 			Reset      string `json:"reset"`
 			RetryAfter string `json:"retry_after"`
 			Source     string `json:"source"`
@@ -645,6 +646,7 @@ func QuotaBlockObservations(events []model.Event) []quota.LimitObservation {
 			Channel:    data.Channel,
 			AttemptID:  data.AttemptID,
 			ObservedAt: obs,
+			Scope:      data.Scope,
 			Source:     data.Source,
 		}
 		if data.Reset != "" {

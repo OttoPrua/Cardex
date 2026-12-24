@@ -709,7 +709,7 @@ func (r *Runner) observeSubscriptionExhaustion(ctx context.Context, db *store.St
 				return nil
 			}
 		}
-		if d == nil || d.Runner == model.RunnerGrok {
+		if d == nil || d.Runner == ch.Runner {
 			return quota.SaveGrokExhaustion(r.Home, ch, attempt.EndedAt)
 		}
 		return nil
@@ -3602,7 +3602,7 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 		if !ok {
 			continue
 		}
-		if ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
+		if loop.QuotaAttemptScope(ch, a) != "*" {
 			continue
 		}
 		reset, ok := r.quotaResetCached(a)
@@ -3663,7 +3663,7 @@ type cachedQuotaReset struct {
 }
 
 func (r *Runner) quotaResetCached(a model.Attempt) (time.Time, bool) {
-	if t, ok := quota.FindReset(a.ErrorExcerpt); ok {
+	if t, ok := quota.FindResetAt(a.ErrorExcerpt, a.EndedAt); ok {
 		return t, true
 	}
 	if a.ID != "" {
@@ -3708,14 +3708,14 @@ func attemptFinished(a model.Attempt) bool {
 }
 
 func quotaReset(home string, a model.Attempt) (time.Time, bool) {
-	if t, ok := quota.FindReset(a.ErrorExcerpt); ok {
+	if t, ok := quota.FindResetAt(a.ErrorExcerpt, a.EndedAt); ok {
 		return t, true
 	}
 	body, err := os.ReadFile(filepath.Join(roots.AttemptDir(home, a.ID, a.PromptPath), "output.log"))
 	if err != nil {
 		return time.Time{}, false
 	}
-	return quota.FindReset(string(body))
+	return quota.FindResetAt(string(body), a.EndedAt)
 }
 
 func cardBranchName(objectiveID, cardID string) string {

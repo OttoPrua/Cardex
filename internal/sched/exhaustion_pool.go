@@ -23,6 +23,7 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 	if (a.ErrorClass != model.ErrorQuotaHit && a.ErrorClass != model.ErrorSubscriptionExhausted) || a.EndedAt.IsZero() {
 		return nil
 	}
+	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
 	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
 	cursorExhausted := false
 	if a.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
@@ -60,7 +61,7 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 				return nil
 			}
 			if reset.IsZero() {
-				interval := loop.LoadConfig(r.Home).SubscriptionRouting.SuspectedRecheck
+				interval := cfg.SuspectedRecheck
 				return quota.ObserveModelExhaustionForRecheck(r.Home, pool, a.Route.Model, a.ID, a.EndedAt, interval)
 			}
 			return quota.ObserveModelExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
@@ -68,7 +69,11 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 		if !confirmed {
 			return nil
 		}
-		return quota.ObserveRuntimeExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
+		name := a.Route.Model
+		if loop.QuotaAttemptScope(ch, a) == "*" {
+			name = ""
+		}
+		return quota.ObserveRuntimeExhaustion(r.Home, pool, name, a.EndedAt, reset)
 	})
 	if err == nil {
 		loop.InvalidateSubscriptionTick(ctx)

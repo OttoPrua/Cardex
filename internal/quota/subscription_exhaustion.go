@@ -51,6 +51,10 @@ func readExhaustion[T any](path string) T {
 	return h
 }
 
+func ObserveGrokBillingExhaustion(home string, ch model.Channel, snapshot Subscription, now time.Time, maxAge time.Duration) error {
+	return ObserveBillingExhaustion(home, ch, snapshot, now, maxAge)
+}
+
 func SaveGrokExhaustion(home string, ch model.Channel, at time.Time) error {
 	if ch.Runner != model.RunnerGrok || at.IsZero() {
 		return nil

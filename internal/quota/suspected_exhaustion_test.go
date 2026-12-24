@@ -21,7 +21,7 @@ func TestSuspectedExhaustionFreshPositiveSnapshotClearsOnlyMatchingScope(t *test
 	}
 	ratio := .5
 	snapshot := Subscription{Provider: "antigravity", Source: "cli", State: "known", CapturedAt: now.Add(time.Second),
-		Windows: []SubscriptionWindow{{ID: "primary", Remaining: &ratio}}}
+		Windows: []SubscriptionWindow{{ID: "gemini-weekly", Remaining: &ratio}}}
 	if err := ObserveSnapshotExhaustion(home, ch, snapshot, snapshot.CapturedAt, SubscriptionMaxAge); err != nil {
 		t.Fatal(err)
 	}

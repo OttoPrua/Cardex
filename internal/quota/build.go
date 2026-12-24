@@ -15,6 +15,7 @@ type LimitObservation struct {
 	Channel    string
 	AttemptID  string
 	ObservedAt time.Time
+	Scope      string
 	ResetAt    *time.Time
 	RetryAfter *time.Time
 	Source     string
@@ -99,7 +100,7 @@ func BuildLedger(ctx context.Context, in BuildInput) (*Ledger, error) {
 	resets := map[string]bestReset{}
 	retries := map[string]time.Time{}
 	for _, b := range in.Blocks {
-		if b.Channel == "" {
+		if b.Channel == "" || b.Scope != "" && b.Scope != "*" {
 			continue
 		}
 		if b.ResetAt != nil && !b.ResetAt.IsZero() {

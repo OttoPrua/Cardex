@@ -19,6 +19,13 @@ func ConfirmedSubscriptionExhaustion(class model.ErrorClass, excerpt string, out
 		(subscriptionEmptyRe.MatchString(excerpt) || subscriptionEmptyRe.MatchString(errorScan(output, "")))
 }
 
+func ModelSubscriptionExhaustion(class model.ErrorClass, excerpt string, output []byte, prompt string) bool {
+	if class != model.ErrorQuotaHit {
+		return false
+	}
+	return CursorUsageExhaustion([]byte(excerpt), "") != "" || CursorUsageExhaustion(output, prompt) != ""
+}
+
 func SuspectedSubscriptionExhaustion(output []byte, prompt string) bool {
 	text := errorScan(output, prompt)
 	if text == "" && prompt == "" {

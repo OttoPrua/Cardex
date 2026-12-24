@@ -324,7 +324,7 @@ func runUsageImport(ctx context.Context, home string, db *store.Store, channels 
 							if status != quota.GrokBalanceExhausted {
 								return nil
 							}
-							if err := quota.ObserveGrokBillingExhaustion(home, target.channel, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge); err != nil {
+							if err := quota.ObserveBillingExhaustion(home, target.channel, *snapshot, time.Now(), cfg.SubscriptionRouting.MaxAge); err != nil {
 								return err
 							}
 							for _, ch := range channels {

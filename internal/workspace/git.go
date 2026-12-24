@@ -664,28 +664,53 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		return false
 	}
 	var (
-		baseGitlinks       map[string]bool
-		baseGitlinksLoaded bool
+		inheritedGitlinks       map[string]bool
+		inheritedGitlinksLoaded bool
 	)
-	isBaseGitlink := func(rel string) (bool, error) {
-		if !baseGitlinksLoaded {
-			raw, err := git("ls-tree", "-r", "-z", base)
+	loadTreeGitlinks := func(object string) (map[string]bool, error) {
+		raw, err := git("ls-tree", "-r", "-z", object)
+		if err != nil {
+			return nil, err
+		}
+		gitlinks := make(map[string]bool)
+		for entry := range strings.SplitSeq(raw, "\x00") {
+			if !strings.HasPrefix(entry, "160000 ") {
+				continue
+			}
+			_, name, ok := strings.Cut(entry, "\t")
+			if ok && name != "" {
+				gitlinks[normalizeSubmodulePath(name)] = true
+			}
+		}
+		return gitlinks, nil
+	}
+	// An undeclared gitlink path is only exempt as a pre-existing baseline
+	// gitlink while it is still present as mode 160000 in both base and HEAD.
+	// If an author commit deleted or replaced the baseline gitlink, a new
+	// nested repo appearing at the same path must be refused.
+	isInheritedGitlink := func(rel string) (bool, error) {
+		if !inheritedGitlinksLoaded {
+			baseGitlinks, err := loadTreeGitlinks(base)
 			if err != nil {
 				return false, err
 			}
-			baseGitlinks = make(map[string]bool)
-			for entry := range strings.SplitSeq(raw, "\x00") {
-				if !strings.HasPrefix(entry, "160000 ") {
-					continue
+			if head == base || len(baseGitlinks) == 0 {
+				inheritedGitlinks = baseGitlinks
+			} else {
+				headGitlinks, err := loadTreeGitlinks(head)
+				if err != nil {
+					return false, err
 				}
-				_, name, ok := strings.Cut(entry, "\t")
-				if ok && name != "" {
-					baseGitlinks[normalizeSubmodulePath(name)] = true
+				inheritedGitlinks = make(map[string]bool, len(baseGitlinks))
+				for name := range baseGitlinks {
+					if headGitlinks[name] {
+						inheritedGitlinks[name] = true
+					}
 				}
 			}
-			baseGitlinksLoaded = true
+			inheritedGitlinksLoaded = true
 		}
-		return baseGitlinks[normalizeSubmodulePath(rel)], nil
+		return inheritedGitlinks[normalizeSubmodulePath(rel)], nil
 	}
 	newIndexDeclaredSubmodule := func() func(string) (bool, error) {
 		var (
@@ -776,7 +801,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			if err != nil || declared {
 				return declared, err
 			}
-			return isBaseGitlink(rel)
+			return isInheritedGitlink(rel)
 		}
 	}
 	verifyStagedGitlinks := func(gitlinks []string, isAllowed func(string) (bool, error)) error {

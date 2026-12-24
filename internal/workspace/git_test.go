@@ -2584,6 +2584,102 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 			t.Fatalf("file-to-nested-repo refusal moved HEAD: %s -> %s", origHead, curHead)
 		}
 	})
+
+	t.Run("deleting baseline undeclared gitlink in author commit revokes exemption for new nested repo at same path", func(t *testing.T) {
+		repo := initRepo(t)
+		legacyInRepo := filepath.Join(repo, "vendor", "legacy")
+		if err := os.MkdirAll(legacyInRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, legacyInRepo, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(legacyInRepo, "lib.txt"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, legacyInRepo, "add", "lib.txt")
+		gitRun(t, legacyInRepo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "v1")
+		gitRun(t, repo, "add", "vendor/legacy")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add baseline undeclared gitlink")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-deleted-baseline-gitlink", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Author deletes the baseline undeclared gitlink in an author commit.
+		gitRun(t, wt.Path, "rm", "-f", "vendor/legacy")
+		if err := os.RemoveAll(filepath.Join(wt.Path, "vendor", "legacy")); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, wt.Path, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "delete legacy gitlink")
+
+		origHead := gitOut(t, wt.Path, "rev-parse", "HEAD")
+		if origHead == wt.BaseCommit {
+			t.Fatal("author deletion commit did not advance HEAD")
+		}
+		origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+		if strings.Contains(origIndex, "vendor/legacy") {
+			t.Fatalf("expected vendor/legacy removed from index after author commit, got:\n%s", origIndex)
+		}
+
+		// Create an independent untracked nested repo at the same path.
+		recreated := filepath.Join(wt.Path, "vendor", "legacy")
+		if err := os.MkdirAll(recreated, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, recreated, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(recreated, "fresh.txt"), []byte("fresh independent repo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, recreated, "add", "fresh.txt")
+		gitRun(t, recreated, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fresh")
+
+		gotHead, gotErr := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse recreated nested repo after deletion", false)
+		if gotErr == nil || gotHead != "" {
+			t.Fatalf("expected refusal for untracked nested repo recreated at deleted baseline gitlink path, got head=%q err=%v", gotHead, gotErr)
+		}
+		if !strings.Contains(gotErr.Error(), "nested_git_repo") || !strings.Contains(gotErr.Error(), ".gitmodules") {
+			t.Fatalf("expected nested_git_repo/.gitmodules refusal, got: %v", gotErr)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+
+		// Pre-staging the recreated nested repo must also be refused without moving HEAD.
+		gitRun(t, wt.Path, "add", "vendor/legacy")
+		stagedIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+		gotHead, gotErr = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse pre-staged recreated gitlink", false)
+		if gotErr == nil || gotHead != "" {
+			t.Fatalf("expected refusal for pre-staged recreated gitlink, got head=%q err=%v", gotHead, gotErr)
+		}
+		if !strings.Contains(gotErr.Error(), "bare_gitlink") || !strings.Contains(gotErr.Error(), ".gitmodules") {
+			t.Fatalf("expected bare_gitlink/.gitmodules refusal, got: %v", gotErr)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != stagedIndex {
+			t.Fatalf("pre-staged refusal mutated index:\nwant:\n%s\ngot:\n%s", stagedIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("pre-staged refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+
+		// Removing the recreated nested repo allows capturing the author's deletion commit cleanly.
+		gitRun(t, wt.Path, "rm", "--cached", "-f", "vendor/legacy")
+		if err := os.RemoveAll(recreated); err != nil {
+			t.Fatal(err)
+		}
+		okHead, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture deletion cleanly", false)
+		if err != nil || okHead != origHead {
+			t.Fatalf("expected clean capture of author deletion commit %s, got head=%q err=%v", origHead, okHead, err)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", okHead, "--", "vendor/legacy"); entry != "" {
+			t.Fatalf("expected vendor/legacy to remain deleted in candidate tree, got %q", entry)
+		}
+	})
 }
 
 func TestCommitCandidateAddFailureCapturesBoundedRedactedStderr(t *testing.T) {

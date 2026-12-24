@@ -104,7 +104,7 @@ func nonCacheOf(a AttemptView) *int64 {
 }
 
 func testDuration(a AttemptView) *int64 {
-	if a.Tools == nil || a.Tools.Coverage == CoverageUnknown || a.Tools.interrupted || a.Tools.streamUnclosed {
+	if a.Tools == nil || a.Tools.Coverage == CoverageUnknown || a.Tools.interrupted || a.Tools.streamUnclosed || a.Tools.mayHaveUncountedTests {
 		return nil
 	}
 	if !a.Terminal && !a.Tools.streamCompleted {

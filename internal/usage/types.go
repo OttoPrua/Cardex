@@ -373,9 +373,10 @@ type ToolReport struct {
 	Overflow               bool               `json:"overflow,omitempty"`
 	Manager                ManagerAttribution `json:"manager"`
 
-	streamCompleted bool
-	streamUnclosed  bool
-	interrupted     bool
+	streamCompleted       bool
+	streamUnclosed        bool
+	interrupted           bool
+	mayHaveUncountedTests bool
 }
 
 // Report is the deduplicated chain summary. CompletedTasks counts each merged

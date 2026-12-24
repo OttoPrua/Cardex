@@ -3,6 +3,7 @@ package usage
 import (
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -352,6 +353,226 @@ func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T
 		requireSeconds(t, "completed stream test seconds", got.Total.TestSeconds, 2.5)
 		requireSeconds(t, "completed stream known test seconds", got.Total.KnownTestSeconds, 2.5)
 		requireCoverage(t, "completed stream test coverage", got.Total.TestCoverage, 1, 1, 100)
+	})
+}
+
+func TestTaskReportShellWrappedTestsAndOpaqueCalls(t *testing.T) {
+	wrapStream := func(items ...string) string {
+		lines := []string{
+			`{"type":"thread.started","thread_id":"th"}`,
+			`{"type":"turn.started"}`,
+		}
+		lines = append(lines, items...)
+		lines = append(lines, `{"type":"turn.completed"}`)
+		return strings.Join(lines, "\n")
+	}
+
+	t.Run("shell-wrapped tests count duration", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			stream string
+			want   float64
+		}{
+			{
+				name: "zsh -lc go test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'go test ./internal/usage'","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+				want: 1.25,
+			},
+			{
+				name: "zsh -lc multi-segment acceptance style with escaped single quotes",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'TEST_ROOT=$(mktemp -d \"${TMPDIR:-/tmp}/cardex-acc.XXXXXXXX\"); trap '\\''rm -rf \"$TEST_ROOT\"'\\'' EXIT; mkdir -p \"$TEST_ROOT/home\"; CARDEX_HOME=\"$TEST_ROOT/home\" go test -mod=readonly ./internal/usage'","aggregated_output":"ok","duration_ms":2300}}`,
+				),
+				want: 2.3,
+			},
+			{
+				name: "bash -euo pipefail -c with cd and pytest",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/bash -euo pipefail -c 'cd /repo && pytest -q'","aggregated_output":"ok","duration_ms":1750}}`,
+				),
+				want: 1.75,
+			},
+			{
+				name: "env and timeout wrapped zsh -lc",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"env FOO=1 timeout 60 /bin/zsh -lc 'go test ./internal/usage'","aggregated_output":"ok","duration_ms":900}}`,
+				),
+				want: 0.9,
+			},
+			{
+				name: "cmd /c wrapped go test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"cmd.exe /d /s /c \"go test ./internal/usage\"","aggregated_output":"ok","duration_ms":1500}}`,
+				),
+				want: 1.5,
+			},
+			{
+				name: "pwsh -Command wrapped go test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"pwsh -NoProfile -Command 'go test ./internal/usage'","aggregated_output":"ok","duration_ms":1600}}`,
+				),
+				want: 1.6,
+			},
+			{
+				name: "local_shell_call argv array wrapped go test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"local_shell_call","command":["/bin/zsh","-lc","go test ./internal/usage"],"output":"ok","duration_ms":1250}}`,
+				),
+				want: 1.25,
+			},
+			{
+				name: "cursor shellToolCall wrapped go test",
+				stream: strings.Join([]string{
+					`{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"/bin/zsh -lc 'go test ./internal/usage'"}}}}`,
+					`{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"/bin/zsh -lc 'go test ./internal/usage'"},"result":{"success":{"stdout":"ok\n","stderr":"","exitCode":0}}}},"duration_ms":1250}`,
+					`{"type":"result","num_turns":1}`,
+				}, "\n"),
+				want: 1.25,
+			},
+			{
+				name: "claude tool_use Bash wrapped go test",
+				stream: strings.Join([]string{
+					`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"/bin/zsh -lc 'go test ./internal/usage'"}}]}}`,
+					`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"ok","duration_ms":1250}]}}`,
+					`{"type":"result","num_turns":1}`,
+				}, "\n"),
+				want: 1.25,
+			},
+			{
+				name: "shell-wrapped test alongside known non-test shell command",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"s1","type":"command_execution","command":"/bin/zsh -lc 'git -C /repo status'","aggregated_output":"clean","duration_ms":20}}`,
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'go test ./internal/usage'","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+				want: 1.25,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SummarizeTasks(Graph{
+					Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+					Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: tc.stream}},
+				})
+				requireSeconds(t, "test seconds", got.Total.TestSeconds, tc.want)
+				requireSeconds(t, "known test seconds", got.Total.KnownTestSeconds, tc.want)
+				requireCoverage(t, "test coverage", got.Total.TestCoverage, 1, 1, 100)
+			})
+		}
+	})
+
+	t.Run("shell-wrapped known non-test reports zero", func(t *testing.T) {
+		stream := wrapStream(
+			`{"type":"item.completed","item":{"id":"s1","type":"command_execution","command":"/bin/zsh -lc 'git -C /repo status'","aggregated_output":"clean","duration_ms":25}}`,
+		)
+		got := SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: stream}},
+		})
+		requireSeconds(t, "zero test seconds", got.Total.TestSeconds, 0)
+		requireSeconds(t, "known zero test seconds", got.Total.KnownTestSeconds, 0)
+		requireCoverage(t, "zero test coverage", got.Total.TestCoverage, 1, 1, 100)
+	})
+
+	t.Run("calls that cannot exclude tests stay unknown", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			stream string
+		}{
+			{
+				name: "shell-wrapped custom script",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"/bin/zsh -lc './scripts/test.sh'","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "shell-wrapped dynamic variable command",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"/bin/zsh -lc \"$CMD\"","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "shell executing script file",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"/bin/bash scripts/verify.sh","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "local relative test binary",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"./test","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "make custom target",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"make check","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "npm custom script",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"npm run check","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "empty shell command",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "unknown mcp tool",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"mcp_tool_call","tool":"custom_verifier","result":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "command substitution in non-test command",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"echo $(./run_checks.sh)","aggregated_output":"ok","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "known test plus opaque script in same attempt",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'go test ./internal/usage'","aggregated_output":"ok","duration_ms":1250}}`,
+					`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"/bin/zsh -lc './scripts/extra.sh'","aggregated_output":"ok","duration_ms":800}}`,
+				),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SummarizeTasks(Graph{
+					Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+					Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: tc.stream}},
+				})
+				if got.Total.TestSeconds != nil || got.Total.KnownTestSeconds != nil {
+					t.Fatalf("opaque call reported test seconds: %+v", got.Total)
+				}
+				requireCoverage(t, tc.name, got.Total.TestCoverage, 0, 1, 0)
+			})
+		}
+	})
+
+	t.Run("partial coverage across known shell-wrapped test and opaque attempt", func(t *testing.T) {
+		knownStream := wrapStream(
+			`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'go test ./internal/usage'","aggregated_output":"ok","duration_ms":1250}}`,
+		)
+		opaqueStream := wrapStream(
+			`{"type":"item.completed","item":{"id":"o1","type":"command_execution","command":"/bin/zsh -lc './scripts/verify.sh'","aggregated_output":"ok","duration_ms":900}}`,
+		)
+		got := SummarizeTasks(Graph{
+			Cards: []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{
+				{ID: "a0", CardID: "dev", Index: 0, Receipt: terminal(10, 1), ToolStream: knownStream},
+				{ID: "a1", CardID: "dev", Index: 1, Receipt: terminal(20, 2), ToolStream: opaqueStream},
+			},
+		})
+		if got.Total.TestSeconds != nil {
+			t.Fatalf("expected unknown full test_seconds, got %v", *got.Total.TestSeconds)
+		}
+		requireSeconds(t, "known test seconds", got.Total.KnownTestSeconds, 1.25)
+		requireCoverage(t, "partial test coverage", got.Total.TestCoverage, 1, 2, 50)
 	})
 }
 

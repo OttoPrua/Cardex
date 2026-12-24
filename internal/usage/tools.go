@@ -82,6 +82,9 @@ func rollupTools(items []resolved, opt toolRollup) *ToolReport {
 		if t.Overflow {
 			out.Overflow = true
 		}
+		if t.mayHaveUncountedTests {
+			out.mayHaveUncountedTests = true
+		}
 		if t.ToolCalls > math.MaxInt64-calls {
 			out.Overflow = true
 		} else {
@@ -274,6 +277,7 @@ func catsToStruct(m map[string]*catMerge, overflow bool) *ToolCategories {
 
 type callState struct {
 	category         string
+	mayRunTests      bool
 	seq              int
 	bytes            *int64
 	bytesKnown       bool
@@ -288,15 +292,16 @@ type callState struct {
 }
 
 type toolEvent struct {
-	id         string
-	start      bool
-	category   string
-	bytes      *int64
-	bytesKnown bool
-	duration   *int64
-	hasVersion bool
-	version    string
-	readRange  string
+	id          string
+	start       bool
+	category    string
+	mayRunTests bool
+	bytes       *int64
+	bytesKnown  bool
+	duration    *int64
+	hasVersion  bool
+	version     string
+	readRange   string
 }
 
 type toolParser struct {
@@ -403,18 +408,20 @@ func (p *toolParser) codexItem(kind string, raw json.RawMessage) {
 		return
 	}
 	p.markProtocol()
-	cat, cmd := itemCategory(itemType, item)
+	cat, cmdStr, cmdArgv, hasCmd := itemCategory(itemType, item)
+	var cls commandClass
 	if cat == catShell {
-		if cmd == "" {
-			cat = catOther
-		} else {
-			cat = commandCategory(cmd)
+		if hasCmd {
+			cls = classifyShellCommand(cmdStr, cmdArgv)
 		}
+	} else {
+		cls = commandClass{category: cat, mayRunTests: cat == catOther}
 	}
 	ev := toolEvent{
-		id:       jsonString(item["id"]),
-		start:    kind == "item.started",
-		category: cat,
+		id:          jsonString(item["id"]),
+		start:       kind == "item.started",
+		category:    cls.category,
+		mayRunTests: cls.mayRunTests,
 	}
 	if !ev.start {
 		if n, ok := codexBytes(itemType, item); ok {
@@ -462,18 +469,19 @@ func (p *toolParser) cursorTool(doc map[string]json.RawMessage) {
 		json.Unmarshal(a, &args)
 	}
 	cat := nameCategory(name)
-	cmd := jsonString(args["command"])
+	var cls commandClass
 	if cat == catShell {
-		if cmd == "" {
-			cat = catOther
-		} else {
-			cat = commandCategory(cmd)
+		if cmdStr, cmdArgv, ok := extractCommand(args["command"]); ok {
+			cls = classifyShellCommand(cmdStr, cmdArgv)
 		}
+	} else {
+		cls = commandClass{category: cat, mayRunTests: cat == catOther}
 	}
 	ev := toolEvent{
-		id:       firstString(doc, "call_id", "id"),
-		start:    subtype == "started",
-		category: cat,
+		id:          firstString(doc, "call_id", "id"),
+		start:       subtype == "started",
+		category:    cls.category,
+		mayRunTests: cls.mayRunTests,
 	}
 	if !ev.start {
 		if res, ok := body["result"]; ok {
@@ -544,15 +552,16 @@ func contentTool(b map[string]json.RawMessage, start bool) toolEvent {
 	ev := toolEvent{start: start}
 	if start || name != "" {
 		cat := nameCategory(name)
-		cmd := jsonString(input["command"])
 		if cat == catShell {
-			if cmd == "" {
-				cat = catOther
-			} else {
-				cat = commandCategory(cmd)
+			if cmdStr, cmdArgv, ok := extractCommand(input["command"]); ok {
+				cls := classifyShellCommand(cmdStr, cmdArgv)
+				ev.category = cls.category
+				ev.mayRunTests = cls.mayRunTests
 			}
+		} else {
+			ev.category = cat
+			ev.mayRunTests = cat == catOther
 		}
-		ev.category = cat
 	}
 	if start {
 		ev.id = jsonString(b["id"])
@@ -579,6 +588,7 @@ func contentTool(b map[string]json.RawMessage, start bool) toolEvent {
 func (p *toolParser) add(ev toolEvent) {
 	if ev.category == catShell {
 		ev.category = catOther
+		ev.mayRunTests = true
 	}
 	var c *callState
 	switch {
@@ -590,36 +600,36 @@ func (p *toolParser) add(ev toolEvent) {
 			p.order = append(p.order, c)
 		}
 	case ev.start:
-		c = &callState{seq: len(p.order), category: ev.category}
+		c = &callState{seq: len(p.order), category: ev.category, mayRunTests: ev.mayRunTests}
 		p.order = append(p.order, c)
-		if ev.category != "" {
-			p.pending[ev.category] = append(p.pending[ev.category], c)
-		}
+		p.pending[ev.category] = append(p.pending[ev.category], c)
 	default:
 		if ev.category != "" {
 			if q := p.pending[ev.category]; len(q) > 0 {
 				c = q[0]
 				p.pending[ev.category] = q[1:]
+			} else if q := p.pending[""]; len(q) > 0 {
+				c = q[0]
+				p.pending[""] = q[1:]
 			}
 		} else {
 			c = p.popOldestPending()
 		}
 		if c == nil {
-			if ev.category == "" {
-				ev.category = catOther
-			}
-			c = &callState{seq: len(p.order)}
+			c = &callState{seq: len(p.order), category: ev.category, mayRunTests: ev.mayRunTests}
 			p.order = append(p.order, c)
 		}
 	}
 	if ev.category != "" {
 		if c.category == "" {
 			c.category = ev.category
+			c.mayRunTests = ev.mayRunTests
 		} else if c.category != ev.category {
 			c.category = catOther
+			c.mayRunTests = true
+		} else if ev.mayRunTests {
+			c.mayRunTests = true
 		}
-	} else if c.category == "" {
-		c.category = catOther
 	}
 	if ev.start {
 		// A start does not invent a result size.
@@ -706,6 +716,10 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 	for _, c := range p.order {
 		if c.category == "" || c.category == catShell {
 			c.category = catOther
+			c.mayRunTests = true
+		}
+		if c.category != catTest && c.mayRunTests {
+			out.mayHaveUncountedTests = true
 		}
 		if calls == math.MaxInt64 {
 			out.Overflow = true
@@ -847,27 +861,66 @@ func repeatedSource(calls []*callState) *int64 {
 	return cloneInt(sum)
 }
 
-func itemCategory(itemType string, item map[string]json.RawMessage) (string, string) {
+func itemCategory(itemType string, item map[string]json.RawMessage) (string, string, []string, bool) {
 	switch itemType {
 	case "command_execution", "local_shell_call":
-		return catShell, jsonString(item["command"])
+		if cmdStr, argv, ok := extractCommand(item["command"]); ok {
+			return catShell, cmdStr, argv, true
+		}
+		if act := item["action"]; len(act) > 0 && act[0] == '{' {
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(act, &obj) == nil {
+				if cmdStr, argv, ok := extractCommand(obj["command"]); ok {
+					return catShell, cmdStr, argv, true
+				}
+			}
+		}
+		return catShell, "", nil, false
 	case "mcp_tool_call":
 		cat := nameCategory(jsonString(item["tool"]))
-		cmd := ""
 		if cat == catShell {
-			cmd = jsonString(item["command"])
-			if cmd == "" {
-				if args := item["arguments"]; len(args) > 0 && args[0] == '{' {
-					var obj map[string]json.RawMessage
-					if json.Unmarshal(args, &obj) == nil {
-						cmd = jsonString(obj["command"])
+			if cmdStr, argv, ok := extractCommand(item["command"]); ok {
+				return cat, cmdStr, argv, true
+			}
+			if args := item["arguments"]; len(args) > 0 && args[0] == '{' {
+				var obj map[string]json.RawMessage
+				if json.Unmarshal(args, &obj) == nil {
+					if cmdStr, argv, ok := extractCommand(obj["command"]); ok {
+						return cat, cmdStr, argv, true
 					}
 				}
 			}
 		}
-		return cat, cmd
+		return cat, "", nil, false
 	default:
-		return nameCategory(itemType), ""
+		return nameCategory(itemType), "", nil, false
+	}
+}
+
+func extractCommand(raw json.RawMessage) (string, []string, bool) {
+	if len(raw) == 0 {
+		return "", nil, false
+	}
+	switch raw[0] {
+	case '"':
+		s := jsonString(raw)
+		if strings.TrimSpace(s) == "" {
+			return "", nil, false
+		}
+		return s, nil, true
+	case '[':
+		var arr []string
+		if json.Unmarshal(raw, &arr) != nil || len(arr) == 0 {
+			return "", nil, false
+		}
+		for _, a := range arr {
+			if strings.TrimSpace(a) != "" {
+				return "", arr, true
+			}
+		}
+		return "", nil, false
+	default:
+		return "", nil, false
 	}
 }
 
@@ -919,25 +972,69 @@ func nameCategory(name string) string {
 		return catWrite
 	case "wait", "sleep", "await", "awaitshell", "awaittoolcall", "waittoolcall":
 		return catWait
-	case "bash", "shell", "sh", "zsh", "powershell", "exec", "command", "runterminalcmd",
-		"commandexecution", "localshell", "localshellcall", "shelltoolcall", "bashtoolcall":
+	case "bash", "shell", "sh", "zsh", "powershell", "pwsh", "exec", "command", "runterminalcmd",
+		"runcommand", "runshellcommand", "commandexecution", "localshell", "localshellcall", "shelltoolcall", "bashtoolcall":
 		return catShell
 	default:
 		return catOther
 	}
 }
 
+type commandClass struct {
+	category    string
+	mayRunTests bool
+}
+
+const maxShellUnwrapDepth = 6
+
 func commandCategory(cmd string) string {
+	return classifyCommandString(cmd, 0).category
+}
+
+func classifyShellCommand(cmdStr string, argv []string) commandClass {
+	if len(argv) > 0 {
+		return classifyArgv(argv, 0)
+	}
+	return classifyCommandString(cmdStr, 0)
+}
+
+func classifyCommandString(cmd string, depth int) commandClass {
+	if depth > maxShellUnwrapDepth || strings.TrimSpace(cmd) == "" {
+		return commandClass{category: catOther, mayRunTests: true}
+	}
+	segs, ok := splitShellSegments(cmd)
+	if !ok {
+		return commandClass{category: catOther, mayRunTests: true}
+	}
 	best := catOther
 	bestRank := 8
-	for _, seg := range splitSegments(cmd) {
-		cat := segmentCategory(seg)
-		if r := categoryRank(cat); r < bestRank {
-			best = cat
+	mayRunTests := false
+	sawCommand := false
+	for _, seg := range segs {
+		trimmed := strings.TrimSpace(seg)
+		if trimmed == "" {
+			continue
+		}
+		cls, empty := classifySegment(trimmed, depth)
+		if empty {
+			continue
+		}
+		sawCommand = true
+		if cls.mayRunTests {
+			mayRunTests = true
+		}
+		if r := categoryRank(cls.category); r < bestRank {
+			best = cls.category
 			bestRank = r
 		}
 	}
-	return best
+	if !sawCommand {
+		return commandClass{category: catOther, mayRunTests: false}
+	}
+	if best == catTest {
+		mayRunTests = false
+	}
+	return commandClass{category: best, mayRunTests: mayRunTests}
 }
 
 func categoryRank(cat string) int {
@@ -961,101 +1058,905 @@ func categoryRank(cat string) int {
 	}
 }
 
-func segmentCategory(seg string) string {
-	args := strings.Fields(seg)
-	i := 0
-	for i < len(args) && looksLikeEnv(args[i]) {
-		i++
+func classifySegment(seg string, depth int) (commandClass, bool) {
+	args, hasCmdSub, ok := tokenizeShell(seg)
+	if !ok {
+		return commandClass{category: catOther, mayRunTests: true}, false
 	}
+	if len(args) == 0 {
+		return commandClass{}, true
+	}
+	cls := classifyArgv(args, depth)
+	if hasCmdSub && cls.category != catTest {
+		cls.mayRunTests = true
+	}
+	return cls, false
+}
+
+func classifyArgv(args []string, depth int) commandClass {
+	if depth > maxShellUnwrapDepth {
+		return commandClass{category: catOther, mayRunTests: true}
+	}
+	i := 0
 	for i < len(args) {
-		name := baseCommand(args[i])
-		switch name {
-		case "sudo", "command", "exec", "time", "nice", "nohup":
+		switch args[i] {
+		case "if", "then", "elif", "else", "do", "while", "until", "!", "{":
+			i++
+			continue
+		case "fi", "done", "esac", "}":
+			if i == len(args)-1 {
+				return commandClass{category: catOther, mayRunTests: false}
+			}
+			i++
+			continue
+		case "for", "case":
+			return commandClass{category: catOther, mayRunTests: false}
+		}
+		if looksLikeEnv(args[i]) {
 			i++
 			continue
 		}
-		return argvCategory(name, args[i:])
+		break
 	}
-	return catOther
+	if i >= len(args) {
+		return commandClass{category: catOther, mayRunTests: false}
+	}
+	return classifyCommandArgs(args[i:], depth)
 }
 
-func argvCategory(name string, args []string) string {
+func classifyCommandArgs(args []string, depth int) commandClass {
+	if depth > maxShellUnwrapDepth || len(args) == 0 {
+		return commandClass{category: catOther, mayRunTests: true}
+	}
+	name := baseCommand(args[0])
+	if isLocalPath(args[0]) && name != "gradlew" && name != "mvnw" {
+		return commandClass{category: catOther, mayRunTests: true}
+	}
 	switch name {
-	case "rg", "grep", "ag", "ack", "fd", "find":
-		return catSearch
-	case "cat", "head", "tail", "less", "more", "bat", "nl":
-		return catSource
-	case "diff":
-		return catDiff
-	case "git":
-		if len(args) > 1 {
-			switch args[1] {
-			case "grep":
-				return catSearch
-			case "diff":
-				return catDiff
-			case "show":
-				return catSource
+	case "env":
+		rest, hasInner, ok := unwrapEnv(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		if !hasInner {
+			return commandClass{category: catOther, mayRunTests: false}
+		}
+		return classifyArgv(rest, depth+1)
+	case "command":
+		rest, queryOnly, ok := unwrapCommandBuiltin(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		if queryOnly {
+			return commandClass{category: catOther, mayRunTests: false}
+		}
+		return classifyArgv(rest, depth+1)
+	case "sudo":
+		rest, ok := unwrapSudo(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(rest, depth+1)
+	case "timeout":
+		rest, ok := unwrapTimeout(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(rest, depth+1)
+	case "time":
+		rest, ok := unwrapSimpleFlags(args, map[string]bool{"-p": true, "-v": true}, nil)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(rest, depth+1)
+	case "nice":
+		rest, ok := unwrapNice(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(rest, depth+1)
+	case "exec":
+		rest, ok := unwrapSimpleFlags(args, map[string]bool{"-c": true, "-l": true}, map[string]bool{"-a": true})
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(rest, depth+1)
+	case "nohup":
+		if len(args) < 2 {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(args[1:], depth+1)
+	case "stdbuf":
+		rest, ok := unwrapStdbuf(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(rest, depth+1)
+	case "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish":
+		inner, ok := unwrapPosixShell(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyCommandString(inner, depth+1)
+	case "cmd":
+		inner, ok := unwrapCmdExe(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyCommandString(inner, depth+1)
+	case "powershell", "pwsh":
+		inner, ok := unwrapPowerShell(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyCommandString(inner, depth+1)
+	case "npx":
+		rest, ok := unwrapNpx(args)
+		if !ok {
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+		return classifyArgv(rest, depth+1)
+	case "uv":
+		if len(args) > 2 && args[1] == "run" {
+			if rest, ok := unwrapUVRun(args[2:]); ok {
+				return classifyArgv(rest, depth+1)
+			}
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+	case "poetry", "pipenv":
+		if len(args) > 2 && args[1] == "run" {
+			return classifyArgv(args[2:], depth+1)
+		}
+	case "bundle", "bundler":
+		if len(args) > 2 && args[1] == "exec" {
+			return classifyArgv(args[2:], depth+1)
+		}
+	case "pnpm", "yarn":
+		if len(args) > 2 && args[1] == "exec" {
+			return classifyArgv(args[2:], depth+1)
+		}
+	}
+	return argvClass(name, args)
+}
+
+func unwrapEnv(args []string) ([]string, bool, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if a == "-i" || a == "-0" || a == "-" || a == "--ignore-environment" || a == "--null" {
+			i++
+			continue
+		}
+		if a == "-u" || a == "-C" || a == "--unset" || a == "--chdir" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--unset=") || strings.HasPrefix(a, "--chdir=") {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false, false
+		}
+		break
+	}
+	for i < len(args) && looksLikeEnv(args[i]) {
+		i++
+	}
+	if i >= len(args) {
+		return nil, false, true
+	}
+	return args[i:], true, true
+}
+
+func unwrapCommandBuiltin(args []string) ([]string, bool, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if a == "-v" || a == "-V" {
+			return nil, true, true
+		}
+		if a == "-p" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false, false
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil, false, false
+	}
+	return args[i:], false, true
+}
+
+func unwrapSudo(args []string) ([]string, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		switch a {
+		case "-E", "-H", "-n", "-S", "-k", "-K", "-b", "-v", "-A", "-P":
+			i++
+			continue
+		case "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U":
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false
+		}
+		break
+	}
+	for i < len(args) && looksLikeEnv(args[i]) {
+		i++
+	}
+	if i >= len(args) {
+		return nil, false
+	}
+	return args[i:], true
+}
+
+func unwrapTimeout(args []string) ([]string, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		switch a {
+		case "--preserve-status", "--foreground", "--verbose", "-v":
+			i++
+			continue
+		case "-k", "-s", "--kill-after", "--signal":
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--kill-after=") || strings.HasPrefix(a, "--signal=") ||
+			(len(a) > 2 && (strings.HasPrefix(a, "-k") || strings.HasPrefix(a, "-s"))) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false
+		}
+		break
+	}
+	// Consume duration argument.
+	if i+1 >= len(args) {
+		return nil, false
+	}
+	return args[i+1:], true
+}
+
+func unwrapSimpleFlags(args []string, boolFlags, valueFlags map[string]bool) ([]string, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if boolFlags[a] {
+			i++
+			continue
+		}
+		if valueFlags[a] {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil, false
+	}
+	return args[i:], true
+}
+
+func unwrapNice(args []string) ([]string, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if a == "-n" || a == "--adjustment" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--adjustment=") || (len(a) > 2 && strings.HasPrefix(a, "-n")) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil, false
+	}
+	return args[i:], true
+}
+
+func unwrapStdbuf(args []string) ([]string, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if a == "-i" || a == "-o" || a == "-e" || a == "--input" || a == "--output" || a == "--error" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--input=") || strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "--error=") ||
+			(len(a) > 2 && (strings.HasPrefix(a, "-i") || strings.HasPrefix(a, "-o") || strings.HasPrefix(a, "-e"))) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil, false
+	}
+	return args[i:], true
+}
+
+func unwrapPosixShell(args []string) (string, bool) {
+	i := 1
+	sawC := false
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if a == "-o" || a == "+o" || a == "--rcfile" || a == "--init-file" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			if strings.HasPrefix(a, "--command=") {
+				return strings.TrimPrefix(a, "--command="), true
+			}
+			if a == "--command" {
+				sawC = true
+			}
+			i++
+			continue
+		}
+		if len(a) >= 2 && (a[0] == '-' || a[0] == '+') {
+			flags := a[1:]
+			if a[0] == '-' && strings.ContainsRune(flags, 'c') {
+				sawC = true
+			}
+			i++
+			if strings.ContainsRune(flags, 'o') {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if !sawC || i >= len(args) {
+		return "", false
+	}
+	return args[i], true
+}
+
+func unwrapCmdExe(args []string) (string, bool) {
+	i := 1
+	for i < len(args) {
+		low := strings.ToLower(args[i])
+		if low == "/c" || low == "/k" {
+			if i+1 >= len(args) {
+				return "", false
+			}
+			if i+2 == len(args) {
+				return args[i+1], true
+			}
+			return strings.Join(args[i+1:], " "), true
+		}
+		if strings.HasPrefix(low, "/") {
+			i++
+			continue
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func unwrapPowerShell(args []string) (string, bool) {
+	i := 1
+	for i < len(args) {
+		low := strings.ToLower(args[i])
+		switch low {
+		case "-c", "-command", "/c", "/command":
+			if i+1 >= len(args) {
+				return "", false
+			}
+			if i+2 == len(args) {
+				return args[i+1], true
+			}
+			return strings.Join(args[i+1:], " "), true
+		case "-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-nol", "-sta", "-mta", "-noexit":
+			i++
+			continue
+		case "-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat", "-outputformat", "-workingdirectory", "-wd":
+			i += 2
+			continue
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func unwrapNpx(args []string) ([]string, bool) {
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		switch a {
+		case "-y", "--yes", "--no", "--no-install", "-q", "--quiet", "--prefer-offline", "--offline":
+			i++
+			continue
+		case "-p", "--package", "-c", "--call":
+			if a == "-c" || a == "--call" {
+				return nil, false
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--package=") {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil, false
+	}
+	return args[i:], true
+}
+
+func unwrapUVRun(args []string) ([]string, bool) {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		switch a {
+		case "--no-sync", "--frozen", "--locked", "--all-extras", "--no-dev", "--isolated", "--quiet", "-q":
+			i++
+			continue
+		case "--with", "--with-editable", "--python", "-p", "--group", "--extra", "--directory", "-C", "--project":
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--with=") || strings.HasPrefix(a, "--python=") ||
+			strings.HasPrefix(a, "--group=") || strings.HasPrefix(a, "--extra=") ||
+			strings.HasPrefix(a, "--directory=") || strings.HasPrefix(a, "--project=") {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return nil, false
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil, false
+	}
+	return args[i:], true
+}
+
+func argvClass(name string, args []string) commandClass {
+	switch name {
+	case "rg", "grep", "ag", "ack", "fd":
+		return commandClass{category: catSearch}
+	case "find":
+		for _, a := range args[1:] {
+			if a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" {
+				return commandClass{category: catSearch, mayRunTests: true}
 			}
 		}
-		return catOther
+		return commandClass{category: catSearch}
+	case "cat", "head", "tail", "less", "more", "bat", "nl":
+		return commandClass{category: catSource}
+	case "diff":
+		return commandClass{category: catDiff}
+	case "git":
+		sub := gitSubcommand(args[1:])
+		switch sub {
+		case "grep":
+			return commandClass{category: catSearch}
+		case "diff":
+			return commandClass{category: catDiff}
+		case "show":
+			return commandClass{category: catSource}
+		case "status", "log", "branch", "rev-parse", "ls-files", "ls-tree", "cat-file",
+			"blame", "shortlog", "describe", "tag", "remote", "config", "add", "rm", "mv",
+			"restore", "reset", "checkout", "switch", "stash", "fetch", "pull", "push",
+			"merge", "rebase", "cherry-pick", "commit", "format-patch", "apply", "am",
+			"worktree", "clean", "check-ignore", "merge-base", "rev-list", "symbolic-ref",
+			"for-each-ref", "reflog", "init", "clone", "submodule", "version", "--version", "help":
+			return commandClass{category: catOther}
+		}
+		return commandClass{category: catOther, mayRunTests: true}
 	case "go":
+		sub := goSubcommand(args[1:])
+		switch sub {
+		case "test":
+			return commandClass{category: catTest}
+		case "build":
+			return commandClass{category: catBuild}
+		case "vet", "fmt", "list", "doc", "mod", "env", "version", "work", "get", "install", "clean", "fix", "help":
+			return commandClass{category: catOther}
+		}
+		return commandClass{category: catOther, mayRunTests: true}
+	case "npm", "pnpm", "yarn", "bun":
+		return jsPkgManagerClass(args[1:])
+	case "cargo":
+		sub := cargoSubcommand(args[1:])
+		switch sub {
+		case "test", "nextest":
+			return commandClass{category: catTest}
+		case "build":
+			return commandClass{category: catBuild}
+		case "check", "clippy", "fmt", "metadata", "tree", "fetch", "update", "doc", "clean", "version", "--version", "-V":
+			return commandClass{category: catOther}
+		}
+		return commandClass{category: catOther, mayRunTests: true}
+	case "deno":
 		if len(args) > 1 {
 			switch args[1] {
 			case "test":
-				return catTest
-			case "build":
-				return catBuild
+				return commandClass{category: catTest}
+			case "check", "fmt", "lint", "info", "doc", "--version", "-V":
+				return commandClass{category: catOther}
 			}
 		}
-		return catOther
-	case "npm", "pnpm", "yarn":
-		if len(args) > 1 && (args[1] == "test" || (args[1] == "run" && len(args) > 2 && args[2] == "test")) {
-			return catTest
+		return commandClass{category: catOther, mayRunTests: true}
+	case "dotnet":
+		if len(args) > 1 {
+			switch args[1] {
+			case "test":
+				return commandClass{category: catTest}
+			case "build":
+				return commandClass{category: catBuild}
+			case "restore", "clean", "format", "--version", "--info":
+				return commandClass{category: catOther}
+			}
 		}
-		if len(args) > 1 && (args[1] == "build" || (args[1] == "run" && len(args) > 2 && args[2] == "build")) {
-			return catBuild
+		return commandClass{category: catOther, mayRunTests: true}
+	case "swift", "flutter", "dart":
+		if len(args) > 1 {
+			switch args[1] {
+			case "test":
+				return commandClass{category: catTest}
+			case "build":
+				return commandClass{category: catBuild}
+			case "analyze", "format", "pub", "--version":
+				return commandClass{category: catOther}
+			}
 		}
-		return catOther
-	case "cargo":
-		if len(args) > 1 && args[1] == "test" {
-			return catTest
+		return commandClass{category: catOther, mayRunTests: true}
+	case "mix":
+		if len(args) > 1 {
+			switch args[1] {
+			case "test":
+				return commandClass{category: catTest}
+			case "compile":
+				return commandClass{category: catBuild}
+			}
 		}
+		return commandClass{category: catOther, mayRunTests: true}
+	case "zig":
 		if len(args) > 1 && args[1] == "build" {
-			return catBuild
+			for _, a := range args[2:] {
+				if a == "test" {
+					return commandClass{category: catTest}
+				}
+			}
+			return commandClass{category: catBuild}
 		}
-		return catOther
-	case "pytest", "py.test", "jest", "vitest", "mocha", "gotestsum":
-		return catTest
-	case "make":
-		if len(args) > 1 && args[1] == "test" {
-			return catTest
+		return commandClass{category: catOther, mayRunTests: true}
+	case "bazel", "bazelisk", "buck", "buck2":
+		if len(args) > 1 {
+			switch args[1] {
+			case "test":
+				return commandClass{category: catTest}
+			case "build":
+				return commandClass{category: catBuild}
+			case "query", "cquery", "aquery", "info", "version":
+				return commandClass{category: catOther}
+			}
 		}
-		if len(args) == 1 || (len(args) > 1 && (args[1] == "build" || args[1] == "all")) {
-			return catBuild
+		return commandClass{category: catOther, mayRunTests: true}
+	case "mvn", "mvnw", "gradle", "gradlew":
+		return jvmBuildToolClass(args[1:])
+	case "pytest", "py.test", "jest", "vitest", "mocha", "gotestsum", "ctest", "rspec", "phpunit",
+		"ava", "nosetests", "nose2", "bats", "shunit2", "prove":
+		return commandClass{category: catTest}
+	case "playwright", "cypress":
+		if len(args) > 1 && (args[1] == "test" || args[1] == "run") {
+			return commandClass{category: catTest}
 		}
-		return catOther
+		if len(args) > 1 && (args[1] == "install" || args[1] == "--version") {
+			return commandClass{category: catOther}
+		}
+		return commandClass{category: catOther, mayRunTests: true}
+	case "python", "python3", "python2", "py":
+		return pythonClass(args[1:])
+	case "make", "gmake":
+		return makeClass(args[1:])
 	case "tsc":
-		return catBuild
+		return commandClass{category: catBuild}
 	case "sleep", "wait":
-		return catWait
+		return commandClass{category: catWait}
 	case "tee", "patch":
-		return catWrite
+		return commandClass{category: catWrite}
 	case "cardex":
 		if len(args) > 1 && args[1] == "wait" {
-			return catWait
+			return commandClass{category: catWait}
 		}
-		return catOther
+		return commandClass{category: catOther}
+	case "test":
+		if args[0] == "test" || args[0] == "/bin/test" || args[0] == "/usr/bin/test" {
+			return commandClass{category: catOther}
+		}
+		return commandClass{category: catOther, mayRunTests: true}
+	case "cd", "pwd", "ls", "dir", "tree", "echo", "printf", "true", "false", ":",
+		"mkdir", "rmdir", "rm", "cp", "mv", "touch", "chmod", "chown", "ln",
+		"wc", "sort", "uniq", "cut", "tr", "sed", "jq", "yq", "cmp", "comm", "join", "paste",
+		"fold", "column", "rev", "tac", "seq", "basename", "dirname", "realpath", "readlink",
+		"stat", "file", "du", "df", "mktemp", "date", "uname", "whoami", "id", "which", "whereis",
+		"type", "ps", "pgrep", "kill", "pkill", "printenv", "export", "unset", "set", "readonly",
+		"local", "declare", "typeset", "[", "[[", "shift", "return", "exit", "break",
+		"continue", "umask", "ulimit", "clear", "gofmt", "goimports", "staticcheck",
+		"golangci-lint", "eslint", "prettier", "ruff", "flake8", "mypy", "black", "rustfmt",
+		"shasum", "sha256sum", "md5sum", "base64", "tar", "zip", "unzip", "gzip", "gunzip",
+		"curl", "wget", "gh":
+		return commandClass{category: catOther}
 	default:
-		return catOther
+		return commandClass{category: catOther, mayRunTests: true}
 	}
 }
 
+func gitSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch a {
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix":
+			i++
+			continue
+		case "-p", "--paginate", "-P", "--no-pager", "--bare", "--no-replace-objects",
+			"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+			"--no-optional-locks":
+			continue
+		}
+		if strings.HasPrefix(a, "--git-dir=") || strings.HasPrefix(a, "--work-tree=") ||
+			strings.HasPrefix(a, "--namespace=") || strings.HasPrefix(a, "-C") && len(a) > 2 {
+			continue
+		}
+		return a
+	}
+	return ""
+}
+
+func goSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-C" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-C=") {
+			continue
+		}
+		return a
+	}
+	return ""
+}
+
+func cargoSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "+") {
+			continue
+		}
+		return a
+	}
+	return ""
+}
+
+func jsPkgManagerClass(args []string) commandClass {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch a {
+		case "--prefix", "-C", "--dir", "--cwd", "--workspace", "-w", "--filter", "-F":
+			i += 2
+			continue
+		case "--silent", "-s", "--workspaces", "-r":
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--prefix=") || strings.HasPrefix(a, "--dir=") ||
+			strings.HasPrefix(a, "--cwd=") || strings.HasPrefix(a, "--workspace=") ||
+			strings.HasPrefix(a, "--filter=") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
+		return commandClass{category: catOther, mayRunTests: true}
+	}
+	sub := args[i]
+	if sub == "test" || sub == "t" || isTestScriptName(sub) {
+		return commandClass{category: catTest}
+	}
+	if sub == "run" && i+1 < len(args) {
+		script := args[i+1]
+		if isTestScriptName(script) {
+			return commandClass{category: catTest}
+		}
+		if script == "build" {
+			return commandClass{category: catBuild}
+		}
+		return commandClass{category: catOther, mayRunTests: true}
+	}
+	if sub == "build" {
+		return commandClass{category: catBuild}
+	}
+	switch sub {
+	case "install", "i", "ci", "add", "remove", "rm", "uninstall", "ls", "list", "info", "view",
+		"outdated", "audit", "why", "pack", "version", "--version", "-v":
+		return commandClass{category: catOther}
+	}
+	return commandClass{category: catOther, mayRunTests: true}
+}
+
+func isTestScriptName(s string) bool {
+	return s == "test" || strings.HasPrefix(s, "test:") || strings.HasPrefix(s, "test-") || strings.HasPrefix(s, "test_")
+}
+
+func jvmBuildToolClass(args []string) commandClass {
+	sawBuild := false
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") || looksLikeEnv(a) {
+			continue
+		}
+		if a == "test" || strings.HasSuffix(a, ":test") {
+			return commandClass{category: catTest}
+		}
+		switch a {
+		case "compile", "build", "assemble", "classes", "testClasses", "package":
+			sawBuild = true
+		default:
+			return commandClass{category: catOther, mayRunTests: true}
+		}
+	}
+	if sawBuild {
+		return commandClass{category: catBuild}
+	}
+	return commandClass{category: catOther, mayRunTests: true}
+}
+
+func pythonClass(args []string) commandClass {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "-V" || a == "--version" {
+			return commandClass{category: catOther}
+		}
+		if a == "-m" {
+			if i+1 >= len(args) {
+				return commandClass{category: catOther, mayRunTests: true}
+			}
+			switch args[i+1] {
+			case "pytest", "unittest", "nose", "nose2", "doctest":
+				return commandClass{category: catTest}
+			case "json.tool", "compileall", "py_compile", "pip", "venv":
+				return commandClass{category: catOther}
+			default:
+				return commandClass{category: catOther, mayRunTests: true}
+			}
+		}
+		switch a {
+		case "-u", "-B", "-O", "-OO", "-s", "-E", "-I", "-S", "-q", "-v":
+			i++
+			continue
+		case "-W", "-X":
+			i += 2
+			continue
+		}
+		break
+	}
+	return commandClass{category: catOther, mayRunTests: true}
+}
+
+func makeClass(args []string) commandClass {
+	var targets []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-C" || a == "-f" || a == "-I" || a == "-o" || a == "-W" || a == "--directory" || a == "--file" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") || looksLikeEnv(a) {
+			continue
+		}
+		targets = append(targets, a)
+	}
+	if len(targets) == 0 {
+		return commandClass{category: catBuild, mayRunTests: true}
+	}
+	allBuild := true
+	sawAll := false
+	for _, t := range targets {
+		if isTestScriptName(t) {
+			return commandClass{category: catTest}
+		}
+		if t == "all" {
+			sawAll = true
+		} else if t != "build" {
+			allBuild = false
+		}
+	}
+	if allBuild {
+		return commandClass{category: catBuild, mayRunTests: sawAll}
+	}
+	return commandClass{category: catOther, mayRunTests: true}
+}
+
 func looksLikeEnv(s string) bool {
-	if s == "" || strings.HasPrefix(s, "-") {
+	eq := strings.IndexByte(s, '=')
+	if eq <= 0 {
 		return false
 	}
-	return strings.IndexByte(s, '=') > 0
+	for i := 0; i < eq; i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+		} else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func baseCommand(p string) string {
@@ -1066,26 +1967,107 @@ func baseCommand(p string) string {
 	return strings.TrimSuffix(strings.ToLower(p), ".exe")
 }
 
-func splitSegments(cmd string) []string {
+func isLocalPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(p, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return false
+	}
+	if len(norm) >= 2 && norm[1] == ':' && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) {
+		return false
+	}
+	return strings.Contains(norm, "/")
+}
+
+func isShellSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func splitShellSegments(cmd string) ([]string, bool) {
 	var segs []string
 	var b strings.Builder
 	var quote byte
+	cmdSubDepth := 0
+	inBacktick := false
 	flush := func() {
 		segs = append(segs, b.String())
 		b.Reset()
 	}
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
-		if quote != 0 {
-			if c == quote {
+		if quote == '\'' {
+			if c == '\'' {
 				quote = 0
-				continue
 			}
 			b.WriteByte(c)
 			continue
 		}
+		if quote == '"' {
+			if c == '\\' && i+1 < len(cmd) {
+				b.WriteByte(c)
+				i++
+				b.WriteByte(cmd[i])
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if c == '\\' {
+			if i+1 >= len(cmd) {
+				return nil, false
+			}
+			if cmd[i+1] == '\n' {
+				i++
+				continue
+			}
+			if cmd[i+1] == '\r' && i+2 < len(cmd) && cmd[i+2] == '\n' {
+				i += 2
+				continue
+			}
+			b.WriteByte(c)
+			i++
+			b.WriteByte(cmd[i])
+			continue
+		}
 		if c == '\'' || c == '"' {
 			quote = c
+			b.WriteByte(c)
+			continue
+		}
+		if c == '`' {
+			inBacktick = !inBacktick
+			b.WriteByte(c)
+			continue
+		}
+		if inBacktick {
+			b.WriteByte(c)
+			continue
+		}
+		if c == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
+			cmdSubDepth++
+			b.WriteByte(c)
+			i++
+			b.WriteByte(cmd[i])
+			continue
+		}
+		if cmdSubDepth > 0 {
+			if c == '(' {
+				cmdSubDepth++
+			} else if c == ')' {
+				cmdSubDepth--
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if c == '#' && (b.Len() == 0 || isShellSpace(cmd[i-1])) {
+			for i+1 < len(cmd) && cmd[i+1] != '\n' {
+				i++
+			}
 			continue
 		}
 		if c == '&' && i+1 < len(cmd) && cmd[i+1] == '&' {
@@ -1093,7 +2075,7 @@ func splitSegments(cmd string) []string {
 			i++
 			continue
 		}
-		if c == '|' && i+1 < len(cmd) && cmd[i+1] == '|' {
+		if c == '|' && i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
 			flush()
 			i++
 			continue
@@ -1102,10 +2084,161 @@ func splitSegments(cmd string) []string {
 			flush()
 			continue
 		}
+		if c == '&' {
+			prev := byte(0)
+			if i > 0 {
+				prev = cmd[i-1]
+			}
+			next := byte(0)
+			if i+1 < len(cmd) {
+				next = cmd[i+1]
+			}
+			if prev == '>' || prev == '<' || next == '>' {
+				b.WriteByte(c)
+				continue
+			}
+			flush()
+			continue
+		}
+		if c == '(' && (i == 0 || (cmd[i-1] != '$' && cmd[i-1] != '=')) {
+			flush()
+			continue
+		}
+		if c == ')' {
+			flush()
+			continue
+		}
 		b.WriteByte(c)
 	}
+	if quote != 0 || cmdSubDepth != 0 || inBacktick {
+		return nil, false
+	}
 	flush()
-	return segs
+	return segs, true
+}
+
+func tokenizeShell(seg string) ([]string, bool, bool) {
+	var tokens []string
+	var cur strings.Builder
+	inToken := false
+	hasCmdSub := false
+	var quote byte
+	cmdSubDepth := 0
+	inBacktick := false
+	flush := func() {
+		if inToken {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+			inToken = false
+		}
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if quote == '"' {
+			if c == '\\' && i+1 < len(seg) {
+				next := seg[i+1]
+				switch next {
+				case '"', '\\', '$', '`':
+					cur.WriteByte(next)
+					i++
+					continue
+				case '\n':
+					i++
+					continue
+				}
+			}
+			if c == '"' {
+				quote = 0
+				continue
+			}
+			if c == '`' || (c == '$' && i+1 < len(seg) && seg[i+1] == '(') {
+				hasCmdSub = true
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if inBacktick {
+			if c == '\\' && i+1 < len(seg) {
+				cur.WriteByte(c)
+				i++
+				cur.WriteByte(seg[i])
+				continue
+			}
+			if c == '`' {
+				inBacktick = false
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if cmdSubDepth > 0 {
+			if c == '\'' || c == '"' {
+				quote = c
+				cur.WriteByte(c)
+				continue
+			}
+			if c == '\\' && i+1 < len(seg) {
+				cur.WriteByte(c)
+				i++
+				cur.WriteByte(seg[i])
+				continue
+			}
+			if c == '(' {
+				cmdSubDepth++
+			} else if c == ')' {
+				cmdSubDepth--
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if isShellSpace(c) {
+			flush()
+			continue
+		}
+		if c == '#' && !inToken {
+			break
+		}
+		inToken = true
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '\\' {
+			if i+1 >= len(seg) {
+				return nil, false, false
+			}
+			i++
+			cur.WriteByte(seg[i])
+			continue
+		}
+		if c == '`' {
+			hasCmdSub = true
+			inBacktick = true
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '$' && i+1 < len(seg) && seg[i+1] == '(' {
+			hasCmdSub = true
+			cmdSubDepth = 1
+			cur.WriteByte(c)
+			i++
+			cur.WriteByte(seg[i])
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if quote != 0 || cmdSubDepth != 0 || inBacktick {
+		return nil, false, false
+	}
+	flush()
+	return tokens, hasCmdSub, true
 }
 
 func measureDiffs(raw json.RawMessage) (int64, bool) {

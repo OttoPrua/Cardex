@@ -228,7 +228,7 @@ func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store
 		}
 		name := route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
 		suspect := false
-		if a.Outcome == model.OutcomeQuotaHit && a.ErrorClass == model.ErrorQuotaHit {
+		if (a.Outcome == model.OutcomeQuotaHit || a.Outcome == model.OutcomeViolation) && a.ErrorClass == model.ErrorQuotaHit {
 			dir := roots.AttemptDir(r.Home, a.ID, a.PromptPath)
 			output, _ := os.ReadFile(filepath.Join(dir, "output.log"))
 			prompt, _ := os.ReadFile(a.PromptPath)

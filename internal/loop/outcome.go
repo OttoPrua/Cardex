@@ -152,10 +152,14 @@ func Decide(card model.Card, outcome model.Outcome, excerpt string, reworkLimit,
 			NeedsInput:   true,
 		}
 	case model.OutcomeViolation:
+		text := "attempt voided after a hard-line violation"
+		if extra := strings.TrimSpace(excerpt); extra != "" {
+			text += ": " + extra
+		}
 		return Decision{
 			Action:       ActionVoid,
 			QuestionKind: model.QuestionCustom,
-			QuestionText: "attempt voided after a hard-line violation",
+			QuestionText: text,
 			NeedsInput:   true,
 		}
 	case model.OutcomeLaunchFailed:

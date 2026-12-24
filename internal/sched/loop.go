@@ -35,6 +35,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/stallwake"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
@@ -278,6 +279,10 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 }
 
 func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
+	var first error
+	if err := r.retryPendingCaptureQuota(ctx, db, &first); err != nil {
+		return err
+	}
 	attempts, err := db.ListHarvestableAttempts(ctx)
 	if err != nil {
 		return err
@@ -286,7 +291,6 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		return a.EndedAt.Compare(b.EndedAt)
 	})
 	resumeOn := harvest.ResumePendingEnabled(r.Home)
-	var first error
 	for i := range attempts {
 		attempt := attempts[i]
 		if attempt.Outcome != "" || host.LiveHost(attempt) {
@@ -354,18 +358,101 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
-		if attempt.ErrorClass == model.ErrorSubscriptionExhausted {
-			ch, err := db.GetChannel(ctx, attempt.Route.Channel)
-			if err == nil && (d == nil || d.Runner == model.RunnerGrok) {
-				err = quota.SaveGrokExhaustion(r.Home, ch, attempt.EndedAt)
+		commitEvents, eventErr := db.ListEvents(ctx, "attempt:"+attempt.ID)
+		if eventErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, eventErr, &first); err != nil {
+				return err
 			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		captureDetail, captureFailed, commitSucceeded, hostLost := commitCaptureState(commitEvents)
+		if !commitSucceeded && !captureFailed {
+			receipt, ok, receiptErr := host.ReadCaptureFailure(r.Home, attempt.ID, attempt.PromptPath)
+			if receiptErr != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, receiptErr, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if ok {
+				captureDetail = receipt.Error
+				captureFailed = true
+				if attempt.ErrorClass == "" && receipt.ErrorClass != "" {
+					attempt.ErrorClass = receipt.ErrorClass
+				}
+				if attempt.ErrorExcerpt == "" && receipt.Excerpt != "" {
+					attempt.ErrorExcerpt = receipt.Excerpt
+				}
+			}
+		}
+		if !captureFailed && hostLost && !commitSucceeded {
+			shot, shotErr := db.SingleShot(ctx, card.ID)
+			if shotErr != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, shotErr, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if !shot.Enabled() {
+				missing, checkErr := worktreeMissing(attempt.Worktree)
+				if checkErr != nil {
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, checkErr, &first); err != nil {
+						return err
+					}
+					continue
+				}
+				if !missing {
+					captureFailed = true
+					captureDetail = "host exited without a capture receipt"
+				}
+			}
+		}
+		if captureFailed {
+			// Acceptance must not run, and a clean executor exit must not pass
+			// or merge. Disposition still voids the card in every objective mode.
+			// Record quota/pool observations without letting quota-storage I/O
+			// failures block the card from entering needs_input with its question.
+			attempt.HeadCommit = ""
+			res := harvest.Result{
+				Outcome:    model.OutcomeViolation,
+				ErrorClass: attempt.ErrorClass,
+				Excerpt:    captureFailureExcerpt(captureDetail, attempt.ErrorClass),
+			}
+			observation := attempt
+			observation.Outcome = res.Outcome
+			if res.ErrorClass != "" {
+				observation.ErrorClass = res.ErrorClass
+			}
+			quotaErr := r.observeCaptureQuota(ctx, db, observation)
+			if quotaErr != nil {
+				if err := ensureCaptureQuotaPending(ctx, db, commitEvents, observation); err != nil {
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if err := r.deliverResolved(ctx, db, &card, &attempt, res, false); err != nil {
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 					return err
 				}
 				continue
 			}
-			loop.InvalidateSubscriptionTick(ctx)
+			if quotaErr == nil && hasPendingCaptureQuota(commitEvents) {
+				quotaErr = markCaptureQuotaObserved(ctx, db, attempt.ID)
+			}
+			if quotaErr != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, quotaErr, &first); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := r.observeSubscriptionExhaustion(ctx, db, attempt); err != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := r.observePoolFailure(ctx, db, attempt); err != nil {
 			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
@@ -401,22 +488,14 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				}
 			}
 		}
-		worktreeMissing := strings.TrimSpace(attempt.Worktree) == ""
-		if !worktreeMissing {
-			info, statErr := os.Stat(attempt.Worktree)
-			if statErr != nil {
-				if !isPathAbsent(statErr) {
-					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, statErr, &first); err != nil {
-						return err
-					}
-					continue
-				}
-				worktreeMissing = true
-			} else if !info.IsDir() {
-				worktreeMissing = true
+		missingWorktree, statErr := worktreeMissing(attempt.Worktree)
+		if statErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, statErr, &first); err != nil {
+				return err
 			}
+			continue
 		}
-		if worktreeMissing {
+		if missingWorktree {
 			excerpt := attempt.ErrorExcerpt
 			if excerpt == "" {
 				excerpt = "host lost"
@@ -557,6 +636,229 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		}
 	}
 	return first
+}
+
+const (
+	eventCaptureQuotaPending  = "capture_quota_pending"
+	eventCaptureQuotaObserved = "capture_quota_observed"
+)
+
+type captureQuotaPendingPayload struct {
+	ErrorClass   model.ErrorClass `json:"error_class,omitempty"`
+	ErrorExcerpt string           `json:"error_excerpt,omitempty"`
+}
+
+func hasPendingCaptureQuota(events []model.Event) bool {
+	pending := false
+	for _, ev := range events {
+		switch ev.Type {
+		case eventCaptureQuotaPending:
+			pending = true
+		case eventCaptureQuotaObserved:
+			pending = false
+		}
+	}
+	return pending
+}
+
+func ensureCaptureQuotaPending(ctx context.Context, db *store.Store, events []model.Event, attempt model.Attempt) error {
+	if hasPendingCaptureQuota(events) {
+		return nil
+	}
+	raw, err := json.Marshal(captureQuotaPendingPayload{
+		ErrorClass:   attempt.ErrorClass,
+		ErrorExcerpt: attempt.ErrorExcerpt,
+	})
+	if err != nil {
+		return err
+	}
+	return db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + attempt.ID,
+		Type:   eventCaptureQuotaPending,
+		Data:   raw,
+	})
+}
+
+func markCaptureQuotaObserved(ctx context.Context, db *store.Store, attemptID string) error {
+	return db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + attemptID,
+		Type:   eventCaptureQuotaObserved,
+		Data:   []byte(`{}`),
+	})
+}
+
+func (r *Runner) observeSubscriptionExhaustion(ctx context.Context, db *store.Store, attempt model.Attempt) error {
+	if attempt.ErrorClass != model.ErrorSubscriptionExhausted {
+		return nil
+	}
+	d := attempt.RouteReason.Dispatch
+	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		ch, err := db.GetChannel(tx, attempt.Route.Channel)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if d != nil {
+			if d.Runner != "" && d.Runner != ch.Runner {
+				return nil
+			}
+			if d.ExhaustionPoolID != "" && d.ExhaustionPoolID != quota.PoolForChannel(r.Home, ch).Identity() {
+				// A running attempt cannot report against a newly selected account.
+				return nil
+			}
+		}
+		if d == nil || d.Runner == model.RunnerGrok {
+			return quota.SaveGrokExhaustion(r.Home, ch, attempt.EndedAt)
+		}
+		return nil
+	})
+	if err == nil {
+		loop.InvalidateSubscriptionTick(ctx)
+	}
+	return err
+}
+
+func (r *Runner) observeCaptureQuota(ctx context.Context, db *store.Store, attempt model.Attempt) error {
+	if err := r.observeSubscriptionExhaustion(ctx, db, attempt); err != nil {
+		return err
+	}
+	if err := r.observePoolFailure(ctx, db, attempt); err != nil {
+		return err
+	}
+	return r.observeSuspectedPoolResult(ctx, db, attempt)
+}
+
+func (r *Runner) retryPendingCaptureQuota(ctx context.Context, db *store.Store, first *error) error {
+	events, err := db.ListEventsByTypes(ctx, eventCaptureQuotaPending, eventCaptureQuotaObserved)
+	if err != nil {
+		return err
+	}
+	var order []string
+	pending := map[string]captureQuotaPendingPayload{}
+	observed := map[string]bool{}
+	for _, ev := range events {
+		id, ok := strings.CutPrefix(ev.Entity, "attempt:")
+		if !ok || id == "" {
+			continue
+		}
+		switch ev.Type {
+		case eventCaptureQuotaPending:
+			if _, exists := pending[id]; !exists {
+				order = append(order, id)
+			}
+			var p captureQuotaPendingPayload
+			_ = json.Unmarshal(ev.Data, &p)
+			pending[id] = p
+			observed[id] = false
+		case eventCaptureQuotaObserved:
+			observed[id] = true
+		}
+	}
+	for _, id := range order {
+		if observed[id] {
+			continue
+		}
+		attempt, err := db.GetAttempt(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			if err := r.keepStep(ctx, db, "harvest", "attempt", id, err, first); err != nil {
+				return err
+			}
+			continue
+		}
+		if attempt.Outcome == "" {
+			// Still harvestable; the main harvest loop handles disposition and quota.
+			continue
+		}
+		p := pending[id]
+		if p.ErrorClass != "" {
+			attempt.ErrorClass = p.ErrorClass
+		}
+		attempt.ErrorExcerpt = p.ErrorExcerpt
+		if err := r.observeCaptureQuota(ctx, db, attempt); err != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, first); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := markCaptureQuotaObserved(ctx, db, attempt.ID); err != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, first); err != nil {
+				return err
+			}
+			continue
+		}
+	}
+	return nil
+}
+
+func worktreeMissing(path string) (bool, error) {
+	if strings.TrimSpace(path) == "" {
+		return true, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if isPathAbsent(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return !info.IsDir(), nil
+}
+
+// commitCaptureFailure reports the latest workspace_commit or recovered
+// lost-host capture error. A later workspace_commit success receipt, including
+// a clean review that records an empty head, wins.
+func commitCaptureFailure(events []model.Event) (string, bool) {
+	detail, failed, _, _ := commitCaptureState(events)
+	return detail, failed
+}
+
+func commitCaptureState(events []model.Event) (detail string, failed, committed, hostLost bool) {
+	for _, event := range events {
+		switch event.Type {
+		case "workspace_commit":
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(event.Data, &payload) != nil {
+				continue
+			}
+			detail = strings.TrimSpace(payload.Error)
+			failed = detail != ""
+			committed = !failed
+			hostLost = false
+		case "host_lost":
+			hostLost = true
+			var payload struct {
+				CaptureError string `json:"capture_error"`
+			}
+			if json.Unmarshal(event.Data, &payload) != nil {
+				continue
+			}
+			if msg := strings.TrimSpace(payload.CaptureError); msg != "" {
+				detail = msg
+				failed = true
+				committed = false
+			}
+		}
+	}
+	return detail, failed, committed, hostLost
+}
+
+func captureFailureExcerpt(detail string, class model.ErrorClass) string {
+	text := "Candidate capture failed"
+	if detail = strings.TrimSpace(detail); detail != "" {
+		text += ": " + detail
+	}
+	suffix := ""
+	if class != "" {
+		suffix = " (error_class=" + string(class) + ")"
+	}
+	return textclip.TruncateHead(text, 400-len(suffix)) + suffix
 }
 
 func isTerminalCardStatus(status model.CardStatus) bool {
@@ -842,16 +1144,22 @@ func noteEvidenceWriteFailed(ctx context.Context, db *store.Store, home string, 
 // Sched does not turn a passed dev into a review, enqueue the reviewed card,
 // or scan the body for pass/rework.
 func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt, res harvest.Result) error {
+	return r.deliverResolved(ctx, db, card, attempt, res, true)
+}
+
+func (r *Runner) deliverResolved(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt, res harvest.Result, observeSuspected bool) error {
 	if r == nil || r.Dispose == nil {
 		return fmt.Errorf("sched: harvest disposition is not installed")
 	}
-	observation := *attempt
-	observation.Outcome = res.Outcome
-	if res.ErrorClass != "" {
-		observation.ErrorClass = res.ErrorClass
-	}
-	if err := r.observeSuspectedPoolResult(ctx, db, observation); err != nil {
-		return err
+	if observeSuspected {
+		observation := *attempt
+		observation.Outcome = res.Outcome
+		if res.ErrorClass != "" {
+			observation.ErrorClass = res.ErrorClass
+		}
+		if err := r.observeSuspectedPoolResult(ctx, db, observation); err != nil {
+			return err
+		}
 	}
 	var receipt loop.DispositionReceipt
 	ctx = loop.WithAtomicAttempt(loop.WithDispositionReceipt(loop.WithStore(loop.WithAttempt(ctx, attempt.ID), db), &receipt), attempt)

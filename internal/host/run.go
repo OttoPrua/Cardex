@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -787,10 +788,10 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	unknownBillingEndpoint := hasUnknownBillingEndpoint(channel, wrapped.Env)
 	if err := capture.Close(); err != nil {
-		_ = finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
+		_ = finish(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
 		return err
 	}
-	return finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
+	return finish(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
 }
 
 func hasUnknownBillingEndpoint(channel model.Channel, env []string) bool {
@@ -1004,7 +1005,87 @@ func handoffReview(ctx context.Context, db *store.Store, attempt *model.Attempt,
 	return nil
 }
 
-func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, unknownBillingEndpoint bool) error {
+const captureFailureName = "capture-failure.json"
+
+// CaptureFailure is a durable local receipt written when workspace capture
+// fails so lost-host reconciliation and harvest still block acceptance if the
+// finish database transaction rolls back.
+type CaptureFailure struct {
+	Error      string           `json:"error"`
+	ErrorClass model.ErrorClass `json:"error_class,omitempty"`
+	Exit       *int             `json:"exit,omitempty"`
+	Excerpt    string           `json:"excerpt,omitempty"`
+}
+
+// ReadCaptureFailure reads a persisted local capture-failure receipt for an
+// attempt. It distinguishes an absent receipt (false, nil) from an unreadable
+// or malformed receipt (false, err) so reconcile and harvest defer instead of
+// treating the attempt as a clean capture.
+func ReadCaptureFailure(home, attemptID, promptPath string) (CaptureFailure, bool, error) {
+	if strings.TrimSpace(home) == "" || strings.TrimSpace(attemptID) == "" {
+		return CaptureFailure{}, false, nil
+	}
+	dir := roots.AttemptDir(home, attemptID, promptPath)
+	raw, err := os.ReadFile(filepath.Join(dir, captureFailureName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return CaptureFailure{}, false, nil
+		}
+		return CaptureFailure{}, false, fmt.Errorf("read capture failure receipt: %w", err)
+	}
+	var receipt CaptureFailure
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return CaptureFailure{}, false, fmt.Errorf("decode capture failure receipt: %w", err)
+	}
+	receipt.Error = strings.TrimSpace(receipt.Error)
+	if receipt.Error == "" {
+		return CaptureFailure{}, false, errors.New("invalid capture failure receipt: empty error")
+	}
+	return receipt, true, nil
+}
+
+func persistCaptureFailure(attemptDir string, receipt CaptureFailure) error {
+	if strings.TrimSpace(attemptDir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(attemptDir, ".capture-failure-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(raw)
+	serr := f.Sync()
+	cerr := f.Close()
+	if err := errors.Join(werr, serr, cerr); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(attemptDir, captureFailureName)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func removeCaptureFailure(attemptDir string) error {
+	if strings.TrimSpace(attemptDir) == "" {
+		return nil
+	}
+	err := os.Remove(filepath.Join(attemptDir, captureFailureName))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, unknownBillingEndpoint bool) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
@@ -1087,28 +1168,11 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	writeCtx, writeCancel := persistContext(ctx)
 	defer writeCancel()
-	if managed && commitErr != nil {
+	// A failed capture keeps the checkout and leaves outcome, the question, and
+	// dev_disposed to harvest. Pre-writing a violation made harvest skip quota
+	// observation and stranded manual and paused cards without a question.
+	if commitErr != nil {
 		attempt.HeadCommit = ""
-		attempt.Outcome = model.OutcomeViolation
-		const reason = "Candidate capture blocked; inspect the preserved checkout, Git index and author commits"
-		if err := db.WithWriteTx(writeCtx, func(tx context.Context) error {
-			fresh, err := db.GetCard(tx, card.ID)
-			if err != nil {
-				return err
-			}
-			if fresh.Status == model.CardRunning || fresh.Status == model.CardHarvesting {
-				fresh.Status = model.CardNeedsInput
-				fresh.WaitReason = reason
-				if err := db.UpdateCard(tx, &fresh); err != nil {
-					return err
-				}
-			}
-			return db.UpdateAttempt(tx, attempt)
-		}); err != nil {
-			return err
-		}
-	} else if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
-		return err
 	}
 	receipt := runner.DescribeUsage(r, output, attempt.Usage)
 	if unknownBillingEndpoint {
@@ -1130,13 +1194,53 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	if driveErr != nil && !errors.Is(driveErr, context.Canceled) {
 		finishEvent["drive_error"] = driveErr.Error()
 	}
-	appendEvent(writeCtx, db, attempt.ID, "host_finish", finishEvent)
-	if commitErr != nil {
-		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"error": commitErr.Error()})
-	} else {
+	if commitErr == nil {
+		if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+			return err
+		}
+		appendEvent(writeCtx, db, attempt.ID, "host_finish", finishEvent)
 		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"head": head})
+		return nil
 	}
-	return nil
+	// Git errors can include checkout-controlled text. Keep the diagnostic
+	// on one line before putting it in the receipt, event, or question.
+	errText := trimExcerpt(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, commitErr.Error()))
+	if errText == "" {
+		errText = "workspace commit failed"
+	}
+	commitEvent := map[string]any{
+		"error":       errText,
+		"error_class": string(attempt.ErrorClass),
+		"exit":        code,
+	}
+	exitCopy := code
+	receiptErr := persistCaptureFailure(attemptDir, CaptureFailure{
+		Error:      errText,
+		ErrorClass: attempt.ErrorClass,
+		Exit:       &exitCopy,
+		Excerpt:    attempt.ErrorExcerpt,
+	})
+	txErr := db.WithWriteTx(writeCtx, func(tx context.Context) error {
+		if err := db.UpdateAttempt(tx, attempt); err != nil {
+			return err
+		}
+		if err := insertEvent(tx, db, attempt.ID, "host_finish", finishEvent); err != nil {
+			return err
+		}
+		return insertEvent(tx, db, attempt.ID, "workspace_commit", commitEvent)
+	})
+	if txErr == nil {
+		_ = removeCaptureFailure(attemptDir)
+	}
+	if txErr != nil && receiptErr != nil {
+		return errors.Join(txErr, receiptErr)
+	}
+	return txErr
 }
 
 func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cause error) error {

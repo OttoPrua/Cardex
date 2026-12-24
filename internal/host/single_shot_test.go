@@ -88,9 +88,26 @@ func setupSingleShot(t *testing.T, limit time.Duration, script string) singleSho
 	return f
 }
 
+func truePath(t *testing.T) string {
+	t.Helper()
+	for _, path := range []string{"/usr/bin/true", "/bin/true"} {
+		info, err := os.Stat(path)
+		if err == nil && !info.IsDir() {
+			return path
+		}
+	}
+	path, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func awaitSingleShotFile(t *testing.T, path string) {
 	t.Helper()
-	end := time.Now().Add(2 * time.Second)
+	// Race-instrumented supervisor startup can exceed a couple of seconds when
+	// the host suite is busy. Success still returns as soon as the file exists.
+	end := time.Now().Add(15 * time.Second)
 	for time.Now().Before(end) {
 		if _, err := os.Stat(path); err == nil {
 			return
@@ -117,14 +134,16 @@ func singleShotExitLabel(r model.SingleShotExit) string {
 }
 
 func TestSingleShotHostDeadlineReapsGroup(t *testing.T) {
-	const limit = 300 * time.Millisecond
+	// The budget has to outlast supervisor startup under -race, and the
+	// background child has to outlast that budget so the deadline reaps it.
+	const limit = 2 * time.Second
 	f := setupSingleShot(t, limit, `
 printf '%s\n' "$@" > requested-argv
-(sleep 0.650; : > child-after-deadline) </dev/null >/dev/null 2>&1 &
+(sleep 8; : > child-after-deadline) </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$!" > child-pid
 wait
 `)
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- host.Run(ctx, f.home, f.a.ID) }()
@@ -342,7 +361,7 @@ func TestSingleShotHostNoSpawnBeforeDurableSupervisorGate(t *testing.T) {
 
 func TestSingleShotHostRecoveryDoesNotSignalUnownedGroup(t *testing.T) {
 	f := setupSingleShot(t, 2*time.Second, "exit 0\n")
-	deadHost := exec.Command("/bin/true")
+	deadHost := exec.Command(truePath(t))
 	if err := deadHost.Run(); err != nil {
 		t.Fatal(err)
 	}
@@ -372,10 +391,12 @@ func TestSingleShotHostRecoveryDoesNotSignalUnownedGroup(t *testing.T) {
 }
 
 func TestSingleShotHostStalledSupervisorCannotExtendDeadline(t *testing.T) {
-	limit := 400 * time.Millisecond
+	// The race-instrumented supervisor opens SQLite and claims admission
+	// inside the budget. Leave time for that startup before stopping it.
+	const limit = 2 * time.Second
 	f := setupSingleShot(t, limit, `
-printf '%s\n' "$PPID" > supervisor-pid
-sleep 0.800
+: > ready-to-stall
+sleep 3
 : > exit-zero-marker
 exit 0
 `)
@@ -383,16 +404,9 @@ exit 0
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- host.Run(ctx, f.home, f.a.ID) }()
-	pidFile := filepath.Join(f.work, "supervisor-pid")
-	awaitSingleShotFile(t, pidFile)
-	raw, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 1 || pid == os.Getpid() {
-		t.Fatalf("fixture did not identify its own supervisor: %q %v", raw, err)
-	}
+	awaitSingleShotFile(t, filepath.Join(f.work, "ready-to-stall"))
+	wouldExit := time.Now().Add(3 * time.Second)
+	pid := admittedSupervisorPID(t, f)
 	if err := host.SignalProcess(pid, syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
@@ -417,16 +431,37 @@ exit 0
 		exit.Exit != nil || a.Exit != nil || exit.Stop != "deadline" || a.ErrorClass != model.ErrorTimeout {
 		t.Fatalf("stopped supervisor did not produce an authentic deadline: attempt=%+v exit=%+v err=%v", a, exit, err)
 	}
-	time.Sleep(500 * time.Millisecond) // pass the synthetic runner's intended marker time
+	time.Sleep(time.Until(wouldExit))
 	if _, err := os.Stat(filepath.Join(f.work, "exit-zero-marker")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("executor outlived deadline while supervisor was stopped: %v", err)
 	}
 	t.Logf("attempt=%s actual exit=unobserved elapsed=%s limit=%s stop=%s; late marker absent", a.ID, exit.Elapsed.Round(time.Millisecond), limit, exit.Stop)
 }
 
+func admittedSupervisorPID(t *testing.T, f singleShotFixture) int {
+	t.Helper()
+	events, err := f.db.ListEvents(t.Context(), "attempt:"+f.a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type != "single_shot_supervisor_admitted" {
+			continue
+		}
+		var admission struct {
+			PID int `json:"supervisor_pid"`
+		}
+		if err := json.Unmarshal(event.Data, &admission); err != nil || admission.PID <= 1 {
+			t.Fatalf("invalid supervisor admission: %q %v", event.Data, err)
+		}
+		return admission.PID
+	}
+	t.Fatal("executor started without a supervisor admission")
+	return 0
+}
+
 func TestSingleShotHostSupervisorDeathReapsOwnedGroup(t *testing.T) {
 	f := setupSingleShot(t, 5*time.Second, `
-printf '%s\n' "$PPID" > worker-pid
 printf '%s\n' "$$" > executor-pid
 (sleep 1; : > escaped-marker) </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$!" > worker-crash-ready
@@ -449,7 +484,7 @@ wait
 		}
 		return pid
 	}
-	worker, executor, child := readPID("worker-pid"), readPID("executor-pid"), readPID("worker-crash-ready")
+	worker, executor, child := admittedSupervisorPID(t, f), readPID("executor-pid"), readPID("worker-crash-ready")
 	for _, pid := range []int{executor, child} {
 		pgid, err := syscall.Getpgid(pid)
 		if err != nil || pgid != worker {
@@ -488,8 +523,8 @@ wait
 // descendant still runs. Do not mistake the group's pinned numeric leader
 // (the moved worker PID) for the worker's current group.
 func TestSingleShotHostSuccessfulLeaderStillReapsSilentChild(t *testing.T) {
-	f := setupSingleShot(t, 400*time.Millisecond, `
-	(sleep 0.8; printf overdue > child-marker) </dev/null >/dev/null 2>&1 &
+	f := setupSingleShot(t, 2*time.Second, `
+	(sleep 3; printf overdue > child-marker) </dev/null >/dev/null 2>&1 &
 	echo "$!" > child-pid
 	exit 0
 	`)

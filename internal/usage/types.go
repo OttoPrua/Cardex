@@ -225,6 +225,9 @@ type AttemptView struct {
 	LegacyMatch   *bool       `json:"legacy_match,omitempty"`
 	Tools         *ToolReport `json:"tools,omitempty"`
 
+	overflow             bool
+	totalTokens          *int64
+	nonCacheTokens       *int64
 	acceptanceDurationMS *int64
 }
 

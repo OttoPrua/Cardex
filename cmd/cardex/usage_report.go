@@ -115,12 +115,12 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 			return graph, err
 		}
 	}
-	cards, err := db.ListCards(ctx, objective)
+	cards, err := db.ListCards(ctx, "")
 	if err != nil {
 		return graph, err
 	}
-	cardIDs := map[string]bool{}
-	cardsByID := map[string]model.Card{}
+	cardIDs := make(map[string]bool, len(cards))
+	cardsByID := make(map[string]model.Card, len(cards))
 	reviewCards := map[string]model.Card{}
 	for _, card := range cards {
 		cardIDs[card.ID] = true
@@ -128,36 +128,127 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		if card.Kind == model.KindReview {
 			reviewCards[card.ID] = card
 		}
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		return graph, err
+	}
+	attemptCard := make(map[string]string, len(attempts))
+	for _, attempt := range attempts {
+		attemptCard[attempt.ID] = attempt.Card
+	}
+	bindEvents, err := db.ListEventsByTypes(ctx, model.ReviewSubjectEvent, "loop.review_bind", "review_planned", "review_reused", "review_escalated")
+	if err != nil {
+		return graph, err
+	}
+	pins := map[string]*usageReviewPin{}
+	for _, event := range bindEvents {
+		if event.Type != model.ReviewSubjectEvent {
+			continue
+		}
+		attemptID := strings.TrimPrefix(event.Entity, "attempt:")
+		if attemptID == event.Entity {
+			continue
+		}
+		cardID, ok := attemptCard[attemptID]
+		if !ok {
+			continue
+		}
+		if _, isReview := reviewCards[cardID]; !isReview {
+			continue
+		}
+		observeUsageReviewPins(pins, cardID, []model.Event{event})
+	}
+	var allBinds []usagepkg.ReviewBind
+	for _, event := range bindEvents {
+		switch event.Type {
+		case "loop.review_bind":
+			reviewID := strings.TrimPrefix(event.Entity, "card:")
+			if reviewID == event.Entity {
+				continue
+			}
+			if _, isReview := reviewCards[reviewID]; !isReview {
+				continue
+			}
+			if pin := pins[reviewID]; pin != nil && pin.seen {
+				continue
+			}
+			var note struct {
+				Design        string `json:"design"`
+				SubjectCardID string `json:"subject_card_id"`
+			}
+			if json.Unmarshal(event.Data, &note) != nil {
+				continue
+			}
+			subject := strings.TrimSpace(note.Design)
+			if subject == "" {
+				subject = strings.TrimSpace(note.SubjectCardID)
+			}
+			if subject != "" {
+				allBinds = append(allBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
+			}
+		case "review_planned", "review_reused", "review_escalated":
+			var note struct {
+				Card   string `json:"card"`
+				Review string `json:"review"`
+			}
+			subject := strings.TrimPrefix(event.Entity, "card:")
+			if subject == event.Entity || json.Unmarshal(event.Data, &note) != nil {
+				continue
+			}
+			if note.Card != "" {
+				subject = strings.TrimSpace(note.Card)
+			}
+			reviewID := strings.TrimSpace(note.Review)
+			if _, ok := reviewCards[reviewID]; !ok || event.Entity != "card:"+subject {
+				continue
+			}
+			if pin := pins[reviewID]; pin != nil && pin.seen {
+				continue
+			}
+			if subject != "" {
+				allBinds = append(allBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
+			}
+		}
+	}
+	for _, card := range cards {
+		if card.Kind != model.KindReview {
+			continue
+		}
+		reviewID := card.ID
+		if pin := pins[reviewID]; pin != nil && pin.seen {
+			if pin.valid && pin.have && !pin.standalone && pin.subject != "" && pin.subject != reviewID {
+				allBinds = append(allBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: pin.subject})
+			}
+			continue
+		}
+		subject, _ := model.ReviewSubject(card)
+		if subject != "" && subject != reviewID && cardIDs[subject] {
+			allBinds = append(allBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
+		}
+	}
+	included := usageIncludedCards(cardsByID, allBinds, objective)
+	for _, card := range cards {
+		if !included[card.ID] {
+			continue
+		}
 		graph.Cards = append(graph.Cards, usagepkg.Card{
 			ID: card.ID, ObjectiveID: card.Objective, Kind: string(card.Kind),
 			Deps: append([]string(nil), card.Deps...), Status: string(card.Status),
 		})
 	}
-	var attempts []model.Attempt
-	if objective == "" {
-		attempts, err = db.ListAttempts(ctx, "")
-	} else {
-		attempts, err = db.ListAttemptsForObjective(ctx, objective)
+	for _, bind := range allBinds {
+		if included[bind.ReviewCardID] {
+			graph.ReviewBinds = append(graph.ReviewBinds, bind)
+		}
 	}
-	if err != nil {
-		return graph, err
-	}
-	pins := map[string]*usageReviewPin{}
 	for _, attempt := range attempts {
-		_, isReview := reviewCards[attempt.Card]
-		inRange := usageAttemptInRange(attempt.StartedAt, since, until)
-		if !inRange && !isReview {
+		if !included[attempt.Card] || !usageAttemptInRange(attempt.StartedAt, since, until) {
 			continue
 		}
 		events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
 		if err != nil {
 			return graph, err
-		}
-		if isReview {
-			observeUsageReviewPins(pins, attempt.Card, events)
-		}
-		if !inRange {
-			continue
 		}
 		item := usagepkg.Attempt{
 			ID: attempt.ID, CardID: attempt.Card, Index: attempt.Index, Outcome: string(attempt.Outcome),
@@ -175,61 +266,91 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		}
 		graph.Attempts = append(graph.Attempts, item)
 	}
-	binds, err := db.ListEventsByTypes(ctx, "loop.review_bind", "review_planned", "review_reused", "review_escalated")
-	if err != nil {
-		return graph, err
-	}
-	for _, event := range binds {
-		if event.Type == "loop.review_bind" {
-			reviewID := strings.TrimPrefix(event.Entity, "card:")
-			if reviewID == event.Entity || !cardIDs[reviewID] {
-				continue
-			}
-			var note struct {
-				Design        string `json:"design"`
-				SubjectCardID string `json:"subject_card_id"`
-			}
-			if json.Unmarshal(event.Data, &note) != nil {
-				continue
-			}
-			subject := strings.TrimSpace(note.Design)
-			if subject == "" {
-				subject = strings.TrimSpace(note.SubjectCardID)
-			}
-			if subject != "" && cardIDs[subject] {
-				graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
-			}
-			continue
-		}
-		var note struct {
-			Card   string `json:"card"`
-			Review string `json:"review"`
-		}
-		subject := strings.TrimPrefix(event.Entity, "card:")
-		if subject == event.Entity || json.Unmarshal(event.Data, &note) != nil {
-			continue
-		}
-		if note.Card != "" {
-			subject = strings.TrimSpace(note.Card)
-		}
-		reviewID := strings.TrimSpace(note.Review)
-		if _, ok := reviewCards[reviewID]; ok && event.Entity == "card:"+subject && cardIDs[subject] {
-			graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
-		}
-	}
-	for reviewID, card := range reviewCards {
-		if pin := pins[reviewID]; pin != nil && pin.seen {
-			if pin.valid && pin.have && !pin.standalone && cardIDs[pin.subject] {
-				graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: pin.subject})
-			}
-			continue
-		}
-		subject, _ := model.ReviewSubject(card)
-		if subject != "" && subject != reviewID && cardIDs[subject] {
-			graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
-		}
-	}
 	return graph, nil
+}
+
+func usageIncludedCards(cardsByID map[string]model.Card, binds []usagepkg.ReviewBind, objective string) map[string]bool {
+	included := make(map[string]bool, len(cardsByID))
+	if objective == "" {
+		for id := range cardsByID {
+			included[id] = true
+		}
+		return included
+	}
+	bindsByReview := map[string][]string{}
+	for _, bind := range binds {
+		review := strings.TrimSpace(bind.ReviewCardID)
+		subject := strings.TrimSpace(bind.SubjectCardID)
+		if review == "" {
+			continue
+		}
+		bindsByReview[review] = append(bindsByReview[review], subject)
+	}
+	var walk func(id string, seen map[string]bool) string
+	walk = func(id string, seen map[string]bool) string {
+		if seen[id] {
+			return ""
+		}
+		seen[id] = true
+		card, ok := cardsByID[id]
+		if !ok {
+			return ""
+		}
+		switch card.Kind {
+		case model.KindReview:
+			subjects := uniqueUsageStrings(bindsByReview[card.ID])
+			if len(subjects) != 1 {
+				return ""
+			}
+			subject := subjects[0]
+			if subject == "" || subject == card.ID {
+				return ""
+			}
+			if _, ok := cardsByID[subject]; !ok {
+				return ""
+			}
+			if len(card.Deps) > 0 {
+				if dep := strings.TrimSpace(card.Deps[0]); dep != "" && dep != subject {
+					return ""
+				}
+			}
+			return walk(subject, seen)
+		case model.KindRepair, model.KindRebase:
+			if len(card.Deps) == 0 {
+				return ""
+			}
+			next := strings.TrimSpace(card.Deps[0])
+			if next == "" {
+				return ""
+			}
+			return walk(next, seen)
+		default:
+			return card.ID
+		}
+	}
+	for id := range cardsByID {
+		rootID := walk(id, map[string]bool{})
+		if rootID == "" {
+			continue
+		}
+		if root, ok := cardsByID[rootID]; ok && strings.TrimSpace(root.Objective) == objective {
+			included[id] = true
+		}
+	}
+	return included
+}
+
+func uniqueUsageStrings(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, item := range in {
+		if seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
 }
 
 func usageAttemptInRange(at time.Time, since, until *time.Time) bool {
@@ -333,12 +454,9 @@ func recordedAcceptanceDuration(home string, attempt model.Attempt, card model.C
 	}
 	results := *summary.Acceptance
 	if len(results) == 0 {
-		if len(card.Acceptance) == 0 {
+		if !hasUsageAcceptanceCommands(card.Acceptance) {
 			return new(int64)
 		}
-		return nil
-	}
-	if len(card.Acceptance) > 0 && len(results) != len(card.Acceptance) {
 		return nil
 	}
 	var total int64
@@ -349,6 +467,15 @@ func recordedAcceptanceDuration(home string, attempt model.Attempt, card model.C
 		total += *result.DurationMS
 	}
 	return &total
+}
+
+func hasUsageAcceptanceCommands(commands []string) bool {
+	for _, command := range commands {
+		if strings.TrimSpace(command) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func usageReportReadMessage(err error) string {

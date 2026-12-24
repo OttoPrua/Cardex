@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"math"
 	"strconv"
 	"testing"
 )
@@ -224,6 +225,161 @@ func TestTaskReportBlankAttemptIDsKeepAcceptanceSeparate(t *testing.T) {
 	})
 	requireSeconds(t, "blank-ID acceptance", got.Total.AcceptanceSeconds, 0.3)
 	requireCoverage(t, "blank-ID acceptance", got.Total.AcceptanceCoverage, 2, 2, 100)
+}
+
+func TestTaskReportMultiReadingPartialUnverifiedAndLegacyFallback(t *testing.T) {
+	t.Run("partial cache write keeps non-cache unknown", func(t *testing.T) {
+		first := *terminal(10, 1)
+		first.CacheWrite = n(5)
+		second := *terminal(20, 2)
+		got := SummarizeTasks(Graph{
+			Cards: []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{
+				ID: "a", CardID: "dev",
+				Readings: []Reading{
+					{ID: "r1", Receipt: first},
+					{ID: "r2", Receipt: second},
+				},
+			}},
+		})
+		task := got.Total
+		if task.NonCacheTokens != nil || task.KnownNonCacheTokens != nil {
+			t.Fatalf("partial cache_write reported non-cache: %+v", task)
+		}
+		requireCoverage(t, "partial cache_write non-cache", task.NonCacheCoverage, 0, 1, 0)
+		requireInt(t, "total tokens", task.TotalTokens, 33)
+		requireInt(t, "input", task.Tokens.Input, 30)
+		requireInt(t, "output", task.Tokens.Output, 3)
+	})
+
+	t.Run("partial reasoning keeps non-cache unknown", func(t *testing.T) {
+		first := *terminal(10, 1)
+		first.Reasoning = n(0)
+		second := *terminal(20, 2)
+		got := SummarizeTasks(Graph{
+			Cards: []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{
+				ID: "a", CardID: "dev",
+				Readings: []Reading{
+					{ID: "r1", Receipt: first},
+					{ID: "r2", Receipt: second},
+				},
+			}},
+		})
+		task := got.Total
+		if task.NonCacheTokens != nil || task.KnownNonCacheTokens != nil {
+			t.Fatalf("partial reasoning reported non-cache: %+v", task)
+		}
+		requireCoverage(t, "partial reasoning non-cache", task.NonCacheCoverage, 0, 1, 0)
+	})
+
+	t.Run("missing reading total does not fall back to legacy", func(t *testing.T) {
+		first := *terminal(10, 1)
+		second := *terminal(20, 2)
+		second.Total = nil
+		got := SummarizeTasks(Graph{
+			Cards: []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{
+				ID: "a", CardID: "dev",
+				Readings: []Reading{
+					{ID: "r1", Receipt: first},
+					{ID: "r2", Receipt: second},
+				},
+				Legacy: &LegacyUsage{Tokens: 999, Source: "fixture", Confidence: 1},
+			}},
+		})
+		task := got.Total
+		if task.TotalTokens != nil || task.KnownTotalTokens != nil {
+			t.Fatalf("missing reading total fell back to legacy: total=%v known=%v", task.TotalTokens, task.KnownTotalTokens)
+		}
+		requireCoverage(t, "missing reading total", task.TokenCoverage, 0, 1, 0)
+		requireInt(t, "verified non-cache", task.NonCacheTokens, 33)
+	})
+
+	t.Run("increment overflow does not fall back to legacy", func(t *testing.T) {
+		first := Receipt{
+			Version: UsageReceiptVersion, Scope: ScopeSingleTurn,
+			InputSemantics: SemanticsDisjointFromCache, Coverage: CoverageComplete, Terminal: true,
+			Total: n(math.MaxInt64), Input: n(math.MaxInt64), Output: n(1),
+		}
+		second := *terminal(1, 2)
+		got := SummarizeTasks(Graph{
+			Cards: []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{
+				ID: "a", CardID: "dev",
+				Readings: []Reading{
+					{ID: "r1", Receipt: first},
+					{ID: "r2", Receipt: second},
+				},
+				Legacy: &LegacyUsage{Tokens: 500, Source: "fixture", Confidence: 1},
+			}},
+		})
+		task := got.Total
+		if task.TotalTokens != nil || task.KnownTotalTokens != nil || task.NonCacheTokens != nil || task.KnownNonCacheTokens != nil {
+			t.Fatalf("overflowed readings fell back to legacy or non-cache: %+v", task)
+		}
+		if !task.Tokens.Overflow {
+			t.Fatalf("expected tokens overflow: %+v", task.Tokens)
+		}
+		requireCoverage(t, "overflowed tokens", task.TokenCoverage, 0, 1, 0)
+		requireCoverage(t, "overflowed non-cache", task.NonCacheCoverage, 0, 1, 0)
+	})
+}
+
+func TestTaskReportSingleComponentOverflowPreservesOtherComponents(t *testing.T) {
+	huge := func(input, output, cacheRead int64) *Receipt {
+		return &Receipt{
+			Version: UsageReceiptVersion, Scope: ScopeSingleTurn,
+			InputSemantics: SemanticsIncludesCacheRead, Coverage: CoverageComplete, Terminal: true,
+			Total: n(input), Input: n(input), CacheRead: n(cacheRead), Output: n(output),
+		}
+	}
+	got := SummarizeTasks(Graph{
+		Cards: []Card{
+			{ID: "t1", ObjectiveID: "obj", Kind: "dev", Status: statusMerged},
+			{ID: "t2", ObjectiveID: "obj", Kind: "dev", Status: statusMerged},
+			{ID: "t3", ObjectiveID: "obj", Kind: "dev", Status: statusMerged},
+		},
+		Attempts: []Attempt{
+			{ID: "a1", CardID: "t1", Receipt: huge(math.MaxInt64, 1, 100)},
+			{ID: "a2", CardID: "t2", Receipt: huge(10, 2, 5)},
+			{ID: "a3", CardID: "t3", Receipt: huge(20, 3, 7)},
+		},
+	})
+	if got.CompletedTasks != 3 || !got.Total.Tokens.Overflow {
+		t.Fatalf("expected 3 tasks with overflow: %+v", got.Total)
+	}
+	if got.Total.Tokens.Input != nil || got.Total.Tokens.KnownInput != nil {
+		t.Fatalf("overflowed input should stay nil: %+v", got.Total.Tokens)
+	}
+	requireInt(t, "preserved uncached_input", got.Total.Tokens.UncachedInput, math.MaxInt64-82)
+	requireInt(t, "preserved known uncached_input", got.Total.Tokens.KnownUncachedInput, math.MaxInt64-82)
+	requireInt(t, "preserved cache_read", got.Total.Tokens.CacheRead, 112)
+	requireInt(t, "preserved known cache_read", got.Total.Tokens.KnownCacheRead, 112)
+	requireInt(t, "preserved output", got.Total.Tokens.Output, 6)
+	requireInt(t, "preserved known output", got.Total.Tokens.KnownOutput, 6)
+
+	// Task-internal overflow must also preserve non-overflowed components when
+	// aggregated with a subsequent task, without resurrecting KnownInput.
+	internal := SummarizeTasks(Graph{
+		Cards: []Card{
+			{ID: "t1", ObjectiveID: "obj", Kind: "dev", Status: statusMerged},
+			{ID: "t2", ObjectiveID: "obj", Kind: "dev", Status: statusMerged},
+		},
+		Attempts: []Attempt{
+			{ID: "a1", CardID: "t1", Receipt: huge(math.MaxInt64, 4, 10)},
+			{ID: "a2", CardID: "t1", Index: 1, Receipt: huge(1, 5, 1)},
+			{ID: "a3", CardID: "t2", Receipt: huge(10, 6, 2)},
+		},
+	})
+	if !internal.Total.Tokens.Overflow {
+		t.Fatalf("expected internal overflow: %+v", internal.Total.Tokens)
+	}
+	if internal.Total.Tokens.Input != nil || internal.Total.Tokens.KnownInput != nil {
+		t.Fatalf("internal overflowed input resurrected: %+v", internal.Total.Tokens)
+	}
+	requireInt(t, "internal preserved output", internal.Total.Tokens.Output, 15)
+	requireInt(t, "internal preserved cache_read", internal.Total.Tokens.CacheRead, 13)
 }
 
 func taskAttempt(id, card string, index int, outcome string, input, output int64, testMS, acceptanceMS int64) Attempt {

@@ -247,6 +247,239 @@ func TestUsageReportAcceptanceSummarySemantics(t *testing.T) {
 	if got := recordedAcceptanceDuration(home, missing, model.Card{}); got != nil {
 		t.Fatalf("missing summary acceptance=%v", *got)
 	}
+
+	// Multi-command card stopping early on acceptance_deadline retains executed duration.
+	deadlineAttempt := model.Attempt{ID: "deadline-attempt", Card: "dev"}
+	writeUsageReportSummaryResults(t, home, deadlineAttempt, []harvest.AcceptanceResult{
+		{Command: "go test ./pkg1", Exit: 124, DurationMS: 2500, Stop: "acceptance_deadline"},
+	})
+	twoCommands := model.Card{Acceptance: []string{"go test ./pkg1", "go test ./pkg2"}}
+	requireUsageInt(t, "deadline early stop", recordedAcceptanceDuration(home, deadlineAttempt, twoCommands), 2500)
+
+	// Multi-command card stopping early on exit 127 retains executed duration.
+	exit127Attempt := model.Attempt{ID: "exit127-attempt", Card: "dev"}
+	writeUsageReportSummaryResults(t, home, exit127Attempt, []harvest.AcceptanceResult{
+		{Command: "missing-cmd", Exit: 127, DurationMS: 350},
+	})
+	requireUsageInt(t, "exit 127 early stop", recordedAcceptanceDuration(home, exit127Attempt, twoCommands), 350)
+
+	// Blank entries in card.Acceptance do not discard recorded durations or zero-command runs.
+	blankCard := model.Card{Acceptance: []string{"  ", "go test ./pkg1", "\t"}}
+	blankAttempt := model.Attempt{ID: "blank-cmd-attempt", Card: "dev"}
+	writeUsageReportSummaryResults(t, home, blankAttempt, []harvest.AcceptanceResult{
+		{Command: "go test ./pkg1", Exit: 0, DurationMS: 1200},
+	})
+	requireUsageInt(t, "blank acceptance entries", recordedAcceptanceDuration(home, blankAttempt, blankCard), 1200)
+
+	allBlankCard := model.Card{Acceptance: []string{" ", "\t"}}
+	allBlankAttempt := model.Attempt{ID: "all-blank-attempt", Card: "dev"}
+	writeUsageReportSummaryResults(t, home, allBlankAttempt, []harvest.AcceptanceResult{})
+	requireUsageInt(t, "all-blank acceptance entries", recordedAcceptanceDuration(home, allBlankAttempt, allBlankCard), 0)
+
+	// Updated acceptance command list does not drop historical attempt duration.
+	updatedCard := model.Card{Acceptance: []string{"go test ./pkg1", "go test ./pkg2", "go vet ./..."}}
+	requireUsageInt(t, "updated card acceptance", recordedAcceptanceDuration(home, blankAttempt, updatedCard), 1200)
+}
+
+func TestUsageReportCrossObjectiveReviewMatchesUnfiltered(t *testing.T) {
+	home := usageReportTestHome(t)
+	repo := t.TempDir()
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", repo)
+	mustHome(t, home, "objective", "add", "--id", "o-dev", "--project", "p1", "--title", "dev")
+	mustHome(t, home, "objective", "add", "--id", "o-rev", "--project", "p1", "--title", "review")
+	mustHome(t, home, "objective", "add", "--id", "o-other", "--project", "p1", "--title", "other")
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	started := time.Date(2026, 7, 3, 0, 0, 0, 0, time.UTC)
+
+	for _, card := range []model.Card{
+		{ID: "dev", Objective: "o-dev", Kind: model.KindDev, Status: model.CardMerged, Acceptance: []string{"go test ./a", "go test ./b"}},
+		{ID: "cross-rev", Objective: "o-rev", Kind: model.KindReview, Status: model.CardDone, Deps: []string{"dev"}},
+		{ID: "other-dev", Objective: "o-other", Kind: model.KindDev, Status: model.CardMerged},
+	} {
+		card := card
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendUsageReportReviewPlan(t, ctx, db, "review_planned", "dev", "cross-rev", started)
+
+	devAttempt := model.Attempt{ID: "dev-a1", Card: "dev", Outcome: model.OutcomePassed, StartedAt: started}
+	revAttempt := model.Attempt{ID: "rev-a1", Card: "cross-rev", Outcome: model.OutcomePassed, StartedAt: started.Add(time.Hour)}
+	otherAttempt := model.Attempt{ID: "other-a1", Card: "other-dev", Outcome: model.OutcomePassed, StartedAt: started.Add(2 * time.Hour)}
+	createUsageReportAttempt(t, ctx, db, devAttempt, knownUsageReceipt(100, 10))
+	createUsageReportAttempt(t, ctx, db, revAttempt, knownUsageReceipt(40, 4))
+	createUsageReportAttempt(t, ctx, db, otherAttempt, knownUsageReceipt(500, 50))
+	appendUsageReportReviewPin(t, ctx, db, revAttempt.ID, "dev", started.Add(time.Hour))
+	writeUsageReportSummaryResults(t, home, devAttempt, []harvest.AcceptanceResult{
+		{Command: "go test ./a", Exit: 124, DurationMS: 1500, Stop: "acceptance_deadline"},
+	})
+	writeUsageReportSummaryResults(t, home, revAttempt, []harvest.AcceptanceResult{})
+	writeUsageReportSummaryResults(t, home, otherAttempt, []harvest.AcceptanceResult{})
+	writeUsageReportOutput(t, home, devAttempt, 2000)
+	writeUsageReportOutput(t, home, revAttempt, 1000)
+	writeUsageReportOutput(t, home, otherAttempt, 9000)
+
+	code, allRaw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("unfiltered usage report: %d %s", code, stderr)
+	}
+	var allReport usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(allRaw), &allReport); err != nil {
+		t.Fatal(err)
+	}
+
+	code, objRaw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report", "--objective", "o-dev"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("filtered usage report: %d %s", code, stderr)
+	}
+	var objReport usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(objRaw), &objReport); err != nil {
+		t.Fatal(err)
+	}
+
+	if allReport.CompletedTasks != 2 || objReport.CompletedTasks != 1 || len(objReport.Tasks) != 1 {
+		t.Fatalf("all=%+v obj=%+v", allReport, objReport)
+	}
+	var allDev usagepkg.TaskUsage
+	found := false
+	for _, task := range allReport.Tasks {
+		if task.RootCardID == "dev" {
+			allDev = task
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("dev missing from unfiltered report: %+v", allReport)
+	}
+	objDev := objReport.Tasks[0]
+	allDevJSON, err := json.Marshal(allDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objDevJSON, err := json.Marshal(objDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(allDevJSON) != string(objDevJSON) {
+		t.Fatalf("filtered task differs from unfiltered:\nfiltered:   %s\nunfiltered: %s", objDevJSON, allDevJSON)
+	}
+	if objDev.AttemptCount != 2 {
+		t.Fatalf("expected 2 attempts (dev + cross-objective review), got %d", objDev.AttemptCount)
+	}
+	requireUsageInt(t, "cross-objective total tokens", objDev.TotalTokens, 154)
+	requireUsageInt(t, "cross-objective non-cache", objDev.NonCacheTokens, 154)
+	requireUsageSeconds(t, "cross-objective acceptance", objDev.AcceptanceSeconds, 1.5)
+	requireUsageSeconds(t, "cross-objective test", objDev.TestSeconds, 3)
+}
+
+func TestUsageReportReviewPinNegatesEventBinds(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		eventType string
+		pins      []model.PinnedReviewSubject
+	}{
+		{
+			name:      "standalone pin negates review_planned",
+			eventType: "review_planned",
+			pins:      []model.PinnedReviewSubject{{Subject: "review", Standalone: true}},
+		},
+		{
+			name:      "standalone pin negates review_reused",
+			eventType: "review_reused",
+			pins:      []model.PinnedReviewSubject{{Subject: "dev", Standalone: true}},
+		},
+		{
+			name:      "conflicting pins negate review_planned",
+			eventType: "review_planned",
+			pins: []model.PinnedReviewSubject{
+				{Subject: "dev", Standalone: false},
+				{Subject: "other", Standalone: false},
+			},
+		},
+		{
+			name:      "conflicting pins negate review_reused",
+			eventType: "review_reused",
+			pins: []model.PinnedReviewSubject{
+				{Subject: "dev", Standalone: false},
+				{Subject: "dev", Standalone: true},
+			},
+		},
+		{
+			name:      "outside-set pin negates loop.review_bind",
+			eventType: "loop.review_bind",
+			pins:      []model.PinnedReviewSubject{{Subject: "missing-card", Standalone: false}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := usageReportTestHome(t)
+			mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+			mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+			db, err := store.Open(filepath.Join(home, "cardex.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ctx := context.Background()
+			started := time.Date(2026, 7, 4, 0, 0, 0, 0, time.UTC)
+
+			for _, card := range []model.Card{
+				{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged},
+				{ID: "review", Objective: "o1", Kind: model.KindReview, Status: model.CardDone},
+			} {
+				card := card
+				if err := db.CreateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.eventType == "loop.review_bind" {
+				data, err := json.Marshal(map[string]string{"subject_card_id": "dev"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.AppendEvent(ctx, &model.Event{Entity: "card:review", Type: "loop.review_bind", TS: started, Data: data}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				appendUsageReportReviewPlan(t, ctx, db, tc.eventType, "dev", "review", started)
+			}
+
+			dev := model.Attempt{ID: "dev-a1", Card: "dev", Outcome: model.OutcomePassed, StartedAt: started}
+			rev := model.Attempt{ID: "rev-a1", Card: "review", Outcome: model.OutcomePassed, StartedAt: started.Add(time.Hour)}
+			createUsageReportAttempt(t, ctx, db, dev, knownUsageReceipt(10, 1))
+			createUsageReportAttempt(t, ctx, db, rev, knownUsageReceipt(200, 20))
+			for i, pin := range tc.pins {
+				data, err := json.Marshal(pin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.AppendEvent(ctx, &model.Event{
+					Entity: "attempt:" + rev.ID, Type: model.ReviewSubjectEvent,
+					TS: started.Add(time.Hour + time.Duration(i)*time.Second), Data: data,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report", "--objective", "o1"})
+			if code != 0 || stderr != "" {
+				t.Fatalf("usage report: %d %s", code, stderr)
+			}
+			var report usagepkg.TaskReport
+			if err := json.Unmarshal([]byte(raw), &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.CompletedTasks != 1 || report.Total.AttemptCount != 1 {
+				t.Fatalf("negated review attempt was counted: %+v", report)
+			}
+			requireUsageInt(t, "dev-only total tokens", report.Total.TotalTokens, 11)
+		})
+	}
 }
 
 func TestUsageReportMissingHomeAndFlags(t *testing.T) {

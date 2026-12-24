@@ -33,6 +33,7 @@ type TaskUsage struct {
 	KnownTestSeconds       *float64 `json:"known_test_seconds,omitempty"`
 	TestCoverage           Coverage `json:"test_coverage"`
 
+	fields      fieldSet
 	acceptance  durationSum
 	test        durationSum
 	totalTokens durationSum
@@ -59,13 +60,13 @@ func SummarizeTasks(g Graph) TaskReport {
 		task := TaskUsage{
 			ObjectiveID: root.ObjectiveID,
 			RootCardID:  root.RootCardID,
-			Tokens:      root.Tokens,
 		}
 		for _, attempt := range root.Attempts {
 			if attempt.Evidence != EvidenceNormal {
 				continue
 			}
 			task.AttemptCount++
+			task.fields.addView(attempt)
 			task.totalTokens.observe(totalTokenOf(attempt))
 			task.nonCache.observe(nonCacheOf(attempt))
 			task.acceptance.observe(attempt.acceptanceDurationMS)
@@ -74,6 +75,7 @@ func SummarizeTasks(g Graph) TaskReport {
 		if task.AttemptCount == 0 {
 			continue
 		}
+		task.Tokens = task.fields.tokens()
 		task.setTotalTokens()
 		task.setNonCache()
 		task.setDurations()
@@ -94,23 +96,11 @@ func coverage(known, total int) Coverage {
 }
 
 func totalTokenOf(a AttemptView) *int64 {
-	if a.Cumulative || a.Quality != QualityPartial && a.Quality != QualityTerminal {
-		return nil
-	}
-	if a.ReceiptTotal != nil {
-		return cloneIntPtr(a.ReceiptTotal)
-	}
-	return cloneIntPtr(a.LegacyTokens)
+	return cloneIntPtr(a.totalTokens)
 }
 
 func nonCacheOf(a AttemptView) *int64 {
-	if (a.Quality != QualityPartial && a.Quality != QualityTerminal) || !a.Terminal ||
-		a.UncachedInput == nil || a.Output == nil || a.CacheWrite != nil || a.Reasoning != nil ||
-		*a.Output > math.MaxInt64-*a.UncachedInput {
-		return nil
-	}
-	n := *a.UncachedInput + *a.Output
-	return &n
+	return cloneIntPtr(a.nonCacheTokens)
 }
 
 func testDuration(a AttemptView) *int64 {
@@ -233,62 +223,15 @@ func (t *TaskUsage) setDurations() {
 }
 
 func (t *TaskUsage) add(other TaskUsage) {
-	first := t.AttemptCount == 0
 	t.AttemptCount += other.AttemptCount
+	t.fields.merge(other.fields)
 	t.totalTokens.add(other.totalTokens)
 	t.nonCache.add(other.nonCache)
 	t.acceptance.add(other.acceptance)
 	t.test.add(other.test)
 
-	if first {
-		t.Tokens = cloneTokens(other.Tokens)
-	} else {
-		addTokenTotals(&t.Tokens, other.Tokens)
-	}
+	t.Tokens = t.fields.tokens()
 	t.setTotalTokens()
 	t.setNonCache()
 	t.setDurations()
-}
-
-func cloneTokens(in Tokens) Tokens {
-	return Tokens{
-		Input:              cloneIntPtr(in.Input),
-		UncachedInput:      cloneIntPtr(in.UncachedInput),
-		CacheRead:          cloneIntPtr(in.CacheRead),
-		CacheWrite:         cloneIntPtr(in.CacheWrite),
-		Output:             cloneIntPtr(in.Output),
-		Reasoning:          cloneIntPtr(in.Reasoning),
-		KnownInput:         cloneIntPtr(in.KnownInput),
-		KnownUncachedInput: cloneIntPtr(in.KnownUncachedInput),
-		KnownCacheRead:     cloneIntPtr(in.KnownCacheRead),
-		KnownCacheWrite:    cloneIntPtr(in.KnownCacheWrite),
-		KnownOutput:        cloneIntPtr(in.KnownOutput),
-		KnownReasoning:     cloneIntPtr(in.KnownReasoning),
-		Overflow:           in.Overflow,
-	}
-}
-
-func addTokenTotals(total *Tokens, other Tokens) {
-	total.Overflow = total.Overflow || other.Overflow
-	addTokenField(&total.Input, &total.KnownInput, other.Input, other.KnownInput, &total.Overflow)
-	addTokenField(&total.UncachedInput, &total.KnownUncachedInput, other.UncachedInput, other.KnownUncachedInput, &total.Overflow)
-	addTokenField(&total.CacheRead, &total.KnownCacheRead, other.CacheRead, other.KnownCacheRead, &total.Overflow)
-	addTokenField(&total.CacheWrite, &total.KnownCacheWrite, other.CacheWrite, other.KnownCacheWrite, &total.Overflow)
-	addTokenField(&total.Output, &total.KnownOutput, other.Output, other.KnownOutput, &total.Overflow)
-	addTokenField(&total.Reasoning, &total.KnownReasoning, other.Reasoning, other.KnownReasoning, &total.Overflow)
-}
-
-func addTokenField(full, known **int64, otherFull, otherKnown *int64, overflow *bool) {
-	if otherFull == nil {
-		*full = nil
-	} else if *full != nil {
-		*full = addInt(*full, *otherFull, overflow)
-	}
-	if otherKnown != nil {
-		*known = addInt(*known, *otherKnown, overflow)
-	}
-	if *overflow {
-		*full = nil
-		*known = nil
-	}
 }

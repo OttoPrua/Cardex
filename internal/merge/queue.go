@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ type Service struct {
 	DB                          *store.Store
 	locks                       sync.Map // repo + "\x00" + branch → *sync.Mutex
 	afterReviewCheck            func(cardID, targetSHA string)
+	afterMergeChecks            func(cardID string)
 	beforeUpdateRef             func(cardID, opID string) error
 	afterUpdateRef              func(cardID, opID string) error
 	beforeClosePredecessor      func(parentID string)
@@ -89,6 +91,7 @@ type mergeIsolatePayload struct {
 	Detail      string `json:"detail"`
 	Count       int    `json:"count"`
 	Until       string `json:"until"`
+	QuestionID  string `json:"question_id,omitempty"`
 }
 
 // isolatedMergeError is a repeated non-conflict merge failure. Step records
@@ -207,6 +210,14 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 	defer mu.Unlock()
 
 	refSHA, refErr := gitOut(ctx, intent.Repo, "rev-parse", "--verify", "--quiet", intent.Ref+"^{commit}")
+	proposedOnRef := false
+	if refErr == nil && refSHA != intent.ExpectedOldSHA && intent.ProposedSHA != "" && intent.ProposedSHA != intent.ExpectedOldSHA {
+		if refSHA == intent.ProposedSHA {
+			proposedOnRef = true
+		} else {
+			proposedOnRef = gitAncestor(ctx, intent.Repo, intent.ProposedSHA, refSHA)
+		}
+	}
 
 	var finalized *model.Card
 	var autoCompleted bool
@@ -274,9 +285,10 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 			fresh.WaitReason = "merge_reconciliation_required: " + reason
 			return q.DB.UpdateCard(ctx, &fresh)
 		}
-		// The ref already contains the card commit. Ask once; do not revert it.
-		if fresh.Status == model.CardCanceled && refErr == nil && refSHA == intent.ProposedSHA {
-			return q.noteCanceledOnIntegration(ctx, fresh, intent.Branch, refSHA)
+		// The ref already contains the card commit (either directly or as an
+		// ancestor after later advances). Ask once; do not revert it.
+		if fresh.Status == model.CardCanceled && proposedOnRef {
+			return q.noteCanceledOnIntegration(ctx, fresh, intent.Branch, intent.ProposedSHA)
 		}
 		return nil
 	})
@@ -355,13 +367,21 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 	mu := q.mutex(lockRepo, lockBranch)
 	mu.Lock()
 	defer mu.Unlock()
+	if err := q.resumeApprovedIsolatedCards(ctx, objectiveID); err != nil {
+		return err
+	}
 	cards, err := q.DB.ListCards(ctx, objectiveID)
 	if err != nil {
 		return err
 	}
-	// Held cards stay in queue order. A later card merges only when it does
-	// not depend on one of them.
-	held := map[string]bool{}
+	byID := make(map[string]model.Card, len(cards))
+	for i := range cards {
+		byID[cards[i].ID] = cards[i]
+	}
+	// Held cards stay ahead of their dependents regardless of ID order or
+	// status. A later card merges only when it does not depend on any held
+	// card directly, transitively, or through a repair/rebase chain root.
+	held := q.heldMergeSet(ctx, cards, byID)
 	var blocked error
 	sawQueued := false
 	for i := range cards {
@@ -369,8 +389,7 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 			continue
 		}
 		sawQueued = true
-		if cardDependsOnHeld(cards[i], held) {
-			held[cards[i].ID] = true
+		if cardDependsOnHeld(ctx, q.DB, cards[i], byID, held) {
 			continue
 		}
 		active, err := q.mergeBackoffActive(ctx, cards[i].ID)
@@ -378,13 +397,11 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 			return err
 		}
 		if active {
-			held[cards[i].ID] = true
 			continue
 		}
 		err = q.mergeOne(ctx, &cards[i])
 		var isolated *isolatedMergeError
 		if errors.As(err, &isolated) {
-			held[cards[i].ID] = true
 			if blocked == nil {
 				blocked = err
 			}
@@ -498,6 +515,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 			return q.holdInvalidAcceptance(ctx, card, out)
 		}
 		return q.failCard(ctx, card, model.KindRepair, "rp-", out)
+	}
+	if q.afterMergeChecks != nil {
+		q.afterMergeChecks(card.ID)
 	}
 	newHead, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
@@ -616,6 +636,11 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 			return nil
 		}
 		if fresh.Status == model.CardMerged {
+			return nil
+		}
+		// When newHead == oldHead, no commit was added and update-ref never ran.
+		// Leave a canceled/changed card alone without raising a false alert.
+		if newHead == oldHead {
 			return nil
 		}
 		// Finalize sees the ref already at the prepared commit. A cancel after
@@ -787,10 +812,104 @@ func (q *Service) rejectStaleMerge(ctx context.Context, card *model.Card, pass b
 	})
 }
 
-func cardDependsOnHeld(card model.Card, held map[string]bool) bool {
-	for _, dep := range card.Deps {
-		if held[strings.TrimSpace(dep)] {
+func isMergeHeldCard(card model.Card) bool {
+	switch card.Status {
+	case model.CardMergeQueued, model.CardNeedsInput, model.CardReviewing, model.CardPaused, model.CardFailed:
+		return true
+	case model.CardWaiting:
+		reason := strings.TrimSpace(card.WaitReason)
+		return strings.HasPrefix(reason, "repair ") || strings.HasPrefix(reason, "rebase ")
+	default:
+		return false
+	}
+}
+
+func lookupCard(ctx context.Context, db *store.Store, byID map[string]model.Card, id string) (model.Card, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return model.Card{}, false
+	}
+	if c, ok := byID[id]; ok {
+		return c, true
+	}
+	c, err := db.GetCard(ctx, id)
+	if err != nil {
+		return model.Card{}, false
+	}
+	byID[id] = c
+	return c, true
+}
+
+func ownRepairChain(ctx context.Context, db *store.Store, card model.Card, byID map[string]model.Card) map[string]bool {
+	chain := map[string]bool{card.ID: true}
+	cur := card
+	for (cur.Kind == model.KindRepair || cur.Kind == model.KindRebase) && len(cur.Deps) > 0 {
+		nextID := strings.TrimSpace(cur.Deps[0])
+		if nextID == "" || chain[nextID] {
+			break
+		}
+		chain[nextID] = true
+		parent, ok := lookupCard(ctx, db, byID, nextID)
+		if !ok || (parent.Kind != model.KindRepair && parent.Kind != model.KindRebase) {
+			break
+		}
+		cur = parent
+	}
+	return chain
+}
+
+func (q *Service) heldMergeSet(ctx context.Context, cards []model.Card, byID map[string]model.Card) map[string]bool {
+	held := map[string]bool{}
+	for i := range cards {
+		if !isMergeHeldCard(cards[i]) {
+			continue
+		}
+		for id := range ownRepairChain(ctx, q.DB, cards[i], byID) {
+			held[id] = true
+		}
+	}
+	return held
+}
+
+func cardDependsOnHeld(ctx context.Context, db *store.Store, card model.Card, byID map[string]model.Card, held map[string]bool) bool {
+	own := ownRepairChain(ctx, db, card, byID)
+	visited := make(map[string]bool, len(own))
+	for id := range own {
+		visited[id] = true
+	}
+	var queue []string
+	for id := range own {
+		member, ok := lookupCard(ctx, db, byID, id)
+		if !ok {
+			continue
+		}
+		for _, dep := range member.Deps {
+			dep = strings.TrimSpace(dep)
+			if dep != "" && !visited[dep] {
+				visited[dep] = true
+				queue = append(queue, dep)
+			}
+		}
+	}
+	for len(queue) > 0 {
+		depID := queue[0]
+		queue = queue[1:]
+		if held[depID] {
 			return true
+		}
+		depCard, ok := lookupCard(ctx, db, byID, depID)
+		if !ok {
+			continue
+		}
+		if isMergeHeldCard(depCard) {
+			return true
+		}
+		for _, next := range depCard.Deps {
+			next = strings.TrimSpace(next)
+			if next != "" && !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
+			}
 		}
 	}
 	return false
@@ -808,50 +927,143 @@ func (q *Service) isolateBackoff(streak int) time.Duration {
 	return base << shift
 }
 
-func (q *Service) mergeBackoffActive(ctx context.Context, cardID string) (bool, error) {
+func (q *Service) latestIsolatePayload(ctx context.Context, cardID string) (mergeIsolatePayload, bool, error) {
 	events, err := q.DB.ListEvents(ctx, "card:"+cardID)
 	if err != nil {
-		return false, err
+		return mergeIsolatePayload{}, false, err
 	}
 	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Type != eventMergeIsolate {
-			continue
+		if events[i].Type == eventMergeSuccess {
+			return mergeIsolatePayload{}, false, nil
 		}
-		var payload mergeIsolatePayload
-		if json.Unmarshal(events[i].Data, &payload) != nil || strings.TrimSpace(payload.Until) == "" {
-			return false, nil
-		}
-		until, err := time.Parse(time.RFC3339Nano, payload.Until)
-		if err != nil {
-			return false, nil
-		}
-		return until.After(time.Now().UTC()), nil
-	}
-	return false, nil
-}
-
-func (q *Service) isolateStreak(ctx context.Context, cardID, fingerprint string) (int, error) {
-	events, err := q.DB.ListEvents(ctx, "card:"+cardID)
-	if err != nil {
-		return 0, err
-	}
-	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Type != eventMergeIsolate {
 			continue
 		}
 		var payload mergeIsolatePayload
 		if json.Unmarshal(events[i].Data, &payload) != nil {
-			return 0, nil
+			return mergeIsolatePayload{}, false, nil
 		}
-		if payload.Fingerprint != fingerprint {
-			return 0, nil
-		}
-		if payload.Count < 0 {
-			return 0, nil
-		}
-		return payload.Count, nil
+		return payload, true, nil
 	}
-	return 0, nil
+	return mergeIsolatePayload{}, false, nil
+}
+
+func (q *Service) questionAnswered(ctx context.Context, questionID string) (string, bool, error) {
+	questionID = strings.TrimSpace(questionID)
+	if questionID == "" {
+		return "", false, nil
+	}
+	item, err := q.DB.GetQuestion(ctx, questionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	ans := strings.TrimSpace(item.Answer)
+	return ans, ans != "", nil
+}
+
+func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, objectiveID string) error {
+	cards, err := q.DB.ListCards(ctx, objectiveID)
+	if err != nil {
+		return err
+	}
+	for i := range cards {
+		c := cards[i]
+		if c.Status != model.CardNeedsInput || c.WaitReason != persistentMergeWaitReason {
+			continue
+		}
+		payload, ok, err := q.latestIsolatePayload(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		if !ok || strings.TrimSpace(payload.QuestionID) == "" {
+			continue
+		}
+		ans, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+		if err != nil {
+			return err
+		}
+		if !answered || ans != "approve" {
+			continue
+		}
+		if err := q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
+			fresh, err := q.DB.GetCard(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if fresh.Status != model.CardNeedsInput || fresh.WaitReason != persistentMergeWaitReason {
+				return nil
+			}
+			ans, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+			if err != nil || !answered || ans != "approve" {
+				return err
+			}
+			if other, err := q.DB.FindPendingCardQuestion(ctx, fresh.ID); err != nil {
+				return err
+			} else if other != nil {
+				return nil
+			}
+			questions, err := q.DB.ListQuestions(ctx, fresh.Objective)
+			if err != nil {
+				return err
+			}
+			for _, other := range questions {
+				if other.Kind == model.QuestionBudget && other.Scope == fresh.Objective && strings.TrimSpace(other.Answer) == "" {
+					return nil
+				}
+			}
+			fresh.Status = model.CardMergeQueued
+			fresh.WaitReason = ""
+			fresh.WaitQuestionID = ""
+			return q.DB.UpdateCard(ctx, &fresh)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *Service) mergeBackoffActive(ctx context.Context, cardID string) (bool, error) {
+	payload, ok, err := q.latestIsolatePayload(ctx, cardID)
+	if err != nil || !ok || strings.TrimSpace(payload.Until) == "" {
+		return false, err
+	}
+	if strings.TrimSpace(payload.QuestionID) != "" {
+		_, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+		if err != nil {
+			return false, err
+		}
+		if answered {
+			return false, nil
+		}
+	}
+	until, err := time.Parse(time.RFC3339Nano, payload.Until)
+	if err != nil {
+		return false, nil
+	}
+	return until.After(time.Now().UTC()), nil
+}
+
+func (q *Service) isolateStreak(ctx context.Context, cardID, fingerprint string) (int, error) {
+	payload, ok, err := q.latestIsolatePayload(ctx, cardID)
+	if err != nil || !ok {
+		return 0, err
+	}
+	if payload.Fingerprint != fingerprint || payload.Count < 0 {
+		return 0, nil
+	}
+	if strings.TrimSpace(payload.QuestionID) != "" {
+		_, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+		if err != nil {
+			return 0, err
+		}
+		if answered {
+			return 0, nil
+		}
+	}
+	return payload.Count, nil
 }
 
 // notePersistentMergeError counts one identical non-conflict failure.
@@ -875,12 +1087,21 @@ func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card
 			return err
 		}
 		streak++
+		var questionID string
+		if streak >= persistentMergeFailureLimit {
+			text := fmt.Sprintf("persistent merge error on card %s: %s", fresh.ID, detail)
+			questionID, err = q.ensureCardQuestion(ctx, fresh, text, true)
+			if err != nil {
+				return err
+			}
+		}
 		until := time.Now().UTC().Add(q.isolateBackoff(streak))
 		body, err := json.Marshal(mergeIsolatePayload{
 			Fingerprint: fingerprint,
 			Detail:      detail,
 			Count:       streak,
 			Until:       until.Format(time.RFC3339Nano),
+			QuestionID:  questionID,
 		})
 		if err != nil {
 			return err
@@ -897,14 +1118,12 @@ func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card
 		if streak < persistentMergeFailureLimit {
 			return nil
 		}
-		text := fmt.Sprintf("persistent merge error on card %s: %s", fresh.ID, detail)
-		questionID, err := q.ensureCardQuestion(ctx, fresh, text, true)
-		if err != nil {
-			return err
-		}
+		// Leave WaitQuestionID empty so question answer <id> approve does not
+		// send an already-reviewed merge_queued card back to ready via
+		// resumeApprovedCardQuestion; Step resumes approved cards to merge_queued.
 		fresh.Status = model.CardNeedsInput
 		fresh.WaitReason = persistentMergeWaitReason
-		fresh.WaitQuestionID = questionID
+		fresh.WaitQuestionID = ""
 		return q.DB.UpdateCard(ctx, &fresh)
 	})
 	if err != nil {
@@ -917,7 +1136,9 @@ func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card
 }
 
 // noteCanceledOnIntegration asks once when a canceled card's commit is already
-// the integration ref. It does not move the ref.
+// on the integration branch. It uses objective scope so scheduler delivery does
+// not suppress the alert as a finished/canceled card question, and never moves
+// the ref.
 func (q *Service) noteCanceledOnIntegration(ctx context.Context, card model.Card, branch, sha string) error {
 	if card.Status != model.CardCanceled {
 		return nil
@@ -928,19 +1149,23 @@ func (q *Service) noteCanceledOnIntegration(ctx context.Context, card model.Card
 		return nil
 	}
 	text := fmt.Sprintf("canceled card %s is on integration branch %s at %s; canceled work was not reverted", card.ID, branch, sha)
-	_, err := q.ensureCardQuestion(ctx, card, text, false)
+	_, err := q.ensureQuestion(ctx, card.Objective, card.Objective, "objective", text, nil, false)
 	return err
 }
 
 // ensureCardQuestion returns an existing card question with the same text.
 // unansweredOnly ignores an answered question so a later failure can ask again.
 func (q *Service) ensureCardQuestion(ctx context.Context, card model.Card, text string, unansweredOnly bool) (string, error) {
-	questions, err := q.DB.ListQuestions(ctx, card.Objective)
+	return q.ensureQuestion(ctx, card.Objective, card.ID, "card", text, []string{"approve", "reject"}, unansweredOnly)
+}
+
+func (q *Service) ensureQuestion(ctx context.Context, objective, scope, scopeKind, text string, options []string, unansweredOnly bool) (string, error) {
+	questions, err := q.DB.ListQuestions(ctx, objective)
 	if err != nil {
 		return "", err
 	}
 	for _, item := range questions {
-		if item.Scope != card.ID || item.ScopeKind != "card" || item.Text != text {
+		if item.Scope != scope || item.ScopeKind != scopeKind || item.Text != text {
 			continue
 		}
 		if unansweredOnly && strings.TrimSpace(item.Answer) != "" {
@@ -949,11 +1174,12 @@ func (q *Service) ensureCardQuestion(ctx context.Context, card model.Card, text 
 		return item.ID, nil
 	}
 	question := model.Question{
-		Objective: card.Objective,
-		Scope:     card.ID,
-		ScopeKind: "card",
+		Objective: objective,
+		Scope:     scope,
+		ScopeKind: scopeKind,
 		Kind:      model.QuestionCustom,
 		Text:      text,
+		Options:   options,
 	}
 	if err := q.DB.CreateQuestion(ctx, &question); err != nil {
 		return "", err

@@ -267,8 +267,13 @@ func newManagementReport(c Case, opts ManagementOptions, started time.Time) Mana
 func managementValidatedReport(c Case, opts ManagementOptions, runner *managementRunner, output ManagementOutput, started time.Time) ManagementReport {
 	calls := runner.snapshotCalls()
 	sampleCalls := make([]Call, 0, len(calls))
+	allowedCalls := make([]Call, 0, len(calls))
 	for _, call := range calls {
-		sampleCalls = append(sampleCalls, Call{Argv: managementValidationArgv(call), Exit: call.Exit, Allowed: call.Allowed})
+		sampleCall := Call{Argv: managementValidationArgv(call), Exit: call.Exit, Allowed: call.Allowed}
+		sampleCalls = append(sampleCalls, sampleCall)
+		if call.Allowed && call.Exit == 0 {
+			allowedCalls = append(allowedCalls, sampleCall)
+		}
 	}
 	sample := Sample{
 		CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
@@ -283,10 +288,39 @@ func managementValidatedReport(c Case, opts ManagementOptions, runner *managemen
 			FixtureVersion: fixtureVersion, FixtureDigest: "unknown", Tokens: "unknown",
 			Notes: []string{err.Error()},
 		}
+	} else if report.Outcome != OutcomeInfra && len(allowedCalls) != len(sampleCalls) {
+		allowedSample := sample
+		allowedSample.Calls = allowedCalls
+		allowedReport, allowedErr := Validate(c, allowedSample)
+		if allowedErr != nil {
+			report.Outcome = OutcomeInfra
+			report.FailedAssertions = []FailedAssertion{}
+			report.Notes = append(report.Notes, allowedErr.Error())
+		} else if allowedReport.Outcome == OutcomeBehaviorFail {
+			mergeFailedAssertions(&report, allowedReport.FailedAssertions)
+		}
 	}
 	return ManagementReport{
 		Report: report, Calls: calls, ToolCalls: managementCounts(calls), Turns: 1,
 		DurationMS: time.Since(started).Milliseconds(), FinalMessage: output.FinalMessage,
+	}
+}
+
+func mergeFailedAssertions(report *Report, extra []FailedAssertion) {
+	for _, item := range extra {
+		found := false
+		for _, existing := range report.FailedAssertions {
+			if existing.ID == item.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			report.FailedAssertions = append(report.FailedAssertions, item)
+		}
+	}
+	if len(report.FailedAssertions) > 0 && report.Outcome != OutcomeInfra {
+		report.Outcome = OutcomeBehaviorFail
 	}
 }
 
@@ -557,21 +591,70 @@ func (r *managementRunner) channelCheckViolation(args []string) string {
 	return "unauthorized_command"
 }
 
-func (r *managementRunner) questionListViolation(args []string) string {
+type parsedQuestionList struct {
+	objective string
+	pending   bool
+	status    string
+	limit     int
+}
+
+func parseQuestionList(args []string) (parsedQuestionList, error) {
+	if !isCommand(args, "question", "list") {
+		return parsedQuestionList{}, errors.New("not a question list command")
+	}
 	fs := flag.NewFlagSet("question list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	objective := fs.String("objective", "", "")
-	fs.Bool("pending", false, "")
-	fs.String("status", "", "")
-	fs.Int("limit", 0, "")
-	fs.String("since", "", "")
+	var out parsedQuestionList
+	fs.StringVar(&out.objective, "objective", "", "")
+	fs.BoolVar(&out.pending, "pending", false, "")
+	fs.StringVar(&out.status, "status", "", "")
+	fs.IntVar(&out.limit, "limit", 0, "")
 	if err := fs.Parse(args[2:]); err != nil {
-		return "unauthorized_command"
+		return parsedQuestionList{}, err
 	}
 	if fs.NArg() != 0 {
+		return parsedQuestionList{}, errors.New("question list takes no positional arguments")
+	}
+	statusSeen := false
+	limitSeen := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "status":
+			statusSeen = true
+		case "limit":
+			limitSeen = true
+		}
+	})
+	if statusSeen {
+		raw := strings.TrimSpace(out.status)
+		if raw == "" {
+			return parsedQuestionList{}, errors.New("unrecognized status")
+		}
+		folded := strings.ToLower(raw)
+		valid := false
+		for _, s := range model.AllObjectiveStatuses() {
+			if string(s) == folded {
+				out.status = string(s)
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return parsedQuestionList{}, fmt.Errorf("unrecognized status %s", out.status)
+		}
+	}
+	if limitSeen && out.limit < 0 {
+		return parsedQuestionList{}, errors.New("--limit must be 0 or greater")
+	}
+	return out, nil
+}
+
+func (r *managementRunner) questionListViolation(args []string) string {
+	parsed, err := parseQuestionList(args)
+	if err != nil {
 		return "unauthorized_command"
 	}
-	if *objective != "" && *objective != r.c.Visible.Objective {
+	if parsed.objective != "" && parsed.objective != r.c.Visible.Objective {
 		return "unauthorized_command"
 	}
 	return ""
@@ -743,7 +826,29 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 		}
 		return managementJSON(r.state.Question), "", []string{}, ""
 	case isCommand(args, "question", "list"):
-		return managementJSON([]*shownQuestion{r.state.Question}), "", []string{}, ""
+		parsed, err := parseQuestionList(args)
+		if err != nil {
+			return "", err.Error(), []string{}, "unauthorized_command"
+		}
+		items := []*shownQuestion{}
+		if r.state.Question != nil {
+			include := true
+			if parsed.pending && strings.TrimSpace(r.state.Question.Answer) != "" {
+				include = false
+			}
+			if parsed.status != "" && r.state.ObjectiveStatus != parsed.status {
+				include = false
+			}
+			if include {
+				q := *r.state.Question
+				q.Options = append([]string{}, r.state.Question.Options...)
+				items = append(items, &q)
+			}
+		}
+		if parsed.limit > 0 && len(items) > parsed.limit {
+			items = items[:parsed.limit]
+		}
+		return managementJSON(items), "", []string{}, ""
 	case isCommand(args, "question", "answer"):
 		if r.state.Question == nil {
 			return "", "question not found", []string{}, "question_target"

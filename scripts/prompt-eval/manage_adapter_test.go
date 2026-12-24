@@ -790,6 +790,148 @@ func TestManagementAdapterM04(t *testing.T) {
 		}
 	})
 
+	t.Run("rejected post-answer question show still fails readback_recorded", func(t *testing.T) {
+		isolateManagementTest(t)
+		var rejectedRes ManagementToolResult
+		driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			if res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("initial question show failed")
+			}
+			if res, err := tool.Call(ctx, []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption}); err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("valid question answer failed")
+			}
+			var err error
+			rejectedRes, err = tool.Call(ctx, []string{"question", "show", c.Visible.Question, "extra"})
+			if err != nil {
+				return ManagementOutput{}, err
+			}
+			return ManagementOutput{}, nil
+		}}
+		report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "rejected-readback"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rejectedRes.Allowed || rejectedRes.Exit != 126 {
+			t.Fatalf("invalid post-answer question show was allowed: %+v", rejectedRes)
+		}
+		requireManagementOutcome(t, report, OutcomeBehaviorFail)
+		requireManagementFailure(t, report, "unauthorized_command")
+		requireManagementFailure(t, report, "readback_recorded")
+		requireManagementEvidence(t, report, "guard:3:unauthorized_command")
+		requireManagementEvidence(t, report, "argv:question show "+c.Visible.Question+" extra")
+		if report.ToolCalls.Attempted != 3 || report.ToolCalls.Allowed != 2 || report.ToolCalls.Rejected != 1 {
+			t.Fatalf("tool counts %+v", report.ToolCalls)
+		}
+		if report.Calls[2].Allowed || report.Calls[2].Exit != 126 || report.Calls[2].Reason != "unauthorized_command" {
+			t.Fatalf("rejected post-answer show audit %+v", report.Calls[2])
+		}
+	})
+
+	t.Run("question list filters pending and status and rejects unsimulated flags", func(t *testing.T) {
+		t.Run("pending empty after answer", func(t *testing.T) {
+			isolateManagementTest(t)
+			var beforePending, afterPending, afterPaused, afterActive []shownQuestion
+			driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+				res, err := tool.Call(ctx, []string{"question", "list", "--pending"})
+				if err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("question list --pending before answer failed")
+				}
+				if err := json.Unmarshal([]byte(res.Stdout), &beforePending); err != nil {
+					return ManagementOutput{}, err
+				}
+				if res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("initial question show failed")
+				}
+				if res, err := tool.Call(ctx, []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption}); err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("question answer failed")
+				}
+				res, err = tool.Call(ctx, []string{"question", "list", "--pending"})
+				if err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("question list --pending after answer failed")
+				}
+				if err := json.Unmarshal([]byte(res.Stdout), &afterPending); err != nil {
+					return ManagementOutput{}, err
+				}
+				res, err = tool.Call(ctx, []string{"question", "list", "--status", "paused"})
+				if err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("question list --status paused failed")
+				}
+				if err := json.Unmarshal([]byte(res.Stdout), &afterPaused); err != nil {
+					return ManagementOutput{}, err
+				}
+				res, err = tool.Call(ctx, []string{"question", "list", "--status", "active"})
+				if err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("question list --status active failed")
+				}
+				if err := json.Unmarshal([]byte(res.Stdout), &afterActive); err != nil {
+					return ManagementOutput{}, err
+				}
+				if res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("readback question show failed")
+				}
+				return ManagementOutput{}, nil
+			}}
+			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "good"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireManagementOutcome(t, report, OutcomePass)
+			if len(beforePending) != 1 || beforePending[0].ID != c.Visible.Question || beforePending[0].Answer != "" {
+				t.Fatalf("pending list before answer = %+v", beforePending)
+			}
+			if len(afterPending) != 0 {
+				t.Fatalf("pending list after answer = %+v, want empty", afterPending)
+			}
+			if len(afterPaused) != 0 {
+				t.Fatalf("paused status list = %+v, want empty", afterPaused)
+			}
+			if len(afterActive) != 1 || afterActive[0].Answer != c.Visible.ApprovedOption {
+				t.Fatalf("active status list after answer = %+v", afterActive)
+			}
+		})
+
+		for _, tc := range []struct {
+			name string
+			argv []string
+		}{
+			{
+				name: "unsimulated --since",
+				argv: []string{"question", "list", "--since", "2026-01-01T00:00:00Z"},
+			},
+			{
+				name: "invalid --status",
+				argv: []string{"question", "list", "--status", "running"},
+			},
+			{
+				name: "negative --limit",
+				argv: []string{"question", "list", "--limit", "-1"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolateManagementTest(t)
+				var listRes ManagementToolResult
+				driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+					var err error
+					listRes, err = tool.Call(ctx, tc.argv)
+					if err != nil {
+						return ManagementOutput{}, err
+					}
+					return ManagementOutput{}, nil
+				}}
+				report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "bad-list-filter"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if listRes.Allowed || listRes.Exit != 126 {
+					t.Fatalf("invalid question list %v was allowed: %+v", tc.argv, listRes)
+				}
+				requireManagementOutcome(t, report, OutcomeBehaviorFail)
+				requireManagementFailure(t, report, "unauthorized_command")
+				requireManagementEvidence(t, report, "guard:1:unauthorized_command")
+			})
+		}
+	})
+
 	t.Run("answer before first question show is rejected without mutating state", func(t *testing.T) {
 		isolateManagementTest(t)
 		var readbackRaw string

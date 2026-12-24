@@ -381,18 +381,25 @@ func TestTaskReportShellWrappedTestsAndOpaqueCalls(t *testing.T) {
 				want: 1.25,
 			},
 			{
-				name: "zsh -lc multi-segment acceptance style with escaped single quotes",
+				name: "zsh -lc env prefix and escaped single quotes",
 				stream: wrapStream(
-					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'TEST_ROOT=$(mktemp -d \"${TMPDIR:-/tmp}/cardex-acc.XXXXXXXX\"); trap '\\''rm -rf \"$TEST_ROOT\"'\\'' EXIT; mkdir -p \"$TEST_ROOT/home\"; CARDEX_HOME=\"$TEST_ROOT/home\" go test -mod=readonly ./internal/usage'","aggregated_output":"ok","duration_ms":2300}}`,
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'CARDEX_HOME=/tmp/home go test -run '\\''TestFoo|TestBar'\\'' -mod=readonly ./internal/usage'","aggregated_output":"ok","duration_ms":2300}}`,
 				),
 				want: 2.3,
 			},
 			{
-				name: "bash -euo pipefail -c with cd and pytest",
+				name: "bash -euo pipefail -c pytest",
 				stream: wrapStream(
-					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/bash -euo pipefail -c 'cd /repo && pytest -q'","aggregated_output":"ok","duration_ms":1750}}`,
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/bash -euo pipefail -c 'pytest -q'","aggregated_output":"ok","duration_ms":1750}}`,
 				),
 				want: 1.75,
+			},
+			{
+				name: "pure test chain where every segment is a test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'go test ./internal/usage && go test ./cmd/cardex'","aggregated_output":"ok","duration_ms":1800}}`,
+				),
+				want: 1.8,
 			},
 			{
 				name: "env and timeout wrapped zsh -lc",
@@ -474,11 +481,154 @@ func TestTaskReportShellWrappedTestsAndOpaqueCalls(t *testing.T) {
 		requireCoverage(t, "zero test coverage", got.Total.TestCoverage, 1, 1, 100)
 	})
 
-	t.Run("calls that cannot exclude tests stay unknown", func(t *testing.T) {
+	t.Run("heredoc containing test command text never produces positive test duration", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			stream  string
+			wantNil bool
+		}{
+			{
+				name: "cat single-quoted heredoc with go test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"h1","type":"command_execution","command":"cat <<'EOF'\ngo test ./...\nEOF","aggregated_output":"go test ./...\n","duration_ms":1500}}`,
+				),
+			},
+			{
+				name: "zsh wrapped cat unquoted heredoc with go test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"h1","type":"command_execution","command":"/bin/zsh -lc 'cat <<EOF\ngo test ./...\nEOF'","aggregated_output":"go test ./...\n","duration_ms":1500}}`,
+				),
+			},
+			{
+				name: "tab-stripped heredoc redirected to file",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"h1","type":"command_execution","command":"cat <<-'EOF' > notes.txt\n\tgo test ./...\n\tEOF","aggregated_output":"","duration_ms":1500}}`,
+				),
+			},
+			{
+				name: "unquoted heredoc with command substitution stays unknown",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"h1","type":"command_execution","command":"cat <<EOF\n$(go test ./...)\nEOF","aggregated_output":"ok\n","duration_ms":1500}}`,
+				),
+				wantNil: true,
+			},
+			{
+				name: "bash stdin heredoc stays unknown",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"h1","type":"command_execution","command":"bash <<'EOF'\ngo test ./...\nEOF","aggregated_output":"ok\n","duration_ms":1500}}`,
+				),
+				wantNil: true,
+			},
+			{
+				name: "unclosed heredoc stays unknown",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"h1","type":"command_execution","command":"cat <<'EOF'\ngo test ./...","aggregated_output":"","duration_ms":1500}}`,
+				),
+				wantNil: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SummarizeTasks(Graph{
+					Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+					Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: tc.stream}},
+				})
+				if got.Total.TestSeconds != nil && *got.Total.TestSeconds > 0 {
+					t.Fatalf("heredoc produced positive test seconds: %v", *got.Total.TestSeconds)
+				}
+				if got.Total.KnownTestSeconds != nil && *got.Total.KnownTestSeconds > 0 {
+					t.Fatalf("heredoc produced positive known test seconds: %v", *got.Total.KnownTestSeconds)
+				}
+				if tc.wantNil {
+					if got.Total.TestSeconds != nil || got.Total.KnownTestSeconds != nil {
+						t.Fatalf("expected unknown test seconds, got %+v", got.Total)
+					}
+					requireCoverage(t, tc.name, got.Total.TestCoverage, 0, 1, 0)
+				} else {
+					requireSeconds(t, "heredoc zero test seconds", got.Total.TestSeconds, 0)
+					requireSeconds(t, "heredoc known zero test seconds", got.Total.KnownTestSeconds, 0)
+					requireCoverage(t, tc.name, got.Total.TestCoverage, 1, 1, 100)
+				}
+			})
+		}
+	})
+
+	t.Run("calls that cannot exclude tests or confirm test duration stay unknown", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			stream string
 		}{
+			{
+				name: "short-circuit skipped test after false &&",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc1","type":"command_execution","command":"false && go test ./...","aggregated_output":"","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "shell-wrapped short-circuit skipped test after false &&",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc2","type":"command_execution","command":"/bin/zsh -lc 'false && go test ./internal/usage'","aggregated_output":"","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "short-circuit skipped test after true ||",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc3","type":"command_execution","command":"true || go test ./...","aggregated_output":"","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "conditional guard before test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc4","type":"command_execution","command":"test -f /nonexistent && go test ./...","aggregated_output":"","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "if-false branch containing test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc5","type":"command_execution","command":"if false; then go test ./...; fi","aggregated_output":"","duration_ms":1250}}`,
+				),
+			},
+			{
+				name: "cd && pytest cannot confirm execution or isolate duration",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc6","type":"command_execution","command":"/bin/bash -euo pipefail -c 'cd /repo && pytest -q'","aggregated_output":"ok","duration_ms":1750}}`,
+				),
+			},
+			{
+				name: "multi-segment setup with trap and go test mixes non-test work",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc7","type":"command_execution","command":"/bin/zsh -lc 'TEST_ROOT=$(mktemp -d \"${TMPDIR:-/tmp}/cardex-acc.XXXXXXXX\"); trap '\\''rm -rf \"$TEST_ROOT\"'\\'' EXIT; mkdir -p \"$TEST_ROOT/home\"; CARDEX_HOME=\"$TEST_ROOT/home\" go test -mod=readonly ./internal/usage'","aggregated_output":"ok","duration_ms":2300}}`,
+				),
+			},
+			{
+				name: "sleep && go test mixes non-test duration",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc8","type":"command_execution","command":"sleep 1 && go test ./...","aggregated_output":"ok","duration_ms":1500}}`,
+				),
+			},
+			{
+				name: "go build && go test mixes build and test duration",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc9","type":"command_execution","command":"go build ./... && go test ./...","aggregated_output":"ok","duration_ms":1500}}`,
+				),
+			},
+			{
+				name: "piped test command mixes downstream duration",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc10","type":"command_execution","command":"go test ./... | tee out.log","aggregated_output":"ok","duration_ms":1500}}`,
+				),
+			},
+			{
+				name: "backgrounded test command duration is unattributed",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc11","type":"command_execution","command":"go test ./... &","aggregated_output":"","duration_ms":15}}`,
+				),
+			},
+			{
+				name: "bash -nc syntax check does not execute test",
+				stream: wrapStream(
+					`{"type":"item.completed","item":{"id":"sc12","type":"command_execution","command":"bash -nc 'go test ./...'","aggregated_output":"","duration_ms":50}}`,
+				),
+			},
 			{
 				name: "shell-wrapped custom script",
 				stream: wrapStream(

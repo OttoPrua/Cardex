@@ -931,6 +931,91 @@ func TestUsageReportShellWrappedTestAndOpaqueCalls(t *testing.T) {
 			t.Fatalf("text report: %d %s\n%s", code, stderr, text)
 		}
 	})
+
+	t.Run("short-circuit skipped test and heredoc with test text do not produce positive known test duration", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			cmd     string
+			wantNil bool
+		}{
+			{name: "short-circuit skipped test", cmd: "false && go test ./...", wantNil: true},
+			{name: "heredoc text containing go test", cmd: "cat <<'EOF'\ngo test ./...\nEOF", wantNil: false},
+			{name: "unquoted heredoc with cmdsub", cmd: "cat <<EOF\n$(go test ./...)\nEOF", wantNil: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := usageReportTestHome(t)
+				mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+				mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+				db, err := store.Open(filepath.Join(home, "cardex.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				ctx := context.Background()
+				card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged}
+				if err := db.CreateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+				started := time.Date(2026, 7, 9, 2, 0, 0, 0, time.UTC)
+				attempt := model.Attempt{ID: "dev-shell", Card: "dev", Index: 0, Outcome: model.OutcomePassed, StartedAt: started}
+				createUsageReportAttempt(t, ctx, db, attempt, knownUsageReceipt(20, 2))
+				logPath := filepath.Join(filepath.Dir(harvest.SummaryPath(home, attempt)), "output.log")
+				if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				itemJSON, err := json.Marshal(map[string]any{
+					"type": "item.completed",
+					"item": map[string]any{
+						"id":                "s1",
+						"type":              "command_execution",
+						"command":           tc.cmd,
+						"aggregated_output": "",
+						"duration_ms":       1500,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream := strings.Join([]string{
+					`{"type":"thread.started","thread_id":"th_3"}`,
+					`{"type":"turn.started"}`,
+					string(itemJSON),
+					`{"type":"turn.completed"}`,
+				}, "\n") + "\n"
+				if err := os.WriteFile(logPath, []byte(stream), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				before := snapshotHome(t, home)
+				code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report", "--objective", "o1"})
+				if code != 0 || stderr != "" {
+					t.Fatalf("usage report: %d %s", code, stderr)
+				}
+				assertHomeUnchanged(t, before, snapshotHome(t, home))
+				var report usagepkg.TaskReport
+				if err := json.Unmarshal([]byte(raw), &report); err != nil {
+					t.Fatal(err)
+				}
+				if report.Total.TestSeconds != nil && *report.Total.TestSeconds > 0 {
+					t.Fatalf("fabricated positive test_seconds: %v", *report.Total.TestSeconds)
+				}
+				if report.Total.KnownTestSeconds != nil && *report.Total.KnownTestSeconds > 0 {
+					t.Fatalf("fabricated positive known_test_seconds: %v", *report.Total.KnownTestSeconds)
+				}
+				if tc.wantNil {
+					if report.Total.TestSeconds != nil || report.Total.KnownTestSeconds != nil {
+						t.Fatalf("expected unknown test seconds, got %+v", report.Total)
+					}
+					if strings.Contains(raw, `"test_seconds":`) || strings.Contains(raw, `"known_test_seconds":`) {
+						t.Fatalf("unknown test_seconds should be omitted in JSON: %s", raw)
+					}
+				} else {
+					requireUsageSeconds(t, "heredoc zero test seconds", report.Total.TestSeconds, 0)
+					requireUsageSeconds(t, "heredoc known zero test seconds", report.Total.KnownTestSeconds, 0)
+				}
+			})
+		}
+	})
 }
 
 func TestUsageReportMissingHomeAndFlags(t *testing.T) {

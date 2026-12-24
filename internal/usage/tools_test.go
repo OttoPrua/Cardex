@@ -485,6 +485,56 @@ func TestToolShellWrappedClassification(t *testing.T) {
 	}
 }
 
+func TestToolShortCircuitAndHeredocDoNotFabricateTestDuration(t *testing.T) {
+	dev := Card{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{name: "false && go test", cmd: `false && go test ./...`},
+		{name: "zsh false && go test", cmd: `/bin/zsh -lc 'false && go test ./internal/usage'`},
+		{name: "true || go test", cmd: `true || go test ./...`},
+		{name: "cat single-quoted heredoc", cmd: "cat <<'EOF'\ngo test ./...\nEOF"},
+		{name: "cat unquoted heredoc", cmd: "cat <<EOF\ngo test ./...\nEOF"},
+		{name: "bash heredoc", cmd: "bash <<'EOF'\ngo test ./...\nEOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			itemJSON, err := json.Marshal(map[string]any{
+				"type": "item.completed",
+				"item": map[string]any{
+					"id":                "c1",
+					"type":              "command_execution",
+					"command":           tc.cmd,
+					"aggregated_output": "",
+					"duration_ms":       1500,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := strings.Join([]string{
+				`{"type":"thread.started","thread_id":"th"}`,
+				`{"type":"turn.started"}`,
+				string(itemJSON),
+				`{"type":"turn.completed"}`,
+			}, "\n")
+			got := Summarize(Graph{Cards: []Card{dev}, Attempts: []Attempt{{
+				ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: stream,
+			}}})
+			tools := got.Roots[0].Tools
+			if tools == nil || tools.Categories == nil {
+				t.Fatalf("tools=%+v", tools)
+			}
+			if tools.Categories.Test != nil && tools.Categories.Test.DurationMS != nil && *tools.Categories.Test.DurationMS > 0 {
+				t.Fatalf("fabricated positive test duration in ToolReport: %+v", tools.Categories.Test)
+			}
+			if tools.Categories.Test != nil {
+				t.Fatalf("expected nil Test category for %q, got %+v", tc.cmd, tools.Categories.Test)
+			}
+		})
+	}
+}
+
 func requireCat(t *testing.T, name string, got *ToolCategoryStat, calls, bytes int64) {
 	t.Helper()
 	if got == nil {

@@ -718,7 +718,7 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 			c.category = catOther
 			c.mayRunTests = true
 		}
-		if c.category != catTest && c.mayRunTests {
+		if c.mayRunTests {
 			out.mayHaveUncountedTests = true
 		}
 		if calls == math.MaxInt64 {
@@ -998,41 +998,141 @@ func classifyShellCommand(cmdStr string, argv []string) commandClass {
 	return classifyCommandString(cmdStr, 0)
 }
 
+type shellOp uint8
+
+const (
+	opNone shellOp = iota
+	opSeq
+	opAnd
+	opOr
+	opPipe
+	opBg
+)
+
+type staticExit uint8
+
+const (
+	statusUnknown staticExit = iota
+	statusAlwaysTrue
+	statusAlwaysFalse
+)
+
+type shellSegment struct {
+	text          string
+	prevOp        shellOp
+	nextOp        shellOp
+	parenDepth    int
+	minParenDepth int
+}
+
+type shellSplit struct {
+	segments      []shellSegment
+	hasPipe       bool
+	hasBg         bool
+	hasHeredocSub bool
+}
+
+type segmentInfo struct {
+	controlFlow  bool
+	hasCmdSub    bool
+	staticStatus staticExit
+}
+
 func classifyCommandString(cmd string, depth int) commandClass {
 	if depth > maxShellUnwrapDepth || strings.TrimSpace(cmd) == "" {
 		return commandClass{category: catOther, mayRunTests: true}
 	}
-	segs, ok := splitShellSegments(cmd)
+	split, ok := splitShellSegments(cmd)
 	if !ok {
 		return commandClass{category: catOther, mayRunTests: true}
 	}
 	best := catOther
 	bestRank := 8
-	mayRunTests := false
+	mayRunTests := split.hasHeredocSub
 	sawCommand := false
-	for _, seg := range segs {
-		trimmed := strings.TrimSpace(seg)
-		if trimmed == "" {
-			continue
+	sawTest := false
+	allTest := true
+	hasControlFlow := false
+	listStatus := statusUnknown
+	unreachableParenDepth := 0
+	for _, seg := range split.segments {
+		if unreachableParenDepth > 0 && seg.minParenDepth < unreachableParenDepth {
+			unreachableParenDepth = 0
 		}
-		cls, empty := classifySegment(trimmed, depth)
+		if seg.prevOp != opAnd && seg.prevOp != opOr {
+			listStatus = statusUnknown
+		}
+		reachable := unreachableParenDepth == 0
+		if reachable {
+			if seg.prevOp == opAnd && listStatus == statusAlwaysFalse {
+				reachable = false
+			} else if seg.prevOp == opOr && listStatus == statusAlwaysTrue {
+				reachable = false
+			}
+			if !reachable && seg.parenDepth > seg.minParenDepth {
+				unreachableParenDepth = seg.minParenDepth + 1
+			}
+		}
+
+		cls, info, empty := classifySegment(seg.text, depth)
 		if empty {
 			continue
 		}
 		sawCommand = true
+		if info.controlFlow {
+			hasControlFlow = true
+		}
+		if cls.category == catTest {
+			sawTest = true
+		} else {
+			allTest = false
+		}
 		if cls.mayRunTests {
 			mayRunTests = true
+		}
+		if !reachable {
+			if cls.category == catTest || cls.mayRunTests {
+				mayRunTests = true
+			}
+			continue
 		}
 		if r := categoryRank(cls.category); r < bestRank {
 			best = cls.category
 			bestRank = r
 		}
+		if seg.nextOp == opPipe || seg.prevOp == opPipe || info.controlFlow || info.hasCmdSub || split.hasHeredocSub {
+			listStatus = statusUnknown
+		} else {
+			switch seg.prevOp {
+			case opAnd:
+				if listStatus == statusAlwaysTrue {
+					listStatus = info.staticStatus
+				} else if info.staticStatus == statusAlwaysFalse {
+					listStatus = statusAlwaysFalse
+				} else {
+					listStatus = statusUnknown
+				}
+			case opOr:
+				if listStatus == statusAlwaysFalse {
+					listStatus = info.staticStatus
+				} else if info.staticStatus == statusAlwaysTrue {
+					listStatus = statusAlwaysTrue
+				} else {
+					listStatus = statusUnknown
+				}
+			default:
+				listStatus = info.staticStatus
+			}
+		}
 	}
 	if !sawCommand {
-		return commandClass{category: catOther, mayRunTests: false}
+		return commandClass{category: catOther, mayRunTests: split.hasHeredocSub}
 	}
-	if best == catTest {
-		mayRunTests = false
+	// Only treat a shell call's duration as confirmed test time when every
+	// segment is a confirmed test command without pipelines, backgrounding,
+	// or control-flow constructs that can skip tests or mix non-test time.
+	if sawTest && (!allTest || split.hasPipe || split.hasBg || hasControlFlow) {
+		mayRunTests = true
 	}
 	return commandClass{category: best, mayRunTests: mayRunTests}
 }
@@ -1058,39 +1158,64 @@ func categoryRank(cat string) int {
 	}
 }
 
-func classifySegment(seg string, depth int) (commandClass, bool) {
+func classifySegment(seg string, depth int) (commandClass, segmentInfo, bool) {
 	args, hasCmdSub, ok := tokenizeShell(seg)
 	if !ok {
-		return commandClass{category: catOther, mayRunTests: true}, false
+		return commandClass{category: catOther, mayRunTests: true}, segmentInfo{}, false
 	}
 	if len(args) == 0 {
-		return commandClass{}, true
+		return commandClass{}, segmentInfo{}, true
 	}
-	cls := classifyArgv(args, depth)
-	if hasCmdSub && cls.category != catTest {
+	cls, info := classifyArgvWithInfo(args, depth)
+	info.hasCmdSub = hasCmdSub
+	if hasCmdSub {
 		cls.mayRunTests = true
+		info.staticStatus = statusUnknown
 	}
-	return cls, false
+	return cls, info, false
 }
 
 func classifyArgv(args []string, depth int) commandClass {
+	cls, _ := classifyArgvWithInfo(args, depth)
+	return cls
+}
+
+func classifyArgvWithInfo(args []string, depth int) (commandClass, segmentInfo) {
 	if depth > maxShellUnwrapDepth {
-		return commandClass{category: catOther, mayRunTests: true}
+		return commandClass{category: catOther, mayRunTests: true}, segmentInfo{}
 	}
+	var info segmentInfo
+	negations := 0
 	i := 0
 	for i < len(args) {
 		switch args[i] {
-		case "if", "then", "elif", "else", "do", "while", "until", "!", "{":
+		case "if", "then", "elif", "else", "do", "while", "until", "select", "function":
+			info.controlFlow = true
 			i++
 			continue
-		case "fi", "done", "esac", "}":
+		case "!":
+			negations++
+			i++
+			continue
+		case "{":
+			i++
+			continue
+		case "fi", "done", "esac":
+			info.controlFlow = true
 			if i == len(args)-1 {
-				return commandClass{category: catOther, mayRunTests: false}
+				return commandClass{category: catOther, mayRunTests: false}, info
+			}
+			i++
+			continue
+		case "}":
+			if i == len(args)-1 {
+				return commandClass{category: catOther, mayRunTests: false}, info
 			}
 			i++
 			continue
 		case "for", "case":
-			return commandClass{category: catOther, mayRunTests: false}
+			info.controlFlow = true
+			return commandClass{category: catOther, mayRunTests: false}, info
 		}
 		if looksLikeEnv(args[i]) {
 			i++
@@ -1099,9 +1224,26 @@ func classifyArgv(args []string, depth int) commandClass {
 		break
 	}
 	if i >= len(args) {
-		return commandClass{category: catOther, mayRunTests: false}
+		return commandClass{category: catOther, mayRunTests: false}, info
 	}
-	return classifyCommandArgs(args[i:], depth)
+	cls := classifyCommandArgs(args[i:], depth)
+	if !info.controlFlow && !isLocalPath(args[i]) {
+		switch baseCommand(args[i]) {
+		case "false":
+			info.staticStatus = statusAlwaysFalse
+		case "true", ":":
+			info.staticStatus = statusAlwaysTrue
+		}
+		if negations%2 == 1 {
+			switch info.staticStatus {
+			case statusAlwaysFalse:
+				info.staticStatus = statusAlwaysTrue
+			case statusAlwaysTrue:
+				info.staticStatus = statusAlwaysFalse
+			}
+		}
+	}
+	return cls, info
 }
 
 func classifyCommandArgs(args []string, depth int) commandClass {
@@ -1433,11 +1575,21 @@ func unwrapPosixShell(args []string) (string, bool) {
 			i++
 			break
 		}
-		if a == "-o" || a == "+o" || a == "--rcfile" || a == "--init-file" {
+		if a == "-o" || a == "+o" {
+			if a == "-o" && i+1 < len(args) && args[i+1] == "noexec" {
+				return "", false
+			}
+			i += 2
+			continue
+		}
+		if a == "--rcfile" || a == "--init-file" {
 			i += 2
 			continue
 		}
 		if strings.HasPrefix(a, "--") {
+			if a == "--noexec" {
+				return "", false
+			}
 			if strings.HasPrefix(a, "--command=") {
 				return strings.TrimPrefix(a, "--command="), true
 			}
@@ -1449,11 +1601,17 @@ func unwrapPosixShell(args []string) (string, bool) {
 		}
 		if len(a) >= 2 && (a[0] == '-' || a[0] == '+') {
 			flags := a[1:]
+			if a[0] == '-' && strings.ContainsRune(flags, 'n') {
+				return "", false
+			}
 			if a[0] == '-' && strings.ContainsRune(flags, 'c') {
 				sawC = true
 			}
 			i++
 			if strings.ContainsRune(flags, 'o') {
+				if a[0] == '-' && i < len(args) && args[i] == "noexec" {
+					return "", false
+				}
 				i++
 			}
 			continue
@@ -1985,16 +2143,46 @@ func isShellSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
-func splitShellSegments(cmd string) ([]string, bool) {
-	var segs []string
+type pendingHeredoc struct {
+	delim     string
+	quoted    bool
+	stripTabs bool
+}
+
+func splitShellSegments(cmd string) (shellSplit, bool) {
+	var out shellSplit
 	var b strings.Builder
 	var quote byte
 	cmdSubDepth := 0
+	var cmdSubQuote byte
 	inBacktick := false
-	flush := func() {
-		segs = append(segs, b.String())
+	parenDepth := 0
+	segStartParenDepth := 0
+	minParenDepth := 0
+	prevOp := opNone
+	var pending []pendingHeredoc
+
+	flush := func(nextOp shellOp) {
+		text := strings.TrimSpace(b.String())
 		b.Reset()
+		if text != "" {
+			out.segments = append(out.segments, shellSegment{
+				text:          text,
+				prevOp:        prevOp,
+				nextOp:        nextOp,
+				parenDepth:    segStartParenDepth,
+				minParenDepth: minParenDepth,
+			})
+			prevOp = nextOp
+			minParenDepth = parenDepth
+		} else if nextOp != opNone {
+			if prevOp == opNone || nextOp != opSeq {
+				prevOp = nextOp
+			}
+		}
+		segStartParenDepth = parenDepth
 	}
+
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
 		if quote == '\'' {
@@ -2017,9 +2205,68 @@ func splitShellSegments(cmd string) ([]string, bool) {
 			b.WriteByte(c)
 			continue
 		}
+		if inBacktick {
+			if c == '\\' {
+				if i+1 >= len(cmd) {
+					return shellSplit{}, false
+				}
+				b.WriteByte(c)
+				i++
+				b.WriteByte(cmd[i])
+				continue
+			}
+			if c == '`' {
+				inBacktick = false
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if cmdSubDepth > 0 {
+			if cmdSubQuote == '\'' {
+				if c == '\'' {
+					cmdSubQuote = 0
+				}
+				b.WriteByte(c)
+				continue
+			}
+			if cmdSubQuote == '"' {
+				if c == '\\' && i+1 < len(cmd) {
+					b.WriteByte(c)
+					i++
+					b.WriteByte(cmd[i])
+					continue
+				}
+				if c == '"' {
+					cmdSubQuote = 0
+				}
+				b.WriteByte(c)
+				continue
+			}
+			if c == '\\' {
+				if i+1 >= len(cmd) {
+					return shellSplit{}, false
+				}
+				b.WriteByte(c)
+				i++
+				b.WriteByte(cmd[i])
+				continue
+			}
+			if c == '\'' || c == '"' {
+				cmdSubQuote = c
+				b.WriteByte(c)
+				continue
+			}
+			if c == '(' {
+				cmdSubDepth++
+			} else if c == ')' {
+				cmdSubDepth--
+			}
+			b.WriteByte(c)
+			continue
+		}
 		if c == '\\' {
 			if i+1 >= len(cmd) {
-				return nil, false
+				return shellSplit{}, false
 			}
 			if cmd[i+1] == '\n' {
 				i++
@@ -2040,28 +2287,29 @@ func splitShellSegments(cmd string) ([]string, bool) {
 			continue
 		}
 		if c == '`' {
-			inBacktick = !inBacktick
+			inBacktick = true
 			b.WriteByte(c)
 			continue
 		}
-		if inBacktick {
-			b.WriteByte(c)
-			continue
-		}
-		if c == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
+		if (c == '$' || c == '<' || c == '>') && i+1 < len(cmd) && cmd[i+1] == '(' {
 			cmdSubDepth++
 			b.WriteByte(c)
 			i++
 			b.WriteByte(cmd[i])
 			continue
 		}
-		if cmdSubDepth > 0 {
-			if c == '(' {
-				cmdSubDepth++
-			} else if c == ')' {
-				cmdSubDepth--
+		if c == '<' && i+1 < len(cmd) && cmd[i+1] == '<' {
+			if i+2 < len(cmd) && cmd[i+2] == '<' {
+				b.WriteString("<<<")
+				i += 2
+				continue
 			}
-			b.WriteByte(c)
+			hd, nextIdx, ok := parseHeredocOperator(cmd, i, &b)
+			if !ok {
+				return shellSplit{}, false
+			}
+			pending = append(pending, hd)
+			i = nextIdx - 1
 			continue
 		}
 		if c == '#' && (b.Len() == 0 || isShellSpace(cmd[i-1])) {
@@ -2071,17 +2319,43 @@ func splitShellSegments(cmd string) ([]string, bool) {
 			continue
 		}
 		if c == '&' && i+1 < len(cmd) && cmd[i+1] == '&' {
-			flush()
+			flush(opAnd)
 			i++
 			continue
 		}
-		if c == '|' && i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
-			flush()
+		if c == '|' && i+1 < len(cmd) && cmd[i+1] == '|' {
+			flush(opOr)
 			i++
 			continue
 		}
-		if c == '|' || c == ';' || c == '\n' {
-			flush()
+		if c == '|' && i+1 < len(cmd) && cmd[i+1] == '&' {
+			out.hasPipe = true
+			flush(opPipe)
+			i++
+			continue
+		}
+		if c == '|' {
+			out.hasPipe = true
+			flush(opPipe)
+			continue
+		}
+		if c == ';' {
+			flush(opSeq)
+			continue
+		}
+		if c == '\n' {
+			flush(opSeq)
+			if len(pending) > 0 {
+				nextIdx, hasSub, ok := consumeHeredocs(cmd, i+1, pending)
+				if !ok {
+					return shellSplit{}, false
+				}
+				if hasSub {
+					out.hasHeredocSub = true
+				}
+				pending = pending[:0]
+				i = nextIdx - 1
+			}
 			continue
 		}
 		if c == '&' {
@@ -2097,24 +2371,204 @@ func splitShellSegments(cmd string) ([]string, bool) {
 				b.WriteByte(c)
 				continue
 			}
-			flush()
+			out.hasBg = true
+			flush(opBg)
 			continue
 		}
 		if c == '(' && (i == 0 || (cmd[i-1] != '$' && cmd[i-1] != '=')) {
-			flush()
+			flush(opNone)
+			parenDepth++
+			segStartParenDepth = parenDepth
 			continue
 		}
 		if c == ')' {
-			flush()
+			flush(opNone)
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			if parenDepth < minParenDepth {
+				minParenDepth = parenDepth
+			}
+			segStartParenDepth = parenDepth
 			continue
 		}
 		b.WriteByte(c)
 	}
-	if quote != 0 || cmdSubDepth != 0 || inBacktick {
-		return nil, false
+	if quote != 0 || cmdSubDepth != 0 || cmdSubQuote != 0 || inBacktick || parenDepth != 0 || len(pending) > 0 {
+		return shellSplit{}, false
 	}
-	flush()
-	return segs, true
+	flush(opNone)
+	return out, true
+}
+
+func parseHeredocOperator(cmd string, start int, b *strings.Builder) (pendingHeredoc, int, bool) {
+	b.WriteString("<<")
+	j := start + 2
+	stripTabs := false
+	if j < len(cmd) && cmd[j] == '-' {
+		stripTabs = true
+		b.WriteByte('-')
+		j++
+	}
+	for j < len(cmd) && (cmd[j] == ' ' || cmd[j] == '\t') {
+		b.WriteByte(cmd[j])
+		j++
+	}
+	var delim strings.Builder
+	quoted := false
+	sawWord := false
+	for j < len(cmd) {
+		ch := cmd[j]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
+			ch == ';' || ch == '&' || ch == '|' || ch == '<' || ch == '>' || ch == '(' || ch == ')' {
+			break
+		}
+		sawWord = true
+		switch ch {
+		case '\'':
+			quoted = true
+			b.WriteByte(ch)
+			j++
+			closed := false
+			for j < len(cmd) {
+				b.WriteByte(cmd[j])
+				if cmd[j] == '\'' {
+					j++
+					closed = true
+					break
+				}
+				delim.WriteByte(cmd[j])
+				j++
+			}
+			if !closed {
+				return pendingHeredoc{}, 0, false
+			}
+		case '"':
+			quoted = true
+			b.WriteByte(ch)
+			j++
+			closed := false
+			for j < len(cmd) {
+				if cmd[j] == '\\' && j+1 < len(cmd) {
+					next := cmd[j+1]
+					if next == '"' || next == '\\' || next == '$' || next == '`' {
+						b.WriteByte('\\')
+						b.WriteByte(next)
+						delim.WriteByte(next)
+						j += 2
+						continue
+					}
+					if next == '\n' {
+						j += 2
+						continue
+					}
+				}
+				b.WriteByte(cmd[j])
+				if cmd[j] == '"' {
+					j++
+					closed = true
+					break
+				}
+				delim.WriteByte(cmd[j])
+				j++
+			}
+			if !closed {
+				return pendingHeredoc{}, 0, false
+			}
+		case '\\':
+			if j+1 >= len(cmd) {
+				return pendingHeredoc{}, 0, false
+			}
+			if cmd[j+1] == '\n' {
+				j += 2
+				continue
+			}
+			quoted = true
+			b.WriteByte('\\')
+			b.WriteByte(cmd[j+1])
+			delim.WriteByte(cmd[j+1])
+			j += 2
+		default:
+			b.WriteByte(ch)
+			delim.WriteByte(ch)
+			j++
+		}
+	}
+	if !sawWord {
+		return pendingHeredoc{}, 0, false
+	}
+	return pendingHeredoc{delim: delim.String(), quoted: quoted, stripTabs: stripTabs}, j, true
+}
+
+func consumeHeredocs(cmd string, pos int, pending []pendingHeredoc) (int, bool, bool) {
+	hasSub := false
+	for _, hd := range pending {
+		found := false
+		var unquotedBody strings.Builder
+		for pos < len(cmd) {
+			nl := strings.IndexByte(cmd[pos:], '\n')
+			var line string
+			var nextPos int
+			if nl < 0 {
+				line = cmd[pos:]
+				nextPos = len(cmd)
+			} else {
+				line = cmd[pos : pos+nl]
+				nextPos = pos + nl + 1
+			}
+			line = strings.TrimSuffix(line, "\r")
+			cmp := line
+			if hd.stripTabs {
+				cmp = strings.TrimLeft(cmp, "\t")
+			}
+			pos = nextPos
+			if cmp == hd.delim {
+				found = true
+				break
+			}
+			if !hd.quoted {
+				unquotedBody.WriteString(line)
+				unquotedBody.WriteByte('\n')
+			}
+		}
+		if !found {
+			return 0, false, false
+		}
+		if !hd.quoted && heredocHasCmdSub(unquotedBody.String()) {
+			hasSub = true
+		}
+	}
+	return pos, hasSub, true
+}
+
+func heredocHasCmdSub(body string) bool {
+	// Strip unescaped backslash-newline continuations before scanning for
+	// command substitution (`$(...)` or backticks).
+	var cleaned strings.Builder
+	for i := 0; i < len(body); i++ {
+		if body[i] == '\\' && i+1 < len(body) {
+			next := body[i+1]
+			if next == '\n' {
+				i++
+				continue
+			}
+			if next == '$' || next == '`' || next == '\\' {
+				i++
+				continue
+			}
+		}
+		cleaned.WriteByte(body[i])
+	}
+	s := cleaned.String()
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			return true
+		}
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '(' {
+			return true
+		}
+	}
+	return false
 }
 
 func tokenizeShell(seg string) ([]string, bool, bool) {
@@ -2224,7 +2678,7 @@ func tokenizeShell(seg string) ([]string, bool, bool) {
 			cur.WriteByte(c)
 			continue
 		}
-		if c == '$' && i+1 < len(seg) && seg[i+1] == '(' {
+		if (c == '$' || c == '<' || c == '>') && i+1 < len(seg) && seg[i+1] == '(' {
 			hasCmdSub = true
 			cmdSubDepth = 1
 			cur.WriteByte(c)

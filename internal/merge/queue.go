@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -383,12 +384,10 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 	// card directly, transitively, or through a repair/rebase chain root.
 	held := q.heldMergeSet(ctx, cards, byID)
 	var blocked error
-	sawQueued := false
 	for i := range cards {
 		if cards[i].Status != model.CardMergeQueued {
 			continue
 		}
-		sawQueued = true
 		if cardDependsOnHeld(ctx, q.DB, cards[i], byID, held) {
 			continue
 		}
@@ -412,15 +411,14 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 		}
 		return nil
 	}
-	if sawQueued {
-		return blocked
-	}
-	// A closeout that stopped after the tail was marked merged has no queued
-	// card. Keep the chain selectable until every predecessor is closed.
+	// A closeout that stopped after the tail was marked merged may still have
+	// queued dependents waiting on its unclosed predecessor. When no queued
+	// card could advance, finish closing the merged repair/rebase chain so
+	// dependents can proceed next.
 	if tail := q.interruptedTail(ctx, cards); tail != nil {
 		return q.closePredecessors(ctx, tail)
 	}
-	return nil
+	return blocked
 }
 
 func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
@@ -465,7 +463,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 			q.afterReviewCheck(card.ID, candidateSHA)
 		}
 	} else if shaErr != nil || candidateSHA == "" {
-		return q.notePersistentMergeError(ctx, card, fmt.Errorf("merge %s: resolve card branch %s: %w", card.ID, cardBranch, shaErr))
+		return q.notePersistentMergeError(ctx, card, fmt.Errorf("merge %s: resolve card branch %s: %w", card.ID, cardBranch, shaErr), "", "")
 	}
 	mergeTarget := candidateSHA
 	oldHead, err := gitOut(ctx, repo, "rev-parse", branch)
@@ -501,7 +499,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 			_, _ = gitOut(ctx, wt, "merge", "--abort")
 			return q.failCard(ctx, card, model.KindRebase, "rb-", report)
 		}
-		return q.notePersistentMergeError(ctx, card, fmt.Errorf("merge %s: %w: %s", card.ID, mergeErr, strings.TrimSpace(string(mergeOut))))
+		return q.notePersistentMergeError(ctx, card, fmt.Errorf("merge %s: %w: %s", card.ID, mergeErr, strings.TrimSpace(string(mergeOut))), wt, tmp)
 	}
 	preparedSHA, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
@@ -1046,33 +1044,112 @@ func (q *Service) mergeBackoffActive(ctx context.Context, cardID string) (bool, 
 	return until.After(time.Now().UTC()), nil
 }
 
-func (q *Service) isolateStreak(ctx context.Context, cardID, fingerprint string) (int, error) {
+type fingerprintReplacement struct {
+	old  string
+	repl string
+}
+
+func worktreeGitDir(wt string) string {
+	if strings.TrimSpace(wt) == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(wt, ".git"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	dir, ok := strings.CutPrefix(line, "gitdir:")
+	if !ok {
+		return ""
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(wt, dir)
+	}
+	return filepath.Clean(dir)
+}
+
+func mergeErrorFingerprint(raw, wt, tmp string) string {
+	var reps []fingerprintReplacement
+	seen := map[string]bool{}
+	addPath := func(path, repl string) {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return
+		}
+		candidates := []string{path, filepath.Clean(path)}
+		if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
+			candidates = append(candidates, resolved, filepath.Clean(resolved))
+		}
+		for _, c := range candidates {
+			for _, variant := range []string{c, filepath.ToSlash(c)} {
+				if variant == "" || seen[variant] {
+					continue
+				}
+				seen[variant] = true
+				reps = append(reps, fingerprintReplacement{old: variant, repl: repl})
+			}
+		}
+	}
+	addPath(wt, "<merge-worktree>")
+	addPath(tmp, "<merge-tmp>")
+	if gd := worktreeGitDir(wt); gd != "" {
+		addPath(gd, "<merge-gitdir>")
+	}
+	if tmp != "" {
+		if base := filepath.Base(filepath.Clean(tmp)); strings.HasPrefix(base, "cardex-merge-") && !seen[base] {
+			seen[base] = true
+			reps = append(reps, fingerprintReplacement{old: base, repl: "<merge-tmp>"})
+		}
+	}
+	sort.SliceStable(reps, func(i, j int) bool {
+		return len(reps[i].old) > len(reps[j].old)
+	})
+	normalized := raw
+	for _, r := range reps {
+		normalized = strings.ReplaceAll(normalized, r.old, r.repl)
+	}
+	return textclip.TruncateHead(normalized, 4000)
+}
+
+func (q *Service) isolateStreak(ctx context.Context, cardID, fingerprint string) (int, string, error) {
 	payload, ok, err := q.latestIsolatePayload(ctx, cardID)
 	if err != nil || !ok {
-		return 0, err
+		return 0, "", err
 	}
 	if payload.Fingerprint != fingerprint || payload.Count < 0 {
-		return 0, nil
+		return 0, "", nil
 	}
-	if strings.TrimSpace(payload.QuestionID) != "" {
-		_, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+	existingQID := ""
+	if qid := strings.TrimSpace(payload.QuestionID); qid != "" {
+		item, err := q.DB.GetQuestion(ctx, qid)
 		if err != nil {
-			return 0, err
-		}
-		if answered {
-			return 0, nil
+			if !errors.Is(err, sql.ErrNoRows) {
+				return 0, "", err
+			}
+		} else {
+			if strings.TrimSpace(item.Answer) != "" {
+				return 0, "", nil
+			}
+			if item.ScopeKind == "card" && item.Scope == cardID {
+				existingQID = item.ID
+			}
 		}
 	}
-	return payload.Count, nil
+	return payload.Count, existingQID, nil
 }
 
 // notePersistentMergeError counts one identical non-conflict failure.
 // Repeated hits wait out a bounded backoff. The third moves the card to
 // needs_input and opens one question. The caller still receives
 // isolatedMergeError so Step can merge an independent later card.
-func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card, cause error) error {
-	detail := textclip.TruncateHead(strings.TrimSpace(cause.Error()), 4000)
-	fingerprint := detail
+func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card, cause error, wt, tmp string) error {
+	raw := strings.TrimSpace(cause.Error())
+	detail := textclip.TruncateHead(raw, 4000)
+	fingerprint := mergeErrorFingerprint(raw, wt, tmp)
 	recorded := false
 	err := q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
 		fresh, err := q.DB.GetCard(ctx, card.ID)
@@ -1082,17 +1159,21 @@ func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card
 		if fresh.Status != model.CardMergeQueued {
 			return nil
 		}
-		streak, err := q.isolateStreak(ctx, fresh.ID, fingerprint)
+		streak, existingQID, err := q.isolateStreak(ctx, fresh.ID, fingerprint)
 		if err != nil {
 			return err
 		}
 		streak++
 		var questionID string
 		if streak >= persistentMergeFailureLimit {
-			text := fmt.Sprintf("persistent merge error on card %s: %s", fresh.ID, detail)
-			questionID, err = q.ensureCardQuestion(ctx, fresh, text, true)
-			if err != nil {
-				return err
+			if existingQID != "" {
+				questionID = existingQID
+			} else {
+				text := fmt.Sprintf("persistent merge error on card %s: %s", fresh.ID, detail)
+				questionID, err = q.ensureCardQuestion(ctx, fresh, text, true)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		until := time.Now().UTC().Add(q.isolateBackoff(streak))
@@ -1299,7 +1380,8 @@ func (q *Service) closePredecessors(ctx context.Context, card *model.Card) error
 }
 
 // interruptedTail is a merged repair or rebase whose chain is not closed and
-// which no later repair still points at. Step uses it when nothing is queued.
+// which no later repair still points at. Step uses it when no queued card can
+// advance.
 func (q *Service) interruptedTail(ctx context.Context, cards []model.Card) *model.Card {
 	referenced := map[string]bool{}
 	for _, c := range cards {

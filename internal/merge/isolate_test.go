@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1007,6 +1008,262 @@ func TestPersistentMergeErrorApprovalRecovery(t *testing.T) {
 		card, err := db.GetCard(ctx, "c-reject")
 		if err != nil || card.Status != model.CardNeedsInput || card.WaitReason != persistentMergeWaitReason {
 			t.Fatalf("rejected card = %+v %v, want needs_input", card, err)
+		}
+	})
+}
+
+func TestPersistentMergeHookErrorNormalizesWorktreePath(t *testing.T) {
+	t.Run("hook output with varying temp worktree path isolates on third failure", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell git hook")
+		}
+		ctx := context.Background()
+		db, repo := openFixture(t)
+		writeRetryBackoff(t, db, 0)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		q := New(db)
+
+		card := commitCard(t, db, repo, obj, "main", "c-hook", "feature.txt", "feature\n")
+		// Advance main with a non-conflicting commit so git merge creates a
+		// merge commit and executes pre-merge-commit without conflicts.
+		advWT := filepath.Join(t.TempDir(), "advance")
+		if _, err := gitOut(ctx, repo, "worktree", "add", "--detach", advWT, "main"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = gitOut(context.Background(), repo, "worktree", "remove", "--force", advWT) })
+		mainHead, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		advHead := commitInWorktree(t, advWT, "other.txt", "other\n", "advance main")
+		if _, err := gitOut(ctx, repo, "update-ref", "refs/heads/main", advHead, mainHead); err != nil {
+			t.Fatal(err)
+		}
+
+		hookPath := filepath.Join(repo, ".git", "hooks", "pre-merge-commit")
+		hookScript := "#!/bin/sh\necho \"merge policy rejected in $(pwd)\" >&2\nexit 1\n"
+		if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := q.Enqueue(ctx, card.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Failure 1: stays merge_queued, count=1, raw path preserved in Detail, excluded from Fingerprint.
+		if err := q.Step(ctx, obj); err == nil || !strings.Contains(err.Error(), "merge policy rejected in ") {
+			t.Fatalf("step 1 error = %v", err)
+		}
+		got, err := db.GetCard(ctx, card.ID)
+		if err != nil || got.Status != model.CardMergeQueued {
+			t.Fatalf("after step 1 card = %+v %v", got, err)
+		}
+		ev1 := isolateEvents(t, db, card.ID)
+		if len(ev1) != 1 || ev1[0].Count != 1 {
+			t.Fatalf("ev1 = %+v", ev1)
+		}
+		if !strings.Contains(ev1[0].Detail, "cardex-merge-") {
+			t.Fatalf("ev1 detail lost raw temp worktree path: %q", ev1[0].Detail)
+		}
+		if strings.Contains(ev1[0].Fingerprint, "cardex-merge-") || !strings.Contains(ev1[0].Fingerprint, "<merge-worktree>") {
+			t.Fatalf("ev1 fingerprint did not normalize temp worktree path: %q", ev1[0].Fingerprint)
+		}
+		if qs := cardQuestions(t, db, obj, card.ID); len(qs) != 0 {
+			t.Fatalf("unexpected question after step 1: %+v", qs)
+		}
+
+		// Failure 2: different temp worktree path in Detail, identical Fingerprint -> count=2.
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("step 2 returned nil")
+		}
+		ev2 := isolateEvents(t, db, card.ID)
+		if len(ev2) != 2 || ev2[1].Count != 2 {
+			t.Fatalf("ev2 = %+v", ev2)
+		}
+		if ev2[1].Detail == ev2[0].Detail {
+			t.Fatalf("expected distinct worktree path across attempts, got identical detail %q", ev2[1].Detail)
+		}
+		if ev2[1].Fingerprint != ev2[0].Fingerprint {
+			t.Fatalf("fingerprint changed across attempts: %q vs %q", ev2[0].Fingerprint, ev2[1].Fingerprint)
+		}
+		if got, err = db.GetCard(ctx, card.ID); err != nil || got.Status != model.CardMergeQueued {
+			t.Fatalf("after step 2 card = %+v %v", got, err)
+		}
+
+		// Failure 3: transitions to needs_input and raises one question preserving raw diagnostic text.
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("step 3 returned nil")
+		}
+		got, err = db.GetCard(ctx, card.ID)
+		if err != nil || got.Status != model.CardNeedsInput || got.WaitReason != persistentMergeWaitReason || got.WaitQuestionID != "" {
+			t.Fatalf("after step 3 card = %+v %v", got, err)
+		}
+		ev3 := isolateEvents(t, db, card.ID)
+		if len(ev3) != 3 || ev3[2].Count != 3 || ev3[2].Fingerprint != ev3[0].Fingerprint || ev3[2].Detail == ev3[1].Detail {
+			t.Fatalf("ev3 = %+v", ev3)
+		}
+		questions := cardQuestions(t, db, obj, card.ID)
+		if len(questions) != 1 || questions[0].Answer != "" {
+			t.Fatalf("questions after step 3 = %+v", questions)
+		}
+		if !strings.Contains(questions[0].Text, ev3[2].Detail) || !strings.Contains(questions[0].Text, "cardex-merge-") {
+			t.Fatalf("question text did not preserve raw diagnostic text: %q (detail %q)", questions[0].Text, ev3[2].Detail)
+		}
+		if ev3[2].QuestionID != questions[0].ID {
+			t.Fatalf("ev3 question_id = %q, want %q", ev3[2].QuestionID, questions[0].ID)
+		}
+
+		// Manual requeue without answering: 4th attempt emits another temp path
+		// and must reuse the existing unanswered question rather than spamming.
+		got.Status = model.CardMergeQueued
+		got.WaitReason = ""
+		if err := db.UpdateCard(ctx, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("step 4 returned nil")
+		}
+		got, err = db.GetCard(ctx, card.ID)
+		if err != nil || got.Status != model.CardNeedsInput || got.WaitReason != persistentMergeWaitReason {
+			t.Fatalf("after step 4 card = %+v %v", got, err)
+		}
+		if again := cardQuestions(t, db, obj, card.ID); len(again) != 1 || again[0].ID != questions[0].ID {
+			t.Fatalf("manual requeue created duplicate question: %+v", again)
+		}
+	})
+
+	t.Run("distinct error messages stay distinct after path normalization", func(t *testing.T) {
+		tmp1 := filepath.Join(t.TempDir(), "cardex-merge-111")
+		wt1 := filepath.Join(tmp1, "wt")
+		tmp2 := filepath.Join(t.TempDir(), "cardex-merge-222")
+		wt2 := filepath.Join(tmp2, "wt")
+
+		fp1 := mergeErrorFingerprint("hook A rejected "+wt1, wt1, tmp1)
+		fp2 := mergeErrorFingerprint("hook A rejected "+wt2, wt2, tmp2)
+		fp3 := mergeErrorFingerprint("hook B rejected "+wt2, wt2, tmp2)
+		if fp1 != fp2 {
+			t.Fatalf("same error with different temp worktrees differed: %q vs %q", fp1, fp2)
+		}
+		if fp1 == fp3 {
+			t.Fatalf("distinct errors collided: %q", fp1)
+		}
+	})
+}
+
+func TestInterruptedRepairCloseoutUnblocksQueuedDependent(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("recovers original card closeout before merging queued dependent", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		q := New(db)
+
+		// Simulate crash after repair tail rp-z-root was marked merged, while
+		// original card z-root is still waiting on repair closeout with a
+		// leftover worktree, and dependent 0-dep is already merge_queued.
+		root := commitCard(t, db, repo, obj, "main", "z-root", "root.txt", "root\n")
+		rootCard, err := db.GetCard(ctx, root.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tailID := "rp-" + root.ID
+		rootCard.Status = model.CardWaiting
+		rootCard.WaitReason = "repair " + tailID
+		if err := db.UpdateCard(ctx, &rootCard); err != nil {
+			t.Fatal(err)
+		}
+		tail := model.Card{
+			ID: tailID, Objective: obj, Kind: model.KindRepair, Title: "repair root",
+			Tier: model.TierT2, Status: model.CardMerged, Deps: []string{root.ID},
+			Base: CardBranch(obj, root.ID),
+		}
+		if err := db.CreateCard(ctx, &tail); err != nil {
+			t.Fatal(err)
+		}
+		dep := commitCard(t, db, repo, obj, "main", "0-dep", "dep.txt", "dep\n")
+		setDeps(t, db, dep.ID, []string{root.ID})
+		if err := q.Enqueue(ctx, dep.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: 0-dep is held by unclosed z-root, so Step recovers z-root closeout first.
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step 1 (closeout recovery): %v", err)
+		}
+		gotRoot, err := db.GetCard(ctx, root.ID)
+		if err != nil || gotRoot.Status != model.CardMerged {
+			t.Fatalf("root after step 1 = %+v %v, want merged", gotRoot, err)
+		}
+		if _, err := os.Stat(root.Worktree); !os.IsNotExist(err) {
+			t.Fatalf("root worktree %s was not cleaned up (%v)", root.Worktree, err)
+		}
+		gotDep, err := db.GetCard(ctx, dep.ID)
+		if err != nil || gotDep.Status != model.CardMergeQueued {
+			t.Fatalf("dependent after step 1 = %+v %v, want merge_queued until next step", gotDep, err)
+		}
+
+		// Step 2: z-root is closed, so 0-dep merges cleanly.
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step 2 (merge dependent): %v", err)
+		}
+		gotDep, err = db.GetCard(ctx, dep.ID)
+		if err != nil || gotDep.Status != model.CardMerged {
+			t.Fatalf("dependent after step 2 = %+v %v, want merged", gotDep, err)
+		}
+		if body, err := gitCmd(repo, "show", "main:dep.txt"); err != nil || body != "dep" {
+			t.Fatalf("dep.txt = %q %v", body, err)
+		}
+	})
+
+	t.Run("recovers closeout even when an unrelated queued card fails persistently", func(t *testing.T) {
+		db, repo := openFixture(t)
+		writeRetryBackoff(t, db, 0)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		q := New(db)
+
+		queueBareCard(t, db, q, obj, "a-broken")
+		root := model.Card{
+			ID: "z-root", Objective: obj, Kind: model.KindDev, Title: "root",
+			Tier: model.TierT2, Status: model.CardWaiting,
+			WaitReason: "repair rp-z-root",
+		}
+		tail := model.Card{
+			ID: "rp-z-root", Objective: obj, Kind: model.KindRepair, Title: "repair root",
+			Tier: model.TierT2, Status: model.CardMerged, Deps: []string{"z-root"},
+			Base: CardBranch(obj, "z-root"),
+		}
+		if err := db.CreateCard(ctx, &root); err != nil || db.CreateCard(ctx, &tail) != nil {
+			t.Fatal("seed repair chain")
+		}
+		dep := commitCard(t, db, repo, obj, "main", "b-dep", "dep.txt", "dep\n")
+		setDeps(t, db, dep.ID, []string{"z-root"})
+		if err := q.Enqueue(ctx, dep.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: a-broken records isolated error #1, b-dep is held, interrupted tail closes z-root.
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+		if got, err := db.GetCard(ctx, "z-root"); err != nil || got.Status != model.CardMerged {
+			t.Fatalf("z-root after step 1 = %+v %v, want merged", got, err)
+		}
+		if got, err := db.GetCard(ctx, dep.ID); err != nil || got.Status != model.CardMergeQueued {
+			t.Fatalf("b-dep after step 1 = %+v %v, want merge_queued", got, err)
+		}
+
+		// Step 2: a-broken fails again, b-dep is now unblocked and merges cleanly.
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step 2: %v", err)
+		}
+		if got, err := db.GetCard(ctx, dep.ID); err != nil || got.Status != model.CardMerged {
+			t.Fatalf("b-dep after step 2 = %+v %v, want merged", got, err)
+		}
+		if body, err := gitCmd(repo, "show", "main:dep.txt"); err != nil || body != "dep" {
+			t.Fatalf("dep.txt = %q %v", body, err)
 		}
 	})
 }

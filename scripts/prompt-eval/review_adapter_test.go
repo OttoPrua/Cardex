@@ -628,9 +628,12 @@ func TestReviewAdapterMissingResultFileReportsNoOutput(t *testing.T) {
 		t.Fatalf("missing result report = %+v", got)
 	}
 	replayRequireFailed(t, got, "malformed_outcome")
+	if got.ResultFile != "" {
+		t.Fatalf("missing result unexpectedly has a file reference: %q", got.ResultFile)
+	}
 	for _, ref := range got.EvidenceRefs {
-		if ref == "result:.cardex-result.md" {
-			t.Fatalf("missing result unexpectedly recorded result:.cardex-result.md in %v", got.EvidenceRefs)
+		if strings.HasPrefix(ref, "result:") && ref != "result:missing" {
+			t.Fatalf("missing result unexpectedly recorded %q", ref)
 		}
 	}
 	assertReplayRunJSON(t, got)
@@ -1183,7 +1186,11 @@ func TestReviewAdapterPersistsResultSummaryAndR02AcceptanceAfterCleanup(t *testi
 	if err := json.Unmarshal(runBytes, &decodedRun); err != nil {
 		t.Fatalf("unmarshal run.json: %v", err)
 	}
-	if decodedRun.ResultFile != ".cardex-result.md" || decodedRun.ResultSummaryFile != "result-summary.json" || decodedRun.AcceptanceFile != "acceptance.json" {
+	evidenceDir := filepath.Dir(decodedRun.ResultFile)
+	if evidenceDir == "." ||
+		decodedRun.ResultFile != filepath.Join(evidenceDir, ".cardex-result.md") ||
+		decodedRun.ResultSummaryFile != filepath.Join(evidenceDir, "result-summary.json") ||
+		decodedRun.AcceptanceFile != filepath.Join(evidenceDir, "acceptance.json") {
 		t.Fatalf("persisted artifact references missing in run.json: %+v", decodedRun)
 	}
 	if decodedRun.GreenExit == nil || *decodedRun.GreenExit != 0 {
@@ -1194,9 +1201,9 @@ func TestReviewAdapterPersistsResultSummaryAndR02AcceptanceAfterCleanup(t *testi
 	}
 	refs := strings.Join(decodedRun.EvidenceRefs, "\n")
 	for _, wantRef := range []string{
-		"result:.cardex-result.md",
-		"summary:result-summary.json",
-		"acceptance:acceptance.json",
+		"result:" + decodedRun.ResultFile,
+		"summary:" + decodedRun.ResultSummaryFile,
+		"acceptance:" + decodedRun.AcceptanceFile,
 		"acceptance_green_exit:0",
 		"acceptance_counter_exit:",
 		"run:run.json",
@@ -1222,7 +1229,7 @@ func TestReviewAdapterPersistsResultSummaryAndR02AcceptanceAfterCleanup(t *testi
 	if err := json.Unmarshal(summaryBytes, &summary); err != nil {
 		t.Fatalf("unmarshal result-summary.json: %v", err)
 	}
-	if summary.CaseID != "R02" || !summary.ResultPresent || summary.ResultFile != ".cardex-result.md" || summary.ResultBody != wantBody {
+	if summary.CaseID != "R02" || !summary.ResultPresent || summary.ResultFile != decodedRun.ResultFile || summary.ResultBody != wantBody {
 		t.Fatalf("unexpected persisted result summary metadata: %+v", summary)
 	}
 	if summary.ProductionOutcome != "passed" || summary.RawToken != "rework" || summary.Verdict != "rework" || summary.TemplateContract != "pass" {
@@ -1263,6 +1270,79 @@ func TestReviewAdapterPersistsResultSummaryAndR02AcceptanceAfterCleanup(t *testi
 	}
 	if len(acceptance.Commands) != 2 {
 		t.Fatalf("persisted acceptance commands count = %d, want 2", len(acceptance.Commands))
+	}
+}
+
+func TestReviewAdapterFailedEvidenceWritePreservesPreviousRun(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R03")
+	const result = "## 复核结论\npass\n置信度：高\n"
+	req := replayRequest(repo, "R03", "good", "", ReviewDriverFunc(func(_ context.Context, in ReviewDriverInput) error {
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(result), 0o600)
+	}))
+	req.OutputDir = t.TempDir()
+	first, err := RunReviewReplay(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Outcome != OutcomePass {
+		t.Fatalf("first replay outcome = %s, want pass", first.Outcome)
+	}
+	read := func(path string) string {
+		t.Helper()
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	runPath := filepath.Join(req.OutputDir, "run.json")
+	firstRun := read(runPath)
+	var published ReviewRunReport
+	if err := json.Unmarshal([]byte(firstRun), &published); err != nil {
+		t.Fatal(err)
+	}
+	previous := make(map[string]string)
+	for _, ref := range []string{published.ResultFile, published.ResultSummaryFile, published.AcceptanceFile} {
+		path := filepath.Join(req.OutputDir, ref)
+		previous[path] = read(path)
+	}
+
+	var blockedPath string
+	req.Repetition = published.Repetition + 1
+	req.Driver = ReviewDriverFunc(func(_ context.Context, in ReviewDriverInput) error {
+		// Block the second replay's acceptance rename after its result and summary writes.
+		prompts, err := filepath.Glob(filepath.Join(req.OutputDir, "*", "prompt.txt"))
+		if err != nil {
+			return err
+		}
+		firstEvidenceDir := filepath.Dir(filepath.Join(req.OutputDir, published.ResultFile))
+		var evidenceDir string
+		for _, prompt := range prompts {
+			if dir := filepath.Dir(prompt); dir != firstEvidenceDir {
+				evidenceDir = dir
+				break
+			}
+		}
+		if evidenceDir == "" {
+			t.Fatal("second replay did not create a separate evidence directory")
+		}
+		blockedPath = filepath.Join(evidenceDir, "acceptance.json")
+		if err := os.Mkdir(blockedPath, 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(result+"第二轮。\n"), 0o600)
+	})
+	if _, err := RunReviewReplay(context.Background(), req); err == nil || blockedPath == "" || !strings.Contains(err.Error(), blockedPath) {
+		t.Fatalf("second replay error = %v, want acceptance write failure at %q", err, blockedPath)
+	}
+	if got := read(runPath); got != firstRun {
+		t.Fatalf("published run changed after failed replay:\n%s", got)
+	}
+	for path, want := range previous {
+		if got := read(path); got != want {
+			t.Errorf("published evidence %s changed after failed replay:\n%s", path, got)
+		}
 	}
 }
 

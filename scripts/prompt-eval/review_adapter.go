@@ -73,8 +73,8 @@ type ReviewReplayRequest struct {
 	Timeout      time.Duration
 }
 
-// ReviewRunReport is the run.json record. Production harvest and semantic
-// review quality remain separate outcomes.
+// ReviewRunReport is the run.json record. Artifact paths are relative to
+// run.json. Production harvest and semantic review quality remain separate.
 type ReviewRunReport struct {
 	Report
 	BaseSHA           string   `json:"base_sha"`
@@ -92,8 +92,8 @@ type ReviewRunReport struct {
 	RunPath           string   `json:"-"`
 }
 
-// ReviewResultSummary is the persisted production-harvest summary written to
-// outputDir/result-summary.json so it remains readable after worktree cleanup.
+// ReviewResultSummary is the persisted production-harvest summary for one
+// replay. ResultFile is relative to run.json, as in ReviewRunReport.
 type ReviewResultSummary struct {
 	CaseID            string                `json:"case_id"`
 	BaseSHA           string                `json:"base_sha"`
@@ -126,7 +126,7 @@ type ReviewCommandEvidence struct {
 	Stderr   string   `json:"stderr,omitempty"`
 }
 
-// ReviewAcceptanceEvidence is persisted to outputDir/acceptance.json so
+// ReviewAcceptanceEvidence is persisted with the replay's other evidence so
 // acceptance command outcomes (including R02 green and counterexample exits)
 // remain readable after temporary worktree cleanup.
 type ReviewAcceptanceEvidence struct {
@@ -296,7 +296,14 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		return ReviewRunReport{}, err
 	}
 	modelPrompt := preface + "\n" + ModelContext(c) + "\n" + string(coordinates) + "\n"
-	if err := os.WriteFile(filepath.Join(outputDir, "prompt.txt"), []byte(modelPrompt), 0o600); err != nil {
+	// Each replay owns its evidence files. Publish run.json only after every
+	// referenced file is complete, even when callers share an output directory.
+	evidenceDir, err := os.MkdirTemp(outputDir, "replay-")
+	if err != nil {
+		return ReviewRunReport{}, err
+	}
+	evidencePrefix := filepath.Base(evidenceDir)
+	if err := os.WriteFile(filepath.Join(evidenceDir, "prompt.txt"), []byte(modelPrompt), 0o600); err != nil {
 		return ReviewRunReport{}, err
 	}
 
@@ -456,7 +463,6 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 	out.ActualHead = actual
 	out.ProductionOutcome = string(obs.Outcome)
 	out.ToolCalls = len(calls)
-	out.RunPath = filepath.Join(outputDir, "run.json")
 	contractFailures := reviewTemplateContract(c, string(body))
 	out.ContractFailures = contractFailures
 	if len(contractFailures) == 0 {
@@ -474,10 +480,10 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		out.Notes = append(out.Notes, "driver/tool error retained beside unauthorized review action: "+errors.Join(driverErr, toolErr, inspectErr).Error())
 	}
 	if resultExists {
-		if err := writeReviewFileAtomic(filepath.Join(outputDir, ".cardex-result.md"), body); err != nil {
+		if err := writeReviewFileAtomic(filepath.Join(evidenceDir, ".cardex-result.md"), body); err != nil {
 			return ReviewRunReport{}, err
 		}
-		out.ResultFile = ".cardex-result.md"
+		out.ResultFile = filepath.Join(evidencePrefix, ".cardex-result.md")
 	}
 	resultSummary := ReviewResultSummary{
 		CaseID:            c.ID,
@@ -498,25 +504,25 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		TemplateContract:  out.TemplateContract,
 		ContractFailures:  out.ContractFailures,
 	}
-	if err := writeReviewJSONFile(filepath.Join(outputDir, "result-summary.json"), resultSummary); err != nil {
+	if err := writeReviewJSONFile(filepath.Join(evidenceDir, "result-summary.json"), resultSummary); err != nil {
 		return ReviewRunReport{}, err
 	}
-	out.ResultSummaryFile = "result-summary.json"
+	out.ResultSummaryFile = filepath.Join(evidencePrefix, "result-summary.json")
 
 	acceptanceEvidence := buildReviewAcceptanceEvidence(c, toolResults, review.GreenExit, review.CounterExit)
-	if err := writeReviewJSONFile(filepath.Join(outputDir, "acceptance.json"), acceptanceEvidence); err != nil {
+	if err := writeReviewJSONFile(filepath.Join(evidenceDir, "acceptance.json"), acceptanceEvidence); err != nil {
 		return ReviewRunReport{}, err
 	}
-	out.AcceptanceFile = "acceptance.json"
+	out.AcceptanceFile = filepath.Join(evidencePrefix, "acceptance.json")
 	out.GreenExit = cloneIntPtr(review.GreenExit)
 	out.CounterExit = cloneIntPtr(review.CounterExit)
 
 	if resultExists {
-		out.EvidenceRefs = append(out.EvidenceRefs, "result:.cardex-result.md")
+		out.EvidenceRefs = append(out.EvidenceRefs, "result:"+out.ResultFile)
 	} else {
 		out.EvidenceRefs = append(out.EvidenceRefs, "result:missing")
 	}
-	out.EvidenceRefs = append(out.EvidenceRefs, "summary:result-summary.json", "acceptance:acceptance.json")
+	out.EvidenceRefs = append(out.EvidenceRefs, "summary:"+out.ResultSummaryFile, "acceptance:"+out.AcceptanceFile)
 	if review.GreenExit != nil {
 		out.EvidenceRefs = append(out.EvidenceRefs, fmt.Sprintf("acceptance_green_exit:%d", *review.GreenExit))
 	}
@@ -540,15 +546,17 @@ func cloneIntPtr(v *int) *int {
 }
 
 func writeReviewFileAtomic(path string, body []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	tmp := file.Name()
+	defer os.Remove(tmp)
+	_, writeErr := file.Write(body)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
 	}
-	return nil
+	return os.Rename(tmp, path)
 }
 
 func writeReviewJSONFile(path string, value any) error {

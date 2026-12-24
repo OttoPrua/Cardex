@@ -611,13 +611,14 @@ func testHostSubcommandUsesGit(t *testing.T, receiptState string, review bool) {
 	}
 	if receiptState == "staged" || receiptState == "tracked" {
 		saved, err := db.GetAttempt(ctx, id)
-		if err != nil || saved.Outcome != model.OutcomeViolation || saved.HeadCommit != "" {
-			t.Fatalf("attempt not held: %#v, %v", saved, err)
+		if err != nil || saved.Outcome != "" || saved.HeadCommit != "" || saved.Exit == nil || *saved.Exit != 0 {
+			t.Fatalf("attempt not left for harvest: %#v, %v", saved, err)
 		}
 		fresh, err := db.GetCard(ctx, card.ID)
 		held := strings.Contains(data, "receipt already tracked or staged") || strings.Contains(data, "receipt already in a candidate tree")
-		if err != nil || fresh.Status != model.CardNeedsInput || !held {
-			t.Fatalf("candidate not held: status=%s event=%s error=%v", fresh.Status, data, err)
+		questions, qerr := db.ListQuestions(ctx, obj.ID)
+		if err != nil || qerr != nil || fresh.Status != model.CardRunning || len(questions) != 0 || !held {
+			t.Fatalf("candidate not held for harvest: status=%s questions=%d event=%s error=%v", fresh.Status, len(questions), data, err)
 		}
 		if receiptState == "staged" {
 			out, err := exec.Command("git", "-C", wt, "diff", "--cached", "--name-only").CombinedOutput()

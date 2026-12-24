@@ -403,6 +403,90 @@ func TestHardTokensDoNotArmTimer(t *testing.T) {
 	}
 }
 
+type captureFailManager struct {
+	*recordingManager
+	head string
+	err  error
+}
+
+func (m *captureFailManager) CommitCandidate(context.Context, string, string, string, string, string, bool) (string, error) {
+	return m.head, m.err
+}
+
+func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
+	home := t.TempDir()
+	home, id, work := seedPreparedCard(t, home, model.RunnerFake, "", 1, func(c *model.Card) { c.Sandbox = "off" }, func(string) any {
+		return map[string]any{
+			"attempts": map[string]any{
+				"0": map[string]any{
+					"output":    "{\"type\":\"error\",\"message\":\"quota exceeded\"}\n",
+					"exit_code": 3,
+				},
+			},
+		}
+	})
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	proj := model.Project{ID: "p", RepoPath: work}
+	obj := model.Objective{ID: "o", Project: "p", Title: "o", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+	if err := db.CreateProject(ctx, &proj); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.Status = model.CardRunning
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(work, "untracked-capture.txt")
+	if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &captureFailManager{recordingManager: &recordingManager{}, head: "should-not-stick", err: errors.New("untracked product file")}
+	if err := host.Run(host.WithWorkspace(ctx, mgr), home, id); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.calls != 0 {
+		t.Fatalf("managed failure fell through to Commit, calls=%d", mgr.calls)
+	}
+	body, err := os.ReadFile(kept)
+	if err != nil || string(body) != "preserve\n" {
+		t.Fatalf("checkout not preserved: %q %v", body, err)
+	}
+	attempt, events := loadAttempt(t, home, id)
+	if attempt.Outcome != "" || attempt.HeadCommit != "" || attempt.Exit == nil || *attempt.Exit != 3 || attempt.ErrorClass != model.ErrorQuotaHit {
+		t.Fatalf("host pre-wrote disposition: %+v", attempt)
+	}
+	ev, ok := eventType(events, "workspace_commit")
+	if !ok || !strings.Contains(string(ev.Data), "untracked product file") || !strings.Contains(string(ev.Data), "quota_hit") || !strings.Contains(string(ev.Data), `"exit":3`) {
+		t.Fatalf("commit event %s", ev.Data)
+	}
+	db, err = store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fresh, err := db.GetCard(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	questions, err := db.ListQuestions(ctx, "o")
+	if err != nil || fresh.Status != model.CardRunning || len(questions) != 0 {
+		t.Fatalf("host mutated the card: status=%s questions=%d err=%v", fresh.Status, len(questions), err)
+	}
+}
+
 func TestCommitFailureStillWritesBack(t *testing.T) {
 	home, id, _ := seedAttempt(t, 9, func(string) any {
 		return map[string]any{

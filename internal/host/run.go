@@ -1087,27 +1087,13 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	writeCtx, writeCancel := persistContext(ctx)
 	defer writeCancel()
+	// A failed capture keeps the checkout and leaves outcome, the question, and
+	// dev_disposed to harvest. Pre-writing a violation made harvest skip quota
+	// observation and stranded manual and paused cards without a question.
 	if managed && commitErr != nil {
 		attempt.HeadCommit = ""
-		attempt.Outcome = model.OutcomeViolation
-		const reason = "Candidate capture blocked; inspect the preserved checkout, Git index and author commits"
-		if err := db.WithWriteTx(writeCtx, func(tx context.Context) error {
-			fresh, err := db.GetCard(tx, card.ID)
-			if err != nil {
-				return err
-			}
-			if fresh.Status == model.CardRunning || fresh.Status == model.CardHarvesting {
-				fresh.Status = model.CardNeedsInput
-				fresh.WaitReason = reason
-				if err := db.UpdateCard(tx, &fresh); err != nil {
-					return err
-				}
-			}
-			return db.UpdateAttempt(tx, attempt)
-		}); err != nil {
-			return err
-		}
-	} else if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+	}
+	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
 		return err
 	}
 	receipt := runner.DescribeUsage(r, output, attempt.Usage)
@@ -1132,7 +1118,11 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	}
 	appendEvent(writeCtx, db, attempt.ID, "host_finish", finishEvent)
 	if commitErr != nil {
-		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"error": commitErr.Error()})
+		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]any{
+			"error":       trimExcerpt(commitErr.Error()),
+			"error_class": string(attempt.ErrorClass),
+			"exit":        code,
+		})
 	} else {
 		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"head": head})
 	}

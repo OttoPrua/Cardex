@@ -1,0 +1,206 @@
+package sched
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/loop"
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/store"
+)
+
+func TestCaptureFailureDisposition(t *testing.T) {
+	cases := []struct {
+		name   string
+		mode   model.ObjectiveMode
+		status model.ObjectiveStatus
+		review bool
+		class  model.ErrorClass
+		exit   int
+	}{
+		{name: "manual review quota", mode: model.ModeManual, status: model.ObjectiveActive, review: true, class: model.ErrorQuotaHit, exit: 3},
+		{name: "auto review quota", mode: model.ModeAuto, status: model.ObjectiveActive, review: true, class: model.ErrorQuotaHit, exit: 3},
+		{name: "paused review quota", mode: model.ModeAuto, status: model.ObjectivePaused, review: true, class: model.ErrorQuotaHit, exit: 3},
+		{name: "clean dev", mode: model.ModeAuto, status: model.ObjectiveActive, exit: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertCaptureFailure(t, tc.mode, tc.status, tc.review, tc.class, tc.exit)
+		})
+	}
+}
+
+func assertCaptureFailure(t *testing.T, mode model.ObjectiveMode, status model.ObjectiveStatus, review bool, class model.ErrorClass, exitCode int) {
+	t.Helper()
+	ctx, home, db, repo, obj := dispositionHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	seedRoutes(t, db)
+	row, err := db.GetObjective(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row.Mode = mode
+	row.Status = status
+	if err := db.UpdateObjective(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	const parentID = "dev"
+	if review {
+		parent := devCard(obj, parentID)
+		parent.Status = model.CardReviewing
+		if err := db.CreateCard(ctx, &parent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	card := devCard(obj, "c")
+	if review {
+		card.ID = "rv"
+		card.Kind = model.KindReview
+		card.Title = "review"
+		card.Deps = []string{parentID}
+	}
+	card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+	exit := exitCode
+	attempt := model.Attempt{
+		ID: "a-c", Route: model.Route{Channel: "cha", Model: "model-a"},
+		ErrorClass: class, Exit: &exit,
+	}
+	if class == model.ErrorQuotaHit {
+		attempt.ErrorExcerpt = "quota exceeded"
+	}
+	output := ""
+	if class == model.ErrorQuotaHit {
+		output = "quota exceeded\n"
+	}
+	head := rev(t, repo, "HEAD")
+	finishHarvest(t, db, home, repo, card, attempt, "", output, false, nil)
+	kept := filepath.Join(repo, "untracked-capture.txt")
+	if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"error":       "untracked file left in checkout",
+		"error_class": string(class),
+		"exit":        exitCode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:a-c", Type: "workspace_commit", Data: raw}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	launches := 0
+	r.Launch = func(context.Context, string, string) (int, error) {
+		launches++
+		return 0, nil
+	}
+	if mode == model.ModeAuto && status == model.ObjectiveActive {
+		r.Engine = func(ctx context.Context, id string) error {
+			return loop.DevStep(ctx, id)
+		}
+	}
+	if err := r.Tick(ctx); err != nil {
+		events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+		t.Fatalf("tick: %v events=%s", err, tickErrorText(events))
+	}
+	if err := r.Tick(ctx); err != nil {
+		events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+		t.Fatalf("second tick: %v events=%s", err, tickErrorText(events))
+	}
+	assertCaptured(t, db, home, repo, kept, head, review, class, launches)
+}
+
+func tickErrorText(events []model.Event) string {
+	var b strings.Builder
+	for _, event := range events {
+		b.WriteString(event.Entity)
+		b.WriteByte(' ')
+		b.Write(event.Data)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func assertCaptured(t *testing.T, db *store.Store, home, repo, kept, head string, review bool, class model.ErrorClass, launches int) {
+	t.Helper()
+	ctx := context.Background()
+	if launches != 0 {
+		t.Fatalf("capture failure launched %d attempts", launches)
+	}
+	if rev(t, repo, "HEAD") != head {
+		t.Fatal("capture failure moved HEAD")
+	}
+	body, err := os.ReadFile(kept)
+	if err != nil || string(body) != "preserve\n" {
+		t.Fatalf("checkout not preserved: %q %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+		t.Fatalf("acceptance ran: %v", err)
+	}
+	cardID := "c"
+	if review {
+		cardID = "rv"
+		parent := mustCard(t, db, "dev")
+		if parent.Status != model.CardReviewing {
+			t.Fatalf("parent %s", parent.Status)
+		}
+	}
+	got := mustCard(t, db, cardID)
+	if got.Status != model.CardNeedsInput {
+		t.Fatalf("card %+v", got)
+	}
+	attempt := mustAttempt(t, db, "a-c")
+	if attempt.Outcome != model.OutcomeViolation || attempt.HeadCommit != "" || attempt.ErrorClass != class {
+		t.Fatalf("attempt %+v", attempt)
+	}
+	questions, err := db.ListQuestions(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := 0
+	text := ""
+	for _, question := range questions {
+		if question.Answer != "" || question.Scope != got.ID {
+			continue
+		}
+		open++
+		text = question.Text
+	}
+	if open != 1 || !strings.Contains(text, "Candidate capture failed") || !strings.Contains(text, "untracked file") {
+		t.Fatalf("questions %+v", questions)
+	}
+	if class != "" && !strings.Contains(text, string(class)) {
+		t.Fatalf("question omitted error class: %s", text)
+	}
+	events, err := db.ListEvents(ctx, "attempt:a-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disposed := 0
+	for _, event := range events {
+		if event.Type == "dev_disposed" {
+			disposed++
+		}
+	}
+	if disposed != 1 {
+		t.Fatalf("dev_disposed count %d", disposed)
+	}
+	if class == model.ErrorQuotaHit {
+		ch, err := db.GetChannel(ctx, "cha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := quota.PoolForChannel(home, ch)
+		if !quota.ActiveExhaustion(home, pool, time.Now()).Blocks(pool, "model-a") {
+			t.Fatal("quota pool was not observed")
+		}
+	}
+}

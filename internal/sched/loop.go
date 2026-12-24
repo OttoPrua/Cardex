@@ -35,6 +35,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/stallwake"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
@@ -373,6 +374,28 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
+		commitEvents, eventErr := db.ListEvents(ctx, "attempt:"+attempt.ID)
+		if eventErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, eventErr, &first); err != nil {
+				return err
+			}
+			continue
+		}
+		if detail, failed := commitCaptureFailure(commitEvents); failed {
+			// Acceptance must not run, and a clean executor exit must not pass
+			// or merge. Disposition still voids the card in every objective mode.
+			res := harvest.Result{
+				Outcome:    model.OutcomeViolation,
+				ErrorClass: attempt.ErrorClass,
+				Excerpt:    captureFailureExcerpt(detail, attempt.ErrorClass),
+			}
+			if err := r.deliver(ctx, db, &card, &attempt, res); err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if isTerminalCardStatus(card.Status) {
 			state, statErr := inspectGitCheckout(attempt.Worktree)
 			switch state {
@@ -557,6 +580,38 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		}
 	}
 	return first
+}
+
+// commitCaptureFailure reports the latest workspace_commit error. A later
+// success receipt, including a clean review that records an empty head, wins.
+func commitCaptureFailure(events []model.Event) (string, bool) {
+	var detail string
+	failed := false
+	for _, event := range events {
+		if event.Type != "workspace_commit" {
+			continue
+		}
+		var payload struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(event.Data, &payload) != nil {
+			continue
+		}
+		detail = strings.TrimSpace(payload.Error)
+		failed = detail != ""
+	}
+	return detail, failed
+}
+
+func captureFailureExcerpt(detail string, class model.ErrorClass) string {
+	text := "Candidate capture failed"
+	if detail = strings.TrimSpace(detail); detail != "" {
+		text += ": " + detail
+	}
+	if class != "" {
+		text += " (error_class=" + string(class) + ")"
+	}
+	return textclip.TruncateHead(text, 400)
 }
 
 func isTerminalCardStatus(status model.CardStatus) bool {

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -1201,7 +1202,14 @@ func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *mo
 		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"head": head})
 		return nil
 	}
-	errText := trimExcerpt(commitErr.Error())
+	// Git errors can include checkout-controlled text. Keep the diagnostic
+	// on one line before putting it in the receipt, event, or question.
+	errText := trimExcerpt(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, commitErr.Error()))
 	if errText == "" {
 		errText = "workspace commit failed"
 	}

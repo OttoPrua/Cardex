@@ -457,7 +457,7 @@ func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
 	if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	mgr := &captureFailManager{recordingManager: &recordingManager{}, head: "should-not-stick", err: errors.New("untracked product file")}
+	mgr := &captureFailManager{recordingManager: &recordingManager{}, head: "should-not-stick", err: errors.New("untracked product file:\n\x1b[31m\u202eproduct.txt")}
 	if err := host.Run(host.WithWorkspace(ctx, mgr), home, id); err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +473,7 @@ func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
 		t.Fatalf("host pre-wrote disposition: %+v", attempt)
 	}
 	ev, ok := eventType(events, "workspace_commit")
-	if !ok || !strings.Contains(string(ev.Data), "untracked product file") || !strings.Contains(string(ev.Data), "quota_hit") || !strings.Contains(string(ev.Data), `"exit":3`) {
+	if !ok || !strings.Contains(string(ev.Data), "untracked product file:  [31m product.txt") || !strings.Contains(string(ev.Data), "quota_hit") || !strings.Contains(string(ev.Data), `"exit":3`) {
 		t.Fatalf("commit event %s", ev.Data)
 	}
 	db, err = store.Open(filepath.Join(home, "cardex.db"))

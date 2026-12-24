@@ -843,6 +843,9 @@ func TestUsageReportShellWrappedTestAndOpaqueCalls(t *testing.T) {
 			`{"type":"thread.started","thread_id":"th_1"}`,
 			`{"type":"turn.started"}`,
 			`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"/bin/zsh -lc 'go test ./internal/usage'","aggregated_output":"ok","duration_ms":1250}}`,
+			`{"type":"item.completed","item":{"id":"t2","type":"command_execution","command":"go test -c ./internal/usage","duration_ms":2500}}`,
+			`{"type":"item.completed","item":{"id":"t3","type":"command_execution","command":"pytest --collect-only","duration_ms":3750}}`,
+			`{"type":"item.completed","item":{"id":"t4","type":"command_execution","command":"python -m pytest --co","duration_ms":4250}}`,
 			`{"type":"turn.completed"}`,
 		}, "\n") + "\n"
 		if err := os.WriteFile(logPath, []byte(stream), 0o600); err != nil {
@@ -863,6 +866,7 @@ func TestUsageReportShellWrappedTestAndOpaqueCalls(t *testing.T) {
 			t.Fatalf("report=%+v", report)
 		}
 		requireUsageSeconds(t, "task test seconds", report.Tasks[0].TestSeconds, 1.25)
+		requireUsageSeconds(t, "task known test seconds", report.Tasks[0].KnownTestSeconds, 1.25)
 		requireUsageSeconds(t, "total test seconds", report.Total.TestSeconds, 1.25)
 		requireUsageSeconds(t, "total known test seconds", report.Total.KnownTestSeconds, 1.25)
 		if report.Total.TestCoverage.KnownAttempts != 1 || report.Total.TestCoverage.TotalAttempts != 1 || report.Total.TestCoverage.Percent == nil || *report.Total.TestCoverage.Percent != 100 {

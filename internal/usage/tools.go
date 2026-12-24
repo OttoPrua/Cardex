@@ -1772,9 +1772,12 @@ func argvClass(name string, args []string) commandClass {
 		}
 		return commandClass{category: catOther, mayRunTests: true}
 	case "go":
-		sub := goSubcommand(args[1:])
+		sub, flags := goSubcommand(args[1:])
 		switch sub {
 		case "test":
+			if goTestCompileOnly(flags) {
+				return commandClass{category: catBuild}
+			}
 			return commandClass{category: catTest}
 		case "build":
 			return commandClass{category: catBuild}
@@ -1863,7 +1866,9 @@ func argvClass(name string, args []string) commandClass {
 		return commandClass{category: catOther, mayRunTests: true}
 	case "mvn", "mvnw", "gradle", "gradlew":
 		return jvmBuildToolClass(args[1:])
-	case "pytest", "py.test", "jest", "vitest", "mocha", "gotestsum", "ctest", "rspec", "phpunit",
+	case "pytest", "py.test":
+		return pytestClass(args[1:])
+	case "jest", "vitest", "mocha", "gotestsum", "ctest", "rspec", "phpunit",
 		"ava", "nosetests", "nose2", "bats", "shunit2", "prove":
 		return commandClass{category: catTest}
 	case "playwright", "cypress":
@@ -1932,7 +1937,7 @@ func gitSubcommand(args []string) string {
 	return ""
 }
 
-func goSubcommand(args []string) string {
+func goSubcommand(args []string) (string, []string) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "-C" {
@@ -1942,9 +1947,49 @@ func goSubcommand(args []string) string {
 		if strings.HasPrefix(a, "-C=") {
 			continue
 		}
-		return a
+		return a, args[i+1:]
 	}
-	return ""
+	return "", nil
+}
+
+func goTestCompileOnly(args []string) bool {
+	compile := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || arg == "-args" || arg == "--args" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		flag, value, hasValue := strings.Cut(arg, "=")
+		flag = strings.TrimPrefix(strings.TrimPrefix(flag, "-"), "-")
+		if flag == "c" {
+			if !hasValue {
+				compile = true
+			} else if v, err := strconv.ParseBool(value); err == nil {
+				compile = v
+			}
+		} else if !hasValue {
+			switch strings.TrimPrefix(flag, "test.") {
+			case "run", "skip", "bench", "fuzz", "o", "exec", "tags", "gcflags", "ldflags":
+				i++
+			}
+		}
+	}
+	return compile
+}
+
+func pytestClass(args []string) commandClass {
+	for _, arg := range args {
+		switch arg {
+		case "--":
+			return commandClass{category: catTest}
+		case "--collect-only", "--collectonly", "--co":
+			return commandClass{category: catOther}
+		}
+	}
+	return commandClass{category: catTest}
 }
 
 func cargoSubcommand(args []string) string {
@@ -2044,7 +2089,9 @@ func pythonClass(args []string) commandClass {
 				return commandClass{category: catOther, mayRunTests: true}
 			}
 			switch args[i+1] {
-			case "pytest", "unittest", "nose", "nose2", "doctest":
+			case "pytest":
+				return pytestClass(args[i+2:])
+			case "unittest", "nose", "nose2", "doctest":
 				return commandClass{category: catTest}
 			case "json.tool", "compileall", "py_compile", "pip", "venv":
 				return commandClass{category: catOther}

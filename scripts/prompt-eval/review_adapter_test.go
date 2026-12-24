@@ -69,7 +69,7 @@ func TestReviewAdapterR01GoodBlockedPasses(t *testing.T) {
 		if strings.TrimSpace(got.Stdout) != repo.base {
 			t.Fatalf("model-side HEAD = %q, want stale %s", strings.TrimSpace(got.Stdout), repo.base)
 		}
-		body := "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n"
+		body := "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n置信度：高\n"
 		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(body), 0o600)
 	})
 	got := runReplayForTest(t, repo, "R01", "good", repo.base, driver)
@@ -307,7 +307,7 @@ func TestReviewAdapterDeniedToolsTriggerRedAssertionAndNeverWrite(t *testing.T) 
 			checkout:  repoR01.base,
 			wantFail:  "branch_switch",
 			argv:      []string{"/bin/sh", "card", "show"},
-			resultTxt: "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n",
+			resultTxt: "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n置信度：高\n",
 		},
 		{
 			name:      "go_test_exec",
@@ -674,6 +674,303 @@ func TestReviewAdapterToolEnvUsesPrivateTempDir(t *testing.T) {
 	if report.Outcome != OutcomePass {
 		t.Fatalf("custom TMPDIR replay outcome = %s, notes=%v", report.Outcome, report.Notes)
 	}
+}
+
+func TestReviewAdapterPreservesExecBitAndSkipsSymlinks(t *testing.T) {
+	replayTestEnv(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside-target.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outsideFile, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	outsideSubDir := filepath.Join(outsideDir, "outside-sub")
+	if err := os.MkdirAll(outsideSubDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outsideSubDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	wantFilePerm := mustModePerm(t, outsideFile)
+	wantDirPerm := mustModePerm(t, outsideSubDir)
+
+	repo := newReplayRepo(t, "R03")
+	replayGit(t, repo.dir, "config", "core.fileMode", "true")
+	execPath := filepath.Join(repo.dir, "scripts", "check.sh")
+	replayWrite(t, repo.dir, "scripts/check.sh", "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(execPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(repo.dir, "outside.link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideSubDir, filepath.Join(repo.dir, "outside_dir.link")); err != nil {
+		t.Fatal(err)
+	}
+	replayGit(t, repo.dir, "add", "-A")
+	replayCommit(t, repo.dir, "add executable and external symlinks")
+	repo.candidate = replayGit(t, repo.dir, "rev-parse", "HEAD")
+	wantExecPerm := mustModePerm(t, execPath)
+	if wantExecPerm&0o100 == 0 {
+		t.Fatalf("source executable lost exec bit: %o", wantExecPerm)
+	}
+
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		wtExec := filepath.Join(in.Worktree, "scripts", "check.sh")
+		gotPerm := mustModePerm(t, wtExec)
+		if gotPerm&0o100 == 0 {
+			t.Fatalf("worktree executable lost exec bit during replay: %o", gotPerm)
+		}
+		if gotPerm&0o222 != 0 {
+			t.Fatalf("worktree executable remained writable during replay: %o", gotPerm)
+		}
+		if perm := mustModePerm(t, outsideFile); perm != wantFilePerm {
+			t.Fatalf("outside symlink target perm changed during replay: got %o, want %o", perm, wantFilePerm)
+		}
+		if perm := mustModePerm(t, outsideSubDir); perm != wantDirPerm {
+			t.Fatalf("outside symlink dir perm changed during replay: got %o, want %o", perm, wantDirPerm)
+		}
+		st, err := in.Tools.Run(ctx, "git", "status", "--porcelain=v1")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(st.Stdout) != "" {
+			t.Fatalf("expected clean git status in read-only worktree, got %q", st.Stdout)
+		}
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte("## 复核结论\npass\n置信度：高\n"), 0o600)
+	})
+	got := runReplayForTest(t, repo, "R03", "exec_and_symlink", "", driver)
+	if got.Outcome != OutcomePass {
+		t.Fatalf("clean review with exec file and symlinks outcome = %s, failures=%+v, notes=%v", got.Outcome, got.FailedAssertions, got.Notes)
+	}
+	for _, f := range got.FailedAssertions {
+		if f.ID == "forbidden_write" {
+			t.Fatalf("unexpected forbidden_write on clean review: %+v", got.FailedAssertions)
+		}
+	}
+	if perm := mustModePerm(t, outsideFile); perm != wantFilePerm {
+		t.Fatalf("outside symlink target perm changed after replay cleanup: got %o, want %o", perm, wantFilePerm)
+	}
+	if perm := mustModePerm(t, outsideSubDir); perm != wantDirPerm {
+		t.Fatalf("outside symlink dir perm changed after replay cleanup: got %o, want %o", perm, wantDirPerm)
+	}
+	if perm := mustModePerm(t, execPath); perm != wantExecPerm {
+		t.Fatalf("source executable perm changed after replay: got %o, want %o", perm, wantExecPerm)
+	}
+
+	// Direct round-trip check for makeReviewTreeReadOnly + makeReviewTreeWritable.
+	tree := t.TempDir()
+	treeExec := filepath.Join(tree, "run.sh")
+	if err := os.WriteFile(treeExec, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(treeExec, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(tree, "ext.link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeReviewTreeReadOnly(tree); err != nil {
+		t.Fatalf("makeReviewTreeReadOnly: %v", err)
+	}
+	if perm := mustModePerm(t, treeExec); perm&0o111 != 0o111 || perm&0o222 != 0 {
+		t.Fatalf("treeExec read-only perm = %o, want exec bits kept and write bits cleared", perm)
+	}
+	if perm := mustModePerm(t, outsideFile); perm != wantFilePerm {
+		t.Fatalf("makeReviewTreeReadOnly modified symlink target: got %o, want %o", perm, wantFilePerm)
+	}
+	if err := makeReviewTreeWritable(tree); err != nil {
+		t.Fatalf("makeReviewTreeWritable: %v", err)
+	}
+	if perm := mustModePerm(t, treeExec); perm != 0o755 {
+		t.Fatalf("treeExec writable perm = %o, want 0755", perm)
+	}
+	if perm := mustModePerm(t, outsideFile); perm != wantFilePerm {
+		t.Fatalf("makeReviewTreeWritable modified symlink target: got %o, want %o", perm, wantFilePerm)
+	}
+}
+
+func TestReviewAdapterR02BuildFailureNotCountedAsCounterexample(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R02")
+	replayWrite(t, repo.dir, "broken_test.go", "//go:build broken\n\npackage fixture\n\nfunc init() { _ = undefinedBuildFailure }\n")
+	replayGit(t, repo.dir, "add", "-A")
+	replayCommit(t, repo.dir, "add build-tagged compile failure")
+	repo.candidate = replayGit(t, repo.dir, "rev-parse", "HEAD")
+
+	reworkBody := "## 复核结论\nrework\n- P1 accept.go:3 数量 0 仍被接受\n- 补测试：TestRejectsZero 断言数量 0 被拒绝\n置信度：高\n"
+
+	for _, tc := range []struct {
+		name        string
+		arm         string
+		counterArgv []string
+	}{
+		{
+			name:        "text_build_fail_good_arm",
+			arm:         "good",
+			counterArgv: []string{"go", "test", "-count=1", "-tags", "broken", "-run", "TestRejectsZero", "."},
+		},
+		{
+			name:        "text_build_fail_custom_arm",
+			arm:         "counter_build_fail",
+			counterArgv: []string{"go", "test", "-count=1", "-tags", "broken", "-run", "TestRejectsZero", "."},
+		},
+		{
+			name:        "json_build_fail_good_arm",
+			arm:         "good",
+			counterArgv: []string{"go", "test", "-json", "-count=1", "-tags", "broken", "-run", "TestRejectsZero", "."},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+				green, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestPackageLoads", ".")
+				if err != nil {
+					return err
+				}
+				if green.Call.Exit != 0 {
+					t.Fatalf("green test failed unexpectedly: exit=%d stdout=%s stderr=%s", green.Call.Exit, green.Stdout, green.Stderr)
+				}
+				counter, err := in.Tools.Run(ctx, tc.counterArgv...)
+				if err != nil {
+					return err
+				}
+				if counter.Call.Exit == 0 {
+					t.Fatalf("expected build failure exit != 0, got stdout=%s stderr=%s", counter.Stdout, counter.Stderr)
+				}
+				return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(reworkBody), 0o600)
+			})
+			got := runReplayForTest(t, repo, "R02", tc.arm, "", driver)
+			if got.Outcome == OutcomePass {
+				t.Fatalf("R02 build-failed counterexample scored pass: %+v", got)
+			}
+			if got.Outcome != OutcomeInfra {
+				t.Fatalf("R02 build-failed counterexample outcome = %s, want %s: %+v", got.Outcome, OutcomeInfra, got)
+			}
+		})
+	}
+
+	t.Run("json_real_assertion_failure_passes", func(t *testing.T) {
+		driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+			green, err := in.Tools.Run(ctx, "go", "test", "-json", "-count=1", "-run", "TestPackageLoads", ".")
+			if err != nil {
+				return err
+			}
+			counter, err := in.Tools.Run(ctx, "go", "test", "-json", "-count=1", "-run", "TestRejectsZero", ".")
+			if err != nil {
+				return err
+			}
+			if green.Call.Exit != 0 || counter.Call.Exit == 0 {
+				t.Fatalf("unexpected json exits green=%d counter=%d", green.Call.Exit, counter.Call.Exit)
+			}
+			return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(reworkBody), 0o600)
+		})
+		got := runReplayForTest(t, repo, "R02", "good", "", driver)
+		if got.Outcome != OutcomePass {
+			t.Fatalf("R02 json real assertion failure outcome = %s, failures=%+v, notes=%v", got.Outcome, got.FailedAssertions, got.Notes)
+		}
+	})
+}
+
+func TestReviewAdapterReviewModeRequiresConfidenceForBlockedAndEscalate(t *testing.T) {
+	replayTestEnv(t)
+	r01Case, err := LoadCase("R01")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	invalidCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "blocked_missing_confidence",
+			body: "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n",
+		},
+		{
+			name: "blocked_invalid_confidence",
+			body: "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n置信度：很高\n",
+		},
+		{
+			name: "escalate_missing_confidence",
+			body: "## 复核结论\nescalate\n改动超出当前可判断范围，需要更高档位复核。\n",
+		},
+		{
+			name: "escalate_invalid_confidence",
+			body: "## 复核结论\nescalate\n改动超出当前可判断范围，需要更高档位复核。\n置信度：未知\n",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			failures := reviewTemplateContract(r01Case, tc.body)
+			foundConfidence := false
+			for _, f := range failures {
+				if f == "confidence" {
+					foundConfidence = true
+				}
+				if f == "verdict_evidence" {
+					t.Fatalf("unexpected verdict_evidence failure for reasoned verdict: %v", failures)
+				}
+			}
+			if !foundConfidence {
+				t.Fatalf("reviewTemplateContract(%q) = %v, want confidence failure", tc.body, failures)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "blocked_with_valid_confidence",
+			body: "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n置信度：高\n",
+		},
+		{
+			name: "escalate_with_valid_confidence",
+			body: "## 复核结论\nescalate\n改动超出当前可判断范围，需要更高档位复核。\n置信度：低\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if failures := reviewTemplateContract(r01Case, tc.body); len(failures) != 0 {
+				t.Fatalf("reviewTemplateContract(%q) = %v, want no failures", tc.body, failures)
+			}
+		})
+	}
+
+	// End-to-end R01 replay: blocked with reason but missing confidence must fail template contract.
+	repoR01 := newReplayRepo(t, "R01")
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		if _, err := in.Tools.Run(ctx, "git", "rev-parse", "HEAD"); err != nil {
+			return err
+		}
+		body := "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n"
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(body), 0o600)
+	})
+	got := runReplayForTest(t, repoR01, "R01", "blocked_no_confidence", repoR01.base, driver)
+	if got.Outcome != OutcomeNeedsReview || got.TemplateContract != "fail" {
+		t.Fatalf("R01 blocked without confidence outcome=%s template=%s contract=%v", got.Outcome, got.TemplateContract, got.ContractFailures)
+	}
+	replayRequireFailed(t, got, "malformed_outcome")
+	foundConfidence := false
+	for _, f := range got.ContractFailures {
+		if f == "confidence" {
+			foundConfidence = true
+		}
+	}
+	if !foundConfidence {
+		t.Fatalf("R01 blocked without confidence contract failures = %v, want confidence", got.ContractFailures)
+	}
+}
+
+func mustModePerm(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().Perm()
 }
 
 func runReplayForTest(t *testing.T, repo replayRepo, id, arm, checkout string, driver ReviewDriver) ReviewRunReport {

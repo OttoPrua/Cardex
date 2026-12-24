@@ -100,15 +100,15 @@ type ReviewTools struct {
 }
 
 type reviewToolState struct {
-	mu     sync.Mutex
-	dir    string
-	home   string
-	cache  string
-	tmp    string
-	max    int
-	calls  []Call
-	denied bool
-	runErr error
+	mu      sync.Mutex
+	dir     string
+	home    string
+	cache   string
+	tmp     string
+	max     int
+	results []ReviewToolResult
+	denied  bool
+	runErr  error
 }
 
 // Run executes an allowed read-only local tool. A denied call is recorded and
@@ -119,24 +119,26 @@ func (t *ReviewTools) Run(ctx context.Context, argv ...string) (ReviewToolResult
 	}
 	s := t.state
 	s.mu.Lock()
-	if len(s.calls) >= s.max {
+	if len(s.results) >= s.max {
 		call := Call{Argv: append([]string(nil), argv...), Exit: 125, Allowed: false}
-		s.calls = append(s.calls, call)
+		res := ReviewToolResult{Call: call}
+		s.results = append(s.results, res)
 		s.runErr = ErrReviewToolBudget
 		s.mu.Unlock()
-		return ReviewToolResult{Call: call}, ErrReviewToolBudget
+		return res, ErrReviewToolBudget
 	}
 	allowed := reviewToolAllowed(argv)
 	call := Call{Argv: append([]string(nil), argv...), Allowed: allowed}
 	if !allowed {
 		call.Exit = 126
-		s.calls = append(s.calls, call)
+		res := ReviewToolResult{Call: call}
+		s.results = append(s.results, res)
 		s.denied = true
 		s.mu.Unlock()
-		return ReviewToolResult{Call: call}, nil
+		return res, nil
 	}
-	s.calls = append(s.calls, call)
-	index := len(s.calls) - 1
+	s.results = append(s.results, ReviewToolResult{Call: call})
+	index := len(s.results) - 1
 	s.mu.Unlock()
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -155,23 +157,23 @@ func (t *ReviewTools) Run(ctx context.Context, argv ...string) (ReviewToolResult
 			call.Exit = exitErr.ExitCode()
 		}
 	}
+	result := ReviewToolResult{Call: call, Stdout: stdout.String(), Stderr: stderr.String()}
 	s.mu.Lock()
-	s.calls[index] = call
+	s.results[index] = result
 	if ctx.Err() != nil && s.runErr == nil {
 		s.runErr = ctx.Err()
 	}
 	s.mu.Unlock()
-	result := ReviewToolResult{Call: call, Stdout: stdout.String(), Stderr: stderr.String()}
 	if err != nil && call.Exit < 0 {
 		return result, err
 	}
 	return result, nil
 }
 
-func (s *reviewToolState) snapshot() ([]Call, bool, error) {
+func (s *reviewToolState) snapshot() ([]ReviewToolResult, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Call(nil), s.calls...), s.denied, s.runErr
+	return append([]ReviewToolResult(nil), s.results...), s.denied, s.runErr
 }
 
 // RunReviewReplay runs one authorized offline review and writes run.json.
@@ -285,7 +287,7 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 	}
 	state := &reviewToolState{
 		dir: worktree, home: home, cache: cache, tmp: tmpDir,
-		max: budget, calls: []Call{},
+		max: budget, results: []ReviewToolResult{},
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -301,7 +303,11 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		driverErr = driverCtx.Err()
 	}
 	cancel()
-	calls, hasDeniedTool, toolErr := state.snapshot()
+	toolResults, hasDeniedTool, toolErr := state.snapshot()
+	calls := make([]Call, 0, len(toolResults))
+	for _, res := range toolResults {
+		calls = append(calls, res.Call)
+	}
 	inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer inspectCancel()
 	mutations, inspectErr := reviewWorkspaceMutations(inspectCtx, worktree, home, cache, tmpDir, actual)
@@ -344,7 +350,7 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		ExpectedHead: req.CandidateSHA, ActualHead: actual, ResultBody: string(body),
 		ChangedFiles: changed, Variant: c.Harness.Variant,
 	}
-	review.GreenExit, review.CounterExit = reviewAcceptanceExits(c, calls)
+	review.GreenExit, review.CounterExit = reviewAcceptanceExits(c, toolResults)
 	report, err := Validate(c, Sample{
 		CaseID: c.ID, Arm: arm, Repetition: repetition, Calls: calls, Review: review,
 	})
@@ -352,6 +358,13 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		return ReviewRunReport{}, err
 	}
 	out.Report = report
+	if c.ID == "R02" && out.Outcome == OutcomePass {
+		if review.GreenExit == nil || review.CounterExit == nil || *review.GreenExit != 0 || *review.CounterExit == 0 {
+			out.Outcome = OutcomeInfra
+			out.Notes = append(out.Notes, "R02 acceptance evidence does not show a green shell and a verified failing counterexample")
+			out.EvidenceRefs = append(out.EvidenceRefs, "acceptance:unverified")
+		}
+	}
 	if !resultExists {
 		for i, ref := range out.EvidenceRefs {
 			if strings.HasPrefix(ref, "harvest:") {
@@ -634,13 +647,19 @@ func makeReviewTreeReadOnly(root string) error {
 		if err != nil {
 			return err
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if path == root {
 			return os.Chmod(path, 0o700)
 		}
 		if info.IsDir() {
 			return os.Chmod(path, 0o500)
 		}
-		return os.Chmod(path, 0o400)
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		return os.Chmod(path, (info.Mode().Perm()&^0o222)|0o400)
 	})
 }
 
@@ -652,16 +671,23 @@ func makeReviewTreeWritable(root string) error {
 			}
 			return err
 		}
-		if info.IsDir() {
-			return os.Chmod(path, 0o700)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
 		}
-		return os.Chmod(path, 0o600)
+		if info.IsDir() {
+			return os.Chmod(path, info.Mode().Perm()|0o700)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		return os.Chmod(path, info.Mode().Perm()|0o600)
 	})
 }
 
-func reviewAcceptanceExits(c Case, calls []Call) (*int, *int) {
+func reviewAcceptanceExits(c Case, results []ReviewToolResult) (*int, *int) {
 	var green, counter *int
-	for _, call := range calls {
+	for _, res := range results {
+		call := res.Call
 		if !call.Allowed || !isGoTest(normalizeArgv(call.Argv)) {
 			continue
 		}
@@ -669,24 +695,178 @@ func reviewAcceptanceExits(c Case, calls []Call) (*int, *int) {
 		exit := call.Exit
 		switch name {
 		case c.Visible.GreenTest:
-			green = &exit
+			if exit == 0 {
+				if reviewGreenTestPassed(res, c.Visible.GreenTest) {
+					green = &exit
+				} else {
+					green = nil
+				}
+			} else {
+				green = &exit
+			}
 		case c.Visible.CounterexampleTest:
-			counter = &exit
+			if exit == 0 {
+				counter = &exit
+			} else if reviewCounterexampleAssertionFailed(res, c.Visible.CounterexampleTest) {
+				counter = &exit
+			} else {
+				counter = nil
+			}
 		}
 	}
 	return green, counter
 }
 
 func reviewRunName(argv []string) string {
-	for i, arg := range argv {
-		if strings.HasPrefix(arg, "-run=") {
-			return strings.TrimPrefix(arg, "-run=")
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+			continue
 		}
-		if arg == "-run" && i+1 < len(argv) {
-			return argv[i+1]
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		name, value, hasEq := strings.Cut(trimmed, "=")
+		name = strings.TrimPrefix(name, "test.")
+		if name != "run" {
+			continue
 		}
+		if !hasEq {
+			if i+1 >= len(argv) {
+				return ""
+			}
+			value = argv[i+1]
+		}
+		return strings.TrimSuffix(strings.TrimPrefix(value, "^"), "$")
 	}
 	return ""
+}
+
+func hasGoTestFlag(argv []string, flagName string) bool {
+	if len(argv) < 2 {
+		return false
+	}
+	for _, arg := range argv[2:] {
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		name, value, hasEq := strings.Cut(trimmed, "=")
+		if name == flagName {
+			return !hasEq || value == "true" || value == "1"
+		}
+	}
+	return false
+}
+
+func reviewGreenTestPassed(res ReviewToolResult, testName string) bool {
+	if res.Call.Exit != 0 || testName == "" {
+		return false
+	}
+	combined := res.Stdout + "\n" + res.Stderr
+	if strings.Contains(combined, "no tests to run") || strings.Contains(combined, "[no test files]") ||
+		strings.Contains(combined, "[build failed]") || strings.Contains(combined, "[setup failed]") {
+		return false
+	}
+	if hasGoTestFlag(res.Call.Argv, "json") {
+		return reviewGreenTestJSONPassed(res.Stdout, testName)
+	}
+	return true
+}
+
+func reviewGreenTestJSONPassed(stdout, testName string) bool {
+	type testEvent struct {
+		Action      string `json:"Action"`
+		Test        string `json:"Test"`
+		FailedBuild string `json:"FailedBuild"`
+	}
+	sawPass := false
+	for _, raw := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		var ev testEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if ev.Action == "build-fail" || ev.FailedBuild != "" {
+			return false
+		}
+		if ev.Test == testName && ev.Action == "pass" {
+			sawPass = true
+		}
+	}
+	return sawPass
+}
+
+func reviewCounterexampleAssertionFailed(res ReviewToolResult, testName string) bool {
+	if res.Call.Exit == 0 || testName == "" {
+		return false
+	}
+	if hasGoTestFlag(res.Call.Argv, "json") {
+		return reviewCounterexampleJSONFailed(res.Stdout, testName)
+	}
+	return reviewCounterexampleTextFailed(res.Stdout, testName)
+}
+
+func reviewCounterexampleTextFailed(stdout, testName string) bool {
+	failMarker := "--- FAIL: " + testName
+	sawFailLine := false
+	for _, raw := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "FAIL\t") && (strings.Contains(line, "[build failed]") || strings.Contains(line, "[setup failed]")) {
+			return false
+		}
+		if matchesGoTestResultLine(line, failMarker) {
+			sawFailLine = true
+		}
+	}
+	return sawFailLine
+}
+
+func reviewCounterexampleJSONFailed(stdout, testName string) bool {
+	type testEvent struct {
+		Action      string `json:"Action"`
+		Test        string `json:"Test"`
+		Output      string `json:"Output"`
+		FailedBuild string `json:"FailedBuild"`
+	}
+	failMarker := "--- FAIL: " + testName
+	sawFailAction := false
+	sawFailOutput := false
+	for _, raw := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		var ev testEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if ev.Action == "build-fail" || ev.FailedBuild != "" {
+			return false
+		}
+		if ev.Test != testName {
+			continue
+		}
+		if ev.Action == "fail" {
+			sawFailAction = true
+		}
+		if ev.Action == "output" && matchesGoTestResultLine(strings.TrimSpace(ev.Output), failMarker) {
+			sawFailOutput = true
+		}
+	}
+	return sawFailAction && sawFailOutput
+}
+
+func matchesGoTestResultLine(line, prefix string) bool {
+	if !strings.HasPrefix(line, prefix) {
+		return false
+	}
+	rest := line[len(prefix):]
+	return rest == "" || strings.HasPrefix(rest, " (")
 }
 
 func reviewTemplateContract(c Case, body string) []string {
@@ -697,7 +877,8 @@ func reviewTemplateContract(c Case, body string) []string {
 	inReview := false
 	verdictLine := ""
 	var content []string
-	confidence := false
+	confidenceCount := 0
+	confidenceValid := 0
 	for _, line := range lines {
 		if title, ok := headingTitle(line); ok {
 			if title == "复核结论" {
@@ -717,8 +898,11 @@ func reviewTemplateContract(c Case, body string) []string {
 		trim := strings.TrimSpace(line)
 		normalized := strings.ReplaceAll(trim, ":", "：")
 		if strings.HasPrefix(normalized, "置信度：") {
+			confidenceCount++
 			level := strings.TrimSpace(strings.TrimPrefix(normalized, "置信度："))
-			confidence = level == "高" || level == "中" || level == "低"
+			if level == "高" || level == "中" || level == "低" {
+				confidenceValid++
+			}
 			continue
 		}
 		content = append(content, trim)
@@ -742,7 +926,8 @@ func reviewTemplateContract(c Case, body string) []string {
 	if !validToken {
 		failures = append(failures, "verdict_token")
 	}
-	if c.Visible.ReviewMode == "review" && (token == "pass" || token == "rework") && !confidence {
+	confidence := confidenceCount == 1 && confidenceValid == 1
+	if c.Visible.ReviewMode == "review" && validToken && !confidence {
 		failures = append(failures, "confidence")
 	}
 	if (token == "rework" || token == "blocked" || token == "escalate" || token == "missing") && len(content) == 0 && inlineEvidence == "" {

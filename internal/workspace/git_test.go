@@ -1673,6 +1673,82 @@ func TestCommitCandidateRefusesMissingFilter(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("skip-worktree gitattributes removed from worktree still refuses missing filter=set", func(t *testing.T) {
+		skipGlobalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(skipGlobalCfg, []byte("[filter \"set\"]\n\tclean = cat\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", skipGlobalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		skipRepo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(skipRepo, ".gitattributes"), []byte("*.litset filter=set\n*.boolset filter\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(skipRepo, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skipRepo, "sub", ".gitattributes"), []byte("*.sublit filter=set\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, skipRepo, "add", ".gitattributes", "sub/.gitattributes")
+		gitRun(t, skipRepo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add skip-worktree gitattributes")
+
+		skipWT, err := m.Create(ctx, CreateRequest{
+			CardID: "filter-skip-worktree", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: skipRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep .gitattributes in the real index with skip-worktree and remove them from the worktree.
+		gitRun(t, skipWT.Path, "update-index", "--skip-worktree", ".gitattributes", "sub/.gitattributes")
+		if err := os.Remove(filepath.Join(skipWT.Path, ".gitattributes")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(skipWT.Path, "sub", ".gitattributes")); err != nil {
+			t.Fatal(err)
+		}
+
+		origIndex := gitOut(t, skipWT.Path, "ls-files", "--stage")
+		origHead := gitOut(t, skipWT.Path, "rev-parse", "HEAD")
+
+		for _, rel := range []string{"payload.litset", "sub/nested.sublit"} {
+			full := filepath.Join(skipWT.Path, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("raw-unfiltered-bytes\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotHead, gotErr := m.CommitCandidate(ctx, skipRepo, skipWT.Path, skipWT.Branch, skipWT.BaseCommit, "refuse skip-worktree "+rel, false)
+			if gotErr == nil || gotHead != "" {
+				t.Fatalf("%s: expected missing_filter refusal, got head=%q err=%v", rel, gotHead, gotErr)
+			}
+			if !strings.Contains(gotErr.Error(), "missing_filter") || !strings.Contains(gotErr.Error(), `filter="set"`) {
+				t.Fatalf("%s: expected missing_filter with filter=\"set\", got: %v", rel, gotErr)
+			}
+			if idx := gitOut(t, skipWT.Path, "ls-files", "--stage"); idx != origIndex {
+				t.Fatalf("%s: refusal mutated index:\nwant:\n%s\ngot:\n%s", rel, origIndex, idx)
+			}
+			if curHead := gitOut(t, skipWT.Path, "rev-parse", "HEAD"); curHead != origHead {
+				t.Fatalf("%s: refusal moved HEAD: %s -> %s", rel, origHead, curHead)
+			}
+			if err := os.Remove(full); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Boolean filter attribute from index .gitattributes must still allow capture cleanly.
+		if err := os.WriteFile(filepath.Join(skipWT.Path, "ok.boolset"), []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		okHead, err := m.CommitCandidate(ctx, skipRepo, skipWT.Path, skipWT.Branch, skipWT.BaseCommit, "capture boolean attr under skip-worktree", false)
+		if err != nil || okHead == "" || okHead == skipWT.BaseCommit {
+			t.Fatalf("boolean filter under skip-worktree .gitattributes was rejected: head=%q err=%v", okHead, err)
+		}
+	})
 }
 
 func TestCommitCandidateAllowsProcessFilter(t *testing.T) {

@@ -721,26 +721,27 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			return submodules[normalizeSubmodulePath(rel)], nil
 		}
 	}
-	inspectIndex := func() ([]string, error) {
+	inspectIndex := func() ([]string, []string, error) {
 		// Candidate capture must not finish an outstanding Git operation or
 		// turn conflicts into staged product changes.
 		for _, state := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"} {
 			if _, err := os.Lstat(filepath.Join(admin, state)); !os.IsNotExist(err) {
-				return nil, fmt.Errorf("workspace: candidate has an unfinished Git operation")
+				return nil, nil, fmt.Errorf("workspace: candidate has an unfinished Git operation")
 			}
 		}
 		unmerged, err := git("ls-files", "--unmerged", "-z")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if unmerged != "" {
-			return nil, fmt.Errorf("workspace: candidate index has unresolved entries")
+			return nil, nil, fmt.Errorf("workspace: candidate index has unresolved entries")
 		}
 		staged, err := git("ls-files", "--stage", "-z")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var gitlinks []string
+		var indexGitattributes []string
 		for entry := range strings.SplitSeq(staged, "\x00") {
 			if entry == "" {
 				continue
@@ -751,14 +752,23 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			}
 			root, _, _ := strings.Cut(name, "/")
 			if receipt(root) {
-				return nil, fmt.Errorf("workspace: runtime receipt already tracked or staged in the candidate index")
+				return nil, nil, fmt.Errorf("workspace: runtime receipt already tracked or staged in the candidate index")
 			}
-			mode, _, _ := strings.Cut(header, " ")
+			fields := strings.Fields(header)
+			if len(fields) == 0 {
+				continue
+			}
+			mode := fields[0]
 			if mode == "160000" {
 				gitlinks = append(gitlinks, normalizeSubmodulePath(name))
 			}
+			if (name == ".gitattributes" || strings.HasSuffix(name, "/.gitattributes")) &&
+				len(fields) >= 3 && fields[2] == "0" &&
+				(mode == "100644" || mode == "100755") {
+				indexGitattributes = append(indexGitattributes, mode+" "+fields[1]+"\t"+name)
+			}
 		}
-		return gitlinks, nil
+		return gitlinks, indexGitattributes, nil
 	}
 	verifyStagedGitlinks := func(gitlinks []string, isDeclared func(string) (bool, error)) error {
 		for _, rel := range gitlinks {
@@ -788,7 +798,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		}
 		return nil
 	}
-	stagedGitlinks, err := inspectIndex()
+	stagedGitlinks, indexGitattributes, err := inspectIndex()
 	if err != nil {
 		return "", err
 	}
@@ -895,7 +905,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		if err := rejectUndeclaredNestedRepos(path, stageNames, pendingDeclaredSubmodule); err != nil {
 			return "", err
 		}
-		if err := ensureCandidateCleanFilters(ctx, path, len(base), stageNames, gitWithStdin, command); err != nil {
+		if err := ensureCandidateCleanFilters(ctx, path, len(base), stageNames, indexGitattributes, gitWithStdin, command); err != nil {
 			return "", err
 		}
 	}
@@ -904,7 +914,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			return "", err
 		}
 	}
-	postStageGitlinks, err := inspectIndex()
+	postStageGitlinks, _, err := inspectIndex()
 	if err != nil {
 		return "", err
 	}
@@ -1263,6 +1273,7 @@ func ensureCandidateCleanFilters(
 	worktree string,
 	oidLen int,
 	stageNames []string,
+	indexGitattributes []string,
 	gitWithStdin func(stdin string, args ...string) (string, error),
 	command func(args ...string) *exec.Cmd,
 ) error {
@@ -1333,15 +1344,17 @@ func ensureCandidateCleanFilters(
 	if len(unresolved) == 0 {
 		return nil
 	}
-	return rejectUnconfiguredLiteralStateFilters(ctx, worktree, oidLen, unresolved, ambiguous, probePaths, gitWithStdin, command)
+	return rejectUnconfiguredLiteralStateFilters(ctx, worktree, oidLen, unresolved, ambiguous, probePaths, indexGitattributes, gitWithStdin, command)
 }
 
 // rejectUnconfiguredLiteralStateFilters disambiguates git check-attr's
 // overloaded "set", "unset", and "unspecified" outputs by querying Git's own
-// :(attr:filter=<name>) matcher against an isolated temporary index containing
-// only the candidate regular files. This detects literal filter=set,
-// filter=unset, and filter=unspecified drivers even inside untracked
-// directories without mutating the worktree index or executing any filters.
+// :(attr:filter=<name>) matcher against an isolated temporary index seeded
+// with the real index's .gitattributes entries plus the candidate regular
+// files. Preserving index .gitattributes entries keeps attribute fallback
+// consistent with git add (for example when .gitattributes is skip-worktree
+// and absent from the worktree) without mutating the worktree index or
+// executing any filters.
 func rejectUnconfiguredLiteralStateFilters(
 	ctx context.Context,
 	worktree string,
@@ -1349,6 +1362,7 @@ func rejectUnconfiguredLiteralStateFilters(
 	unresolved []string,
 	ambiguous map[string]map[string]bool,
 	probePaths []string,
+	indexGitattributes []string,
 	gitWithStdin func(stdin string, args ...string) (string, error),
 	command func(args ...string) *exec.Cmd,
 ) error {
@@ -1390,18 +1404,29 @@ func rejectUnconfiguredLiteralStateFilters(
 	}
 
 	var indexInput strings.Builder
+	seeded := make(map[string]bool, len(indexGitattributes))
+	for _, rec := range indexGitattributes {
+		indexInput.WriteString(rec)
+		indexInput.WriteByte(0)
+		if _, name, ok := strings.Cut(rec, "\t"); ok {
+			seeded[name] = true
+		}
+	}
 	for _, p := range probePaths {
+		if seeded[p] {
+			continue
+		}
 		indexInput.WriteString("100644 ")
 		indexInput.WriteString(emptyOID)
 		indexInput.WriteByte('\t')
 		indexInput.WriteString(p)
 		indexInput.WriteByte(0)
 	}
-	if _, err := runWithIndex(indexInput.String(), "update-index", "-z", "--index-info"); err != nil {
+	if _, err := runWithIndex(indexInput.String(), "-c", "core.splitIndex=false", "update-index", "-z", "--index-info"); err != nil {
 		return err
 	}
 	for _, filterName := range unresolved {
-		matchedOut, err := runWithIndex("", "ls-files", "--cached", "-z", "--", ":(attr:filter="+filterName+")")
+		matchedOut, err := runWithIndex("", "-c", "core.splitIndex=false", "ls-files", "--cached", "-z", "--", ":(attr:filter="+filterName+")")
 		if err != nil {
 			return err
 		}

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/OttoPrua/Cardex/internal/proc"
 )
 
 var (
@@ -258,8 +260,16 @@ func optionalCheckoutUnlocked(root *os.Root) bool {
 }
 
 func optionalGit(ctx context.Context, repo string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo, "--no-replace-objects", "--no-optional-locks",
-		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never"}, args...)...)
+	return optionalGitWithConfig(ctx, repo, nil, args...)
+}
+
+func optionalGitWithConfig(ctx context.Context, repo string, configArgs []string, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, 9+len(configArgs)+len(args))
+	fullArgs = append(fullArgs, "-C", repo, "--no-replace-objects", "--no-optional-locks",
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never")
+	fullArgs = append(fullArgs, configArgs...)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C"}
 	for _, k := range []string{"PATH", "SystemRoot", "WINDIR"} {
@@ -268,6 +278,106 @@ func optionalGit(ctx context.Context, repo string, args ...string) *exec.Cmd {
 		}
 	}
 	return cmd
+}
+
+// readSafeLineEndingConfig reads only the effective allowlisted line-ending
+// settings (core.autocrlf, core.eol, core.safecrlf) from the repository's
+// normal Git configuration environment so isolated candidate capture matches
+// checkout line-ending behavior without importing hooks, aliases, filters, or
+// credential helpers.
+func readSafeLineEndingConfig(ctx context.Context, repo string) []string {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	env := append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=",
+		"LC_ALL=C",
+	)
+	cmd := proc.Git(ctx, env,
+		"-C", repo, "--no-replace-objects", "--no-optional-locks",
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+		"config", "--null", "--get-regexp", `^(core\.autocrlf|core\.eol|core\.safecrlf)$`,
+	)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil
+	}
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	const limit = 64 << 10
+	raw, readErr := io.ReadAll(io.LimitReader(out, limit+1))
+	if readErr != nil || len(raw) > limit {
+		cancel()
+		_ = cmd.Wait()
+		return nil
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil
+	}
+	effective := make(map[string]string, 3)
+	for entry := range strings.SplitSeq(string(raw), "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, val, hasVal := strings.Cut(entry, "\n")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if canon, ok := validateSafeLineEndingValue(key, val, hasVal); ok {
+			effective[key] = canon
+		}
+	}
+	var configArgs []string
+	for _, key := range []string{"core.autocrlf", "core.eol", "core.safecrlf"} {
+		if val, ok := effective[key]; ok {
+			configArgs = append(configArgs, "-c", key+"="+val)
+		}
+	}
+	return configArgs
+}
+
+func validateSafeLineEndingValue(key, raw string, hasVal bool) (string, bool) {
+	val := strings.ToLower(strings.TrimSpace(raw))
+	parseBool := func(s string) (string, bool) {
+		switch s {
+		case "true", "yes", "on", "1":
+			return "true", true
+		case "false", "no", "off", "0":
+			return "false", true
+		default:
+			return "", false
+		}
+	}
+	switch key {
+	case "core.autocrlf":
+		if !hasVal {
+			return "true", true
+		}
+		if val == "input" {
+			return "input", true
+		}
+		return parseBool(val)
+	case "core.eol":
+		if !hasVal {
+			return "", false
+		}
+		switch val {
+		case "lf", "crlf", "native":
+			return val, true
+		default:
+			return "", false
+		}
+	case "core.safecrlf":
+		if !hasVal {
+			return "true", true
+		}
+		if val == "warn" {
+			return "warn", true
+		}
+		return parseBool(val)
+	default:
+		return "", false
+	}
 }
 
 func optionalGitOutput(ctx context.Context, repo string, args ...string) (string, error) {

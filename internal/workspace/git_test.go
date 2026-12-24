@@ -1,12 +1,14 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1216,4 +1218,433 @@ func TestCommitCandidateOnlyProduct(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCommitCandidatePreservesGlobalAutocrlf(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	evilHooks := filepath.Join(globalDir, "evil-hooks")
+	if err := os.MkdirAll(evilHooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	globalCfg := filepath.Join(globalDir, "gitconfig")
+	cfgBody := "[core]\n\tautocrlf = true\n\thooksPath = " + filepath.ToSlash(evilHooks) + "\n[alias]\n\tstatus = !false\n[credential]\n\thelper = !false\n"
+	if err := os.WriteFile(globalCfg, []byte(cfgBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	root := t.TempDir()
+	m := Git{}
+
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "crlf-card", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: root, IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readmeOnDisk, err := os.ReadFile(filepath.Join(wt.Path, "README"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readmeOnDisk, []byte("seed\r\n")) {
+		t.Fatalf("expected CRLF checkout under global core.autocrlf=true, got %q", readmeOnDisk)
+	}
+
+	// Write a CRLF text file and leave README untouched.
+	if err := os.WriteFile(filepath.Join(wt.Path, "notes.txt"), []byte("line1\r\nline2\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture crlf product", false)
+	if err != nil {
+		t.Fatalf("CommitCandidate author with global autocrlf=true failed: %v", err)
+	}
+	if head == "" || head == wt.BaseCommit {
+		t.Fatalf("unexpected candidate head %q (base %q)", head, wt.BaseCommit)
+	}
+	if got := gitOut(t, wt.Path, "diff", "--name-status", wt.BaseCommit, head); got != "A\tnotes.txt" {
+		t.Fatalf("unexpected diff paths (README should not be falsely dirty): %q", got)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":notes.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("line1\nline2\n")) {
+		t.Fatalf("expected LF-normalized blob in Git under core.autocrlf=true, got %q", blob)
+	}
+
+	// Verify detached review checkout of the captured commit is clean without
+	// false dirty state under the same global core.autocrlf=true setting.
+	rev, err := m.Create(ctx, CreateRequest{
+		CardID: "crlf-card", AttemptID: "r1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: root, IntegrationBranch: "main",
+		StartPoint: head, Detach: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notesOnDisk, err := os.ReadFile(filepath.Join(rev.Path, "notes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(notesOnDisk, []byte("line1\r\nline2\r\n")) {
+		t.Fatalf("expected CRLF review checkout, got %q", notesOnDisk)
+	}
+	revHead, err := m.CommitCandidate(ctx, repo, rev.Path, "", rev.BaseCommit, "review", true)
+	if err != nil || revHead != "" {
+		t.Fatalf("detached review under global core.autocrlf=true reported dirty or failed: head=%q err=%v", revHead, err)
+	}
+
+	// Verify unsafe global settings are NOT imported into isolated config.
+	cfgArgs := readSafeLineEndingConfig(ctx, wt.Path)
+	joined := strings.Join(cfgArgs, " ")
+	if joined != "-c core.autocrlf=true" {
+		t.Fatalf("expected only safe line-ending config override, got %q", joined)
+	}
+	for _, forbidden := range []string{"hooksPath", "alias", "credential"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("unsafe global config leaked into overrides: %q", joined)
+		}
+	}
+
+	// Verify repo-local core.autocrlf=false overrides global core.autocrlf=true.
+	gitRun(t, repo, "config", "--local", "core.autocrlf", "false")
+	localArgs := readSafeLineEndingConfig(ctx, wt.Path)
+	if got := strings.Join(localArgs, " "); got != "-c core.autocrlf=false" {
+		t.Fatalf("expected local core.autocrlf=false precedence, got %q", got)
+	}
+}
+
+func TestCommitCandidateRefusesMissingFilter(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	globalCfg := filepath.Join(globalDir, "gitconfig")
+	// Define customlfs ONLY in global config (outside CommitCandidate's isolated config).
+	if err := os.WriteFile(globalCfg, []byte("[filter \"customlfs\"]\n\tclean = cat\n\tsmudge = cat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.bin filter=customlfs\n*.raw -filter\n*.off filter=false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", ".gitattributes")
+	gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add gitattributes")
+
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "filter-card", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wt.Path, "payload.bin"), []byte("raw-unfiltered-secret-bytes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "attempt capture", false)
+	if err == nil || head != "" {
+		t.Fatalf("expected missing-filter refusal, got head=%q err=%v", head, err)
+	}
+	if !strings.Contains(err.Error(), "missing_filter") || !strings.Contains(err.Error(), "customlfs") {
+		t.Fatalf("expected clear missing_filter error naming customlfs, got: %v", err)
+	}
+	if staged := gitOut(t, wt.Path, "ls-files", "--cached", "--", "payload.bin"); staged != "" {
+		t.Fatalf("raw filtered file was staged despite missing filter: %q", staged)
+	}
+	if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+		t.Fatalf("HEAD moved on missing-filter refusal: %s -> %s", wt.BaseCommit, got)
+	}
+
+	// Remove payload.bin and verify unset/false filter attributes still commit cleanly.
+	if err := os.Remove(filepath.Join(wt.Path, "payload.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, "plain.raw"), []byte("ok-raw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, "plain.off"), []byte("ok-off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture unfiltered", false)
+	if err != nil || head == "" {
+		t.Fatalf("expected unset/false filters to succeed, got head=%q err=%v", head, err)
+	}
+}
+
+func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
+	ctx := context.Background()
+	m := Git{}
+
+	t.Run("untracked nested committed repo", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-1", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "subrepo")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("inner data\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "inner.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "nested seed")
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture nested", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected nested repo refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "nested_git_repo") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected clear nested_git_repo/.gitmodules error, got: %v", err)
+		}
+		if staged := gitOut(t, wt.Path, "ls-files", "--stage", "--", "subrepo"); staged != "" {
+			t.Fatalf("bare gitlink was staged: %q", staged)
+		}
+		if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+			t.Fatalf("HEAD moved on nested repo refusal: %s -> %s", wt.BaseCommit, got)
+		}
+	})
+
+	t.Run("untracked nested unborn repo deep path", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-2", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "dir", "sub-unborn")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "draft.txt"), []byte("draft\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture unborn nested", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected unborn nested repo refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "nested_git_repo") {
+			t.Fatalf("expected nested_git_repo error, got: %v", err)
+		}
+	})
+
+	t.Run("pre-staged bare gitlink refused", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-3", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "barelink")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "a.txt"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "a.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "inner")
+		gitRun(t, wt.Path, "add", "barelink")
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture prestaged gitlink", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected pre-staged bare gitlink refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "bare_gitlink") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected bare_gitlink/.gitmodules error, got: %v", err)
+		}
+	})
+
+	t.Run("declared submodule in gitmodules is allowed", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-4", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "vendor", "sub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib")
+		gm := "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture declared submodule", false)
+		if err != nil || head == "" {
+			t.Fatalf("declared submodule was rejected: head=%q err=%v", head, err)
+		}
+	})
+}
+
+func TestCommitCandidateAddFailureCapturesBoundedRedactedStderr(t *testing.T) {
+	ctx := context.Background()
+	m := Git{}
+
+	t.Run("git add index lock stderr captured", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "stderr-lock", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt.Path, "change.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitDir := gitOut(t, wt.Path, "rev-parse", "--absolute-git-dir")
+		lockPath := filepath.Join(gitDir, "index.lock")
+		if err := os.WriteFile(lockPath, []byte("locked"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "should fail add", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected git add failure, got head=%q err=%v", head, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `command="git add"`) {
+			t.Fatalf("expected git add command in error, got: %q", msg)
+		}
+		if !strings.Contains(msg, "stderr=") || !strings.Contains(msg, "index.lock") {
+			t.Fatalf("expected diagnostic stderr mentioning index.lock, got: %q", msg)
+		}
+		if strings.Contains(msg, "\n") || len(msg) > 1024 {
+			t.Fatalf("expected single bounded error line, got len=%d: %q", len(msg), msg)
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() == 0 {
+			t.Fatalf("expected underlying ExitError to be preserved: %v", err)
+		}
+	})
+
+	t.Run("git add safecrlf failure preserves global setting and stderr", func(t *testing.T) {
+		repo := initRepo(t)
+		globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(globalCfg, []byte("[core]\n\tautocrlf = true\n\tsafecrlf = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "stderr-safecrlf", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Pure LF file under core.autocrlf=true + core.safecrlf=true fails git add.
+		if err := os.WriteFile(filepath.Join(wt.Path, "lf-only.txt"), []byte("a\nb\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "should fail safecrlf", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected safecrlf git add failure, got head=%q err=%v", head, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `command="git add"`) || !strings.Contains(msg, "CRLF") {
+			t.Fatalf("expected git add CRLF diagnostic stderr, got: %q", msg)
+		}
+		if strings.Contains(msg, "\n") || len(msg) > 1024 {
+			t.Fatalf("expected bounded single-line error, got len=%d: %q", len(msg), msg)
+		}
+	})
+
+	t.Run("git add noisy stderr is bounded and redacted", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell-based local clean filter fixture requires POSIX sh")
+		}
+		repo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.fail filter=noisyfail\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "add", ".gitattributes")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add noisyfail attr")
+		// Define clean filter in repo-local config so isolated capture runs it and observes its failure stderr.
+		script := filepath.Join(t.TempDir(), "fail.sh")
+		scriptBody := "#!/bin/sh\necho 'filter-boom https://alice:supersecretpass@example.com/org/repo.git Authorization: Bearer syntheticBearerToken12345 token=rawSecretValue999' >&2\ni=0\nwhile [ $i -lt 200 ]; do\n  echo 'noise-line-0123456789abcdefghijklmnopqrstuvwxyz' >&2\n  i=$((i+1))\ndone\nexit 1\n"
+		if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "config", "--local", "filter.noisyfail.clean", script)
+		gitRun(t, repo, "config", "--local", "filter.noisyfail.required", "true")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "stderr-noisy", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt.Path, "boom.fail"), []byte("trigger\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "should fail filter", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected filter failure, got head=%q err=%v", head, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `command="git add"`) || !strings.Contains(msg, "filter-boom") {
+			t.Fatalf("expected bounded stderr with filter-boom, got: %q", msg)
+		}
+		for _, leaked := range []string{"supersecretpass", "syntheticBearerToken12345", "rawSecretValue999"} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("secret %q leaked in stderr error: %q", leaked, msg)
+			}
+		}
+		if !strings.Contains(msg, "<redacted>") || !strings.Contains(msg, "...") {
+			t.Fatalf("expected redaction and truncation markers in error: %q", msg)
+		}
+		if strings.Contains(msg, "\n") || len(msg) > 1024 {
+			t.Fatalf("expected bounded single-line error, got len=%d: %q", len(msg), msg)
+		}
+	})
+
+	t.Run("redactBoundedStderr unit bounds and redacts", func(t *testing.T) {
+		raw := []byte("fatal: https://user:pw123@host.example/x.git failed token=secret999 ghp_1234567890abcdef1234567890\n" +
+			strings.Repeat("x", 1000) + "\nusage: git add [<options>]\n")
+		got := redactBoundedStderr(raw, false)
+		if len(got) > maxRenderedStderrBytes {
+			t.Fatalf("stderr exceeded bound %d: len=%d", maxRenderedStderrBytes, len(got))
+		}
+		for _, secret := range []string{"pw123", "secret999", "ghp_1234567890", "usage:"} {
+			if strings.Contains(got, secret) {
+				t.Fatalf("unredacted %q in %q", secret, got)
+			}
+		}
+		if !strings.HasSuffix(got, "...") {
+			t.Fatalf("expected truncation ellipsis, got %q", got)
+		}
+	})
 }

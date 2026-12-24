@@ -20,12 +20,14 @@ import (
 	"github.com/OttoPrua/Cardex/internal/prompt"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
 const stageHandoffName = "stage-handoff.v1.json"
 const stageHandoffFallback = "stage_handoff_fallback"
 const stagePromptLimit = 12 << 10
+const stageReworkNoteReference = "\n[Full review note is available in the card and attempt record.]"
 
 // verifyStageObjectScope is the exact-object check for a review handoff.
 // Production uses the workspace check. A test may replace it to fail only
@@ -641,12 +643,9 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 		record.EvidenceReferences = append(record.EvidenceReferences, stageReference{sourceAttempt.ID, harvest.StageEvidenceName})
 	}
 	if link.Mode == "review_rework" {
-		// Preserve the entire current, task-bound review note, not an
-		// older review's opinion. Large or unparsed notes use the old flow.
+		// Preserve the current, task-bound review note, not an older review's
+		// opinion. The fitting ladder clips it only after optional packs yield.
 		record.ReworkNote = strings.TrimSpace(card.ReworkNote)
-		if len(record.ReworkNote) > 2<<10 {
-			return fallback("review_opinion_exceeds_prompt_budget")
-		}
 	}
 	evidenceDir := roots.AttemptDir(r.Home, sourceAttempt.ID, sourceAttempt.PromptPath)
 	if len(evidence.Checks) > 0 && stageFilePresent(evidenceDir, "acceptance.log") {
@@ -741,7 +740,37 @@ func fitStageHandoff(record stageHandoff) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if len(data) > stagePromptLimit && record.Stage == "review_rework" && record.ReworkNote != "" {
+		record.ReworkNote, err = clipStageReworkNote(record, record.ReworkNote)
+		if err != nil {
+			return nil, err
+		}
+		data, err = json.Marshal(record)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return data, nil
+}
+
+func clipStageReworkNote(record stageHandoff, note string) (string, error) {
+	record.ReworkNote = stageReworkNoteReference
+	base, err := json.Marshal(record)
+	if err != nil {
+		return "", err
+	}
+	available := stagePromptLimit - len(base)
+	low, high := 0, len(note)
+	for low < high {
+		mid := (low + high + 1) / 2
+		encoded, _ := json.Marshal(textclip.TruncateHead(note, mid))
+		if len(encoded)-2 <= available {
+			low = mid
+		} else {
+			high = mid - 1
+		}
+	}
+	return textclip.TruncateHead(note, low) + stageReworkNoteReference, nil
 }
 
 func stageFilePresent(dir, name string) bool {

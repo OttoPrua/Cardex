@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/host"
@@ -231,6 +232,71 @@ func TestStageReworkUsesOnlyTheExactReviewedCandidate(t *testing.T) {
 	}
 	if events := eventsOfType(t, db, "attempt:"+mismatch.ID, stageHandoffFallback); len(events) != 1 || !strings.Contains(string(events[0].Data), "source_not_current") {
 		t.Fatalf("missing mismatch fallback: %+v", events)
+	}
+}
+
+func TestReviewReworkUsesRemainingHandoffBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		note string
+	}{
+		{name: "chinese-note-fits", note: strings.Repeat("审", 900)},
+		{name: "oversized-note-clips", note: strings.Repeat("审", 5000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			home, db, repo := newHome(t)
+			_, objID := seedRepo(t, db, repo, "true")
+			obj, err := db.GetObjective(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "--allow-empty", "-m", "reviewed")
+			head := rev(t, repo, "HEAD")
+			dev := model.Card{ID: "dev-rework", Objective: objID, Kind: model.KindDev, Title: "rework", Body: "SYNTHETIC-DEV-REWORK", Status: model.CardReady, ReworkCount: 1, ReworkNote: tc.note}
+			review := model.Card{ID: "prior-review", Objective: objID, Kind: model.KindReview, Title: "prior review", Status: model.CardDone, Deps: []string{dev.ID}}
+			for _, card := range []*model.Card{&dev, &review} {
+				if err := db.CreateCard(ctx, card); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(repo, ".cardex-result.md"), []byte("## 复核结论\nrework\n- P1 a.txt:1 Synthetic bounded finding\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			att := stageFixtureAttempt(t, db, home, repo, review, "reviewed-attempt", head, "", model.OutcomePassed, 0)
+			stageEvent(t, db, "attempt:"+att.ID, model.ReviewSubjectEvent, model.PinnedReviewSubject{Subject: dev.ID})
+			stageEvent(t, db, "card:"+dev.ID, "rework", map[string]any{"source": "review", "attempt_id": att.ID, "rework_count": 1, "question_opened": false})
+
+			dest, _ := writeStageTestPrompt(t, New(home), db, dev, obj, repo, head, "bounded-rework", 1)
+			body, err := os.ReadFile(filepath.Join(filepath.Dir(dest.PromptPath), stageHandoffName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := strings.TrimSuffix(string(body), "\n")
+			if len(data) > stagePromptLimit || !utf8.ValidString(data) {
+				t.Fatalf("invalid handoff size or UTF-8: bytes=%d valid=%v", len(data), utf8.ValidString(data))
+			}
+			var manifest stageHandoff
+			if err := json.Unmarshal([]byte(data), &manifest); err != nil {
+				t.Fatal(err)
+			}
+			if events := eventsOfType(t, db, "attempt:"+dest.ID, stageHandoffFallback); len(events) != 0 {
+				t.Fatalf("unexpected fallback: %+v", events)
+			}
+			if tc.name == "chinese-note-fits" {
+				if utf8.RuneCountInString(tc.note) != 900 || manifest.ReworkNote != tc.note {
+					t.Fatalf("900-character note was not preserved: runes=%d bytes=%d", utf8.RuneCountInString(manifest.ReworkNote), len(manifest.ReworkNote))
+				}
+				return
+			}
+			if !strings.HasSuffix(manifest.ReworkNote, stageReworkNoteReference) {
+				t.Fatalf("clipped note lacks full-note reference: %q", manifest.ReworkNote)
+			}
+			clipped := strings.TrimSuffix(manifest.ReworkNote, stageReworkNoteReference)
+			if clipped == "" || len(clipped) >= len(tc.note) || !strings.HasPrefix(tc.note, clipped) || !utf8.ValidString(clipped) {
+				t.Fatalf("note was not clipped on a rune boundary: clipped=%d original=%d", len(clipped), len(tc.note))
+			}
+		})
 	}
 }
 

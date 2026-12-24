@@ -191,7 +191,16 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		if dec.Action == ActionQuestion && attempt.Outcome == model.OutcomeNoOutput {
 			retryReason = model.CardRetryNoOutput
 		}
-		questionID, err := st.blockOnRetryQuestion(&card, dec.QuestionKind, dec.QuestionText, attempt, retryReason)
+		captureFailure := dec.Action == ActionVoid && st.isCaptureFailureAttempt(attempt)
+		var (
+			questionID string
+			err        error
+		)
+		if captureFailure {
+			questionID, err = st.blockOnAttemptQuestion(&card, dec.QuestionKind, dec.QuestionText, attempt)
+		} else {
+			questionID, err = st.blockOnRetryQuestion(&card, dec.QuestionKind, dec.QuestionText, attempt, retryReason)
+		}
 		if err != nil {
 			return err
 		}
@@ -213,10 +222,14 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 					}
 				}
 			}
-			if err := st.event("attempt:"+attempt.ID, "attempt_voided", map[string]string{
+			payload := map[string]string{
 				"branch": attempt.Branch,
 				"card":   card.ID,
-			}); err != nil {
+			}
+			if captureFailure && questionID != "" {
+				payload["question"] = questionID
+			}
+			if err := st.event("attempt:"+attempt.ID, "attempt_voided", payload); err != nil {
 				return err
 			}
 		}
@@ -1050,6 +1063,79 @@ func (st *step) unavailableStrikes(channel, modelName string) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+func (st *step) isCaptureFailureAttempt(attempt model.Attempt) bool {
+	if attempt.Outcome != model.OutcomeViolation {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(attempt.ErrorExcerpt), "Candidate capture failed") {
+		return true
+	}
+	entity := "attempt:" + attempt.ID
+	var failed bool
+	for _, ev := range st.snap.events {
+		if ev.Entity != entity {
+			continue
+		}
+		switch ev.Type {
+		case "workspace_commit":
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(ev.Data, &payload) != nil {
+				continue
+			}
+			failed = strings.TrimSpace(payload.Error) != ""
+		case "host_lost":
+			var payload struct {
+				CaptureError string `json:"capture_error"`
+			}
+			if json.Unmarshal(ev.Data, &payload) != nil {
+				continue
+			}
+			if strings.TrimSpace(payload.CaptureError) != "" {
+				failed = true
+			}
+		}
+	}
+	return failed
+}
+
+func (st *step) attemptQuestionID(attemptID, cardID string) string {
+	entity := "attempt:" + attemptID
+	for i := len(st.snap.events) - 1; i >= 0; i-- {
+		ev := st.snap.events[i]
+		if ev.Entity != entity || ev.Type != "attempt_voided" {
+			continue
+		}
+		var payload struct {
+			Question string `json:"question"`
+		}
+		if json.Unmarshal(ev.Data, &payload) != nil || strings.TrimSpace(payload.Question) == "" {
+			continue
+		}
+		for _, q := range st.snap.questions {
+			if q.ID == payload.Question && q.Objective == st.snap.obj.ID && q.Scope == cardID {
+				return q.ID
+			}
+		}
+	}
+	return ""
+}
+
+func (st *step) blockOnAttemptQuestion(card *model.Card, kind model.QuestionKind, text string, attempt model.Attempt) (string, error) {
+	id := st.attemptQuestionID(attempt.ID, card.ID)
+	if id == "" {
+		var err error
+		id, err = st.openFreshQuestion(kind, card.ID, "card", text, true)
+		if err != nil {
+			return "", err
+		}
+	}
+	card.Status = model.CardNeedsInput
+	card.WaitQuestionID = id
+	return id, st.saveDep(*card, false)
 }
 
 func (st *step) blockOnQuestion(card *model.Card, foreign bool, kind model.QuestionKind, text string) (string, error) {

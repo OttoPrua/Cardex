@@ -482,6 +482,181 @@ func TestUsageReportReviewPinNegatesEventBinds(t *testing.T) {
 	}
 }
 
+func TestUsageReportReviewStandaloneThenBoundRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		reviewObj      string
+		reviewDeps     []string
+		planEvent      string
+		includeLegacy  bool
+		wantAttempts   int
+		wantTotalToken int64
+		wantAcceptSec  float64
+		wantTestSec    float64
+	}{
+		{
+			name:           "standalone then bound retry with card bind",
+			reviewObj:      "o1",
+			reviewDeps:     []string{"dev"},
+			planEvent:      "review_reused",
+			wantAttempts:   2,
+			wantTotalToken: 44,
+			wantAcceptSec:  1,
+			wantTestSec:    4,
+		},
+		{
+			name:           "cross-objective standalone then bound retry without card bind",
+			reviewObj:      "o2",
+			wantAttempts:   2,
+			wantTotalToken: 44,
+			wantAcceptSec:  1,
+			wantTestSec:    4,
+		},
+		{
+			name:           "historical unpinned attempt keeps compatibility beside pinned attempts",
+			reviewObj:      "o1",
+			reviewDeps:     []string{"dev"},
+			planEvent:      "review_planned",
+			includeLegacy:  true,
+			wantAttempts:   3,
+			wantTotalToken: 99,
+			wantAcceptSec:  1,
+			wantTestSec:    5,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := usageReportTestHome(t)
+			mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+			mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+			mustHome(t, home, "objective", "add", "--id", "o2", "--project", "p1", "--title", "review")
+			db, err := store.Open(filepath.Join(home, "cardex.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ctx := context.Background()
+			started := time.Date(2026, 7, 5, 0, 0, 0, 0, time.UTC)
+
+			for _, card := range []model.Card{
+				{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged},
+				{ID: "review", Objective: tc.reviewObj, Kind: model.KindReview, Status: model.CardDone, Deps: tc.reviewDeps},
+			} {
+				card := card
+				if err := db.CreateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.planEvent != "" {
+				appendUsageReportReviewPlan(t, ctx, db, tc.planEvent, "dev", "review", started.Add(time.Hour))
+			}
+
+			dev := model.Attempt{ID: "dev-a1", Card: "dev", Outcome: model.OutcomePassed, StartedAt: started}
+			createUsageReportAttempt(t, ctx, db, dev, knownUsageReceipt(10, 1))
+			writeUsageReportSummary(t, home, dev, 1000)
+			writeUsageReportOutput(t, home, dev, 1500)
+
+			nextIdx := 0
+			if tc.includeLegacy {
+				revLegacy := model.Attempt{ID: "rev-legacy", Card: "review", Index: nextIdx, Outcome: model.OutcomePassed, StartedAt: started.Add(30 * time.Minute)}
+				nextIdx++
+				createUsageReportAttempt(t, ctx, db, revLegacy, knownUsageReceipt(50, 5))
+				writeUsageReportSummaryResults(t, home, revLegacy, []harvest.AcceptanceResult{})
+				writeUsageReportOutput(t, home, revLegacy, 1000)
+			}
+
+			revStandalone := model.Attempt{ID: "rev-standalone", Card: "review", Index: nextIdx, Outcome: model.OutcomePassed, StartedAt: started.Add(time.Hour)}
+			nextIdx++
+			revBound := model.Attempt{ID: "rev-bound", Card: "review", Index: nextIdx, Outcome: model.OutcomePassed, StartedAt: started.Add(2 * time.Hour)}
+			createUsageReportAttempt(t, ctx, db, revStandalone, knownUsageReceipt(200, 20))
+			createUsageReportAttempt(t, ctx, db, revBound, knownUsageReceipt(30, 3))
+
+			standaloneData, err := json.Marshal(model.PinnedReviewSubject{Subject: "review", Standalone: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(ctx, &model.Event{
+				Entity: "attempt:" + revStandalone.ID, Type: model.ReviewSubjectEvent,
+				TS: revStandalone.StartedAt, Data: standaloneData,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			appendUsageReportReviewPin(t, ctx, db, revBound.ID, "dev", revBound.StartedAt)
+
+			writeUsageReportSummary(t, home, revStandalone, 9000)
+			writeUsageReportSummaryResults(t, home, revBound, []harvest.AcceptanceResult{})
+			writeUsageReportOutput(t, home, revStandalone, 8000)
+			writeUsageReportOutput(t, home, revBound, 2500)
+
+			for _, args := range [][]string{
+				{"--home", home, "--json", "usage", "report", "--objective", "o1"},
+				{"--home", home, "--json", "usage", "report"},
+			} {
+				code, raw, stderr := callCLI(t, args)
+				if code != 0 || stderr != "" {
+					t.Fatalf("usage report %v: %d %s", args, code, stderr)
+				}
+				var report usagepkg.TaskReport
+				if err := json.Unmarshal([]byte(raw), &report); err != nil {
+					t.Fatal(err)
+				}
+				if report.CompletedTasks != 1 || len(report.Tasks) != 1 || report.Total.AttemptCount != tc.wantAttempts {
+					t.Fatalf("args=%v report=%+v", args, report)
+				}
+				requireUsageInt(t, "total tokens", report.Total.TotalTokens, tc.wantTotalToken)
+				requireUsageInt(t, "non-cache", report.Total.NonCacheTokens, tc.wantTotalToken)
+				requireUsageSeconds(t, "acceptance", report.Total.AcceptanceSeconds, tc.wantAcceptSec)
+				requireUsageSeconds(t, "test", report.Total.TestSeconds, tc.wantTestSec)
+			}
+		})
+	}
+}
+
+func TestUsageReportInterruptedThreadStartedLeavesTestUnknown(t *testing.T) {
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 7, 6, 0, 0, 0, 0, time.UTC)
+	attempt := model.Attempt{ID: "interrupted", Card: "dev", Outcome: model.OutcomeTimeout, StartedAt: started}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(harvest.SummaryPath(home, attempt)), "output.log")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"type":"thread.started","thread_id":"th_1"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report", "--objective", "o1"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("usage report: %d %s", code, stderr)
+	}
+	var report usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.CompletedTasks != 1 || report.Total.AttemptCount != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	if report.Total.TestSeconds != nil || report.Total.KnownTestSeconds != nil {
+		t.Fatalf("interrupted attempt reported test seconds: %+v", report.Total)
+	}
+	if report.Total.TestCoverage.KnownAttempts != 0 || report.Total.TestCoverage.TotalAttempts != 1 || report.Total.TestCoverage.Percent == nil || *report.Total.TestCoverage.Percent != 0 {
+		t.Fatalf("test coverage=%+v", report.Total.TestCoverage)
+	}
+}
+
 func TestUsageReportMissingHomeAndFlags(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing-home")
 	t.Setenv("CARDEX_HOME", missing)

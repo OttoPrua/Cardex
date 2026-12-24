@@ -213,6 +213,90 @@ func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T
 		}
 		requireCoverage(t, "partial tests", got.Total.TestCoverage, 0, 1, 0)
 	})
+	t.Run("interrupted thread.started only stays unknown", func(t *testing.T) {
+		stream := `{"type":"thread.started","thread_id":"th_interrupted"}`
+		for _, tc := range []struct {
+			name    string
+			receipt *Receipt
+		}{
+			{name: "without receipt", receipt: nil},
+			{name: "non-terminal receipt", receipt: &Receipt{Version: UsageReceiptVersion, Coverage: CoveragePartial, Terminal: false, Input: n(10)}},
+			{name: "terminal receipt", receipt: terminal(10, 1)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SummarizeTasks(Graph{
+					Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+					Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: tc.receipt, ToolStream: stream}},
+				})
+				if got.Total.TestSeconds != nil || got.Total.KnownTestSeconds != nil {
+					t.Fatalf("interrupted thread.started reported test seconds: %+v", got.Total)
+				}
+				requireCoverage(t, "interrupted thread.started", got.Total.TestCoverage, 0, 1, 0)
+			})
+		}
+	})
+	t.Run("unclosed turn.started stays unknown", func(t *testing.T) {
+		stream := `{"type":"thread.started","thread_id":"th"}` + "\n" +
+			`{"type":"turn.started"}` + "\n" +
+			`{"type":"item.completed","item":{"id":"status","type":"command_execution","command":"git status","aggregated_output":"clean","duration_ms":20}}`
+		got := SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: stream}},
+		})
+		if got.Total.TestSeconds != nil || got.Total.KnownTestSeconds != nil {
+			t.Fatalf("unclosed turn reported test seconds: %+v", got.Total)
+		}
+		requireCoverage(t, "unclosed turn", got.Total.TestCoverage, 0, 1, 0)
+	})
+	t.Run("completed zero-tool turn reports zero tests", func(t *testing.T) {
+		stream := `{"type":"thread.started","thread_id":"th"}` + "\n" +
+			`{"type":"turn.started"}` + "\n" +
+			`{"type":"turn.completed"}`
+		got := SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: stream}},
+		})
+		requireSeconds(t, "completed zero-tool tests", got.Total.TestSeconds, 0)
+		requireSeconds(t, "known completed zero-tool tests", got.Total.KnownTestSeconds, 0)
+		requireCoverage(t, "completed zero-tool tests", got.Total.TestCoverage, 1, 1, 100)
+	})
+}
+
+func TestTaskReportPerAttemptReviewPinAndLegacyCompatibility(t *testing.T) {
+	cards := []Card{
+		{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged},
+		{ID: "review", ObjectiveID: "obj", Kind: kindReview, Deps: []string{"dev"}},
+	}
+	got := SummarizeTasks(Graph{
+		Cards:       cards,
+		ReviewBinds: []ReviewBind{{ReviewCardID: "review", SubjectCardID: "dev"}},
+		Attempts: []Attempt{
+			taskAttempt("dev-a0", "dev", 0, "passed", 10, 1, 1000, 1100),
+			// Historical unpinned attempt uses card-level ReviewBinds.
+			taskAttempt("rev-legacy", "review", 0, "passed", 20, 2, 2000, 2200),
+			// Standalone pinned attempt is excluded from dev.
+			{
+				ID: "rev-standalone", CardID: "review", Index: 1, Outcome: "passed",
+				Receipt: terminal(500, 50), AcceptanceDurationMS: n(5000),
+				ToolStream: `{"type":"item.completed","item":{"id":"rs","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":9000}}`,
+				ReviewPin:  &ReviewPin{SubjectCardID: "review", Standalone: true},
+			},
+			// Bound pinned retry is included on dev.
+			{
+				ID: "rev-bound", CardID: "review", Index: 2, Outcome: "passed",
+				Receipt: terminal(30, 3), AcceptanceDurationMS: n(3300),
+				ToolStream: `{"type":"item.completed","item":{"id":"rb","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":3000}}`,
+				ReviewPin:  &ReviewPin{SubjectCardID: "dev"},
+			},
+		},
+	})
+	if got.CompletedTasks != 1 || got.Total.AttemptCount != 3 {
+		t.Fatalf("got=%+v", got)
+	}
+	requireInt(t, "total tokens", got.Total.TotalTokens, 66)
+	requireInt(t, "non-cache", got.Total.NonCacheTokens, 66)
+	requireSeconds(t, "acceptance", got.Total.AcceptanceSeconds, 6.6)
+	requireSeconds(t, "test", got.Total.TestSeconds, 6)
 }
 
 func TestTaskReportBlankAttemptIDsKeepAcceptanceSeparate(t *testing.T) {

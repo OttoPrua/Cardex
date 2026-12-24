@@ -120,6 +120,18 @@ type Attempt struct {
 	// AcceptanceDurationMS is the sum of recorded acceptance command durations.
 	// Nil means the summary or at least one duration was not recorded.
 	AcceptanceDurationMS *int64 `json:"acceptance_duration_ms,omitempty"`
+	// ReviewPin overrides card-level ReviewBinds for a review attempt. Nil
+	// preserves the historical card-level ReviewBinds compatibility path.
+	ReviewPin *ReviewPin `json:"review_pin,omitempty"`
+}
+
+// ReviewPin is the attempt-level subject binding fixed when a review attempt
+// started. When present on a review attempt, it overrides card-level
+// ReviewBinds and mutable card dependencies for that attempt.
+type ReviewPin struct {
+	SubjectCardID string `json:"subject_card_id,omitempty"`
+	Standalone    bool   `json:"standalone,omitempty"`
+	Invalid       bool   `json:"invalid,omitempty"`
 }
 
 // ReviewBind is the stored subject binding for a review card. The subject
@@ -360,6 +372,9 @@ type ToolReport struct {
 	UnclassifiedBPS        *int64             `json:"unclassified_bps,omitempty"`
 	Overflow               bool               `json:"overflow,omitempty"`
 	Manager                ManagerAttribution `json:"manager"`
+
+	streamCompleted bool
+	interrupted     bool
 }
 
 // Report is the deduplicated chain summary. CompletedTasks counts each merged

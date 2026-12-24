@@ -14,12 +14,23 @@ func Summarize(g Graph) Report {
 		root     Card
 		shared   bool
 		cards    []Card
+		cardSet  map[string]bool
 		attempts []resolved
+	}
+	addCard := func(b *bucket, card Card) {
+		if b.cardSet == nil {
+			b.cardSet = map[string]bool{}
+		}
+		if !b.cardSet[card.ID] {
+			b.cardSet[card.ID] = true
+			b.cards = append(b.cards, card)
+		}
 	}
 	roots := map[string]*bucket{}
 	shared := map[string]*bucket{}
 	var unknownCards []UnattributedCard
 	var unknownAttempts []resolved
+	pinnedPlacedCards := map[string]bool{}
 
 	ids := make([]string, 0, len(idx.cards))
 	for id := range idx.cards {
@@ -40,7 +51,7 @@ func Summarize(g Graph) Report {
 				b = &bucket{root: root, shared: true}
 				shared[root.ObjectiveID] = b
 			}
-			b.cards = append(b.cards, card)
+			addCard(b, card)
 			continue
 		}
 		b := roots[root.ID]
@@ -48,7 +59,7 @@ func Summarize(g Graph) Report {
 			b = &bucket{root: root}
 			roots[root.ID] = b
 		}
-		b.cards = append(b.cards, card)
+		addCard(b, card)
 	}
 
 	prepared, dupConflict := dedupeAttempts(g.Attempts)
@@ -81,7 +92,7 @@ func Summarize(g Graph) Report {
 		}
 		item.Stage = card.Kind
 		item.ObjectiveID = card.ObjectiveID
-		rootID, reason := idx.place(cardID)
+		rootID, reason := idx.placeAttempt(cardID, attempt.ReviewPin)
 		if reason != "" {
 			item.Reason = reason
 			noteDuplicate(&item, dupConflict)
@@ -95,6 +106,10 @@ func Summarize(g Graph) Report {
 				b = &bucket{root: root, shared: true}
 				shared[root.ObjectiveID] = b
 			}
+			if card.Kind == kindReview && attempt.ReviewPin != nil {
+				addCard(b, card)
+				pinnedPlacedCards[card.ID] = true
+			}
 			item.ObjectiveID = root.ObjectiveID
 			noteDuplicate(&item, dupConflict)
 			b.attempts = append(b.attempts, item)
@@ -105,8 +120,21 @@ func Summarize(g Graph) Report {
 			b = &bucket{root: root}
 			roots[root.ID] = b
 		}
+		if card.Kind == kindReview && attempt.ReviewPin != nil {
+			addCard(b, card)
+			pinnedPlacedCards[card.ID] = true
+		}
 		noteDuplicate(&item, dupConflict)
 		b.attempts = append(b.attempts, item)
+	}
+	if len(pinnedPlacedCards) > 0 {
+		filtered := unknownCards[:0]
+		for _, uc := range unknownCards {
+			if !pinnedPlacedCards[uc.ID] {
+				filtered = append(filtered, uc)
+			}
+		}
+		unknownCards = filtered
 	}
 
 	report := Report{}
@@ -208,6 +236,40 @@ func (g Graph) sharedKindList() []string {
 
 func (idx index) place(id string) (string, string) {
 	return idx.walk(id, map[string]bool{})
+}
+
+func (idx index) placeAttempt(cardID string, pin *ReviewPin) (string, string) {
+	if reason := idx.bad[cardID]; reason != "" {
+		return "", reason
+	}
+	card, ok := idx.cards[cardID]
+	if !ok {
+		return "", "card_missing"
+	}
+	if card.Kind == kindReview && pin != nil {
+		return idx.pinnedReviewRoot(card, *pin)
+	}
+	return idx.place(cardID)
+}
+
+func (idx index) pinnedReviewRoot(card Card, pin ReviewPin) (string, string) {
+	if pin.Invalid {
+		return "", "review_subject_mismatch"
+	}
+	if pin.Standalone {
+		return "", "review_standalone"
+	}
+	subject := strings.TrimSpace(pin.SubjectCardID)
+	if subject == "" || subject == card.ID {
+		return "", "review_subject_mismatch"
+	}
+	if reason := idx.bad[subject]; reason != "" {
+		return "", reason
+	}
+	if _, ok := idx.cards[subject]; !ok {
+		return "", "review_subject_missing"
+	}
+	return idx.walk(subject, map[string]bool{card.ID: true})
 }
 
 func (idx index) walk(id string, seen map[string]bool) (string, string) {
@@ -412,7 +474,7 @@ func clearTrusted(item *resolved) {
 }
 
 func attemptEqual(a, b Attempt) bool {
-	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) || !intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) {
+	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) || !intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) || !reviewPinEqual(a.ReviewPin, b.ReviewPin) {
 		return false
 	}
 	if !legacyEqual(a.Legacy, b.Legacy) {
@@ -436,6 +498,14 @@ func legacyEqual(a, b *LegacyUsage) bool {
 		return a == nil && b == nil
 	}
 	return a.Tokens == b.Tokens && a.Source == b.Source && a.Confidence == b.Confidence
+}
+
+func reviewPinEqual(a, b *ReviewPin) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return strings.TrimSpace(a.SubjectCardID) == strings.TrimSpace(b.SubjectCardID) &&
+		a.Standalone == b.Standalone && a.Invalid == b.Invalid
 }
 
 func readingsOf(a Attempt) []Reading {

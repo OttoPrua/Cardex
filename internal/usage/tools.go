@@ -301,6 +301,9 @@ type toolEvent struct {
 
 type toolParser struct {
 	protocol         bool
+	inTurn           bool
+	openThread       bool
+	sawEnd           bool
 	byID             map[string]*callState
 	order            []*callState
 	pending          map[string][]*callState
@@ -324,10 +327,16 @@ func (p *toolParser) once(raw []byte) bool {
 func (p *toolParser) event(doc map[string]json.RawMessage, raw []byte) {
 	kind := jsonString(doc["type"])
 	switch kind {
-	case "thread.started", "turn.started":
+	case "thread.started":
 		p.protocol = true
+		p.openThread = true
+	case "turn.started":
+		p.protocol = true
+		p.inTurn = true
 	case "turn.completed":
 		p.protocol = true
+		p.inTurn = false
+		p.openThread = false
 		if p.turnCount < math.MaxInt64 {
 			p.turnCount++
 		}
@@ -348,6 +357,9 @@ func (p *toolParser) event(doc map[string]json.RawMessage, raw []byte) {
 		}
 		p.contentMessage(doc["message"])
 	case "result", "end":
+		p.sawEnd = true
+		p.inTurn = false
+		p.openThread = false
 		if n, ok := jsonInt(doc["num_turns"]); ok {
 			if !p.numTurnsSet {
 				p.numTurns = cloneInt(n)
@@ -759,7 +771,9 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 		}
 		out.UnclassifiedBPS = cloneInt(other * 10000 / calls)
 	}
-	if all.missing || out.Overflow {
+	out.streamCompleted = (p.sawTurn || p.sawEnd) && !p.inTurn && !p.openThread
+	out.interrupted = p.inTurn || (calls == 0 && (p.openThread || (!p.sawTurn && !p.sawEnd)))
+	if all.missing || out.Overflow || out.interrupted {
 		out.Coverage = CoveragePartial
 	} else {
 		out.Coverage = CoverageComplete

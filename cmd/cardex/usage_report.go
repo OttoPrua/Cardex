@@ -141,7 +141,7 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 	if err != nil {
 		return graph, err
 	}
-	pins := map[string]*usageReviewPin{}
+	attemptPins := map[string]*usageReviewPin{}
 	for _, event := range bindEvents {
 		if event.Type != model.ReviewSubjectEvent {
 			continue
@@ -157,7 +157,7 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		if _, isReview := reviewCards[cardID]; !isReview {
 			continue
 		}
-		observeUsageReviewPins(pins, cardID, []model.Event{event})
+		observeUsageReviewPins(attemptPins, attemptID, []model.Event{event})
 	}
 	var allBinds []usagepkg.ReviewBind
 	for _, event := range bindEvents {
@@ -168,9 +168,6 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 				continue
 			}
 			if _, isReview := reviewCards[reviewID]; !isReview {
-				continue
-			}
-			if pin := pins[reviewID]; pin != nil && pin.seen {
 				continue
 			}
 			var note struct {
@@ -203,9 +200,6 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 			if _, ok := reviewCards[reviewID]; !ok || event.Entity != "card:"+subject {
 				continue
 			}
-			if pin := pins[reviewID]; pin != nil && pin.seen {
-				continue
-			}
 			if subject != "" {
 				allBinds = append(allBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
 			}
@@ -216,18 +210,12 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 			continue
 		}
 		reviewID := card.ID
-		if pin := pins[reviewID]; pin != nil && pin.seen {
-			if pin.valid && pin.have && !pin.standalone && pin.subject != "" && pin.subject != reviewID {
-				allBinds = append(allBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: pin.subject})
-			}
-			continue
-		}
 		subject, _ := model.ReviewSubject(card)
 		if subject != "" && subject != reviewID && cardIDs[subject] {
 			allBinds = append(allBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
 		}
 	}
-	included := usageIncludedCards(cardsByID, allBinds, objective)
+	included, includedAttempts := usageIncludedCards(cardsByID, allBinds, attempts, attemptPins, objective)
 	for _, card := range cards {
 		if !included[card.ID] {
 			continue
@@ -243,7 +231,7 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		}
 	}
 	for _, attempt := range attempts {
-		if !included[attempt.Card] || !usageAttemptInRange(attempt.StartedAt, since, until) {
+		if (objective != "" && !includedAttempts[attempt.ID]) || !included[attempt.Card] || !usageAttemptInRange(attempt.StartedAt, since, until) {
 			continue
 		}
 		events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
@@ -255,6 +243,7 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 			Legacy:               &usagepkg.LegacyUsage{Tokens: attempt.Usage.Tokens, Source: attempt.Usage.Source, Confidence: attempt.Usage.Confidence},
 			AcceptanceDurationMS: recordedAcceptanceDuration(home, attempt, cardsByID[attempt.Card]),
 			ToolStream:           string(readUsageAttemptFile(home, attempt, "output.log")),
+			ReviewPin:            attemptPins[attempt.ID].toUsagePin(),
 		}
 		if attempt.StrictComparison() {
 			item.Evidence = usagepkg.EvidenceStrict
@@ -269,13 +258,17 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 	return graph, nil
 }
 
-func usageIncludedCards(cardsByID map[string]model.Card, binds []usagepkg.ReviewBind, objective string) map[string]bool {
+func usageIncludedCards(cardsByID map[string]model.Card, binds []usagepkg.ReviewBind, attempts []model.Attempt, attemptPins map[string]*usageReviewPin, objective string) (map[string]bool, map[string]bool) {
 	included := make(map[string]bool, len(cardsByID))
+	includedAttempts := make(map[string]bool, len(attempts))
 	if objective == "" {
 		for id := range cardsByID {
 			included[id] = true
 		}
-		return included
+		for _, attempt := range attempts {
+			includedAttempts[attempt.ID] = true
+		}
+		return included, includedAttempts
 	}
 	bindsByReview := map[string][]string{}
 	for _, bind := range binds {
@@ -328,6 +321,24 @@ func usageIncludedCards(cardsByID map[string]model.Card, binds []usagepkg.Review
 			return card.ID
 		}
 	}
+	attemptRoot := func(attempt model.Attempt) string {
+		card, ok := cardsByID[attempt.Card]
+		if !ok {
+			return ""
+		}
+		if card.Kind == model.KindReview {
+			if pin := attemptPins[attempt.ID]; pin != nil && pin.seen {
+				if !pin.valid || !pin.have || pin.standalone || pin.subject == "" || pin.subject == card.ID {
+					return ""
+				}
+				if _, ok := cardsByID[pin.subject]; !ok {
+					return ""
+				}
+				return walk(pin.subject, map[string]bool{card.ID: true})
+			}
+		}
+		return walk(attempt.Card, map[string]bool{})
+	}
 	for id := range cardsByID {
 		rootID := walk(id, map[string]bool{})
 		if rootID == "" {
@@ -337,7 +348,17 @@ func usageIncludedCards(cardsByID map[string]model.Card, binds []usagepkg.Review
 			included[id] = true
 		}
 	}
-	return included
+	for _, attempt := range attempts {
+		rootID := attemptRoot(attempt)
+		if rootID == "" {
+			continue
+		}
+		if root, ok := cardsByID[rootID]; ok && strings.TrimSpace(root.Objective) == objective {
+			includedAttempts[attempt.ID] = true
+			included[attempt.Card] = true
+		}
+	}
+	return included, includedAttempts
 }
 
 func uniqueUsageStrings(in []string) []string {
@@ -374,11 +395,24 @@ type usageReviewPin struct {
 	subject    string
 }
 
-func observeUsageReviewPins(pins map[string]*usageReviewPin, cardID string, events []model.Event) {
-	state := pins[cardID]
+func (p *usageReviewPin) toUsagePin() *usagepkg.ReviewPin {
+	if p == nil || !p.seen {
+		return nil
+	}
+	if !p.valid || !p.have {
+		return &usagepkg.ReviewPin{Invalid: true}
+	}
+	return &usagepkg.ReviewPin{
+		SubjectCardID: p.subject,
+		Standalone:    p.standalone,
+	}
+}
+
+func observeUsageReviewPins(pins map[string]*usageReviewPin, attemptID string, events []model.Event) {
+	state := pins[attemptID]
 	if state == nil {
 		state = &usageReviewPin{valid: true}
-		pins[cardID] = state
+		pins[attemptID] = state
 	}
 	for _, event := range events {
 		if event.Type != model.ReviewSubjectEvent {

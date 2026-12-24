@@ -489,6 +489,9 @@ func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
 	if err != nil || fresh.Status != model.CardRunning || len(questions) != 0 {
 		t.Fatalf("host mutated the card: status=%s questions=%d err=%v", fresh.Status, len(questions), err)
 	}
+	if receipt, ok := host.ReadCaptureFailure(home, id, attempt.PromptPath); ok {
+		t.Fatalf("local capture receipt should be cleaned after DB commit: %+v", receipt)
+	}
 }
 
 func TestManagedCaptureFailurePersistsAtomically(t *testing.T) {
@@ -586,6 +589,10 @@ func TestManagedCaptureFailurePersistsAtomically(t *testing.T) {
 	}
 	if ev, ok := eventType(events, "workspace_commit"); ok {
 		t.Fatalf("unexpected workspace_commit event: %+v", ev)
+	}
+	receipt, ok := host.ReadCaptureFailure(home, id, attempt.PromptPath)
+	if !ok || receipt.Error != "untracked product file" || receipt.Exit == nil || *receipt.Exit != 0 {
+		t.Fatalf("durable capture receipt missing after rollback: ok=%v receipt=%+v", ok, receipt)
 	}
 }
 

@@ -355,6 +355,28 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
+		commitEvents, eventErr := db.ListEvents(ctx, "attempt:"+attempt.ID)
+		if eventErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, eventErr, &first); err != nil {
+				return err
+			}
+			continue
+		}
+		captureDetail, captureFailed, commitSucceeded := commitCaptureState(commitEvents)
+		if !commitSucceeded {
+			if receipt, ok := host.ReadCaptureFailure(r.Home, attempt.ID, attempt.PromptPath); ok {
+				if !captureFailed {
+					captureDetail = receipt.Error
+					captureFailed = true
+				}
+				if attempt.ErrorClass == "" && receipt.ErrorClass != "" {
+					attempt.ErrorClass = receipt.ErrorClass
+				}
+				if attempt.ErrorExcerpt == "" && receipt.Excerpt != "" {
+					attempt.ErrorExcerpt = receipt.Excerpt
+				}
+			}
+		}
 		if attempt.ErrorClass == model.ErrorSubscriptionExhausted {
 			ch, err := db.GetChannel(ctx, attempt.Route.Channel)
 			if err == nil && (d == nil || d.Runner == model.RunnerGrok) {
@@ -374,20 +396,13 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
-		commitEvents, eventErr := db.ListEvents(ctx, "attempt:"+attempt.ID)
-		if eventErr != nil {
-			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, eventErr, &first); err != nil {
-				return err
-			}
-			continue
-		}
-		if detail, failed := commitCaptureFailure(commitEvents); failed {
+		if captureFailed {
 			// Acceptance must not run, and a clean executor exit must not pass
 			// or merge. Disposition still voids the card in every objective mode.
 			res := harvest.Result{
 				Outcome:    model.OutcomeViolation,
 				ErrorClass: attempt.ErrorClass,
-				Excerpt:    captureFailureExcerpt(detail, attempt.ErrorClass),
+				Excerpt:    captureFailureExcerpt(captureDetail, attempt.ErrorClass),
 			}
 			if err := r.deliver(ctx, db, &card, &attempt, res); err != nil {
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
@@ -582,25 +597,42 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 	return first
 }
 
-// commitCaptureFailure reports the latest workspace_commit error. A later
-// success receipt, including a clean review that records an empty head, wins.
+// commitCaptureFailure reports the latest workspace_commit or recovered
+// lost-host capture error. A later workspace_commit success receipt, including
+// a clean review that records an empty head, wins.
 func commitCaptureFailure(events []model.Event) (string, bool) {
-	var detail string
-	failed := false
-	for _, event := range events {
-		if event.Type != "workspace_commit" {
-			continue
-		}
-		var payload struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(event.Data, &payload) != nil {
-			continue
-		}
-		detail = strings.TrimSpace(payload.Error)
-		failed = detail != ""
-	}
+	detail, failed, _ := commitCaptureState(events)
 	return detail, failed
+}
+
+func commitCaptureState(events []model.Event) (detail string, failed, committed bool) {
+	for _, event := range events {
+		switch event.Type {
+		case "workspace_commit":
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(event.Data, &payload) != nil {
+				continue
+			}
+			detail = strings.TrimSpace(payload.Error)
+			failed = detail != ""
+			committed = !failed
+		case "host_lost":
+			var payload struct {
+				CaptureError string `json:"capture_error"`
+			}
+			if json.Unmarshal(event.Data, &payload) != nil {
+				continue
+			}
+			if msg := strings.TrimSpace(payload.CaptureError); msg != "" {
+				detail = msg
+				failed = true
+				committed = false
+			}
+		}
+	}
+	return detail, failed, committed
 }
 
 func captureFailureExcerpt(detail string, class model.ErrorClass) string {

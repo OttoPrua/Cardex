@@ -138,29 +138,55 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 				Data: json.RawMessage(`{"strict_token_budget":true,"usage":"unknown"}`)})
 		}
 		recovered := recoverLostHostOutput(ctx, db, home, current)
+		captureFail, hasCaptureFail := ReadCaptureFailure(home, current.ID, current.PromptPath)
 		current.EndedAt = now
 		if current.Usage.Source == "" && recovered.usage.Source != "" {
 			current.Usage = recovered.usage
+		}
+		if hasCaptureFail {
+			current.HeadCommit = ""
+			if current.Exit == nil && captureFail.Exit != nil {
+				exit := *captureFail.Exit
+				current.Exit = &exit
+			}
+			if current.ErrorClass == "" && captureFail.ErrorClass != "" {
+				current.ErrorClass = captureFail.ErrorClass
+			}
 		}
 		if current.ErrorClass == "" && recovered.class != "" {
 			current.ErrorClass = recovered.class
 		}
 		if current.ErrorExcerpt == "" {
-			if recovered.excerpt != "" {
+			switch {
+			case hasCaptureFail && captureFail.Excerpt != "":
+				current.ErrorExcerpt = captureFail.Excerpt
+			case hasCaptureFail:
+				current.ErrorExcerpt = trimExcerpt("Candidate capture failed: " + captureFail.Error)
+			case recovered.excerpt != "":
 				current.ErrorExcerpt = recovered.excerpt
-			} else {
+			default:
 				current.ErrorExcerpt = "host process exited before recording a result"
 			}
 		}
 		if err := db.UpdateAttempt(ctx, &current); err != nil {
 			return err
 		}
-		raw, err := json.Marshal(map[string]any{
+		payload := map[string]any{
 			"pid":           current.PID,
 			"tokens":        current.Usage.Tokens,
 			"source":        current.Usage.Source,
 			"usage_receipt": recovered.receipt,
-		})
+		}
+		if hasCaptureFail {
+			payload["capture_error"] = captureFail.Error
+			if captureFail.ErrorClass != "" {
+				payload["capture_error_class"] = string(captureFail.ErrorClass)
+			}
+			if captureFail.Exit != nil {
+				payload["capture_exit"] = *captureFail.Exit
+			}
+		}
+		raw, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}

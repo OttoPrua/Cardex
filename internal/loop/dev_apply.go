@@ -205,13 +205,11 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		}
 		if dec.Action == ActionVoid {
 			if attempt.ErrorClass == model.ErrorQuotaHit {
-				ch, ok := st.snap.channel(attempt.Route.Channel)
-				if !ok {
-					return fmt.Errorf("quota_hit channel %s missing", attempt.Route.Channel)
-				}
-				if ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "" {
-					if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
-						return err
+				if ch, ok := st.snap.channel(attempt.Route.Channel); ok {
+					if ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "" {
+						if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
+							return err
+						}
 					}
 				}
 			}

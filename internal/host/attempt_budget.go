@@ -230,11 +230,11 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 	if reason != "" {
 		return stop(reason, known)
 	}
-	return finishWithStrictBudget(ctx, db, &a, card, capture.Bytes(), 0, runner.Fake{}, nil, nil, false, "", &spent)
+	return finishWithStrictBudget(ctx, db, attemptDir, &a, card, capture.Bytes(), 0, runner.Fake{}, nil, nil, false, "", &spent)
 }
 
-func finishWithStrictBudget(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, strictCharge *int64) error {
-	if err := finish(ctx, db, attempt, card, output, code, r, prior, driveErr, timedOut, goalStatus, false); err != nil {
+func finishWithStrictBudget(ctx context.Context, db *store.Store, attemptDir string, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, strictCharge *int64) error {
+	if err := finish(ctx, db, attemptDir, attempt, card, output, code, r, prior, driveErr, timedOut, goalStatus, false); err != nil {
 		return err
 	}
 	return settleClaimedStrictBudget(ctx, db, *attempt, strictCharge)

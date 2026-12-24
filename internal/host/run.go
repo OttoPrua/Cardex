@@ -787,10 +787,10 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	unknownBillingEndpoint := hasUnknownBillingEndpoint(channel, wrapped.Env)
 	if err := capture.Close(); err != nil {
-		_ = finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
+		_ = finish(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
 		return err
 	}
-	return finish(ctx, db, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
+	return finish(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
 }
 
 func hasUnknownBillingEndpoint(channel model.Channel, env []string) bool {
@@ -1004,7 +1004,81 @@ func handoffReview(ctx context.Context, db *store.Store, attempt *model.Attempt,
 	return nil
 }
 
-func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, unknownBillingEndpoint bool) error {
+const captureFailureName = "capture-failure.json"
+
+// CaptureFailure is a durable local receipt written when workspace capture
+// fails so lost-host reconciliation and harvest still block acceptance if the
+// finish database transaction rolls back.
+type CaptureFailure struct {
+	Error      string           `json:"error"`
+	ErrorClass model.ErrorClass `json:"error_class,omitempty"`
+	Exit       *int             `json:"exit,omitempty"`
+	Excerpt    string           `json:"excerpt,omitempty"`
+}
+
+// ReadCaptureFailure reads a persisted local capture-failure receipt for an attempt.
+func ReadCaptureFailure(home, attemptID, promptPath string) (CaptureFailure, bool) {
+	if strings.TrimSpace(home) == "" || strings.TrimSpace(attemptID) == "" {
+		return CaptureFailure{}, false
+	}
+	dir := roots.AttemptDir(home, attemptID, promptPath)
+	raw, err := os.ReadFile(filepath.Join(dir, captureFailureName))
+	if err != nil {
+		return CaptureFailure{}, false
+	}
+	var receipt CaptureFailure
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return CaptureFailure{}, false
+	}
+	receipt.Error = strings.TrimSpace(receipt.Error)
+	if receipt.Error == "" {
+		return CaptureFailure{}, false
+	}
+	return receipt, true
+}
+
+func persistCaptureFailure(attemptDir string, receipt CaptureFailure) error {
+	if strings.TrimSpace(attemptDir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(attemptDir, ".capture-failure-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(raw)
+	serr := f.Sync()
+	cerr := f.Close()
+	if err := errors.Join(werr, serr, cerr); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(attemptDir, captureFailureName)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func removeCaptureFailure(attemptDir string) error {
+	if strings.TrimSpace(attemptDir) == "" {
+		return nil
+	}
+	err := os.Remove(filepath.Join(attemptDir, captureFailureName))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, unknownBillingEndpoint bool) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
@@ -1114,6 +1188,7 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 		finishEvent["drive_error"] = driveErr.Error()
 	}
 	var commitEvent any
+	var receiptErr error
 	if commitErr != nil {
 		errText := trimExcerpt(commitErr.Error())
 		if errText == "" {
@@ -1124,10 +1199,17 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 			"error_class": string(attempt.ErrorClass),
 			"exit":        code,
 		}
+		exitCopy := code
+		receiptErr = persistCaptureFailure(attemptDir, CaptureFailure{
+			Error:      errText,
+			ErrorClass: attempt.ErrorClass,
+			Exit:       &exitCopy,
+			Excerpt:    attempt.ErrorExcerpt,
+		})
 	} else {
 		commitEvent = map[string]string{"head": head}
 	}
-	return db.WithWriteTx(writeCtx, func(tx context.Context) error {
+	txErr := db.WithWriteTx(writeCtx, func(tx context.Context) error {
 		if err := db.UpdateAttempt(tx, attempt); err != nil {
 			return err
 		}
@@ -1136,6 +1218,13 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 		}
 		return insertEvent(tx, db, attempt.ID, "workspace_commit", commitEvent)
 	})
+	if txErr == nil && commitErr != nil {
+		_ = removeCaptureFailure(attemptDir)
+	}
+	if txErr != nil && receiptErr != nil {
+		return errors.Join(txErr, receiptErr)
+	}
+	return txErr
 }
 
 func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cause error) error {

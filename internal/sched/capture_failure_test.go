@@ -2,18 +2,23 @@ package sched
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
 func TestCaptureFailureDisposition(t *testing.T) {
@@ -449,4 +454,351 @@ func assertCaptured(t *testing.T, db *store.Store, home, repo, kept, head string
 			t.Fatal("quota pool was not observed")
 		}
 	}
+}
+
+type captureFailWorkspace struct {
+	head string
+	err  error
+}
+
+func (m *captureFailWorkspace) Commit(context.Context, string, string) (string, error) {
+	return "", errors.New("unexpected fallback Commit")
+}
+
+func (m *captureFailWorkspace) CommitCandidate(context.Context, string, string, string, string, string, bool) (string, error) {
+	return m.head, m.err
+}
+
+func (m *captureFailWorkspace) Create(context.Context, workspace.CreateRequest) (workspace.Worktree, error) {
+	return workspace.Worktree{}, errors.New("not used")
+}
+
+func (m *captureFailWorkspace) Diff(context.Context, string, string) (workspace.Diff, error) {
+	return workspace.Diff{}, errors.New("not used")
+}
+
+func (m *captureFailWorkspace) Remove(context.Context, string) error { return errors.New("not used") }
+
+func (m *captureFailWorkspace) BlockPush(context.Context, string) error {
+	return errors.New("not used")
+}
+
+func findDeadPID(t *testing.T) int {
+	t.Helper()
+	for pid := 1_000_000; pid < 1_000_400; pid++ {
+		if host.SignalProcess(pid, 0) == syscall.ESRCH {
+			return pid
+		}
+	}
+	t.Fatal("no dead pid available")
+	return 0
+}
+
+func TestCaptureFailureCommitWriteRollbackReconcileAndHarvest(t *testing.T) {
+	cases := []struct {
+		name      string
+		exitCode  int
+		output    string
+		wantClass model.ErrorClass
+		wantNote  string
+	}{
+		{
+			name:     "clean exit",
+			exitCode: 0,
+			output:   "ok\n",
+		},
+		{
+			name:      "quota hit",
+			exitCode:  3,
+			output:    "{\"type\":\"error\",\"message\":\"error: quota exceeded\"}\n",
+			wantClass: model.ErrorQuotaHit,
+			wantNote:  "quota exceeded",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, db, repo, obj := dispositionHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			ch := model.Channel{
+				ID: "ch-fake", Runner: model.RunnerFake, Family: "fake-fam", SourceGroup: "fake-fam",
+				Models: []string{"fake"}, Concurrency: 4, Health: model.HealthOK, Tier: model.TierT2,
+			}
+			if err := db.CreateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			card := devCard(obj, "c-rollback")
+			card.Status = model.CardRunning
+			card.Sandbox = "off"
+			card.Budget = model.Budget{SoftTokens: 1, HardTokens: 100}
+			card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			const attemptID = "a-rollback"
+			dir := roots.AttemptDirFor(home, attemptID)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "hard-duration"), []byte("30s"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			scriptRaw, err := json.Marshal(map[string]any{
+				"attempts": map[string]any{
+					"0": map[string]any{
+						"output":    tc.output,
+						"exit_code": tc.exitCode,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "script.json"), scriptRaw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			promptPath := filepath.Join(dir, "prompt.md")
+			if err := os.WriteFile(promptPath, []byte("normal task\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			head := rev(t, repo, "HEAD")
+			attempt := model.Attempt{
+				ID: attemptID, Card: card.ID, Index: 0,
+				Route:      model.Route{Channel: ch.ID, Model: "fake"},
+				Worktree:   repo,
+				BaseCommit: head,
+				PromptPath: promptPath,
+			}
+			if err := db.CreateAttempt(ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+			kept := filepath.Join(repo, "untracked-capture.txt")
+			if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			dbPath := filepath.Join(home, "cardex.db")
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rawDB.Close() })
+			if _, err := rawDB.ExecContext(ctx, `
+				CREATE TRIGGER fail_workspace_commit_insert
+				BEFORE INSERT ON events
+				WHEN NEW.event_type = 'workspace_commit'
+				BEGIN
+					SELECT RAISE(ABORT, 'injected workspace_commit write failure');
+				END;
+			`); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			mgr := &captureFailWorkspace{head: "should-not-stick", err: errors.New("untracked product file")}
+			runErr := host.Run(host.WithWorkspace(ctx, mgr), home, attemptID)
+			if runErr == nil || !strings.Contains(runErr.Error(), "injected workspace_commit write failure") {
+				t.Fatalf("host.Run error = %v, want injected workspace_commit write failure", runErr)
+			}
+
+			afterRun := mustAttempt(t, db, attemptID)
+			if afterRun.Exit != nil || !afterRun.EndedAt.IsZero() || afterRun.HeadCommit != "" || afterRun.Outcome != "" {
+				t.Fatalf("attempt finish was not rolled back: %+v", afterRun)
+			}
+			afterRun.PID = findDeadPID(t)
+			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
+				t.Fatal(err)
+			}
+
+			r := New(home)
+			launches := 0
+			r.Launch = func(context.Context, string, string) (int, error) {
+				launches++
+				return 0, nil
+			}
+			r.Engine = func(ctx context.Context, id string) error {
+				return loop.DevStep(ctx, id)
+			}
+			if err := r.Tick(ctx); err != nil {
+				events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+				t.Fatalf("tick after host exit: %v events=%s", err, tickErrorText(events))
+			}
+			if err := r.Tick(ctx); err != nil {
+				events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+				t.Fatalf("second tick: %v events=%s", err, tickErrorText(events))
+			}
+
+			if launches != 0 {
+				t.Fatalf("capture failure launched %d attempts", launches)
+			}
+			if rev(t, repo, "HEAD") != head {
+				t.Fatal("capture failure moved HEAD")
+			}
+			if body, err := os.ReadFile(kept); err != nil || string(body) != "preserve\n" {
+				t.Fatalf("checkout not preserved: %q %v", body, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+				t.Fatalf("acceptance ran after rolled-back capture failure: %v", err)
+			}
+			gotCard := mustCard(t, db, card.ID)
+			if gotCard.Status != model.CardNeedsInput {
+				t.Fatalf("card status = %s, want needs_input", gotCard.Status)
+			}
+			gotAttempt := mustAttempt(t, db, attemptID)
+			if gotAttempt.Outcome != model.OutcomeViolation || gotAttempt.HeadCommit != "" ||
+				gotAttempt.Exit == nil || *gotAttempt.Exit != tc.exitCode || gotAttempt.ErrorClass != tc.wantClass {
+				t.Fatalf("attempt = %+v", gotAttempt)
+			}
+
+			events, err := db.ListEvents(ctx, "attempt:"+attemptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disposed := 0
+			lostCapture := false
+			for _, event := range events {
+				switch event.Type {
+				case "dev_disposed":
+					disposed++
+				case "host_lost":
+					if strings.Contains(string(event.Data), "untracked product file") {
+						lostCapture = true
+					}
+				}
+			}
+			if disposed != 1 {
+				t.Fatalf("dev_disposed count = %d, want 1", disposed)
+			}
+			if !lostCapture {
+				t.Fatalf("host_lost omitted capture failure diagnostic: %+v", events)
+			}
+
+			questions, err := db.ListQuestions(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := 0
+			text := ""
+			for _, question := range questions {
+				if question.Answer != "" || question.Scope != card.ID {
+					continue
+				}
+				open++
+				text = question.Text
+			}
+			if open != 1 || !strings.Contains(text, "Candidate capture failed") || !strings.Contains(text, "untracked product file") {
+				t.Fatalf("questions = %+v", questions)
+			}
+			if tc.wantClass != "" && !strings.Contains(text, string(tc.wantClass)) {
+				t.Fatalf("question omitted error class: %s", text)
+			}
+			if tc.wantNote != "" && !strings.Contains(text, tc.wantNote) {
+				t.Fatalf("question omitted executor error: %s", text)
+			}
+			if tc.wantNote == "" && strings.Contains(text, "Executor error:") {
+				t.Fatalf("clean exit capture question had redundant executor error: %s", text)
+			}
+			if tc.wantClass == model.ErrorQuotaHit {
+				pool := quota.PoolForChannel(home, ch)
+				if !quota.ActiveExhaustion(home, pool, time.Now()).Blocks(pool, "fake") {
+					t.Fatal("quota pool was not observed after rolled-back capture failure")
+				}
+				assertUnknownResetQuotaBlock(t, db, ch.ID, 1)
+			}
+		})
+	}
+}
+
+func TestCaptureFailureDeletedChannelBetweenQuotaHitAndHarvest(t *testing.T) {
+	ctx, home, db, repo, obj := dispositionHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	seedRoutes(t, db)
+
+	card := devCard(obj, "c-deleted-ch")
+	card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+	exit := 3
+	attempt := model.Attempt{
+		ID: "a-deleted-ch", Route: model.Route{Channel: "cha", Model: "model-a"},
+		ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "quota exceeded", Exit: &exit,
+	}
+	head := rev(t, repo, "HEAD")
+	finishHarvest(t, db, home, repo, card, attempt, "", "quota exceeded\n", false, nil)
+	kept := filepath.Join(repo, "untracked-capture.txt")
+	if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"error":       "untracked file left in checkout",
+		"error_class": string(model.ErrorQuotaHit),
+		"exit":        exit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:a-deleted-ch", Type: "workspace_commit", Data: raw}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteChannel(ctx, "cha"); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatalf("first harvest with deleted channel: %v", err)
+	}
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatalf("second harvest with deleted channel: %v", err)
+	}
+
+	if rev(t, repo, "HEAD") != head {
+		t.Fatal("capture failure moved HEAD")
+	}
+	if body, err := os.ReadFile(kept); err != nil || string(body) != "preserve\n" {
+		t.Fatalf("checkout not preserved: %q %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+		t.Fatalf("acceptance ran on capture failure: %v", err)
+	}
+	if got := mustCard(t, db, card.ID); got.Status != model.CardNeedsInput {
+		t.Fatalf("card status = %s, want needs_input", got.Status)
+	}
+	gotAttempt := mustAttempt(t, db, attempt.ID)
+	if gotAttempt.Outcome != model.OutcomeViolation || gotAttempt.ErrorClass != model.ErrorQuotaHit || gotAttempt.HeadCommit != "" {
+		t.Fatalf("attempt = %+v", gotAttempt)
+	}
+	questions, err := db.ListQuestions(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := 0
+	text := ""
+	for _, question := range questions {
+		if question.Answer != "" || question.Scope != card.ID {
+			continue
+		}
+		open++
+		text = question.Text
+	}
+	if open != 1 ||
+		!strings.Contains(text, "Candidate capture failed") ||
+		!strings.Contains(text, "untracked file left in checkout") ||
+		!strings.Contains(text, string(model.ErrorQuotaHit)) ||
+		!strings.Contains(text, "quota exceeded") {
+		t.Fatalf("questions = %+v", questions)
+	}
+	events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disposed := 0
+	for _, event := range events {
+		if event.Type == "dev_disposed" {
+			disposed++
+		}
+	}
+	if disposed != 1 {
+		t.Fatalf("dev_disposed count = %d, want 1", disposed)
+	}
+	assertUnknownResetQuotaBlock(t, db, "cha", 0)
 }

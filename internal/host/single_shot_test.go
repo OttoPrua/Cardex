@@ -88,9 +88,26 @@ func setupSingleShot(t *testing.T, limit time.Duration, script string) singleSho
 	return f
 }
 
+func truePath(t *testing.T) string {
+	t.Helper()
+	for _, path := range []string{"/usr/bin/true", "/bin/true"} {
+		info, err := os.Stat(path)
+		if err == nil && !info.IsDir() {
+			return path
+		}
+	}
+	path, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func awaitSingleShotFile(t *testing.T, path string) {
 	t.Helper()
-	end := time.Now().Add(2 * time.Second)
+	// Race-instrumented supervisor startup can exceed a couple of seconds when
+	// the host suite is busy. Success still returns as soon as the file exists.
+	end := time.Now().Add(15 * time.Second)
 	for time.Now().Before(end) {
 		if _, err := os.Stat(path); err == nil {
 			return
@@ -117,14 +134,16 @@ func singleShotExitLabel(r model.SingleShotExit) string {
 }
 
 func TestSingleShotHostDeadlineReapsGroup(t *testing.T) {
-	const limit = 300 * time.Millisecond
+	// The budget has to outlast supervisor startup under -race, and the
+	// background child has to outlast that budget so the deadline reaps it.
+	const limit = 2 * time.Second
 	f := setupSingleShot(t, limit, `
 printf '%s\n' "$@" > requested-argv
-(sleep 0.650; : > child-after-deadline) </dev/null >/dev/null 2>&1 &
+(sleep 8; : > child-after-deadline) </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$!" > child-pid
 wait
 `)
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- host.Run(ctx, f.home, f.a.ID) }()
@@ -342,7 +361,7 @@ func TestSingleShotHostNoSpawnBeforeDurableSupervisorGate(t *testing.T) {
 
 func TestSingleShotHostRecoveryDoesNotSignalUnownedGroup(t *testing.T) {
 	f := setupSingleShot(t, 2*time.Second, "exit 0\n")
-	deadHost := exec.Command("/bin/true")
+	deadHost := exec.Command(truePath(t))
 	if err := deadHost.Run(); err != nil {
 		t.Fatal(err)
 	}

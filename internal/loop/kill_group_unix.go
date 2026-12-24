@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/proc"
 )
 
@@ -17,6 +18,6 @@ func prepareAcceptanceCmdGroup(cmd *exec.Cmd) {
 		if cmd.Process == nil {
 			return nil
 		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		return host.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
 	}
 }

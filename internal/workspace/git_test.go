@@ -1318,6 +1318,79 @@ func TestCommitCandidatePreservesGlobalAutocrlf(t *testing.T) {
 	}
 }
 
+func TestCommitCandidateLocalEolResetAndGitConfigEnv(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	globalCfg := filepath.Join(globalDir, "gitconfig")
+	if err := os.WriteFile(globalCfg, []byte("[core]\n\teol = crlf\n\tsafecrlf = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	gitRun(t, repo, "config", "--local", "core.eol", "")
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* text\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "-c", "core.safecrlf=false", "add", ".gitattributes")
+	gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "enable text attr")
+
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "eol-reset", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// GIT_CONFIG only affects git-config(1), not git worktree add or git add.
+	// readSafeLineEndingConfig must ignore it so it matches normal Git precedence.
+	gitConfigOnly := filepath.Join(globalDir, "git-config-only")
+	if err := os.WriteFile(gitConfigOnly, []byte("[core]\n\tautocrlf = true\n\teol = crlf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG", gitConfigOnly)
+
+	gotArgs := readSafeLineEndingConfig(ctx, wt.Path)
+	joined := strings.Join(gotArgs, " ")
+	if strings.Contains(joined, "core.eol=crlf") || strings.Contains(joined, "core.autocrlf") {
+		t.Fatalf("readSafeLineEndingConfig leaked overridden global or GIT_CONFIG setting: %q", joined)
+	}
+	if joined != "-c core.safecrlf=true" {
+		t.Fatalf("readSafeLineEndingConfig = %q, want %q", joined, "-c core.safecrlf=true")
+	}
+
+	if runtime.GOOS == "windows" {
+		// On Windows, native EOL is CRLF, so an LF file under * text + core.safecrlf=true
+		// fails even with native git add.
+		return
+	}
+
+	// Verify native git add succeeds on an LF file with local core.eol="" reset.
+	if err := os.WriteFile(filepath.Join(repo, "native-lf.txt"), []byte("a\nb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", "native-lf.txt")
+
+	// CommitCandidate must match native git add and capture an LF file cleanly.
+	if err := os.WriteFile(filepath.Join(wt.Path, "candidate-lf.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture lf after local eol reset", false)
+	if err != nil || head == "" || head == wt.BaseCommit {
+		t.Fatalf("CommitCandidate failed despite local core.eol reset: head=%q err=%v", head, err)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":candidate-lf.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("line1\nline2\n")) {
+		t.Fatalf("unexpected blob content: %q", blob)
+	}
+}
+
 func TestCommitCandidatePreservesNumericGlobalAutocrlf(t *testing.T) {
 	ctx := context.Background()
 	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
@@ -1642,8 +1715,14 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		if err == nil || head != "" {
 			t.Fatalf("expected ignored .gitmodules refusal, got head=%q err=%v", head, err)
 		}
-		if !strings.Contains(err.Error(), "bare_gitlink") || !strings.Contains(err.Error(), ".gitmodules") {
-			t.Fatalf("expected undeclared candidate-tree gitlink error, got: %v", err)
+		if !strings.Contains(err.Error(), "nested_git_repo") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected nested_git_repo/.gitmodules refusal before staging, got: %v", err)
+		}
+		if staged := gitOut(t, wt.Path, "ls-files", "--stage", "--", "ignored-sub"); staged != "" {
+			t.Fatalf("refusal mutated worktree index with gitlink entry: %q", staged)
+		}
+		if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+			t.Fatalf("HEAD moved on ignored .gitmodules refusal: %s -> %s", wt.BaseCommit, got)
 		}
 	})
 
@@ -1674,6 +1753,133 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture declared submodule", false)
 		if err != nil || head == "" {
 			t.Fatalf("declared submodule was rejected: head=%q err=%v", head, err)
+		}
+	})
+
+	t.Run("pre-staged submodule with pending new or modified gitmodules is allowed", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-prestaged-valid", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		makeSub := func(rel string) {
+			t.Helper()
+			dir := filepath.Join(wt.Path, filepath.FromSlash(rel))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, dir, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(dir, "lib.txt"), []byte(rel+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, dir, "add", "lib.txt")
+			gitRun(t, dir, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "init "+rel)
+		}
+
+		// Case 1: author pre-staged vendor/sub and created an untracked .gitmodules.
+		makeSub("vendor/sub")
+		gitRun(t, wt.Path, "add", "vendor/sub")
+		gm1 := "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head1, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture prestaged sub with new gitmodules", false)
+		if err != nil || head1 == "" || head1 == wt.BaseCommit {
+			t.Fatalf("pre-staged submodule with untracked .gitmodules was rejected: head=%q err=%v", head1, err)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", head1, "--", ".gitmodules"); !strings.HasPrefix(entry, "100644 ") {
+			t.Fatalf("expected .gitmodules in candidate tree, got %q", entry)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", head1, "--", "vendor/sub"); !strings.HasPrefix(entry, "160000 ") {
+			t.Fatalf("expected vendor/sub gitlink in candidate tree, got %q", entry)
+		}
+
+		// Case 2: author pre-staged vendor/sub2 and modified tracked .gitmodules without staging it.
+		makeSub("vendor/sub2")
+		gitRun(t, wt.Path, "add", "vendor/sub2")
+		gm2 := gm1 + "[submodule \"vendor/sub2\"]\n\tpath = vendor/sub2\n\turl = https://example.invalid/sub2.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head2, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, head1, "capture prestaged sub2 with modified gitmodules", false)
+		if err != nil || head2 == "" || head2 == head1 {
+			t.Fatalf("pre-staged submodule with modified .gitmodules was rejected: head=%q err=%v", head2, err)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", head2, "--", "vendor/sub2"); !strings.HasPrefix(entry, "160000 ") {
+			t.Fatalf("expected vendor/sub2 gitlink in candidate tree, got %q", entry)
+		}
+	})
+
+	t.Run("symlink or oversized gitmodules in index cannot authorize a gitlink", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-symlink-gm", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify loadIndexDeclaredSubmodules ignores 120000 symlink entries without invoking git show.
+		symlinkGit := func(args ...string) (string, error) {
+			return "120000 0123456789abcdef0123456789abcdef01234567 0\t.gitmodules\x00", nil
+		}
+		showCalled := false
+		failShowCmd := func(cmdCtx context.Context, args ...string) *exec.Cmd {
+			showCalled = true
+			return optionalGit(cmdCtx, wt.Path, args...)
+		}
+		subs, err := loadIndexDeclaredSubmodules(ctx, wt.Path, symlinkGit, failShowCmd)
+		if err != nil || len(subs) != 0 || showCalled {
+			t.Fatalf("loadIndexDeclaredSubmodules did not ignore 120000 symlink: subs=%v err=%v showCalled=%v", subs, err, showCalled)
+		}
+
+		// Stage a gitlink and an oversized regular .gitmodules blob in the index and verify bounded rejection.
+		nested := filepath.Join(wt.Path, "symsub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "a.txt"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "a.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "inner")
+		gitRun(t, wt.Path, "add", "symsub")
+
+		bigCmd := exec.Command("git", "-C", wt.Path, "hash-object", "-w", "--stdin")
+		bigCmd.Stdin = strings.NewReader("# " + strings.Repeat("x", maxGitmodulesBytes+128) + "\n")
+		bigOut, err := bigCmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigOID := strings.TrimSpace(string(bigOut))
+		gitRun(t, wt.Path, "update-index", "--add", "--cacheinfo", "100644,"+bigOID+",.gitmodules")
+		// Checkout the oversized .gitmodules so it is not listed as deleted in stageNames.
+		gitRun(t, wt.Path, "checkout-index", "-f", "--", ".gitmodules")
+
+		idxGit := func(args ...string) (string, error) {
+			out, err := optionalGit(ctx, wt.Path, args...).Output()
+			return string(out), err
+		}
+		idxCmd := func(cmdCtx context.Context, args ...string) *exec.Cmd {
+			return optionalGit(cmdCtx, wt.Path, args...)
+		}
+		if _, err := loadIndexDeclaredSubmodules(ctx, wt.Path, idxGit, idxCmd); err == nil || !strings.Contains(err.Error(), ".gitmodules could not be read safely") {
+			t.Fatalf("loadIndexDeclaredSubmodules did not enforce byte limit: %v", err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture oversized index gitmodules", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected oversized index .gitmodules refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), ".gitmodules could not be read safely") {
+			t.Fatalf("expected bounded .gitmodules error, got: %v", err)
 		}
 	})
 }

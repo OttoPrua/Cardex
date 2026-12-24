@@ -572,10 +572,13 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		return "", fmt.Errorf("workspace: checkout does not belong to the project")
 	}
 	lineEndingConfig := readSafeLineEndingConfig(ctx, path)
-	command := func(args ...string) *exec.Cmd {
-		cmd := optionalGitWithConfig(ctx, path, lineEndingConfig, args...)
+	commandWithCtx := func(cmdCtx context.Context, args ...string) *exec.Cmd {
+		cmd := optionalGitWithConfig(cmdCtx, path, lineEndingConfig, args...)
 		cmd.Env = append(cmd.Env, "GIT_GRAFT_FILE="+os.DevNull)
 		return cmd
+	}
+	command := func(args ...string) *exec.Cmd {
+		return commandWithCtx(ctx, args...)
 	}
 	gitWithStdin := func(stdin string, args ...string) (string, error) {
 		cmd := command(args...)
@@ -661,22 +664,9 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		return false
 	}
 	var (
-		worktreeSubmodules map[string]bool
-		worktreeLoaded     bool
 		baseGitlinks       map[string]bool
 		baseGitlinksLoaded bool
 	)
-	isWorktreeDeclaredSubmodule := func(rel string) (bool, error) {
-		if !worktreeLoaded {
-			var err error
-			worktreeSubmodules, err = loadDeclaredSubmodules(ctx, path)
-			if err != nil {
-				return false, err
-			}
-			worktreeLoaded = true
-		}
-		return worktreeSubmodules[normalizeSubmodulePath(rel)], nil
-	}
 	isBaseGitlink := func(rel string) (bool, error) {
 		if !baseGitlinksLoaded {
 			raw, err := git("ls-tree", "-r", "-z", base)
@@ -697,38 +687,60 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		}
 		return baseGitlinks[normalizeSubmodulePath(rel)], nil
 	}
-	checkIndex := func() error {
-		var indexSubmodules map[string]bool
-		indexSubmodulesLoaded := false
-		isIndexDeclaredSubmodule := func(rel string) (bool, error) {
-			if !indexSubmodulesLoaded {
+	newIndexDeclaredSubmodule := func() func(string) (bool, error) {
+		var (
+			submodules map[string]bool
+			loaded     bool
+		)
+		return func(rel string) (bool, error) {
+			if !loaded {
 				var err error
-				indexSubmodules, err = loadIndexDeclaredSubmodules(ctx, path, git)
+				submodules, err = loadIndexDeclaredSubmodules(ctx, path, git, commandWithCtx)
 				if err != nil {
 					return false, err
 				}
-				indexSubmodulesLoaded = true
+				loaded = true
 			}
-			return indexSubmodules[normalizeSubmodulePath(rel)], nil
+			return submodules[normalizeSubmodulePath(rel)], nil
 		}
+	}
+	newWorktreeDeclaredSubmodule := func() func(string) (bool, error) {
+		var (
+			submodules map[string]bool
+			loaded     bool
+		)
+		return func(rel string) (bool, error) {
+			if !loaded {
+				var err error
+				submodules, err = loadDeclaredSubmodules(ctx, path)
+				if err != nil {
+					return false, err
+				}
+				loaded = true
+			}
+			return submodules[normalizeSubmodulePath(rel)], nil
+		}
+	}
+	inspectIndex := func() ([]string, error) {
 		// Candidate capture must not finish an outstanding Git operation or
 		// turn conflicts into staged product changes.
 		for _, state := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"} {
 			if _, err := os.Lstat(filepath.Join(admin, state)); !os.IsNotExist(err) {
-				return fmt.Errorf("workspace: candidate has an unfinished Git operation")
+				return nil, fmt.Errorf("workspace: candidate has an unfinished Git operation")
 			}
 		}
 		unmerged, err := git("ls-files", "--unmerged", "-z")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unmerged != "" {
-			return fmt.Errorf("workspace: candidate index has unresolved entries")
+			return nil, fmt.Errorf("workspace: candidate index has unresolved entries")
 		}
 		staged, err := git("ls-files", "--stage", "-z")
 		if err != nil {
-			return err
+			return nil, err
 		}
+		var gitlinks []string
 		for entry := range strings.SplitSeq(staged, "\x00") {
 			if entry == "" {
 				continue
@@ -739,23 +751,28 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			}
 			root, _, _ := strings.Cut(name, "/")
 			if receipt(root) {
-				return fmt.Errorf("workspace: runtime receipt already tracked or staged in the candidate index")
+				return nil, fmt.Errorf("workspace: runtime receipt already tracked or staged in the candidate index")
 			}
 			mode, _, _ := strings.Cut(header, " ")
 			if mode == "160000" {
-				rel := normalizeSubmodulePath(name)
-				declared, err := isIndexDeclaredSubmodule(rel)
+				gitlinks = append(gitlinks, normalizeSubmodulePath(name))
+			}
+		}
+		return gitlinks, nil
+	}
+	verifyStagedGitlinks := func(gitlinks []string, isDeclared func(string) (bool, error)) error {
+		for _, rel := range gitlinks {
+			declared, err := isDeclared(rel)
+			if err != nil {
+				return err
+			}
+			if !declared {
+				preexisting, err := isBaseGitlink(rel)
 				if err != nil {
 					return err
 				}
-				if !declared {
-					preexisting, err := isBaseGitlink(rel)
-					if err != nil {
-						return err
-					}
-					if !preexisting {
-						return fmt.Errorf("workspace: candidate capture refused: kind=bare_gitlink: gitlink %q (mode 160000) is not declared in .gitmodules", redactRelPath(rel))
-					}
+				if !preexisting {
+					return fmt.Errorf("workspace: candidate capture refused: kind=bare_gitlink: gitlink %q (mode 160000) is not declared in .gitmodules", redactRelPath(rel))
 				}
 			}
 		}
@@ -771,7 +788,8 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		}
 		return nil
 	}
-	if err := checkIndex(); err != nil {
+	stagedGitlinks, err := inspectIndex()
+	if err != nil {
 		return "", err
 	}
 	if err := checkTree(head); err != nil {
@@ -790,6 +808,9 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	}
 	exclusions := []string{":(top,icase,exclude,literal).cardex-result.md", ":(top,icase,exclude,literal).cardex-strong-references.json"}
 	if review {
+		if err := verifyStagedGitlinks(stagedGitlinks, newIndexDeclaredSubmodule()); err != nil {
+			return "", err
+		}
 		args := append([]string{"status", "--porcelain", "--untracked-files=all", "--", "."}, exclusions...)
 		status, err := git(args...)
 		if err != nil {
@@ -824,8 +845,19 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		stage.WriteString(name)
 		stage.WriteByte(0)
 	}
+	// Determine the effective .gitmodules that will exist in the candidate
+	// index after staging stageNames: only consult the worktree .gitmodules
+	// when it is being staged/modified/deleted; otherwise consult the current
+	// index entry so an ignored untracked .gitmodules cannot authorize capture.
+	pendingDeclaredSubmodule := newIndexDeclaredSubmodule()
+	if seen[".gitmodules"] {
+		pendingDeclaredSubmodule = newWorktreeDeclaredSubmodule()
+	}
+	if err := verifyStagedGitlinks(stagedGitlinks, pendingDeclaredSubmodule); err != nil {
+		return "", err
+	}
 	if len(stageNames) > 0 {
-		if err := rejectUndeclaredNestedRepos(path, stageNames, isWorktreeDeclaredSubmodule); err != nil {
+		if err := rejectUndeclaredNestedRepos(path, stageNames, pendingDeclaredSubmodule); err != nil {
 			return "", err
 		}
 		if err := ensureCandidateCleanFilters(path, stageNames, gitWithStdin, command); err != nil {
@@ -837,7 +869,11 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			return "", err
 		}
 	}
-	if err := checkIndex(); err != nil {
+	postStageGitlinks, err := inspectIndex()
+	if err != nil {
+		return "", err
+	}
+	if err := verifyStagedGitlinks(postStageGitlinks, newIndexDeclaredSubmodule()); err != nil {
 		return "", err
 	}
 	rawTree, err := git("write-tree")
@@ -1048,6 +1084,7 @@ func loadIndexDeclaredSubmodules(
 	ctx context.Context,
 	worktree string,
 	git func(args ...string) (string, error),
+	commandWithCtx func(cmdCtx context.Context, args ...string) *exec.Cmd,
 ) (map[string]bool, error) {
 	entry, err := git("ls-files", "--stage", "-z", "--", ".gitmodules")
 	if err != nil {
@@ -1056,14 +1093,50 @@ func loadIndexDeclaredSubmodules(
 	if entry == "" {
 		return nil, nil
 	}
-	raw, err := git("show", ":.gitmodules")
+	regular := false
+	for rec := range strings.SplitSeq(entry, "\x00") {
+		if rec == "" {
+			continue
+		}
+		header, name, ok := strings.Cut(rec, "\t")
+		if !ok || name != ".gitmodules" {
+			continue
+		}
+		fields := strings.Fields(header)
+		if len(fields) < 3 || fields[2] != "0" {
+			continue
+		}
+		if fields[0] == "100644" || fields[0] == "100755" {
+			regular = true
+		}
+		break
+	}
+	if !regular {
+		return nil, nil
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := commandWithCtx(readCtx, "show", ":.gitmodules")
+	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > maxGitmodulesBytes {
+	var stderr limitedBuffer
+	stderr.limit = maxCandidateStderrBytes
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(out, maxGitmodulesBytes+1))
+	if readErr != nil || len(raw) > maxGitmodulesBytes {
+		cancel()
+		_ = cmd.Wait()
 		return nil, fmt.Errorf("workspace: .gitmodules could not be read safely")
 	}
-	return parseDeclaredSubmodules(ctx, worktree, []byte(raw))
+	if err := cmd.Wait(); err != nil {
+		return nil, candidateGitFailure(ctx, worktree, []string{"show", ":.gitmodules"}, err, stderr.Bytes(), stderr.truncated)
+	}
+	return parseDeclaredSubmodules(ctx, worktree, raw)
 }
 
 func parseDeclaredSubmodules(ctx context.Context, worktree string, raw []byte) (map[string]bool, error) {

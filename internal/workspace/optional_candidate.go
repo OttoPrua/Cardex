@@ -289,7 +289,16 @@ func optionalGitWithConfig(ctx context.Context, repo string, configArgs []string
 func readSafeLineEndingConfig(ctx context.Context, repo string) []string {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	env := append(os.Environ(),
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+4)
+	for _, entry := range rawEnv {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, "GIT_CONFIG") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_LAZY_FETCH=1",
 		"GIT_ALLOW_PROTOCOL=",
@@ -326,6 +335,8 @@ func readSafeLineEndingConfig(ctx context.Context, repo string) []string {
 		key = strings.ToLower(strings.TrimSpace(key))
 		if canon, ok := validateSafeLineEndingValue(key, val, hasVal); ok {
 			effective[key] = canon
+		} else {
+			delete(effective, key)
 		}
 	}
 	var configArgs []string

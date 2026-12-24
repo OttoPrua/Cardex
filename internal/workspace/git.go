@@ -895,7 +895,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		if err := rejectUndeclaredNestedRepos(path, stageNames, pendingDeclaredSubmodule); err != nil {
 			return "", err
 		}
-		if err := ensureCandidateCleanFilters(path, stageNames, gitWithStdin, command); err != nil {
+		if err := ensureCandidateCleanFilters(ctx, path, len(base), stageNames, gitWithStdin, command); err != nil {
 			return "", err
 		}
 	}
@@ -1078,15 +1078,19 @@ func truncateUTF8(s string, maxBytes int) string {
 }
 
 func normalizeSubmodulePath(p string) string {
-	p = filepath.ToSlash(strings.TrimSpace(p))
+	p = filepath.ToSlash(p)
 	for strings.HasPrefix(p, "./") {
 		p = strings.TrimPrefix(p, "./")
 	}
-	p = strings.TrimSuffix(p, "/")
+	p = strings.TrimRight(p, "/")
 	if p == "" || p == "." {
 		return ""
 	}
-	return slashpath.Clean(p)
+	p = slashpath.Clean(p)
+	if p == "" || p == "." {
+		return ""
+	}
+	return p
 }
 
 const maxGitmodulesBytes = 1 << 20
@@ -1255,7 +1259,9 @@ func rejectUndeclaredNestedRepos(worktree string, stageNames []string, isDeclare
 }
 
 func ensureCandidateCleanFilters(
+	ctx context.Context,
 	worktree string,
+	oidLen int,
 	stageNames []string,
 	gitWithStdin func(stdin string, args ...string) (string, error),
 	command func(args ...string) *exec.Cmd,
@@ -1284,14 +1290,20 @@ func ensureCandidateCleanFilters(
 	}
 	fields := strings.Split(out, "\x00")
 	verified := make(map[string]bool)
+	ambiguous := make(map[string]map[string]bool)
 	for i := 0; i+2 < len(fields); i += 3 {
+		filePath := fields[i]
 		attr := fields[i+1]
 		filterName := fields[i+2]
 		if attr != "filter" {
 			continue
 		}
 		switch filterName {
-		case "", "unspecified", "unset", "set":
+		case "set", "unset", "unspecified":
+			if ambiguous[filterName] == nil {
+				ambiguous[filterName] = make(map[string]bool)
+			}
+			ambiguous[filterName][filePath] = true
 			continue
 		}
 		if verified[filterName] {
@@ -1302,11 +1314,109 @@ func ensureCandidateCleanFilters(
 		}
 		verified[filterName] = true
 	}
+	var unresolved []string
+	probeSet := make(map[string]bool)
+	var probePaths []string
+	for _, name := range []string{"set", "unset", "unspecified"} {
+		paths := ambiguous[name]
+		if len(paths) == 0 || isolatedCleanFilterConfigured(command, name) {
+			continue
+		}
+		unresolved = append(unresolved, name)
+		for p := range paths {
+			if !probeSet[p] {
+				probeSet[p] = true
+				probePaths = append(probePaths, p)
+			}
+		}
+	}
+	if len(unresolved) == 0 {
+		return nil
+	}
+	return rejectUnconfiguredLiteralStateFilters(ctx, worktree, oidLen, unresolved, ambiguous, probePaths, gitWithStdin, command)
+}
+
+// rejectUnconfiguredLiteralStateFilters disambiguates git check-attr's
+// overloaded "set", "unset", and "unspecified" outputs by querying Git's own
+// :(attr:filter=<name>) matcher against an isolated temporary index containing
+// only the candidate regular files. This detects literal filter=set,
+// filter=unset, and filter=unspecified drivers even inside untracked
+// directories without mutating the worktree index or executing any filters.
+func rejectUnconfiguredLiteralStateFilters(
+	ctx context.Context,
+	worktree string,
+	oidLen int,
+	unresolved []string,
+	ambiguous map[string]map[string]bool,
+	probePaths []string,
+	gitWithStdin func(stdin string, args ...string) (string, error),
+	command func(args ...string) *exec.Cmd,
+) error {
+	emptyOID := ""
+	switch oidLen {
+	case 40:
+		emptyOID = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+	case 64:
+		emptyOID = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+	default:
+		raw, err := gitWithStdin("", "hash-object", "-t", "blob", "--stdin")
+		if err != nil {
+			return err
+		}
+		emptyOID = strings.TrimSpace(raw)
+	}
+	tmpDir, err := os.MkdirTemp("", "cardex-filter-index-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpIndex := filepath.Join(tmpDir, "index")
+
+	runWithIndex := func(stdin string, args ...string) (string, error) {
+		cmd := command(args...)
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+tmpIndex)
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		var stdout bytes.Buffer
+		var stderr limitedBuffer
+		stderr.limit = maxCandidateStderrBytes
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return "", candidateGitFailure(ctx, worktree, args, err, stderr.Bytes(), stderr.truncated)
+		}
+		return stdout.String(), nil
+	}
+
+	var indexInput strings.Builder
+	for _, p := range probePaths {
+		indexInput.WriteString("100644 ")
+		indexInput.WriteString(emptyOID)
+		indexInput.WriteByte('\t')
+		indexInput.WriteString(p)
+		indexInput.WriteByte(0)
+	}
+	if _, err := runWithIndex(indexInput.String(), "update-index", "-z", "--index-info"); err != nil {
+		return err
+	}
+	for _, filterName := range unresolved {
+		matchedOut, err := runWithIndex("", "ls-files", "--cached", "-z", "--", ":(attr:filter="+filterName+")")
+		if err != nil {
+			return err
+		}
+		candidates := ambiguous[filterName]
+		for matched := range strings.SplitSeq(matchedOut, "\x00") {
+			if matched != "" && candidates[matched] {
+				return fmt.Errorf("workspace: candidate capture refused: kind=missing_filter filter=%q: required Git clean filter is not configured in isolated capture config", redactFilterName(filterName))
+			}
+		}
+	}
 	return nil
 }
 
 func isolatedCleanFilterConfigured(command func(args ...string) *exec.Cmd, filterName string) bool {
-	if filterName == "" || strings.ContainsAny(filterName, "\x00\r\n") {
+	if strings.ContainsAny(filterName, "\x00\r\n") {
 		return false
 	}
 	for _, kind := range []string{"clean", "process"} {

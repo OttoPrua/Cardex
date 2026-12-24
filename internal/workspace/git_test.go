@@ -1568,6 +1568,111 @@ func TestCommitCandidateRefusesMissingFilter(t *testing.T) {
 	if staged := gitOut(t, wt.Path, "ls-files", "--cached", "--", "plain.off"); staged != "" {
 		t.Fatalf("file with missing literal false driver was staged: %q", staged)
 	}
+
+	t.Run("literal state-named drivers filter=set/unset/unspecified/empty defined only globally are refused", func(t *testing.T) {
+		stateGlobalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		stateGlobalBody := "[filter \"set\"]\n\tclean = cat\n[filter \"unset\"]\n\tclean = cat\n[filter \"unspecified\"]\n\tclean = cat\n[filter \"\"]\n\tclean = cat\n"
+		if err := os.WriteFile(stateGlobalCfg, []byte(stateGlobalBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", stateGlobalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		stateRepo := initRepo(t)
+		attrs := strings.Join([]string{
+			"*.litset filter=set",
+			"*.boolset filter",
+			"*.litunset filter=unset",
+			"*.boolunset -filter",
+			"*.litunspec filter=unspecified",
+			"*.boolunspec !filter",
+			"*.litempty filter=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(stateRepo, ".gitattributes"), []byte(attrs), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, stateRepo, "add", ".gitattributes")
+		gitRun(t, stateRepo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add state-named filter attrs")
+
+		stateWT, err := m.Create(ctx, CreateRequest{
+			CardID: "filter-state-names", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: stateRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origIndex := gitOut(t, stateWT.Path, "ls-files", "--stage")
+		origHead := gitOut(t, stateWT.Path, "rev-parse", "HEAD")
+
+		for _, tc := range []struct {
+			rel        string
+			wantFilter string
+		}{
+			{rel: "payload.litset", wantFilter: `filter="set"`},
+			{rel: "deep/untracked/nested.litset", wantFilter: `filter="set"`},
+			{rel: "payload.litunset", wantFilter: `filter="unset"`},
+			{rel: "payload.litunspec", wantFilter: `filter="unspecified"`},
+			{rel: "payload.litempty", wantFilter: `filter="<redacted>"`},
+		} {
+			full := filepath.Join(stateWT.Path, filepath.FromSlash(tc.rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("raw-unfiltered\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotHead, gotErr := m.CommitCandidate(ctx, stateRepo, stateWT.Path, stateWT.Branch, stateWT.BaseCommit, "refuse "+tc.rel, false)
+			if gotErr == nil || gotHead != "" {
+				t.Fatalf("%s: expected missing_filter refusal, got head=%q err=%v", tc.rel, gotHead, gotErr)
+			}
+			if !strings.Contains(gotErr.Error(), "missing_filter") || !strings.Contains(gotErr.Error(), tc.wantFilter) {
+				t.Fatalf("%s: expected missing_filter with %s, got: %v", tc.rel, tc.wantFilter, gotErr)
+			}
+			if idx := gitOut(t, stateWT.Path, "ls-files", "--stage"); idx != origIndex {
+				t.Fatalf("%s: refusal mutated index:\nwant:\n%s\ngot:\n%s", tc.rel, origIndex, idx)
+			}
+			if curHead := gitOut(t, stateWT.Path, "rev-parse", "HEAD"); curHead != origHead {
+				t.Fatalf("%s: refusal moved HEAD: %s -> %s", tc.rel, origHead, curHead)
+			}
+			if err := os.Remove(full); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Boolean attribute states (filter, -filter, !filter) and plain files must still capture cleanly.
+		for _, rel := range []string{"ok.boolset", "ok.boolunset", "ok.boolunspec", "ok.plain"} {
+			if err := os.WriteFile(filepath.Join(stateWT.Path, rel), []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		okHead, err := m.CommitCandidate(ctx, stateRepo, stateWT.Path, stateWT.Branch, stateWT.BaseCommit, "capture boolean filter states", false)
+		if err != nil || okHead == "" || okHead == stateWT.BaseCommit {
+			t.Fatalf("boolean filter states were wrongly rejected: head=%q err=%v", okHead, err)
+		}
+
+		// When filter.set.clean is configured in repo-local config, literal filter=set is allowed.
+		if runtime.GOOS != "windows" {
+			script := filepath.Join(t.TempDir(), "clean-set.sh")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\nsed 's/raw/cleaned/'\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, stateRepo, "config", "--local", "filter.set.clean", script)
+			if err := os.WriteFile(filepath.Join(stateWT.Path, "local.litset"), []byte("raw\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			localHead, err := m.CommitCandidate(ctx, stateRepo, stateWT.Path, stateWT.Branch, okHead, "capture local filter=set", false)
+			if err != nil || localHead == "" || localHead == okHead {
+				t.Fatalf("local filter=set was rejected: head=%q err=%v", localHead, err)
+			}
+			blob, err := exec.Command("git", "-C", stateWT.Path, "show", localHead+":local.litset").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(blob, []byte("cleaned\n")) {
+				t.Fatalf("local filter=set did not run clean filter: %q", blob)
+			}
+		}
+	})
 }
 
 func TestCommitCandidateAllowsProcessFilter(t *testing.T) {
@@ -2045,6 +2150,80 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), ".gitmodules could not be read safely") {
 			t.Fatalf("expected bounded .gitmodules error, got: %v", err)
+		}
+	})
+
+	t.Run("submodule path matching preserves leading and trailing whitespace", func(t *testing.T) {
+		if got := normalizeSubmodulePath("vendor "); got != "vendor " {
+			t.Fatalf("normalizeSubmodulePath stripped trailing space: %q", got)
+		}
+		if got := normalizeSubmodulePath("vendor /"); got != "vendor " {
+			t.Fatalf("normalizeSubmodulePath did not preserve trailing space before slash: %q", got)
+		}
+		if got := normalizeSubmodulePath(" vendor"); got != " vendor" {
+			t.Fatalf("normalizeSubmodulePath stripped leading space: %q", got)
+		}
+		if normalizeSubmodulePath("vendor ") == normalizeSubmodulePath("vendor") {
+			t.Fatalf("distinct Git paths %q and %q collapsed to the same submodule key", "vendor ", "vendor")
+		}
+		if runtime.GOOS == "windows" {
+			t.Skip("trailing-space directory names are not valid Win32 paths")
+		}
+
+		repo := initRepo(t)
+		gm := "[submodule \"vendor\"]\n\tpath = vendor\n\turl = https://example.invalid/vendor.git\n"
+		if err := os.WriteFile(filepath.Join(repo, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "add", ".gitmodules")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "declare vendor submodule")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-trailing-space", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+		origHead := gitOut(t, wt.Path, "rev-parse", "HEAD")
+
+		spaced := filepath.Join(wt.Path, "vendor ")
+		if err := os.MkdirAll(spaced, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, spaced, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(spaced, "inner.txt"), []byte("inner\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, spaced, "add", "inner.txt")
+		gitRun(t, spaced, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "inner")
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture trailing-space nested repo", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected trailing-space nested repo refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "nested_git_repo") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected nested_git_repo/.gitmodules error, got: %v", err)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+
+		// Pre-staging the trailing-space gitlink directly must also be refused against .gitmodules declaring "vendor".
+		gitRun(t, wt.Path, "add", "vendor ")
+		head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture prestaged trailing-space gitlink", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected pre-staged trailing-space gitlink refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "bare_gitlink") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected bare_gitlink/.gitmodules error, got: %v", err)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("pre-staged refusal moved HEAD: %s -> %s", origHead, curHead)
 		}
 	})
 }

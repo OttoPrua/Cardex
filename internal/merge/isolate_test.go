@@ -795,6 +795,84 @@ func TestDependencyOrderingRespectsBlockedParent(t *testing.T) {
 		}
 	})
 
+	t.Run("legacy card merges past canceled dependency with failed upstream", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		q := New(db)
+
+		failed := model.Card{
+			ID: "z-failed", Objective: obj, Kind: model.KindDev, Title: "failed",
+			Tier: model.TierT2, Status: model.CardFailed,
+		}
+		canceled := model.Card{
+			ID: "m-canceled", Objective: obj, Kind: model.KindDev, Title: "canceled",
+			Tier: model.TierT2, Status: model.CardCanceled, Deps: []string{failed.ID},
+		}
+		if err := db.CreateCard(ctx, &failed); err != nil || db.CreateCard(ctx, &canceled) != nil {
+			t.Fatal("seed upstream")
+		}
+		downstream := commitCard(t, db, repo, obj, "main", "0-down", "down.txt", "down\n")
+		setDeps(t, db, downstream.ID, []string{canceled.ID})
+		if err := q.Enqueue(ctx, downstream.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step: %v", err)
+		}
+		got, err := db.GetCard(ctx, downstream.ID)
+		if err != nil || got.Status != model.CardMerged {
+			t.Fatalf("downstream = %+v %v, want merged", got, err)
+		}
+		if body, err := gitCmd(repo, "show", "main:down.txt"); err != nil || body != "down" {
+			t.Fatalf("down.txt = %q %v", body, err)
+		}
+	})
+
+	t.Run("strict card stays blocked behind canceled dependency with failed upstream", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		q := New(db)
+
+		failed := model.Card{
+			ID: "z-failed", Objective: obj, Kind: model.KindDev, Title: "failed",
+			Tier: model.TierT2, Status: model.CardFailed,
+		}
+		canceled := model.Card{
+			ID: "m-canceled", Objective: obj, Kind: model.KindDev, Title: "canceled",
+			Tier: model.TierT2, Status: model.CardCanceled, Deps: []string{failed.ID},
+		}
+		if err := db.CreateCard(ctx, &failed); err != nil || db.CreateCard(ctx, &canceled) != nil {
+			t.Fatal("seed upstream")
+		}
+		downstream := commitCard(t, db, repo, obj, "main", "0-strict", "strict.txt", "strict\n")
+		cur, err := db.GetCard(ctx, downstream.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur.StrictDeps = true
+		cur.Deps = []string{canceled.ID}
+		if err := db.UpdateCard(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Enqueue(ctx, downstream.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step: %v", err)
+		}
+		got, err := db.GetCard(ctx, downstream.ID)
+		if err != nil || got.Status != model.CardMergeQueued {
+			t.Fatalf("strict downstream = %+v %v, want merge_queued", got, err)
+		}
+		if _, err := gitCmd(repo, "show", "main:strict.txt"); err == nil {
+			t.Fatal("strict.txt landed on main")
+		}
+	})
+
 	for _, tc := range []struct {
 		name   string
 		kind   model.CardKind

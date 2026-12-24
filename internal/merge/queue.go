@@ -876,18 +876,28 @@ func cardDependsOnHeld(ctx context.Context, db *store.Store, card model.Card, by
 		visited[id] = true
 	}
 	var queue []string
+	enqueueDeps := func(owner model.Card) {
+		for _, dep := range owner.Deps {
+			dep = strings.TrimSpace(dep)
+			if dep == "" || visited[dep] {
+				continue
+			}
+			// Legacy cards treat a canceled dependency as already satisfied
+			// (model.Card.DependencyBlocker), so stop traversing this path
+			// instead of inheriting blockers from the canceled card's upstream.
+			if depCard, ok := lookupCard(ctx, db, byID, dep); ok && depCard.Status == model.CardCanceled && !owner.StrictDeps {
+				continue
+			}
+			visited[dep] = true
+			queue = append(queue, dep)
+		}
+	}
 	for id := range own {
 		member, ok := lookupCard(ctx, db, byID, id)
 		if !ok {
 			continue
 		}
-		for _, dep := range member.Deps {
-			dep = strings.TrimSpace(dep)
-			if dep != "" && !visited[dep] {
-				visited[dep] = true
-				queue = append(queue, dep)
-			}
-		}
+		enqueueDeps(member)
 	}
 	for len(queue) > 0 {
 		depID := queue[0]
@@ -902,13 +912,7 @@ func cardDependsOnHeld(ctx context.Context, db *store.Store, card model.Card, by
 		if isMergeHeldCard(depCard) {
 			return true
 		}
-		for _, next := range depCard.Deps {
-			next = strings.TrimSpace(next)
-			if next != "" && !visited[next] {
-				visited[next] = true
-				queue = append(queue, next)
-			}
-		}
+		enqueueDeps(depCard)
 	}
 	return false
 }

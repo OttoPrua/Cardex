@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -349,33 +350,29 @@ func readSafeLineEndingConfig(ctx context.Context, repo string) []string {
 }
 
 func validateSafeLineEndingValue(key, raw string, hasVal bool) (string, bool) {
-	val := strings.ToLower(strings.TrimSpace(raw))
 	parseBool := func(s string) (string, bool) {
-		switch s {
+		switch strings.ToLower(s) {
 		case "true", "yes", "on":
 			return "true", true
 		case "", "false", "no", "off":
 			return "false", true
 		}
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			return "", false
-		}
-		return strconv.FormatBool(n != 0), true
+		return parseGitBoolInt(s)
 	}
 	switch key {
 	case "core.autocrlf":
 		if !hasVal {
 			return "true", true
 		}
-		if val == "input" {
+		if strings.EqualFold(raw, "input") {
 			return "input", true
 		}
-		return parseBool(val)
+		return parseBool(raw)
 	case "core.eol":
 		if !hasVal {
 			return "", false
 		}
+		val := strings.ToLower(raw)
 		switch val {
 		case "lf", "crlf", "native":
 			return val, true
@@ -386,13 +383,108 @@ func validateSafeLineEndingValue(key, raw string, hasVal bool) (string, bool) {
 		if !hasVal {
 			return "true", true
 		}
-		if val == "warn" {
+		if strings.EqualFold(raw, "warn") {
 			return "warn", true
 		}
-		return parseBool(val)
+		return parseBool(raw)
 	default:
 		return "", false
 	}
+}
+
+// parseGitBoolInt matches Git's git_parse_int / git_parse_signed semantics for
+// boolean config values: optional leading ASCII whitespace, optional sign,
+// decimal / octal (0...) / hex (0x...), optional k/m/g unit suffix, within
+// signed 32-bit int bounds.
+func parseGitBoolInt(s string) (string, bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\v' || s[i] == '\f' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) {
+		return "", false
+	}
+	negative := false
+	switch s[i] {
+	case '-':
+		negative = true
+		i++
+	case '+':
+		i++
+	}
+	if i >= len(s) {
+		return "", false
+	}
+	base := uint64(10)
+	if s[i] == '0' {
+		if i+2 < len(s) && (s[i+1] == 'x' || s[i+1] == 'X') && isASCIIHexDigit(s[i+2]) {
+			base = 16
+			i += 2
+		} else {
+			base = 8
+		}
+	}
+	maxAbs := uint64(math.MaxInt32)
+	if negative {
+		maxAbs = uint64(1) << 31
+	}
+	var val uint64
+	digits := 0
+	for i < len(s) {
+		d, ok := asciiDigitValue(s[i], base)
+		if !ok {
+			break
+		}
+		digits++
+		if val > (maxAbs-d)/base {
+			return "", false
+		}
+		val = val*base + d
+		i++
+	}
+	if digits == 0 {
+		return "", false
+	}
+	var factor uint64
+	switch s[i:] {
+	case "":
+		factor = 1
+	case "k", "K":
+		factor = 1 << 10
+	case "m", "M":
+		factor = 1 << 20
+	case "g", "G":
+		factor = 1 << 30
+	default:
+		return "", false
+	}
+	if val > maxAbs/factor {
+		return "", false
+	}
+	val *= factor
+	return strconv.FormatBool(val != 0), true
+}
+
+func isASCIIHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func asciiDigitValue(c byte, base uint64) (uint64, bool) {
+	var d uint64
+	switch {
+	case c >= '0' && c <= '9':
+		d = uint64(c - '0')
+	case c >= 'a' && c <= 'f':
+		d = uint64(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		d = uint64(c-'A') + 10
+	default:
+		return 0, false
+	}
+	if d >= base {
+		return 0, false
+	}
+	return d, true
 }
 
 func optionalGitOutput(ctx context.Context, repo string, args ...string) (string, error) {

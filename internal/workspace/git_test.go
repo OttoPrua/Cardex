@@ -1428,17 +1428,77 @@ func TestCommitCandidatePreservesNumericGlobalAutocrlf(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		value string
-		want  string
+		value  string
+		want   string
+		wantOK bool
 	}{
-		{value: "0", want: "false"},
-		{value: "-2", want: "true"},
-		{value: "", want: "false"},
+		{value: "0", want: "false", wantOK: true},
+		{value: "-2", want: "true", wantOK: true},
+		{value: "", want: "false", wantOK: true},
+		{value: "0x1", want: "true", wantOK: true},
+		{value: "0X1", want: "true", wantOK: true},
+		{value: "0x0", want: "false", wantOK: true},
+		{value: "-0x1", want: "true", wantOK: true},
+		{value: "+0x1", want: "true", wantOK: true},
+		{value: "010", want: "true", wantOK: true},
+		{value: "00", want: "false", wantOK: true},
+		{value: "1k", want: "true", wantOK: true},
+		{value: "0k", want: "false", wantOK: true},
+		{value: "1m", want: "true", wantOK: true},
+		{value: "1g", want: "true", wantOK: true},
+		{value: "-2g", want: "true", wantOK: true},
+		{value: " 0x1", want: "true", wantOK: true},
+		{value: "2g", wantOK: false},
+		{value: "2147483648", wantOK: false},
+		{value: "-2147483648", want: "true", wantOK: true},
+		{value: "-2147483649", wantOK: false},
+		{value: "08", wantOK: false},
+		{value: "0x", wantOK: false},
+		{value: "0b1", wantOK: false},
+		{value: "0o10", wantOK: false},
+		{value: "1_0", wantOK: false},
+		{value: "0x1 ", wantOK: false},
+		{value: " true", wantOK: false},
 	} {
-		if got, ok := validateSafeLineEndingValue("core.autocrlf", tc.value, true); !ok || got != tc.want {
-			t.Errorf("core.autocrlf=%q parsed as %q, %v; want %q, true", tc.value, got, ok, tc.want)
+		if got, ok := validateSafeLineEndingValue("core.autocrlf", tc.value, true); ok != tc.wantOK || got != tc.want {
+			t.Errorf("core.autocrlf=%q parsed as %q, %v; want %q, %v", tc.value, got, ok, tc.want, tc.wantOK)
 		}
 	}
+
+	t.Run("hex global core.autocrlf=0x1 normalizes CRLF to LF", func(t *testing.T) {
+		hexCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(hexCfg, []byte("[core]\n\tautocrlf = 0x1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", hexCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		hexRepo := initRepo(t)
+		hexWT, err := m.Create(ctx, CreateRequest{
+			CardID: "hex-crlf", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: hexRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(readSafeLineEndingConfig(ctx, hexWT.Path), " "); got != "-c core.autocrlf=true" {
+			t.Fatalf("hex core.autocrlf=0x1 was not canonicalized: %q", got)
+		}
+		if err := os.WriteFile(filepath.Join(hexWT.Path, "hex.txt"), []byte("alpha\r\nbeta\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		hexHead, err := m.CommitCandidate(ctx, hexRepo, hexWT.Path, hexWT.Branch, hexWT.BaseCommit, "capture hex autocrlf", false)
+		if err != nil || hexHead == "" {
+			t.Fatalf("capture with core.autocrlf=0x1 failed: head=%q err=%v", hexHead, err)
+		}
+		hexBlob, err := exec.Command("git", "-C", hexWT.Path, "show", hexHead+":hex.txt").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(hexBlob, []byte("alpha\nbeta\n")) {
+			t.Fatalf("core.autocrlf=0x1 did not normalize CRLF to LF in candidate blob: %q", hexBlob)
+		}
+	})
 }
 
 func TestCommitCandidateRefusesMissingFilter(t *testing.T) {
@@ -1812,6 +1872,111 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		}
 		if entry := gitOut(t, wt.Path, "ls-tree", head2, "--", "vendor/sub2"); !strings.HasPrefix(entry, "160000 ") {
 			t.Fatalf("expected vendor/sub2 gitlink in candidate tree, got %q", entry)
+		}
+	})
+
+	t.Run("removing staged valid submodule and gitmodules from worktree succeeds cleanly", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-reverted-staged", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "vendor", "sub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib")
+		gm := "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, wt.Path, "add", "vendor/sub", ".gitmodules")
+
+		// Author changes mind and deletes both the staged submodule and .gitmodules from the worktree.
+		if err := os.RemoveAll(nested); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(wt.Path, ".gitmodules")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Capture with no remaining product changes returns empty head and clears both from the index.
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture reverted submodule", false)
+		if err != nil || head != "" {
+			t.Fatalf("expected clean no-op capture after removing staged submodule and .gitmodules, got head=%q err=%v", head, err)
+		}
+		staged := gitOut(t, wt.Path, "ls-files", "--stage")
+		if strings.Contains(staged, "160000 ") || strings.Contains(staged, "vendor/sub") || strings.Contains(staged, ".gitmodules") {
+			t.Fatalf("final index still contains removed submodule or .gitmodules:\n%s", staged)
+		}
+
+		// Repeat with an accompanying product file and verify the product change commits cleanly without any gitlink.
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib2")
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, wt.Path, "add", "vendor/sub", ".gitmodules")
+		if err := os.RemoveAll(nested); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(wt.Path, ".gitmodules")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt.Path, "product.txt"), []byte("kept\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture product after removing staged submodule", false)
+		if err != nil || head == "" || head == wt.BaseCommit {
+			t.Fatalf("expected product capture after removing staged submodule and .gitmodules, got head=%q err=%v", head, err)
+		}
+		if got := gitOut(t, wt.Path, "diff", "--name-status", wt.BaseCommit, head); got != "A\tproduct.txt" {
+			t.Fatalf("unexpected diff paths: %q", got)
+		}
+		staged = gitOut(t, wt.Path, "ls-files", "--stage")
+		if strings.Contains(staged, "160000 ") || strings.Contains(staged, "vendor/sub") || strings.Contains(staged, ".gitmodules") {
+			t.Fatalf("final index still contains gitlink or .gitmodules:\n%s", staged)
+		}
+
+		// Negative guard: removing only .gitmodules while leaving staged vendor/sub on disk must still refuse.
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib3")
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, wt.Path, "add", "vendor/sub", ".gitmodules")
+		if err := os.Remove(filepath.Join(wt.Path, ".gitmodules")); err != nil {
+			t.Fatal(err)
+		}
+		head2, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, head, "refuse remaining gitlink after deleting only gitmodules", false)
+		if err == nil || head2 != "" || !strings.Contains(err.Error(), "bare_gitlink") {
+			t.Fatalf("expected bare_gitlink refusal when only .gitmodules was deleted, got head=%q err=%v", head2, err)
+		}
+		if gmStaged := gitOut(t, wt.Path, "ls-files", "--stage", "--", ".gitmodules"); gmStaged == "" {
+			t.Fatalf("pre-stage refusal should not have mutated the index to remove .gitmodules")
 		}
 	})
 

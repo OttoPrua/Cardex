@@ -853,7 +853,42 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	if seen[".gitmodules"] {
 		pendingDeclaredSubmodule = newWorktreeDeclaredSubmodule()
 	}
-	if err := verifyStagedGitlinks(stagedGitlinks, pendingDeclaredSubmodule); err != nil {
+	// Exclude staged gitlinks that staging stageNames will remove or replace
+	// with a non-directory entry (for example, when an author stages a valid
+	// submodule and .gitmodules and then deletes both from the worktree).
+	// Post-stage inspection still verifies every gitlink left in the index.
+	pendingStagedGitlinks := stagedGitlinks
+	if len(stagedGitlinks) > 0 && len(stageNames) > 0 {
+		deletedRaw, err := git("ls-files", "--deleted", "-z")
+		if err != nil {
+			return "", err
+		}
+		deleted := make(map[string]bool)
+		for name := range strings.SplitSeq(deletedRaw, "\x00") {
+			if norm := normalizeSubmodulePath(name); norm != "" {
+				deleted[norm] = true
+			}
+		}
+		stagedUpdate := make(map[string]bool, len(stageNames))
+		for _, name := range stageNames {
+			if norm := normalizeSubmodulePath(name); norm != "" {
+				stagedUpdate[norm] = true
+			}
+		}
+		pendingStagedGitlinks = make([]string, 0, len(stagedGitlinks))
+		for _, rel := range stagedGitlinks {
+			if stagedUpdate[rel] {
+				if deleted[rel] {
+					continue
+				}
+				if info, statErr := os.Lstat(filepath.Join(path, filepath.FromSlash(rel))); statErr == nil && !info.IsDir() {
+					continue
+				}
+			}
+			pendingStagedGitlinks = append(pendingStagedGitlinks, rel)
+		}
+	}
+	if err := verifyStagedGitlinks(pendingStagedGitlinks, pendingDeclaredSubmodule); err != nil {
 		return "", err
 	}
 	if len(stageNames) > 0 {

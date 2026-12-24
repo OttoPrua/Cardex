@@ -126,3 +126,46 @@ func TestP1_8_BuildLedgerLaunchFailedUnsentProof(t *testing.T) {
 		t.Fatalf("got UsedTokens=%d, want 150 (100 snap + 50 started-lf)", est.UsedTokens)
 	}
 }
+
+func TestP0_2_LegacyOverlapPropagatesUncertainFromNonTightestWindow(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 10, 30, 0, 0, time.UTC)
+	obs := now.Add(-30 * time.Minute)
+	reset := now.Add(3 * time.Hour)
+
+	ch := model.Channel{
+		ID: "multi",
+		QuotaWindows: []model.QuotaWindow{
+			// Tighter window WITH ObservedAt (not uncertain itself).
+			{
+				Name: "5h", ResetRule: "rolling", ResetAt: reset,
+				LimitTokens: 100, UsedTokens: 80, ObservedAt: &obs, Confidence: 1,
+			},
+			// Looser window WITHOUT ObservedAt (legacy overlap uncertainty).
+			{
+				Name: "weekly", ResetRule: "rolling", ResetAt: reset.Add(24 * time.Hour),
+				LimitTokens: 1000, UsedTokens: 100,
+			},
+		},
+	}
+	led, err := BuildLedger(ctx, BuildInput{
+		Channels: []model.Channel{ch},
+		Attempts: []model.Attempt{
+			{ID: "a1", Route: model.Route{Channel: "multi"}, Outcome: model.OutcomePassed, StartedAt: obs, EndedAt: obs.Add(time.Minute), Usage: model.Usage{Tokens: 5, Source: "real"}},
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	est, err := led.Remaining(ctx, "multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !est.Uncertain {
+		t.Fatalf("expected Uncertain=true when non-tightest window has legacy overlap, got %+v", est)
+	}
+	if est.LimitTokens != 100 {
+		t.Fatalf("expected tightest window (limit=100), got %+v", est)
+	}
+}

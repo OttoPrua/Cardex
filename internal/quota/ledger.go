@@ -111,16 +111,16 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 	}
 	est := Estimate{Unknown: true}
 	var (
-		have          bool
-		bestRemain    int64
-		bestLimit     int64
-		bestEnd       time.Time
-		bestConf      float64
-		bestUncertain bool
-		bestUsed      int64
-		bestTokLimit  int64
-		bestReqUsed   int64
-		bestReqLimit  int64
+		have         bool
+		anyUncertain bool
+		bestRemain   int64
+		bestLimit    int64
+		bestEnd      time.Time
+		bestConf     float64
+		bestUsed     int64
+		bestTokLimit int64
+		bestReqUsed  int64
+		bestReqLimit int64
 	)
 	for _, w := range st.windows {
 		start, end, ok := w.bounds(now)
@@ -128,6 +128,9 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 			continue
 		}
 		used, reqs, conf, uncertain := windowUsage(w, st.events, start, end, now)
+		if uncertain {
+			anyUncertain = true
+		}
 		remain, limit, limited := tighterRemain(used, w.Limit, reqs, w.Requests)
 		if !limited {
 			continue
@@ -138,7 +141,6 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 			bestLimit = limit
 			bestEnd = end
 			bestConf = conf
-			bestUncertain = uncertain
 			bestUsed = used
 			bestTokLimit = w.Limit
 			bestReqUsed = reqs
@@ -147,7 +149,7 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 	}
 	if have {
 		est.Unknown = false
-		est.Uncertain = bestUncertain
+		est.Uncertain = anyUncertain
 		est.Ratio = float64(bestRemain) / float64(bestLimit)
 		est.Reset = bestEnd
 		est.Confidence = bestConf
@@ -155,6 +157,8 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 		est.LimitTokens = bestTokLimit
 		est.UsedRequests = bestReqUsed
 		est.LimitRequests = bestReqLimit
+	} else if anyUncertain {
+		est.Uncertain = true
 	}
 	if !st.blockUntil.IsZero() && now.Before(st.blockUntil) {
 		est.Blocked = true

@@ -822,7 +822,9 @@ func resumeOrdinaryCandidate(ctx context.Context, db *store.Store, home, objecti
 		if !fresh.hasIntegrationIntent(opID, cand.CandidateID) {
 			return reconcile("committed integration intent missing")
 		}
-		fst := &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: now}
+		freshCfg := LoadConfig(home)
+		freshProjCfg := freshCfg.ObjectiveCompletionFor(fresh.obj.Project)
+		fst := &step{ctx: tx, db: db, home: home, cfg: freshCfg, snap: fresh, now: now}
 		if !fst.allFrozen() {
 			return reconcile("nodes are no longer all frozen")
 		}
@@ -840,7 +842,12 @@ func resumeOrdinaryCandidate(ctx context.Context, db *store.Store, home, objecti
 		if !fSafe {
 			return reconcile("comparison cards are no longer safe")
 		}
-		fScope := completionScopeDigest(fresh, cand.IntegrationRef, scratch, fresh.activeCompletionDispositions(), projCfg)
+		fRef := model.ComparisonIntegrationRef(fresh.obj.IntegrationBranch)
+		if cand.IntegrationRef != "" && fRef != cand.IntegrationRef {
+			return reconcile("integration ref changed after update-ref")
+		}
+		fScratch := fst.acceptanceScratch()
+		fScope := completionScopeDigest(fresh, fRef, fScratch, fresh.activeCompletionDispositions(), freshProjCfg)
 		if fScope != cand.ScopeDigest {
 			return reconcile("scope digest changed after update-ref")
 		}

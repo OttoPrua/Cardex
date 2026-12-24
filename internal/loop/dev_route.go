@@ -47,6 +47,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		Channels: channels,
 		Attempts: attempts,
 		Blocks:   QuotaBlockObservations(events),
+		Unsent:   unsentAttempts(ctx, db, attempts),
 		Now:      now,
 	})
 	if err != nil {
@@ -137,6 +138,36 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		req.ReviewRouting, err = cfg.ReviewModelSelection.Routing(ctx, db, home, card)
 	}
 	return req, err
+}
+
+func unsentAttempts(ctx context.Context, db *store.Store, attempts []model.Attempt) map[string]bool {
+	var unsent map[string]bool
+	for i := range attempts {
+		a := attempts[i]
+		if a.ID == "" || (a.ErrorClass != model.ErrorLaunchFailed && a.Outcome != model.OutcomeLaunchFailed) {
+			continue
+		}
+		events, err := db.ListEvents(ctx, "attempt:"+a.ID)
+		if err != nil {
+			continue
+		}
+		for j := len(events) - 1; j >= 0; j-- {
+			if events[j].Type != "host_finish" {
+				continue
+			}
+			var payload struct {
+				Started *bool `json:"started"`
+			}
+			if json.Unmarshal(events[j].Data, &payload) == nil && payload.Started != nil && !*payload.Started {
+				if unsent == nil {
+					unsent = map[string]bool{}
+				}
+				unsent[a.ID] = true
+			}
+			break
+		}
+	}
+	return unsent
 }
 
 func restoreSubscriptionCarriers(excluded map[string]bool, card model.Card, channels []model.Channel,

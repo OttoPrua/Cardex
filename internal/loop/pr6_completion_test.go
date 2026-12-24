@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -373,6 +374,21 @@ func TestPR6ManualConfirmCandidateFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Negative: changed IntegrationBranch after candidate creation MUST be rejected.
+	origBranch := f.objective().IntegrationBranch
+	changedObj := f.objective()
+	changedObj.IntegrationBranch = "other-branch"
+	if err := f.db.UpdateObjective(f.ctx, &changedObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, cand.CandidateID, "otto"); err == nil {
+		t.Fatal("confirm succeeded after IntegrationBranch changed")
+	}
+	changedObj.IntegrationBranch = origBranch
+	if err := f.db.UpdateObjective(f.ctx, &changedObj); err != nil {
+		t.Fatal(err)
+	}
+
 	receipt, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, cand.CandidateID, "otto")
 	if err != nil {
 		t.Fatal(err)
@@ -382,5 +398,80 @@ func TestPR6ManualConfirmCandidateFields(t *testing.T) {
 	}
 	if f.objective().Status != model.ObjectiveDone {
 		t.Fatalf("expected done, got %s", f.objective().Status)
+	}
+}
+
+func TestPR6ResumeFinalTxRechecksConfigAndScope(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses temporary Unix shell script")
+	}
+	repo, mainSHA := integrationRepo(t)
+	f := readyDone(t, repo)
+	gitRun(t, repo, "checkout", "--detach", mainSHA)
+
+	cfgPath := filepath.Join(f.home, "config.json")
+	cfgBody := `{"objective_completion":{"projects":{"` + f.obj.Project + `":{"integration":"auto_after_approval","primary_branch":"main"}}}}`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	q := questionsKind(f, model.QuestionDone)[0]
+	q.Answer = "approve"
+	if err := f.db.UpdateQuestion(f.ctx, &q); err != nil {
+		t.Fatal(err)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimDir := t.TempDir()
+	mutatedCfg := `{"objective_completion":{"projects":{"` + f.obj.Project + `":{"integration":"manual_confirm","primary_branch":"main"}}}}`
+	shim := "#!/bin/sh\n" +
+		"'" + realGit + "' \"$@\"\n" +
+		"rc=$?\n" +
+		"case \" $* \" in *\" update-ref \"*)\n" +
+		"  printf '%s' '" + mutatedCfg + "' > '" + cfgPath + "'\n" +
+		"  ;;\n" +
+		"esac\n" +
+		"exit $rc\n"
+	shimPath := filepath.Join(shimDir, "git")
+	if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	f.step()
+	if f.objective().Status != model.ObjectiveDoneCandidate {
+		t.Fatalf("expected done_candidate after post-update-ref config change, got %s", f.objective().Status)
+	}
+	diags := f.events(EventObjectiveIntegrationDiagnostic)
+	if len(diags) == 0 || !strings.Contains(string(diags[len(diags)-1].Data), "reconciliation_required") {
+		t.Fatalf("expected reconciliation_required diagnostic, got %+v", diags)
+	}
+}
+
+func TestPR6AcceptanceShellExactGitEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses temporary Unix shell script")
+	}
+	repo, _ := integrationRepo(t)
+	t.Setenv("GIT_NO_REPLACE_OBJECTS", "0")
+	t.Setenv("GIT_GRAFT_FILE", filepath.Join(t.TempDir(), "evil-grafts"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "0")
+	t.Setenv("GIT_REPLACE_REF_BASE", "refs/evil/")
+
+	ctx := proc.WithExactGitObjects(context.Background())
+	ok, err := acceptancePasses(ctx, repo, "integration", []string{
+		`test "$GIT_NO_REPLACE_OBJECTS" = "1"`,
+		`test "$GIT_GRAFT_FILE" = "` + os.DevNull + `"`,
+		`test "$GIT_CONFIG_NOSYSTEM" = "1"`,
+		`test -z "${GIT_REPLACE_REF_BASE+x}"`,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("acceptance shell did not preserve exact Git object isolation env")
 	}
 }

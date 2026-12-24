@@ -69,6 +69,23 @@ func TestP0_2_ExcludeUnknownRejectsInvalidConfirmationAndSignalProvider(t *testi
 	if !excludeUnknown(req, ch) {
 		t.Fatal("usable signal with mismatched provider must be excluded")
 	}
+
+	// Valid confirmation but UNKNOWN signal with different provider must also fail
+	// (must not fall back to conf.Provider).
+	req.SubscriptionPolicy.Signals[ch.ID] = quota.SubscriptionSignal{
+		Key: key, Provider: "grok", State: quota.SignalUnknown, UnknownWhy: quota.ReasonProviderMismatch,
+	}
+	if !excludeUnknown(req, ch) {
+		t.Fatal("unknown signal with mismatched provider must be excluded")
+	}
+
+	// Valid confirmation but UNKNOWN signal with ReasonProviderMismatch and empty provider must fail.
+	req.SubscriptionPolicy.Signals[ch.ID] = quota.SubscriptionSignal{
+		Key: key, Provider: "", State: quota.SignalUnknown, UnknownWhy: quota.ReasonProviderMismatch,
+	}
+	if !excludeUnknown(req, ch) {
+		t.Fatal("unknown signal with ReasonProviderMismatch must be excluded")
+	}
 }
 
 func TestP0_2_UncertainLegacyEstimateRejectedForMeteredAPI(t *testing.T) {
@@ -136,5 +153,43 @@ func TestP0_1_CandidateQuotaRefusal(t *testing.T) {
 	req.Quota = fixedQuota{"ch1": {LimitTokens: 100, UsedTokens: 90, Ratio: 0.1}}
 	if got := CandidateQuotaRefusal(context.Background(), req, ch, "m1"); got != ReasonRedline {
 		t.Fatalf("got %q, want %q", got, ReasonRedline)
+	}
+}
+
+func TestP0_1_NonManualModelPinSkipsAndRefusesRedlinedChannel(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	red := model.Channel{ID: "ch-red", Health: model.HealthOK, Models: []string{"m1"}, Redline: 0.2}
+	okCh := model.Channel{ID: "ch-ok", Health: model.HealthOK, Models: []string{"m1"}, Redline: 0.2}
+	pos := []model.Positioning{{Model: "m1", Tiers: []model.Tier{model.TierT2}}}
+	card := model.Card{ID: "c1", Kind: model.KindDev, Tier: model.TierT2, Model: "m1"} // non-manual model pin
+
+	// When only redlined channel offers m1, Select must refuse with ReasonRedline (never re-select ch-red).
+	_, why, err := Select(context.Background(), Request{
+		Card:        card,
+		Channels:    []model.Channel{red},
+		Positioning: pos,
+		Quota:       fixedQuota{"ch-red": {LimitTokens: 100, UsedTokens: 90, Ratio: 0.1}},
+		Now:         now,
+	})
+	if err == nil {
+		t.Fatalf("expected non-manual model pin to refuse redlined channel, got err=nil filtered=%+v", why.Filtered)
+	}
+	if len(why.Filtered) == 0 || why.Filtered[0].Reason != ReasonRedline {
+		t.Fatalf("expected ReasonRedline, got err=%v filtered=%+v", err, why.Filtered)
+	}
+
+	// When both ch-red (first) and ch-ok offer m1, Select must skip ch-red and choose ch-ok.
+	rt, why, err := Select(context.Background(), Request{
+		Card:        card,
+		Channels:    []model.Channel{red, okCh},
+		Positioning: pos,
+		Quota: fixedQuota{
+			"ch-red": {LimitTokens: 100, UsedTokens: 90, Ratio: 0.1},
+			"ch-ok":  {LimitTokens: 100, UsedTokens: 10, Ratio: 0.9},
+		},
+		Now: now,
+	})
+	if err != nil || rt.Channel != "ch-ok" || rt.Model != "m1" {
+		t.Fatalf("expected ch-ok/m1, got rt=%+v err=%v filtered=%+v", rt, err, why.Filtered)
 	}
 }

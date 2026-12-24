@@ -58,7 +58,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: channelID, Model: modelName, Reason: ReasonManualOnly})
 			return model.Route{}, reason, ErrPinnedUnavailable
 		}
-		ch, chosen, err := matchPinned(req, req.Channels, channelID, modelName)
+		ch, chosen, err := matchPinned(ctx, req, req.Channels, channelID, modelName)
 		if err != nil {
 			if len(reason.Filtered) != 0 {
 				return model.Route{}, reason, ErrNoCandidate
@@ -94,13 +94,24 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		est, known := fetchEst(ctx, req.Quota, ch.ID)
 		if !manualCardPin(req) {
-			if err := model.ValidateRedline(ch.Redline); err != nil {
-				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonInvalidRedline})
-				return model.Route{}, reason, ErrNoCandidate
-			}
-			if !known && excludeUnknown(req, ch) {
-				reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonUnknownQuota})
-				return model.Route{}, reason, ErrNoCandidate
+			if channelID == "" && modelName != "" {
+				if req.SubscriptionPolicy.PoolBlocked(ch.ID, chosen) {
+					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonExhaustionPool})
+					return model.Route{}, reason, ErrNoCandidate
+				}
+				if why := quotaAdmissionRefusal(ctx, req, ch, chosen, now); why != "" {
+					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: why})
+					return model.Route{}, reason, ErrNoCandidate
+				}
+			} else {
+				if err := model.ValidateRedline(ch.Redline); err != nil {
+					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonInvalidRedline})
+					return model.Route{}, reason, ErrNoCandidate
+				}
+				if !known && excludeUnknown(req, ch) {
+					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonUnknownQuota})
+					return model.Route{}, reason, ErrNoCandidate
+				}
 			}
 		}
 		cand := model.RouteCandidate{
@@ -380,7 +391,7 @@ func manualCardPin(req Request) bool {
 // selectManualCardPin matches the named channel or model and skips review-family,
 // positioning admission, and pinned-pool interception.
 func selectManualCardPin(ctx context.Context, req Request, channelID, modelName string, tier model.Tier) (model.Route, model.RouteReason, error) {
-	ch, chosen, err := matchPinned(req, req.Channels, channelID, modelName)
+	ch, chosen, err := matchPinned(ctx, req, req.Channels, channelID, modelName)
 	if err != nil {
 		return model.Route{}, emptyReason(), err
 	}
@@ -547,7 +558,7 @@ func ExplicitCompatibleHold(req Request) []model.FilteredCandidate {
 	return held
 }
 
-func matchPinned(req Request, channels []model.Channel, channelID, modelName string) (model.Channel, string, error) {
+func matchPinned(ctx context.Context, req Request, channels []model.Channel, channelID, modelName string) (model.Channel, string, error) {
 	if channelID != "" {
 		for _, ch := range channels {
 			if ch.ID != channelID {
@@ -567,19 +578,35 @@ func matchPinned(req Request, channels []model.Channel, channelID, modelName str
 		}
 		return model.Channel{}, "", ErrPinnedUnavailable
 	}
+	now := req.Now.UTC()
+	if req.Now.IsZero() {
+		now = time.Now().UTC()
+	}
 	var fallback model.Channel
+	var firstHealthy model.Channel
+	hasHealthy := false
 	found := false
 	for _, ch := range channels {
 		if !offers(ch, modelName) || ch.CompatibleRuntimeHeld() {
 			continue
 		}
 		if !ch.HealthBlocksModel(modelName) {
+			if !manualCardPin(req) && (req.SubscriptionPolicy.PoolBlocked(ch.ID, modelName) || quotaAdmissionRefusal(ctx, req, ch, modelName, now) != "") {
+				if !hasHealthy {
+					firstHealthy = ch
+					hasHealthy = true
+				}
+				continue
+			}
 			return ch, modelName, nil
 		}
 		if !found {
 			fallback = ch
 			found = true
 		}
+	}
+	if hasHealthy {
+		return firstHealthy, modelName, nil
 	}
 	if found && fallback.HealthBlocksModel(modelName) {
 		return model.Channel{}, "", ErrPinnedUnavailable
@@ -723,6 +750,33 @@ func dedupeCands(in []cand) []cand {
 	return out
 }
 
+func quotaAdmissionRefusal(ctx context.Context, req Request, ch model.Channel, modelName string, now time.Time) string {
+	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
+	subRank := sub.evaluate(ch, now)
+	subRank.ruleAction = sub.evaluateRules(ch, modelName)
+	est, known := fetchEst(ctx, req.Quota, ch.ID)
+	subscriptionBlocked := subRank.blocked || subRank.ruleAction == RuleExclude
+	if err := model.ValidateRedline(ch.Redline); err != nil {
+		return ReasonInvalidRedline
+	}
+	if (known || est.Uncertain) && belowRedline(est, ch.Redline) {
+		return ReasonRedline
+	}
+	if est.Blocked && ((!est.Reset.IsZero() && now.Before(est.Reset)) || (!est.RetryAfter.IsZero() && now.Before(est.RetryAfter))) {
+		return ReasonBlocked
+	}
+	if (known || est.Uncertain) && overUsed(est, 98) {
+		return ReasonCutoff
+	}
+	if (!known || est.Uncertain) && excludeUnknown(req, ch) {
+		return ReasonUnknownQuota
+	}
+	if subscriptionBlocked {
+		return ReasonSubscriptionRedline
+	}
+	return ""
+}
+
 // CandidateQuotaRefusal enforces the same quota, block, redline, cutoff,
 // unknown-quota, and subscription-redline checks as automatic routing for a
 // single candidate. It returns "" when admitted or the Reason* constant.
@@ -795,11 +849,15 @@ func excludeUnknown(req Request, ch model.Channel) bool {
 				sig, hasSig = req.SubscriptionPolicy.Signals[ch.ID]
 			}
 			if conf != nil {
-				sigProvider := ""
-				if hasSig && sig.State == quota.SignalUsable {
-					sigProvider = sig.Provider
+				if hasSig && (sig.UnknownWhy == quota.ReasonProviderMismatch || sig.UnknownWhy == quota.ReasonMappingChanged) {
+					hasConf = false
+				} else {
+					sigProvider := ""
+					if hasSig {
+						sigProvider = sig.Provider
+					}
+					hasConf = quota.ValidMappingConfirmation(conf, ch, sigProvider)
 				}
-				hasConf = quota.ValidMappingConfirmation(conf, ch, sigProvider)
 			} else if hasSig && sig.State == quota.SignalUsable && sig.Provider != "" && (sig.Key == "" || sig.Key == key) {
 				hasConf = true
 			}

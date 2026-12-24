@@ -3063,8 +3063,12 @@ func verifyOrdinaryCandidateReady(ctx context.Context, db *store.Store, home str
 	if !safe {
 		return fmt.Errorf("objective %s has unsafe comparison cards", s.obj.ID)
 	}
+	curRef := model.ComparisonIntegrationRef(s.obj.IntegrationBranch)
+	if cand.IntegrationRef != "" && curRef != cand.IntegrationRef {
+		return fmt.Errorf("objective %s integration ref changed from %s to %s since candidate %s was created", s.obj.ID, cand.IntegrationRef, curRef, cand.CandidateID)
+	}
 	scratch := st.acceptanceScratch()
-	curScope := completionScopeDigest(s, cand.IntegrationRef, scratch, s.activeCompletionDispositions(), projCfg)
+	curScope := completionScopeDigest(s, curRef, scratch, s.activeCompletionDispositions(), projCfg)
 	if curScope != cand.ScopeDigest {
 		return fmt.Errorf("objective %s scope digest changed since candidate %s was created", s.obj.ID, cand.CandidateID)
 	}
@@ -3145,7 +3149,9 @@ func ConfirmManualObjectiveIntegration(ctx context.Context, db *store.Store, hom
 		if !ok || latest.CandidateID != cand.CandidateID {
 			return fmt.Errorf("objective %s candidate changed during confirmation", fresh.obj.ID)
 		}
-		if err := verifyOrdinaryCandidateReady(tx, db, home, cfg, projCfg, fresh, latest, now); err != nil {
+		freshCfg := LoadConfig(home)
+		freshProjCfg := freshCfg.ObjectiveCompletionFor(fresh.obj.Project)
+		if err := verifyOrdinaryCandidateReady(tx, db, home, freshCfg, freshProjCfg, fresh, latest, now); err != nil {
 			return err
 		}
 		fresh.obj.Status = model.ObjectiveDone
@@ -3210,7 +3216,12 @@ func acceptancePasses(ctx context.Context, repo, branch string, commands []strin
 	for _, command := range commands {
 		cmd := proc.Shell(ctx, command)
 		cmd.Dir = dir
-		cmd.Env = append(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, env)), "GIT_TERMINAL_PROMPT=0")
+		cmdEnv := proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, env))
+		if proc.ExactGitObjects(ctx) {
+			// Re-apply exact Git object isolation after AcceptanceEnv strips ambient GIT_*.
+			cmdEnv = append(proc.GitObjectScopeEnv(cmdEnv), "GIT_CONFIG_NOSYSTEM=1")
+		}
+		cmd.Env = append(cmdEnv, "GIT_TERMINAL_PROMPT=0")
 		prepareAcceptanceCmdGroup(cmd)
 		if err := cmd.Run(); err != nil {
 			if ctx.Err() != nil {

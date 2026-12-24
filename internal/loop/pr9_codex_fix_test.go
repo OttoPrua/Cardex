@@ -1,8 +1,10 @@
 package loop
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -75,5 +77,75 @@ func TestPR3DesignAndNormalizeLaunchFailedBackoff(t *testing.T) {
 				t.Fatalf("expected launch failed question, got %+v", qs)
 			}
 		})
+	}
+}
+
+func TestP1_11_DevRoutePopulatesUnsentLaunchFailed(t *testing.T) {
+	f := newFx(t, model.ModeManual)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	obs := now.Add(-10 * time.Minute)
+	ch := model.Channel{
+		ID:     "ch-u",
+		Family: "a",
+		Runner: model.RunnerFake,
+		Models: []string{"m-u"},
+		Health: model.HealthOK,
+		QuotaWindows: []model.QuotaWindow{{
+			Name: "5h", ResetRule: "rolling", ResetAt: now.Add(time.Hour),
+			LimitTokens: 1000, UsedTokens: 100, ObservedAt: &obs, Confidence: 1,
+		}},
+	}
+	if err := f.db.CreateChannel(f.ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	card := f.card(model.Card{ID: "c-u", Kind: model.KindDev, Status: model.CardReady})
+	obj, err := f.db.GetObjective(f.ctx, card.Objective)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unsent := &model.Attempt{
+		ID:         "att-unsent",
+		Card:       card.ID,
+		Route:      model.Route{Channel: ch.ID, Model: "m-u"},
+		Outcome:    model.OutcomeLaunchFailed,
+		ErrorClass: model.ErrorLaunchFailed,
+		StartedAt:  obs.Add(time.Minute),
+		EndedAt:    obs.Add(2 * time.Minute),
+		Usage:      model.Usage{Tokens: 70, Source: "real"},
+	}
+	started := &model.Attempt{
+		ID:         "att-started",
+		Card:       card.ID,
+		Route:      model.Route{Channel: ch.ID, Model: "m-u"},
+		Outcome:    model.OutcomeLaunchFailed,
+		ErrorClass: model.ErrorLaunchFailed,
+		StartedAt:  obs.Add(time.Minute),
+		EndedAt:    obs.Add(2 * time.Minute),
+		Usage:      model.Usage{Tokens: 50, Source: "real"},
+	}
+	if err := f.db.CreateAttempt(f.ctx, unsent); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CreateAttempt(f.ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	rawFalse, _ := json.Marshal(map[string]any{"started": false})
+	if err := f.db.AppendEvent(f.ctx, &model.Event{
+		TS: obs.Add(2 * time.Minute), Entity: "attempt:" + unsent.ID, Type: "host_finish", Data: rawFalse,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req, err := routeRequestFrom(f.ctx, f.db, card, obj, now, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	est, err := req.Quota.Remaining(f.ctx, ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if est.UsedTokens != 150 {
+		t.Fatalf("got UsedTokens=%d, want 150 (100 snap + 50 started; unsent 70 excluded)", est.UsedTokens)
 	}
 }

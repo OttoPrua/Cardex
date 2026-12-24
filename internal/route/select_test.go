@@ -522,7 +522,7 @@ func TestSelectFiltersAndOrder(t *testing.T) {
 		if !errors.Is(err, ErrPinnedUnavailable) || rt.Channel != "" {
 			t.Fatalf("unhealthy pin fell through %+v err %v", rt, err)
 		}
-		card = model.Card{Kind: model.KindDev, Tier: model.TierT2, Model: "bad-m"}
+		card = model.Card{Kind: model.KindDev, Tier: model.TierT2, Model: "bad-m", ManualModel: "bad-m"}
 		rt, _, err = call(t, now, led, channels, pos, card, nil)
 		if err != nil || rt.Channel != "bad" || rt.Model != "bad-m" {
 			t.Fatalf("model pin %+v err %v", rt, err)

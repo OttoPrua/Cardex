@@ -159,6 +159,17 @@ func storageReport(home string, projects []model.Project) ([]string, []finding) 
 }
 
 var backupHardLinkProbe = func(dir string) error {
+	for {
+		_, err := os.Stat(dir)
+		if err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if !os.IsNotExist(err) || parent == dir {
+			return err
+		}
+		dir = parent
+	}
 	file, err := os.CreateTemp(dir, ".cardex-doctor-hardlink-")
 	if err != nil {
 		return err
@@ -191,9 +202,23 @@ func gitFindings() []finding {
 	if missing := lookupFinding("git", "install git and put it on PATH"); len(missing) != 0 {
 		return missing
 	}
+	dir, err := os.MkdirTemp("", "cardex-doctor-git-")
+	if err != nil {
+		return []finding{{"git capability check could not create a temporary directory: " + err.Error(), "check the system temporary directory and rerun doctor"}}
+	}
+	defer os.RemoveAll(dir)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "git", "rev-parse", "--path-format=absolute", "--git-path", "index").Output()
+	env := proc.GitObjectScopeEnv(os.Environ())
+	init := exec.CommandContext(ctx, "git", "init", "--bare", "--template=", ".")
+	init.Dir, init.Env = dir, env
+	if err := init.Run(); err != nil {
+		return []finding{{"git capability check could not initialize a temporary repository: " + err.Error(), "check the Git installation and temporary directory, then rerun doctor"}}
+	}
+	probe := exec.CommandContext(ctx, "git", "--git-dir=.", "rev-parse", "--path-format=absolute", "--git-path", "index")
+	probe.Dir, probe.Env = dir, env
+	output, err := probe.Output()
 	if err != nil || !filepath.IsAbs(strings.TrimSpace(string(output))) {
 		return []finding{{
 			"git does not support rev-parse --path-format=absolute required for candidate capture",

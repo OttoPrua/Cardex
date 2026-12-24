@@ -20,11 +20,14 @@ func verifyCredentialACL(path string, before os.FileInfo) error {
 	cmd := credentialACLCommand(ctx, "/bin/ls", "-lde", path)
 	cmd.Env = []string{"LC_ALL=C"}
 	metadata, err := cmd.Output()
-	after, statErr := os.Lstat(path)
-	if ctx.Err() != nil {
-		return errors.New("credential file ACL verification timed out")
+	if err != nil {
+		if ctx.Err() != nil {
+			return errors.New("credential file ACL verification timed out")
+		}
+		return errors.New("credential file ACL cannot be verified or has additional access entries")
 	}
-	if err != nil || statErr != nil || !os.SameFile(before, after) ||
+	after, statErr := os.Lstat(path)
+	if statErr != nil || !os.SameFile(before, after) ||
 		len(strings.Split(strings.TrimSuffix(string(metadata), "\n"), "\n")) != 1 {
 		return errors.New("credential file ACL cannot be verified or has additional access entries")
 	}

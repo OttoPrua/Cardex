@@ -64,6 +64,9 @@ func TestScopeMatchesSymlinkAliases(t *testing.T) {
 	}{
 		{name: "message alias", dir: filepath.Join(alias, "sub"), prefix: root},
 		{name: "prefix alias", dir: filepath.Join(root, "sub"), prefix: alias},
+		{name: "missing descendants under alias", dir: filepath.Join(alias, "removed", "nested"), prefix: alias},
+		{name: "missing descendants under alias with real prefix", dir: filepath.Join(alias, "removed", "nested"), prefix: root},
+		{name: "missing aliased prefix", dir: filepath.Join(root, "removed", "nested"), prefix: filepath.Join(alias, "removed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := Receiver{Enabled: true, Scope: Scope{DirPrefixes: []string{tc.prefix}}}

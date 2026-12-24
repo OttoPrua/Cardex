@@ -310,11 +310,19 @@ func scopeMatches(rec Receiver, msg Message) bool {
 
 func resolvedScopePath(path string) string {
 	cleaned := filepath.Clean(path)
-	resolved, err := filepath.EvalSymlinks(cleaned)
-	if err != nil {
-		return cleaned
+	var suffix string
+	for cur := cleaned; ; {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return filepath.Join(resolved, suffix)
+		}
+		parent := filepath.Dir(cur)
+		if !os.IsNotExist(err) || parent == cur {
+			return cleaned
+		}
+		suffix = filepath.Join(filepath.Base(cur), suffix)
+		cur = parent
 	}
-	return filepath.Clean(resolved)
 }
 
 // projectMatches keeps a stored v1 project name equal to that name, and also

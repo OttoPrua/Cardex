@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -32,7 +33,7 @@ func TestDoctorGitAbsolutePathCapability(t *testing.T) {
 	git := filepath.Join(bin, "git")
 	writeGit := func(body string) {
 		t.Helper()
-		if err := os.WriteFile(git, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		if err := os.WriteFile(git, []byte("#!/bin/sh\n[ \"$1\" != init ] || exit 0\n"+body+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -48,9 +49,26 @@ func TestDoctorGitAbsolutePathCapability(t *testing.T) {
 	if got := findingsText(); strings.Contains(got, "path-format=absolute") {
 		t.Fatalf("capable Git reported unsupported: %s", got)
 	}
-	writeGit("exit 1")
+	writeGit("echo index")
 	if got := findingsText(); !strings.Contains(got, "git does not support rev-parse --path-format=absolute") {
 		t.Fatalf("unsupported Git not reported: %s", got)
+	}
+}
+
+func TestDoctorGitAbsolutePathCapabilityOutsideRepository(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("Git unavailable: %v", err)
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GIT_DIR", filepath.Join(dir, "nonexistent"))
+	t.Setenv("GIT_INDEX_FILE", "unrelated-index")
+	if got := gitFindings(); len(got) != 0 {
+		t.Fatalf("Git capability findings outside a repository: %+v", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("Git capability check changed the current directory: %v, %v", entries, err)
 	}
 }
 
@@ -65,6 +83,21 @@ func TestDoctorBackupHardLinkDiagnostic(t *testing.T) {
 	}
 	entries, err := os.ReadDir(home)
 	if err != nil || len(entries) != 0 {
+		t.Fatalf("hard-link probe left files: %v, %v", entries, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"backups_dir":"missing/backups"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, _ = storageReport(home, nil)
+	if len(lines) == 0 || !strings.Contains(lines[0], "name=backups") || !strings.Contains(lines[0], "hardlinks=ok") {
+		t.Fatalf("missing backup directory hard-link diagnostic %v", lines)
+	}
+	if _, err := os.Stat(filepath.Join(home, "missing")); !os.IsNotExist(err) {
+		t.Fatalf("hard-link probe created an ancestor of the backup directory: %v", err)
+	}
+	entries, err = os.ReadDir(home)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "config.json" {
 		t.Fatalf("hard-link probe left files: %v, %v", entries, err)
 	}
 

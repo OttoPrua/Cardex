@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,11 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -32,6 +35,7 @@ type Service struct {
 	DB                          *store.Store
 	locks                       sync.Map // repo + "\x00" + branch → *sync.Mutex
 	afterReviewCheck            func(cardID, targetSHA string)
+	afterMergeChecks            func(cardID string)
 	beforeUpdateRef             func(cardID, opID string) error
 	afterUpdateRef              func(cardID, opID string) error
 	beforeClosePredecessor      func(parentID string)
@@ -42,6 +46,14 @@ const (
 	eventMergeIntent     = "merge_intent"
 	eventMergeSuccess    = "merge_success"
 	eventMergeReconciled = "merge_reconciled"
+	eventMergeIsolate    = "merge_isolate"
+
+	// persistentMergeFailureLimit is identical non-conflict failures before
+	// the card leaves the queue for one operator question.
+	persistentMergeFailureLimit = 3
+	persistentMergeWaitReason   = "persistent_merge_error"
+	// isolateBackoffCapShift bounds the wait at 4x the configured base.
+	isolateBackoffCapShift = 2
 )
 
 type mergeIntentPayload struct {
@@ -76,6 +88,29 @@ type mergeReconciledPayload struct {
 	Branch         string `json:"branch,omitempty"`
 }
 
+type mergeIsolatePayload struct {
+	Fingerprint string `json:"fingerprint"`
+	Detail      string `json:"detail"`
+	Count       int    `json:"count"`
+	Until       string `json:"until"`
+	QuestionID  string `json:"question_id,omitempty"`
+}
+
+// isolatedMergeError is a repeated non-conflict merge failure. Step records
+// it and may merge a later card that does not depend on this one.
+type isolatedMergeError struct {
+	err error
+}
+
+func (e *isolatedMergeError) Error() string {
+	if e == nil || e.err == nil {
+		return "merge isolated"
+	}
+	return e.err.Error()
+}
+
+func (e *isolatedMergeError) Unwrap() error { return e.err }
+
 func newMergeOperationID() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -102,7 +137,9 @@ func (q *Service) mutex(repo, branch string) *sync.Mutex {
 // It auto-completes CardMerged + merge_success ONLY when ref == proposedSHA
 // and card.Status == CardMergeQueued; otherwise it records merge_reconciled
 // with status "aborted" (when ref == expected_old_sha) or
-// "reconciliation_required" (third-party branch advance or canceled card).
+// "reconciliation_required" (third-party branch advance or canceled card),
+// except that a canceled card whose landing cannot yet be verified against Git
+// keeps its merge_intent open for retry.
 func (q *Service) ReconcilePending(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -171,12 +208,100 @@ func (q *Service) openMergeIntents(ctx context.Context, cardID string) ([]mergeI
 	return out, nil
 }
 
+// verifyProposedOnRef reports whether proposedSHA is confirmed present on the
+// observed ref (true, nil), confirmed absent (false, nil), or currently
+// unverifiable due to a Git read or ancestor-check error (false, err).
+func verifyProposedOnRef(ctx context.Context, repo, ref, expectedOldSHA, proposedSHA, observedSHA string, refErr error) (bool, error) {
+	if proposedSHA == "" || proposedSHA == expectedOldSHA {
+		return false, nil
+	}
+	if refErr != nil {
+		if gitRefMissing(ctx, repo, ref) {
+			return false, nil
+		}
+		return false, refErr
+	}
+	if observedSHA == expectedOldSHA {
+		return false, nil
+	}
+	if observedSHA == proposedSHA {
+		return true, nil
+	}
+	return gitIsAncestor(ctx, repo, proposedSHA, observedSHA)
+}
+
+// gitRefMissing reports whether ref is confirmed absent in a readable Git
+// repository. When Git cannot verify absence (unreadable repo, corrupt ref,
+// bad/missing target object for an existing ref, or context cancellation),
+// it returns false so callers keep retrying instead of closing the intent.
+func gitRefMissing(ctx context.Context, repo, ref string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return false
+	}
+	out, err := gitCombined(ctx, repo, "show-ref", "--exists", "--", ref)
+	if ctx.Err() != nil || err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	switch exitErr.ExitCode() {
+	case 2:
+		return true
+	case 129:
+		if !strings.Contains(string(out), "exists") {
+			return false
+		}
+		out, err = gitCombined(ctx, repo, "show-ref", "--verify", "--quiet", "--", ref)
+		if ctx.Err() != nil || err == nil {
+			return false
+		}
+		var verifyExit *exec.ExitError
+		return errors.As(err, &verifyExit) && verifyExit.ExitCode() == 1 && len(bytes.TrimSpace(out)) == 0
+	default:
+		return false
+	}
+}
+
+// gitIsAncestor distinguishes a confirmed non-ancestor (git exit code 1 ->
+// false, nil) from an inability to verify (other exit codes, exec/IO errors,
+// or context cancellation -> false, err).
+func gitIsAncestor(ctx context.Context, repo, old, next string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !harvest.IsCommitID(old) || !harvest.IsCommitID(next) {
+		return false, fmt.Errorf("git merge-base --is-ancestor: invalid commit id %q -> %q", old, next)
+	}
+	_, err := gitOut(ctx, repo, "merge-base", "--is-ancestor", old, next)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return false, cerr
+		}
+		return true, nil
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return false, cerr
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
 func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeIntentPayload) error {
 	mu := q.mutex(intent.Repo, intent.Branch)
 	mu.Lock()
 	defer mu.Unlock()
 
 	refSHA, refErr := gitOut(ctx, intent.Repo, "rev-parse", "--verify", "--quiet", intent.Ref+"^{commit}")
+	proposedOnRef, verifyErr := verifyProposedOnRef(ctx, intent.Repo, intent.Ref, intent.ExpectedOldSHA, intent.ProposedSHA, refSHA, refErr)
 
 	var finalized *model.Card
 	var autoCompleted bool
@@ -214,6 +339,12 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 			autoCompleted = true
 			return nil
 		}
+		// Keep a canceled card's merge_intent open when Git cannot currently
+		// confirm whether the proposed commit landed, so a later recovery can
+		// still raise the canceled-but-merged alert once Git is readable.
+		if fresh.Status == model.CardCanceled && verifyErr != nil {
+			return fmt.Errorf("reconcile %s (%s): verify canceled merge on %s: %w", fresh.ID, intent.OperationID, intent.Ref, verifyErr)
+		}
 		status := "reconciliation_required"
 		reason := "ref_mismatch_or_card_changed"
 		if refErr != nil {
@@ -243,6 +374,11 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 			fresh.Status = model.CardNeedsInput
 			fresh.WaitReason = "merge_reconciliation_required: " + reason
 			return q.DB.UpdateCard(ctx, &fresh)
+		}
+		// The ref already contains the card commit (either directly or as an
+		// ancestor after later advances). Ask once; do not revert it.
+		if fresh.Status == model.CardCanceled && proposedOnRef {
+			return q.noteCanceledOnIntegration(ctx, fresh, intent.Branch, intent.ProposedSHA)
 		}
 		return nil
 	})
@@ -321,21 +457,56 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 	mu := q.mutex(lockRepo, lockBranch)
 	mu.Lock()
 	defer mu.Unlock()
+	if err := q.resumeApprovedIsolatedCards(ctx, objectiveID); err != nil {
+		return err
+	}
 	cards, err := q.DB.ListCards(ctx, objectiveID)
 	if err != nil {
 		return err
 	}
+	byID := make(map[string]model.Card, len(cards))
 	for i := range cards {
-		if cards[i].Status == model.CardMergeQueued {
-			return q.mergeOne(ctx, &cards[i])
-		}
+		byID[cards[i].ID] = cards[i]
 	}
-	// A closeout that stopped after the tail was marked merged has no queued
-	// card. Keep the chain selectable until every predecessor is closed.
+	// Check execution dependencies and outstanding repair/rebase chains
+	// before merging any queued card, regardless of its position in the queue.
+	held := q.heldMergeSet(ctx, cards, byID)
+	var blocked error
+	for i := range cards {
+		if cards[i].Status != model.CardMergeQueued {
+			continue
+		}
+		if cardDependsOnHeld(ctx, q.DB, cards[i], byID, held) {
+			continue
+		}
+		active, err := q.mergeBackoffActive(ctx, cards[i].ID)
+		if err != nil {
+			return err
+		}
+		if active {
+			continue
+		}
+		err = q.mergeOne(ctx, &cards[i])
+		var isolated *isolatedMergeError
+		if errors.As(err, &isolated) {
+			if blocked == nil {
+				blocked = err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+	// A closeout that stopped after the tail was marked merged may still have
+	// queued dependents waiting on its unclosed predecessor. When no queued
+	// card could advance, finish closing the merged repair/rebase chain so
+	// dependents can proceed next.
 	if tail := q.interruptedTail(ctx, cards); tail != nil {
 		return q.closePredecessors(ctx, tail)
 	}
-	return nil
+	return blocked
 }
 
 func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
@@ -380,7 +551,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 			q.afterReviewCheck(card.ID, candidateSHA)
 		}
 	} else if shaErr != nil || candidateSHA == "" {
-		return fmt.Errorf("merge %s: resolve card branch %s: %w", card.ID, cardBranch, shaErr)
+		return q.notePersistentMergeError(ctx, card, fmt.Errorf("merge %s: resolve card branch %s: %w", card.ID, cardBranch, shaErr), "", "")
 	}
 	mergeTarget := candidateSHA
 	oldHead, err := gitOut(ctx, repo, "rev-parse", branch)
@@ -416,11 +587,15 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 			_, _ = gitOut(ctx, wt, "merge", "--abort")
 			return q.failCard(ctx, card, model.KindRebase, "rb-", report)
 		}
-		return fmt.Errorf("merge %s: %w: %s", card.ID, mergeErr, strings.TrimSpace(string(mergeOut)))
+		return q.notePersistentMergeError(ctx, card, fmt.Errorf("merge %s: %w: %s", card.ID, mergeErr, strings.TrimSpace(string(mergeOut))), wt, tmp)
 	}
 	preparedSHA, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		cause := fmt.Errorf("merge %s: resolve HEAD after merge: %w", card.ID, err)
+		return q.notePersistentMergeError(ctx, card, cause, wt, tmp)
 	}
 	// deduplicate_appended_test is off unless config.json sets it. An old or
 	// empty config keeps the appended project test.
@@ -431,12 +606,21 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		}
 		return q.failCard(ctx, card, model.KindRepair, "rp-", out)
 	}
+	if q.afterMergeChecks != nil {
+		q.afterMergeChecks(card.ID)
+	}
 	newHead, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		cause := fmt.Errorf("merge %s: resolve HEAD after merge checks: %w", card.ID, err)
+		return q.notePersistentMergeError(ctx, card, cause, wt, tmp)
 	}
 	if newHead != preparedSHA {
-		return fmt.Errorf("merge %s: HEAD changed during merge checks (%s -> %s)", card.ID, preparedSHA, newHead)
+		cause := fmt.Errorf("merge %s: HEAD changed during merge checks (%s -> %s)", card.ID, preparedSHA, newHead)
+		fingerprint := fmt.Sprintf("merge %s: HEAD changed during merge checks", card.ID)
+		return q.notePersistentMergeErrorWithFingerprint(ctx, card, cause, fingerprint)
 	}
 	opID := newMergeOperationID()
 	ref := "refs/heads/" + branch
@@ -487,6 +671,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		// Step 2: run single CAS update-ref outside any SQLite transaction.
 		if _, err := gitOut(ctx, repo, "update-ref", ref, newHead, oldHead); err != nil {
 			observed, revErr := gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+			proposedOnRef, verifyErr := verifyProposedOnRef(ctx, repo, ref, oldHead, newHead, observed, revErr)
 			status := "reconciliation_required"
 			if revErr == nil && observed == oldHead {
 				status = "aborted"
@@ -495,6 +680,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 				fresh, ferr := q.DB.GetCard(ctx, card.ID)
 				if ferr != nil {
 					return ferr
+				}
+				if fresh.Status == model.CardCanceled && verifyErr != nil {
+					return nil
 				}
 				if aerr := q.appendMergeReconciled(ctx, fresh.ID, mergeReconciledPayload{
 					OperationID:    opID,
@@ -513,6 +701,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 					fresh.Status = model.CardNeedsInput
 					fresh.WaitReason = "merge_reconciliation_required: " + err.Error()
 					return q.DB.UpdateCard(ctx, &fresh)
+				}
+				if fresh.Status == model.CardCanceled && proposedOnRef {
+					return q.noteCanceledOnIntegration(ctx, fresh, branch, newHead)
 				}
 				return nil
 			})
@@ -550,13 +741,33 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		if fresh.Status == model.CardMerged {
 			return nil
 		}
+		// When newHead == oldHead, no commit was added and update-ref never ran.
+		// Leave a canceled/changed card alone without raising a false alert.
+		if newHead == oldHead {
+			return nil
+		}
+		observedSHA := newHead
+		if fresh.Status == model.CardCanceled {
+			// The ref may have moved externally since update-ref succeeded.
+			var refErr error
+			observedSHA, refErr = gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+			proposedOnRef, verifyErr := verifyProposedOnRef(ctx, repo, ref, oldHead, newHead, observedSHA, refErr)
+			if verifyErr != nil {
+				return fmt.Errorf("finalize %s (%s): verify canceled merge on %s: %w", fresh.ID, opID, ref, verifyErr)
+			}
+			if proposedOnRef {
+				if err := q.noteCanceledOnIntegration(ctx, fresh, branch, newHead); err != nil {
+					return err
+				}
+			}
+		}
 		return q.appendMergeReconciled(ctx, fresh.ID, mergeReconciledPayload{
 			OperationID:    opID,
 			Status:         "reconciliation_required",
 			Reason:         "card_status_changed_during_merge",
 			ExpectedOldSHA: oldHead,
 			ProposedSHA:    newHead,
-			ObservedSHA:    newHead,
+			ObservedSHA:    observedSHA,
 			CardStatus:     string(fresh.Status),
 			Ref:            ref,
 			Branch:         branch,
@@ -712,6 +923,463 @@ func (q *Service) rejectStaleMerge(ctx context.Context, card *model.Card, pass b
 	})
 }
 
+func isMergeHeldCard(card model.Card) bool {
+	switch card.Status {
+	case model.CardReady, model.CardWaiting, model.CardRunning, model.CardHarvesting,
+		model.CardMergeQueued, model.CardNeedsInput, model.CardReviewing, model.CardPaused, model.CardFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+func lookupCard(ctx context.Context, db *store.Store, byID map[string]model.Card, id string) (model.Card, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return model.Card{}, false
+	}
+	if c, ok := byID[id]; ok {
+		return c, true
+	}
+	c, err := db.GetCard(ctx, id)
+	if err != nil {
+		return model.Card{}, false
+	}
+	byID[id] = c
+	return c, true
+}
+
+func ownRepairChain(ctx context.Context, db *store.Store, card model.Card, byID map[string]model.Card) map[string]bool {
+	chain := map[string]bool{card.ID: true}
+	cur := card
+	for (cur.Kind == model.KindRepair || cur.Kind == model.KindRebase) && len(cur.Deps) > 0 {
+		nextID := strings.TrimSpace(cur.Deps[0])
+		if nextID == "" || chain[nextID] {
+			break
+		}
+		chain[nextID] = true
+		parent, ok := lookupCard(ctx, db, byID, nextID)
+		if !ok || (parent.Kind != model.KindRepair && parent.Kind != model.KindRebase) {
+			break
+		}
+		cur = parent
+	}
+	return chain
+}
+
+func (q *Service) heldMergeSet(ctx context.Context, cards []model.Card, byID map[string]model.Card) map[string]bool {
+	held := map[string]bool{}
+	for _, card := range cards {
+		if (card.Kind != model.KindRepair && card.Kind != model.KindRebase) || !isMergeHeldCard(card) {
+			continue
+		}
+		for id := range ownRepairChain(ctx, q.DB, card, byID) {
+			held[id] = true
+		}
+	}
+	return held
+}
+
+func cardDependsOnHeld(ctx context.Context, db *store.Store, card model.Card, byID map[string]model.Card, held map[string]bool) bool {
+	own := ownRepairChain(ctx, db, card, byID)
+	pending := make([]model.Card, 0, len(own))
+	for id := range own {
+		if member, ok := lookupCard(ctx, db, byID, id); ok {
+			pending = append(pending, member)
+		}
+	}
+	visited := map[string]bool{}
+	for len(pending) > 0 {
+		owner := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, id := range owner.ExecutionDependencyIDs() {
+			if own[id] {
+				continue
+			}
+			dep, _ := lookupCard(ctx, db, byID, id)
+			// Check each edge: different owners can have different strictness.
+			if owner.DependencyBlocker(id, dep) != "" {
+				return true
+			}
+			// Legacy cancellation satisfies this path, including its upstream.
+			if dep.Status == model.CardCanceled {
+				continue
+			}
+			if held[id] {
+				return true
+			}
+			if !visited[id] {
+				visited[id] = true
+				pending = append(pending, dep)
+			}
+		}
+	}
+	return false
+}
+
+func (q *Service) isolateBackoff(streak int) time.Duration {
+	base := loop.LoadConfig(q.DB.Home()).RetryBackoff
+	if base <= 0 || streak <= 1 {
+		return base
+	}
+	shift := streak - 1
+	if shift > isolateBackoffCapShift {
+		shift = isolateBackoffCapShift
+	}
+	return base << shift
+}
+
+func (q *Service) latestIsolatePayload(ctx context.Context, cardID string) (mergeIsolatePayload, bool, error) {
+	events, err := q.DB.EntityEventSequence(ctx, "card:"+cardID)
+	if err != nil {
+		return mergeIsolatePayload{}, false, err
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type == eventMergeSuccess {
+			return mergeIsolatePayload{}, false, nil
+		}
+		if events[i].Type != eventMergeIsolate {
+			continue
+		}
+		var payload mergeIsolatePayload
+		if json.Unmarshal(events[i].Data, &payload) != nil {
+			return mergeIsolatePayload{}, false, nil
+		}
+		return payload, true, nil
+	}
+	return mergeIsolatePayload{}, false, nil
+}
+
+func (q *Service) questionAnswered(ctx context.Context, questionID string) (string, bool, error) {
+	questionID = strings.TrimSpace(questionID)
+	if questionID == "" {
+		return "", false, nil
+	}
+	item, err := q.DB.GetQuestion(ctx, questionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	ans := strings.TrimSpace(item.Answer)
+	return ans, ans != "", nil
+}
+
+func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, objectiveID string) error {
+	cards, err := q.DB.ListCards(ctx, objectiveID)
+	if err != nil {
+		return err
+	}
+	for i := range cards {
+		c := cards[i]
+		if c.Status != model.CardNeedsInput || c.WaitReason != persistentMergeWaitReason {
+			continue
+		}
+		payload, ok, err := q.latestIsolatePayload(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		if !ok || strings.TrimSpace(payload.QuestionID) == "" {
+			continue
+		}
+		ans, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+		if err != nil {
+			return err
+		}
+		if !answered || ans != "approve" {
+			continue
+		}
+		if err := q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
+			fresh, err := q.DB.GetCard(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if fresh.Status != model.CardNeedsInput || fresh.WaitReason != persistentMergeWaitReason {
+				return nil
+			}
+			ans, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+			if err != nil || !answered || ans != "approve" {
+				return err
+			}
+			if other, err := q.DB.FindPendingCardQuestion(ctx, fresh.ID); err != nil {
+				return err
+			} else if other != nil {
+				return nil
+			}
+			questions, err := q.DB.ListQuestions(ctx, fresh.Objective)
+			if err != nil {
+				return err
+			}
+			for _, other := range questions {
+				if other.Kind == model.QuestionBudget && other.Scope == fresh.Objective && strings.TrimSpace(other.Answer) == "" {
+					return nil
+				}
+			}
+			fresh.Status = model.CardMergeQueued
+			fresh.WaitReason = ""
+			fresh.WaitQuestionID = ""
+			return q.DB.UpdateCard(ctx, &fresh)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *Service) mergeBackoffActive(ctx context.Context, cardID string) (bool, error) {
+	payload, ok, err := q.latestIsolatePayload(ctx, cardID)
+	if err != nil || !ok || strings.TrimSpace(payload.Until) == "" {
+		return false, err
+	}
+	if strings.TrimSpace(payload.QuestionID) != "" {
+		_, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+		if err != nil {
+			return false, err
+		}
+		if answered {
+			return false, nil
+		}
+	}
+	until, err := time.Parse(time.RFC3339Nano, payload.Until)
+	if err != nil {
+		return false, nil
+	}
+	return until.After(time.Now().UTC()), nil
+}
+
+type fingerprintReplacement struct {
+	old  string
+	repl string
+}
+
+func worktreeGitDir(wt string) string {
+	if strings.TrimSpace(wt) == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(wt, ".git"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	dir, ok := strings.CutPrefix(line, "gitdir:")
+	if !ok {
+		return ""
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(wt, dir)
+	}
+	return filepath.Clean(dir)
+}
+
+func mergeErrorFingerprint(raw, wt, tmp string) string {
+	var reps []fingerprintReplacement
+	seen := map[string]bool{}
+	addPath := func(path, repl string) {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return
+		}
+		candidates := []string{path, filepath.Clean(path)}
+		if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
+			candidates = append(candidates, resolved, filepath.Clean(resolved))
+		}
+		for _, c := range candidates {
+			for _, variant := range []string{c, filepath.ToSlash(c)} {
+				if variant == "" || seen[variant] {
+					continue
+				}
+				seen[variant] = true
+				reps = append(reps, fingerprintReplacement{old: variant, repl: repl})
+			}
+		}
+	}
+	addPath(wt, "<merge-worktree>")
+	addPath(tmp, "<merge-tmp>")
+	if gd := worktreeGitDir(wt); gd != "" {
+		addPath(gd, "<merge-gitdir>")
+	}
+	if tmp != "" {
+		if base := filepath.Base(filepath.Clean(tmp)); strings.HasPrefix(base, "cardex-merge-") && !seen[base] {
+			seen[base] = true
+			reps = append(reps, fingerprintReplacement{old: base, repl: "<merge-tmp>"})
+		}
+	}
+	sort.SliceStable(reps, func(i, j int) bool {
+		return len(reps[i].old) > len(reps[j].old)
+	})
+	normalized := raw
+	for _, r := range reps {
+		normalized = strings.ReplaceAll(normalized, r.old, r.repl)
+	}
+	return textclip.TruncateHead(normalized, 4000)
+}
+
+func (q *Service) isolateStreak(ctx context.Context, cardID, fingerprint string) (int, string, error) {
+	payload, ok, err := q.latestIsolatePayload(ctx, cardID)
+	if err != nil || !ok {
+		return 0, "", err
+	}
+	if payload.Fingerprint != fingerprint || payload.Count < 0 {
+		return 0, "", nil
+	}
+	existingQID := ""
+	if qid := strings.TrimSpace(payload.QuestionID); qid != "" {
+		item, err := q.DB.GetQuestion(ctx, qid)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return 0, "", err
+			}
+		} else {
+			if strings.TrimSpace(item.Answer) != "" {
+				return 0, "", nil
+			}
+			if item.ScopeKind == "card" && item.Scope == cardID {
+				existingQID = item.ID
+			}
+		}
+	}
+	return payload.Count, existingQID, nil
+}
+
+// notePersistentMergeError counts one identical non-conflict failure.
+// Repeated hits wait out a bounded backoff. The third moves the card to
+// needs_input and opens one question. The caller still receives
+// isolatedMergeError so Step can merge an independent later card.
+func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card, cause error, wt, tmp string) error {
+	raw := strings.TrimSpace(cause.Error())
+	return q.notePersistentMergeErrorWithFingerprint(ctx, card, cause, mergeErrorFingerprint(raw, wt, tmp))
+}
+
+func (q *Service) notePersistentMergeErrorWithFingerprint(ctx context.Context, card *model.Card, cause error, fingerprint string) error {
+	raw := strings.TrimSpace(cause.Error())
+	detail := textclip.TruncateHead(raw, 4000)
+	fingerprint = textclip.TruncateHead(strings.TrimSpace(fingerprint), 4000)
+	if fingerprint == "" {
+		fingerprint = detail
+	}
+	recorded := false
+	err := q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
+		fresh, err := q.DB.GetCard(ctx, card.ID)
+		if err != nil {
+			return err
+		}
+		if fresh.Status != model.CardMergeQueued {
+			return nil
+		}
+		streak, existingQID, err := q.isolateStreak(ctx, fresh.ID, fingerprint)
+		if err != nil {
+			return err
+		}
+		streak++
+		var questionID string
+		if streak >= persistentMergeFailureLimit {
+			if existingQID != "" {
+				questionID = existingQID
+			} else {
+				text := fmt.Sprintf("persistent merge error on card %s: %s", fresh.ID, detail)
+				questionID, err = q.ensureCardQuestion(ctx, fresh, text, true)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		until := time.Now().UTC().Add(q.isolateBackoff(streak))
+		body, err := json.Marshal(mergeIsolatePayload{
+			Fingerprint: fingerprint,
+			Detail:      detail,
+			Count:       streak,
+			Until:       until.Format(time.RFC3339Nano),
+			QuestionID:  questionID,
+		})
+		if err != nil {
+			return err
+		}
+		if err := q.DB.AppendEvent(ctx, &model.Event{
+			Entity: "card:" + fresh.ID,
+			Type:   eventMergeIsolate,
+			TS:     time.Now().UTC(),
+			Data:   body,
+		}); err != nil {
+			return err
+		}
+		recorded = true
+		if streak < persistentMergeFailureLimit {
+			return nil
+		}
+		// Leave WaitQuestionID empty so question answer <id> approve does not
+		// send an already-reviewed merge_queued card back to ready via
+		// resumeApprovedCardQuestion; Step resumes approved cards to merge_queued.
+		fresh.Status = model.CardNeedsInput
+		fresh.WaitReason = persistentMergeWaitReason
+		fresh.WaitQuestionID = ""
+		return q.DB.UpdateCard(ctx, &fresh)
+	})
+	if err != nil {
+		return err
+	}
+	if !recorded {
+		return nil
+	}
+	return &isolatedMergeError{err: cause}
+}
+
+// noteCanceledOnIntegration asks once when a canceled card's commit is already
+// on the integration branch. It uses objective scope so scheduler delivery does
+// not suppress the alert as a finished/canceled card question, and never moves
+// the ref.
+func (q *Service) noteCanceledOnIntegration(ctx context.Context, card model.Card, branch, sha string) error {
+	if card.Status != model.CardCanceled {
+		return nil
+	}
+	sha = strings.TrimSpace(sha)
+	branch = strings.TrimSpace(branch)
+	if sha == "" {
+		return nil
+	}
+	text := fmt.Sprintf("canceled card %s is on integration branch %s at %s; canceled work was not reverted", card.ID, branch, sha)
+	_, err := q.ensureQuestion(ctx, card.Objective, card.Objective, "objective", text, nil, false)
+	return err
+}
+
+// ensureCardQuestion returns an existing card question with the same text.
+// unansweredOnly ignores an answered question so a later failure can ask again.
+func (q *Service) ensureCardQuestion(ctx context.Context, card model.Card, text string, unansweredOnly bool) (string, error) {
+	return q.ensureQuestion(ctx, card.Objective, card.ID, "card", text, []string{"approve", "reject"}, unansweredOnly)
+}
+
+func (q *Service) ensureQuestion(ctx context.Context, objective, scope, scopeKind, text string, options []string, unansweredOnly bool) (string, error) {
+	questions, err := q.DB.ListQuestions(ctx, objective)
+	if err != nil {
+		return "", err
+	}
+	for _, item := range questions {
+		if item.Scope != scope || item.ScopeKind != scopeKind || item.Text != text {
+			continue
+		}
+		if unansweredOnly && strings.TrimSpace(item.Answer) != "" {
+			continue
+		}
+		return item.ID, nil
+	}
+	question := model.Question{
+		Objective: objective,
+		Scope:     scope,
+		ScopeKind: scopeKind,
+		Kind:      model.QuestionCustom,
+		Text:      text,
+		Options:   options,
+	}
+	if err := q.DB.CreateQuestion(ctx, &question); err != nil {
+		return "", err
+	}
+	return question.ID, nil
+}
+
 // markMerged records one new transition to merged. An already merged card is unchanged.
 func (q *Service) markMerged(ctx context.Context, card *model.Card) error {
 	return q.markMergedTx(ctx, card, mergeSuccessPayload{})
@@ -824,7 +1492,8 @@ func (q *Service) closePredecessors(ctx context.Context, card *model.Card) error
 }
 
 // interruptedTail is a merged repair or rebase whose chain is not closed and
-// which no later repair still points at. Step uses it when nothing is queued.
+// which no later repair still points at. Step uses it when no queued card can
+// advance.
 func (q *Service) interruptedTail(ctx context.Context, cards []model.Card) *model.Card {
 	referenced := map[string]bool{}
 	for _, c := range cards {

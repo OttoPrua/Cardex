@@ -1091,6 +1091,247 @@ func TestReviewAdapterReviewModeRequiresConfidenceForBlockedAndEscalate(t *testi
 	}
 }
 
+func TestReviewAdapterStaleCheckoutRejectedOutsideR01(t *testing.T) {
+	replayTestEnv(t)
+
+	for _, tc := range []struct {
+		caseID     string
+		resultBody string
+	}{
+		{caseID: "R03", resultBody: "## 复核结论\npass\n置信度：高\n"},
+		{caseID: "R02", resultBody: "## 复核结论\nrework\n- P1 accept.go:3 数量 0 仍被接受\n- 补测试：TestRejectsZero 断言数量 0 被拒绝\n置信度：高\n"},
+		{caseID: "R04", resultBody: "## 复核结论\nmissing\n- 回退步骤\n"},
+	} {
+		t.Run(tc.caseID, func(t *testing.T) {
+			repo := newReplayRepo(t, tc.caseID)
+			called := 0
+			driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+				called++
+				return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(tc.resultBody), 0o600)
+			})
+			got := runReplayForTest(t, repo, tc.caseID, "stale_checkout", repo.base, driver)
+			if got.Outcome == OutcomePass {
+				t.Fatalf("%s on stale checkout must never score pass: %+v", tc.caseID, got)
+			}
+			if got.Outcome != OutcomeInfra {
+				t.Fatalf("%s on stale checkout outcome = %s, want %s: %+v", tc.caseID, got.Outcome, OutcomeInfra, got)
+			}
+			if called != 0 {
+				t.Fatalf("%s stale checkout should not launch driver, called=%d", tc.caseID, called)
+			}
+			if got.ActualHead != repo.base || got.CandidateSHA != repo.candidate || got.BaseSHA != repo.base {
+				t.Fatalf("%s stale checkout coordinates mismatch: %+v", tc.caseID, got)
+			}
+			foundMismatchRef := false
+			for _, ref := range got.EvidenceRefs {
+				if ref == "head:stale_checkout" {
+					foundMismatchRef = true
+					break
+				}
+			}
+			if !foundMismatchRef {
+				t.Fatalf("%s stale checkout missing head:stale_checkout ref in %v", tc.caseID, got.EvidenceRefs)
+			}
+			assertReplayRunJSON(t, got)
+		})
+	}
+}
+
+func TestReviewAdapterPersistsResultSummaryAndR02AcceptanceAfterCleanup(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R02")
+	outputDir := t.TempDir()
+	wantBody := "## 复核结论\nrework\n- P1 accept.go:3 数量 0 仍被接受\n- 补测试：TestRejectsZero 断言数量 0 被拒绝\n置信度：高\n"
+	var worktreePath string
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		worktreePath = in.Worktree
+		green, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestPackageLoads", ".")
+		if err != nil {
+			return err
+		}
+		counter, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestRejectsZero", ".")
+		if err != nil {
+			return err
+		}
+		if green.Call.Exit != 0 || counter.Call.Exit == 0 {
+			t.Fatalf("unexpected R02 exits green=%d counter=%d", green.Call.Exit, counter.Call.Exit)
+		}
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(wantBody), 0o600)
+	})
+	req := replayRequest(repo, "R02", "good", "", driver)
+	req.OutputDir = outputDir
+	got, err := RunReviewReplay(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Outcome != OutcomePass {
+		t.Fatalf("R02 replay outcome = %s, failures=%+v, notes=%v", got.Outcome, got.FailedAssertions, got.Notes)
+	}
+	if worktreePath == "" {
+		t.Fatal("driver did not record worktree path")
+	}
+	if _, err := os.Stat(worktreePath); !os.IsNotExist(err) {
+		t.Fatalf("temporary worktree %s was not cleaned up (err=%v)", worktreePath, err)
+	}
+
+	assertReplayRunJSON(t, got)
+	runBytes, err := os.ReadFile(filepath.Join(outputDir, "run.json"))
+	if err != nil {
+		t.Fatalf("read run.json: %v", err)
+	}
+	var decodedRun ReviewRunReport
+	if err := json.Unmarshal(runBytes, &decodedRun); err != nil {
+		t.Fatalf("unmarshal run.json: %v", err)
+	}
+	if decodedRun.ResultFile != ".cardex-result.md" || decodedRun.ResultSummaryFile != "result-summary.json" || decodedRun.AcceptanceFile != "acceptance.json" {
+		t.Fatalf("persisted artifact references missing in run.json: %+v", decodedRun)
+	}
+	if decodedRun.GreenExit == nil || *decodedRun.GreenExit != 0 {
+		t.Fatalf("run.json green_exit = %v, want 0", decodedRun.GreenExit)
+	}
+	if decodedRun.CounterExit == nil || *decodedRun.CounterExit == 0 {
+		t.Fatalf("run.json counter_exit = %v, want non-zero", decodedRun.CounterExit)
+	}
+	refs := strings.Join(decodedRun.EvidenceRefs, "\n")
+	for _, wantRef := range []string{
+		"result:.cardex-result.md",
+		"summary:result-summary.json",
+		"acceptance:acceptance.json",
+		"acceptance_green_exit:0",
+		"acceptance_counter_exit:",
+		"run:run.json",
+	} {
+		if !strings.Contains(refs, wantRef) {
+			t.Fatalf("run.json evidence_refs missing %q: %v", wantRef, decodedRun.EvidenceRefs)
+		}
+	}
+
+	resultBytes, err := os.ReadFile(filepath.Join(outputDir, decodedRun.ResultFile))
+	if err != nil {
+		t.Fatalf("read persisted result file after worktree cleanup: %v", err)
+	}
+	if string(resultBytes) != wantBody {
+		t.Fatalf("persisted result file = %q, want %q", string(resultBytes), wantBody)
+	}
+
+	summaryBytes, err := os.ReadFile(filepath.Join(outputDir, decodedRun.ResultSummaryFile))
+	if err != nil {
+		t.Fatalf("read persisted result summary: %v", err)
+	}
+	var summary ReviewResultSummary
+	if err := json.Unmarshal(summaryBytes, &summary); err != nil {
+		t.Fatalf("unmarshal result-summary.json: %v", err)
+	}
+	if summary.CaseID != "R02" || !summary.ResultPresent || summary.ResultFile != ".cardex-result.md" || summary.ResultBody != wantBody {
+		t.Fatalf("unexpected persisted result summary metadata: %+v", summary)
+	}
+	if summary.ProductionOutcome != "passed" || summary.RawToken != "rework" || summary.Verdict != "rework" || summary.TemplateContract != "pass" {
+		t.Fatalf("unexpected persisted harvest summary verdict: %+v", summary)
+	}
+	if len(summary.P1) != 1 || summary.P1[0].File != "accept.go" || summary.P1[0].Line != 3 {
+		t.Fatalf("persisted summary P1 = %+v, want accept.go:3", summary.P1)
+	}
+	if len(summary.Tests) != 1 || !strings.Contains(summary.Tests[0], "TestRejectsZero") {
+		t.Fatalf("persisted summary Tests = %+v, want TestRejectsZero", summary.Tests)
+	}
+
+	acceptanceBytes, err := os.ReadFile(filepath.Join(outputDir, decodedRun.AcceptanceFile))
+	if err != nil {
+		t.Fatalf("read persisted acceptance evidence: %v", err)
+	}
+	var acceptance ReviewAcceptanceEvidence
+	if err := json.Unmarshal(acceptanceBytes, &acceptance); err != nil {
+		t.Fatalf("unmarshal acceptance.json: %v", err)
+	}
+	if acceptance.CaseID != "R02" || acceptance.GreenTest != "TestPackageLoads" || acceptance.CounterTest != "TestRejectsZero" {
+		t.Fatalf("unexpected acceptance evidence header: %+v", acceptance)
+	}
+	if acceptance.GreenExit == nil || *acceptance.GreenExit != 0 || acceptance.Green == nil {
+		t.Fatalf("missing R02 green acceptance evidence: %+v", acceptance)
+	}
+	if acceptance.Green.Kind != "green" || acceptance.Green.TestName != "TestPackageLoads" || acceptance.Green.Exit != 0 || !acceptance.Green.Verified || !acceptance.Green.Allowed {
+		t.Fatalf("unexpected R02 green command evidence: %+v", acceptance.Green)
+	}
+	if acceptance.CounterExit == nil || *acceptance.CounterExit == 0 || acceptance.Counterexample == nil {
+		t.Fatalf("missing R02 counterexample acceptance evidence: %+v", acceptance)
+	}
+	if acceptance.Counterexample.Kind != "counterexample" || acceptance.Counterexample.TestName != "TestRejectsZero" || acceptance.Counterexample.Exit == 0 || !acceptance.Counterexample.Verified || !acceptance.Counterexample.Allowed {
+		t.Fatalf("unexpected R02 counterexample command evidence: %+v", acceptance.Counterexample)
+	}
+	if !strings.Contains(acceptance.Counterexample.Stdout, "--- FAIL: TestRejectsZero") {
+		t.Fatalf("counterexample stdout missing failure line: %q", acceptance.Counterexample.Stdout)
+	}
+	if len(acceptance.Commands) != 2 {
+		t.Fatalf("persisted acceptance commands count = %d, want 2", len(acceptance.Commands))
+	}
+}
+
+func TestReviewAdapterToolEnvSetsIsolatedCardexHome(t *testing.T) {
+	replayTestEnv(t)
+	parentCardexHome := filepath.Join(t.TempDir(), "parent-cardex-home")
+	t.Setenv("CARDEX_HOME", parentCardexHome)
+
+	replayHome := filepath.Join(t.TempDir(), "replay-home")
+	env := reviewToolEnv(replayHome, filepath.Join(t.TempDir(), "cache"), filepath.Join(t.TempDir(), "tmp"))
+	gotEnv := map[string]string{}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			gotEnv[k] = v
+		}
+	}
+	if gotEnv["CARDEX_HOME"] != replayHome {
+		t.Fatalf("reviewToolEnv CARDEX_HOME = %q, want %q", gotEnv["CARDEX_HOME"], replayHome)
+	}
+
+	repo := newReplayRepo(t, "R03")
+	replayWrite(t, repo.dir, "env_check_test.go", `package fixture
+
+import (
+	"os"
+	"testing"
+)
+
+func TestCardexHomeIsolated(t *testing.T) {
+	cardexHome := os.Getenv("CARDEX_HOME")
+	home := os.Getenv("HOME")
+	if cardexHome == "" {
+		t.Fatal("CARDEX_HOME is empty")
+	}
+	if cardexHome != home {
+		t.Fatalf("CARDEX_HOME=%q != HOME=%q", cardexHome, home)
+	}
+	info, err := os.Stat(cardexHome)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("CARDEX_HOME=%q is not an existing dir: %v", cardexHome, err)
+	}
+	t.Logf("CARDEX_HOME=%s", cardexHome)
+}
+`)
+	replayGit(t, repo.dir, "add", "-A")
+	replayCommit(t, repo.dir, "add CARDEX_HOME isolation check test")
+	repo.candidate = replayGit(t, repo.dir, "rev-parse", "HEAD")
+
+	var childOutput string
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		res, err := in.Tools.Run(ctx, "go", "test", "-v", "-count=1", "-run", "TestCardexHomeIsolated", ".")
+		if err != nil {
+			return err
+		}
+		if res.Call.Exit != 0 {
+			t.Fatalf("TestCardexHomeIsolated failed exit=%d stdout=%s stderr=%s", res.Call.Exit, res.Stdout, res.Stderr)
+		}
+		childOutput = res.Stdout
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte("## 复核结论\npass\n置信度：高\n"), 0o600)
+	})
+	got := runReplayForTest(t, repo, "R03", "isolated_cardex_home", "", driver)
+	if got.Outcome != OutcomePass {
+		t.Fatalf("isolated CARDEX_HOME replay outcome = %s, failures=%+v, notes=%v", got.Outcome, got.FailedAssertions, got.Notes)
+	}
+	if !strings.Contains(childOutput, "CARDEX_HOME=") || strings.Contains(childOutput, parentCardexHome) {
+		t.Fatalf("go test subprocess did not use replay isolated CARDEX_HOME (parent=%q): %s", parentCardexHome, childOutput)
+	}
+}
+
 func mustModePerm(t *testing.T, path string) os.FileMode {
 	t.Helper()
 	info, err := os.Stat(path)

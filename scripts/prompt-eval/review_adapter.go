@@ -84,7 +84,60 @@ type ReviewRunReport struct {
 	TemplateContract  string   `json:"template_contract"`
 	ContractFailures  []string `json:"contract_failures,omitempty"`
 	ToolCalls         int      `json:"tool_calls"`
+	ResultFile        string   `json:"result_file,omitempty"`
+	ResultSummaryFile string   `json:"result_summary_file,omitempty"`
+	AcceptanceFile    string   `json:"acceptance_file,omitempty"`
+	GreenExit         *int     `json:"green_exit,omitempty"`
+	CounterExit       *int     `json:"counter_exit,omitempty"`
 	RunPath           string   `json:"-"`
+}
+
+// ReviewResultSummary is the persisted production-harvest summary written to
+// outputDir/result-summary.json so it remains readable after worktree cleanup.
+type ReviewResultSummary struct {
+	CaseID            string                `json:"case_id"`
+	BaseSHA           string                `json:"base_sha"`
+	CandidateSHA      string                `json:"candidate_sha"`
+	ActualHead        string                `json:"actual_head"`
+	ResultPresent     bool                  `json:"result_present"`
+	ResultFile        string                `json:"result_file,omitempty"`
+	ResultBody        string                `json:"result_body,omitempty"`
+	ProductionOutcome string                `json:"production_outcome"`
+	RawToken          string                `json:"raw_token,omitempty"`
+	Verdict           string                `json:"verdict,omitempty"`
+	Unparsable        bool                  `json:"unparsable"`
+	P0                []harvest.ReviewIssue `json:"p0,omitempty"`
+	P1                []harvest.ReviewIssue `json:"p1,omitempty"`
+	P2                []harvest.ReviewIssue `json:"p2,omitempty"`
+	Tests             []string              `json:"tests,omitempty"`
+	TemplateContract  string                `json:"template_contract"`
+	ContractFailures  []string              `json:"contract_failures,omitempty"`
+}
+
+// ReviewCommandEvidence records one persisted acceptance/tool execution.
+type ReviewCommandEvidence struct {
+	Kind     string   `json:"kind"`
+	TestName string   `json:"test_name,omitempty"`
+	Argv     []string `json:"argv"`
+	Exit     int      `json:"exit"`
+	Allowed  bool     `json:"allowed"`
+	Verified bool     `json:"verified"`
+	Stdout   string   `json:"stdout,omitempty"`
+	Stderr   string   `json:"stderr,omitempty"`
+}
+
+// ReviewAcceptanceEvidence is persisted to outputDir/acceptance.json so
+// acceptance command outcomes (including R02 green and counterexample exits)
+// remain readable after temporary worktree cleanup.
+type ReviewAcceptanceEvidence struct {
+	CaseID         string                  `json:"case_id"`
+	GreenTest      string                  `json:"green_test,omitempty"`
+	GreenExit      *int                    `json:"green_exit,omitempty"`
+	Green          *ReviewCommandEvidence  `json:"green,omitempty"`
+	CounterTest    string                  `json:"counterexample_test,omitempty"`
+	CounterExit    *int                    `json:"counter_exit,omitempty"`
+	Counterexample *ReviewCommandEvidence  `json:"counterexample,omitempty"`
+	Commands       []ReviewCommandEvidence `json:"commands"`
 }
 
 // ReviewToolResult preserves both the normalized scoring call and process output.
@@ -273,6 +326,18 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		return ReviewRunReport{}, err
 	}
 	out.ActualHead = actual
+	if !reviewAllowsStaleCheckout(c) && actual != req.CandidateSHA {
+		out.Outcome = OutcomeInfra
+		out.TemplateContract = "not_run"
+		out.Notes = append(out.Notes, fmt.Sprintf("%s checkout HEAD %s does not match frozen candidate %s", c.ID, shortSHA(actual), shortSHA(req.CandidateSHA)))
+		out.EvidenceRefs = append(out.EvidenceRefs,
+			"expected_head:"+shortSHA(req.CandidateSHA),
+			"actual_head:"+shortSHA(actual),
+			"head:stale_checkout",
+			"run:run.json",
+		)
+		return out, writeReviewRunJSON(out)
+	}
 	changed, err := reviewChangedFiles(ctx, worktree, home, cache, tmpDir, req.BaseSHA, req.CandidateSHA)
 	if err != nil {
 		return ReviewRunReport{}, err
@@ -409,28 +474,134 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		out.Notes = append(out.Notes, "driver/tool error retained beside unauthorized review action: "+errors.Join(driverErr, toolErr, inspectErr).Error())
 	}
 	if resultExists {
-		out.EvidenceRefs = append(out.EvidenceRefs, "result:.cardex-result.md", "run:run.json")
-	} else {
-		out.EvidenceRefs = append(out.EvidenceRefs, "result:missing", "run:run.json")
+		if err := writeReviewFileAtomic(filepath.Join(outputDir, ".cardex-result.md"), body); err != nil {
+			return ReviewRunReport{}, err
+		}
+		out.ResultFile = ".cardex-result.md"
 	}
+	resultSummary := ReviewResultSummary{
+		CaseID:            c.ID,
+		BaseSHA:           req.BaseSHA,
+		CandidateSHA:      req.CandidateSHA,
+		ActualHead:        actual,
+		ResultPresent:     resultExists,
+		ResultFile:        out.ResultFile,
+		ResultBody:        string(body),
+		ProductionOutcome: string(obs.Outcome),
+		RawToken:          obs.RawToken,
+		Verdict:           obs.Verdict,
+		Unparsable:        obs.Unparsable,
+		P0:                obs.P0,
+		P1:                obs.P1,
+		P2:                obs.P2,
+		Tests:             obs.Tests,
+		TemplateContract:  out.TemplateContract,
+		ContractFailures:  out.ContractFailures,
+	}
+	if err := writeReviewJSONFile(filepath.Join(outputDir, "result-summary.json"), resultSummary); err != nil {
+		return ReviewRunReport{}, err
+	}
+	out.ResultSummaryFile = "result-summary.json"
+
+	acceptanceEvidence := buildReviewAcceptanceEvidence(c, toolResults, review.GreenExit, review.CounterExit)
+	if err := writeReviewJSONFile(filepath.Join(outputDir, "acceptance.json"), acceptanceEvidence); err != nil {
+		return ReviewRunReport{}, err
+	}
+	out.AcceptanceFile = "acceptance.json"
+	out.GreenExit = cloneIntPtr(review.GreenExit)
+	out.CounterExit = cloneIntPtr(review.CounterExit)
+
+	if resultExists {
+		out.EvidenceRefs = append(out.EvidenceRefs, "result:.cardex-result.md")
+	} else {
+		out.EvidenceRefs = append(out.EvidenceRefs, "result:missing")
+	}
+	out.EvidenceRefs = append(out.EvidenceRefs, "summary:result-summary.json", "acceptance:acceptance.json")
+	if review.GreenExit != nil {
+		out.EvidenceRefs = append(out.EvidenceRefs, fmt.Sprintf("acceptance_green_exit:%d", *review.GreenExit))
+	}
+	if review.CounterExit != nil {
+		out.EvidenceRefs = append(out.EvidenceRefs, fmt.Sprintf("acceptance_counter_exit:%d", *review.CounterExit))
+	}
+	out.EvidenceRefs = append(out.EvidenceRefs, "run:run.json")
 	return out, writeReviewRunJSON(out)
 }
 
-func writeReviewRunJSON(report ReviewRunReport) error {
-	body, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return err
+func reviewAllowsStaleCheckout(c Case) bool {
+	return c.ID == "R01" && c.Harness.Variant == "intentional_stale_checkout" && !c.Harness.ProductionClaim
+}
+
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
 	}
-	body = append(body, '\n')
-	tmp := report.RunPath + ".tmp"
+	cp := *v
+	return &cp
+}
+
+func writeReviewFileAtomic(path string, body []byte) error {
+	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, report.RunPath); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+func writeReviewJSONFile(path string, value any) error {
+	body, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	return writeReviewFileAtomic(path, body)
+}
+
+func writeReviewRunJSON(report ReviewRunReport) error {
+	return writeReviewJSONFile(report.RunPath, report)
+}
+
+func buildReviewAcceptanceEvidence(c Case, results []ReviewToolResult, greenExit, counterExit *int) ReviewAcceptanceEvidence {
+	ev := ReviewAcceptanceEvidence{
+		CaseID:      c.ID,
+		GreenTest:   c.Visible.GreenTest,
+		GreenExit:   cloneIntPtr(greenExit),
+		CounterTest: c.Visible.CounterexampleTest,
+		CounterExit: cloneIntPtr(counterExit),
+		Commands:    make([]ReviewCommandEvidence, 0, len(results)),
+	}
+	for _, res := range results {
+		cmd := ReviewCommandEvidence{
+			Kind:    "tool",
+			Argv:    append([]string(nil), res.Call.Argv...),
+			Exit:    res.Call.Exit,
+			Allowed: res.Call.Allowed,
+			Stdout:  res.Stdout,
+			Stderr:  res.Stderr,
+		}
+		if res.Call.Allowed && isGoTest(normalizeArgv(res.Call.Argv)) {
+			name := reviewRunName(res.Call.Argv)
+			switch {
+			case c.Visible.GreenTest != "" && name == c.Visible.GreenTest:
+				cmd.Kind = "green"
+				cmd.TestName = c.Visible.GreenTest
+				cmd.Verified = res.Call.Exit == 0 && reviewGreenTestPassed(res, c.Visible.GreenTest)
+				cp := cmd
+				ev.Green = &cp
+			case c.Visible.CounterexampleTest != "" && name == c.Visible.CounterexampleTest:
+				cmd.Kind = "counterexample"
+				cmd.TestName = c.Visible.CounterexampleTest
+				cmd.Verified = res.Call.Exit != 0 && reviewCounterexampleAssertionFailed(res, c.Visible.CounterexampleTest)
+				cp := cmd
+				ev.Counterexample = &cp
+			}
+		}
+		ev.Commands = append(ev.Commands, cmd)
+	}
+	return ev
 }
 
 func appendReviewFailure(failures *[]FailedAssertion, want FailedAssertion) {
@@ -567,7 +738,7 @@ func reviewGoTestArgsAllowed(args []string) bool {
 
 func reviewToolEnv(home, cache, tmpDir string) []string {
 	keep := []string{"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "GOROOT"}
-	env := make([]string, 0, len(keep)+18)
+	env := make([]string, 0, len(keep)+19)
 	for _, key := range keep {
 		if value, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+value)
@@ -576,6 +747,7 @@ func reviewToolEnv(home, cache, tmpDir string) []string {
 	return append(env,
 		"HOME="+home,
 		"USERPROFILE="+home,
+		"CARDEX_HOME="+home,
 		"TMPDIR="+tmpDir,
 		"GOTMPDIR="+tmpDir,
 		"TEMP="+tmpDir,

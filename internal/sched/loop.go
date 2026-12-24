@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/claims"
@@ -372,26 +373,50 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
-		if isTerminalCardStatus(card.Status) && !hasGitCheckout(attempt.Worktree) {
-			settled, settleErr := r.settleTerminalUnavailableAttempt(ctx, db, card, attempt, "worktree unavailable on terminal card")
-			if settleErr != nil {
-				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, settleErr, &first); err != nil {
+		if isTerminalCardStatus(card.Status) {
+			state, statErr := inspectGitCheckout(attempt.Worktree)
+			switch state {
+			case checkoutError:
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, statErr, &first); err != nil {
 					return err
 				}
 				continue
-			}
-			if settled {
-				continue
-			}
-			card, err = db.GetCard(ctx, attempt.Card)
-			if err != nil {
-				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
-					return err
+			case checkoutMissing:
+				settled, settleErr := r.settleTerminalUnavailableAttempt(ctx, db, card, attempt, "worktree unavailable on terminal card")
+				if settleErr != nil {
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, settleErr, &first); err != nil {
+						return err
+					}
+					continue
 				}
-				continue
+				if settled {
+					continue
+				}
+				card, err = db.GetCard(ctx, attempt.Card)
+				if err != nil {
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+						return err
+					}
+					continue
+				}
 			}
 		}
-		if info, statErr := os.Stat(attempt.Worktree); statErr != nil || !info.IsDir() {
+		worktreeMissing := strings.TrimSpace(attempt.Worktree) == ""
+		if !worktreeMissing {
+			info, statErr := os.Stat(attempt.Worktree)
+			if statErr != nil {
+				if !isPathAbsent(statErr) {
+					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, statErr, &first); err != nil {
+						return err
+					}
+					continue
+				}
+				worktreeMissing = true
+			} else if !info.IsDir() {
+				worktreeMissing = true
+			}
+		}
+		if worktreeMissing {
 			excerpt := attempt.ErrorExcerpt
 			if excerpt == "" {
 				excerpt = "host lost"
@@ -540,16 +565,39 @@ func isTerminalCardStatus(status model.CardStatus) bool {
 	}
 }
 
-func hasGitCheckout(dir string) bool {
+type checkoutState int
+
+const (
+	checkoutPresent checkoutState = iota
+	checkoutMissing
+	checkoutError
+)
+
+func isPathAbsent(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+func inspectGitCheckout(dir string) (checkoutState, error) {
 	if strings.TrimSpace(dir) == "" {
-		return false
+		return checkoutMissing, nil
 	}
 	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
-		return false
+	if err != nil {
+		if isPathAbsent(err) {
+			return checkoutMissing, nil
+		}
+		return checkoutError, err
 	}
-	_, err = os.Stat(filepath.Join(dir, ".git"))
-	return err == nil
+	if !info.IsDir() {
+		return checkoutMissing, nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		if isPathAbsent(err) {
+			return checkoutMissing, nil
+		}
+		return checkoutError, err
+	}
+	return checkoutPresent, nil
 }
 
 func terminalUnavailableOutcome(errClass model.ErrorClass) model.Outcome {
@@ -565,11 +613,15 @@ func terminalUnavailableOutcome(errClass model.ErrorClass) model.Outcome {
 
 // settleTerminalUnavailableAttempt closes out an ended attempt whose worktree
 // is missing or non-Git residue on an already-terminal card without mutating
-// the card status or emitting a recurring tick_error.
+// the card status or emitting a recurring tick_error. It also atomically writes
+// the attempt disposition markers (dev_disposed, loop.absorbed, and for
+// research cards loop.unanswered) inside the same write transaction so a
+// subsequent advance() / disposeAll() / Step() never revives the terminal card.
 func (r *Runner) settleTerminalUnavailableAttempt(ctx context.Context, db *store.Store, card model.Card, attempt model.Attempt, defaultExcerpt string) (bool, error) {
 	settled := false
 	updated := false
 	var persisted model.Attempt
+	now := r.now().UTC()
 	err := db.WithWriteTx(ctx, func(tx context.Context) error {
 		currentCard, err := db.GetCard(tx, attempt.Card)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -596,6 +648,44 @@ func (r *Runner) settleTerminalUnavailableAttempt(ctx context.Context, db *store
 		}
 		if err := db.UpdateAttempt(tx, &currentAttempt); err != nil {
 			return err
+		}
+		entity := "attempt:" + currentAttempt.ID
+		existing, err := db.ListEvents(tx, entity)
+		if err != nil {
+			return err
+		}
+		hasEvent := func(typ string) bool {
+			for _, ev := range existing {
+				if ev.Type == typ {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasEvent("dev_disposed") {
+			if err := markLaunchDisposed(tx, db, now, &currentAttempt); err != nil {
+				return err
+			}
+		}
+		if !hasEvent("loop.absorbed") {
+			if err := db.AppendEvent(tx, &model.Event{
+				TS:     now,
+				Entity: entity,
+				Type:   "loop.absorbed",
+				Data:   []byte(`{}`),
+			}); err != nil {
+				return err
+			}
+		}
+		if currentCard.Kind == model.KindResearch && !hasEvent("loop.unanswered") {
+			if err := db.AppendEvent(tx, &model.Event{
+				TS:     now,
+				Entity: entity,
+				Type:   "loop.unanswered",
+				Data:   []byte(`{}`),
+			}); err != nil {
+				return err
+			}
 		}
 		persisted = currentAttempt
 		settled = true

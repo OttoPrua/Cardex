@@ -115,3 +115,38 @@ func assertGitEvidence(t *testing.T, err error, command, kind string, req Create
 		t.Fatalf("expected one short line without usage: %q", s)
 	}
 }
+
+func TestGitFailureMalformedGitfileIsNotRepository(t *testing.T) {
+	ctx := WithGitEvidence(context.Background(), "c-gitfile", "a-gitfile", "/wt/synthetic")
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{name: "empty gitfile", content: ""},
+		{name: "garbage gitfile", content: "not-a-gitdir\n"},
+		{name: "empty gitdir target", content: "gitdir:\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, ".git"), []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("git", "-C", dir, "rev-parse", "HEAD")
+			out, runErr := cmd.CombinedOutput()
+			if runErr == nil {
+				t.Fatalf("expected git rev-parse to fail on %s", tc.name)
+			}
+			wrapped := GitFailure(ctx, dir, []string{"rev-parse", "HEAD"}, runErr, out)
+			if !IsNotRepository(wrapped) {
+				t.Fatalf("expected IsNotRepository=true, got %v (raw output=%q)", wrapped, string(out))
+			}
+			if !strings.Contains(wrapped.Error(), "kind=not_repository") {
+				t.Fatalf("expected kind=not_repository in %q", wrapped.Error())
+			}
+			if strings.Contains(wrapped.Error(), "\n") || strings.Contains(strings.ToLower(wrapped.Error()), "usage:") {
+				t.Fatalf("unexpected multiline/usage error: %q", wrapped.Error())
+			}
+		})
+	}
+}

@@ -714,6 +714,14 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
+	if flagSeen(fs, "clear-windows") && (fs.NArg() > 1 || (flagSeen(fs, "id") && fs.NArg() != 0)) {
+		extra := fs.Arg(0)
+		if !flagSeen(fs, "id") && fs.NArg() > 1 {
+			extra = fs.Arg(1)
+		}
+		fmt.Fprintf(stderr, "unexpected argument %q; boolean flags like --clear-windows require --clear-windows=false instead of a separate value\n", extra)
+		return 2
+	}
 	if *id == "" && fs.NArg() == 1 {
 		*id = fs.Arg(0)
 	}

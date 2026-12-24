@@ -122,7 +122,10 @@ func gitCause(command string, quietBase bool, err error, output string) (string,
 			line = strings.TrimPrefix(line, prefix)
 		}
 		switch {
-		case strings.HasPrefix(line, "not a git repository"), strings.HasPrefix(line, "this operation must be run in a work tree"):
+		case strings.HasPrefix(line, "not a git repository"),
+			strings.HasPrefix(line, "this operation must be run in a work tree"),
+			strings.HasPrefix(line, "invalid gitfile format:"),
+			strings.HasPrefix(line, "no path in gitfile:"):
 			return "not_repository", "not a Git working tree or repository"
 		case strings.HasPrefix(line, "cannot change to ") && strings.HasSuffix(line, "no such file or directory"):
 			return "not_repository", "checkout directory does not exist"

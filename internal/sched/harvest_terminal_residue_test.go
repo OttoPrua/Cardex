@@ -18,7 +18,7 @@ func TestHarvestTerminalCardNonGitResidueSettlesOnce(t *testing.T) {
 		name           string
 		cardStatus     model.CardStatus
 		objStatus      model.ObjectiveStatus
-		danglingGit    bool
+		gitFileContent *string
 		missingDir     bool
 		errClass       model.ErrorClass
 		initialExcerpt string
@@ -65,12 +65,28 @@ func TestHarvestTerminalCardNonGitResidueSettlesOnce(t *testing.T) {
 			wantExcerpt: "worktree unavailable on terminal card",
 		},
 		{
-			name:        "done card with dangling git pointer file",
-			cardStatus:  model.CardDone,
-			objStatus:   model.ObjectiveActive,
-			danglingGit: true,
-			wantOutcome: model.OutcomeNoOutput,
-			wantExcerpt: "worktree is not a git repository on terminal card",
+			name:           "done card with dangling git pointer file",
+			cardStatus:     model.CardDone,
+			objStatus:      model.ObjectiveActive,
+			gitFileContent: strPtr("gitdir: does-not-exist\n"),
+			wantOutcome:    model.OutcomeNoOutput,
+			wantExcerpt:    "worktree is not a git repository on terminal card",
+		},
+		{
+			name:           "merged card with empty gitfile",
+			cardStatus:     model.CardMerged,
+			objStatus:      model.ObjectiveActive,
+			gitFileContent: strPtr(""),
+			wantOutcome:    model.OutcomeNoOutput,
+			wantExcerpt:    "worktree is not a git repository on terminal card",
+		},
+		{
+			name:           "failed card with malformed gitfile",
+			cardStatus:     model.CardFailed,
+			objStatus:      model.ObjectiveActive,
+			gitFileContent: strPtr("not-a-gitdir\n"),
+			wantOutcome:    model.OutcomeNoOutput,
+			wantExcerpt:    "worktree is not a git repository on terminal card",
 		},
 	}
 
@@ -118,8 +134,8 @@ func TestHarvestTerminalCardNonGitResidueSettlesOnce(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("## 结论\nresidue\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				if tc.danglingGit {
-					if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+filepath.Join(wt, "does-not-exist")+"\n"), 0o644); err != nil {
+				if tc.gitFileContent != nil {
+					if err := os.WriteFile(filepath.Join(wt, ".git"), []byte(*tc.gitFileContent), 0o644); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -353,5 +369,285 @@ func TestHarvestCanceledCardWithValidWorktreeUsesDispose(t *testing.T) {
 	}
 	if len(pending) != 0 {
 		t.Fatalf("expected 0 pending attempts, got %+v", pending)
+	}
+}
+
+func TestHarvestThenAdvanceNeverRevivesTerminalCards(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name           string
+		kind           model.CardKind
+		status         model.CardStatus
+		gitFileContent *string
+	}{
+		{name: "dev done residue", kind: model.KindDev, status: model.CardDone},
+		{name: "dev merged residue", kind: model.KindDev, status: model.CardMerged},
+		{name: "dev failed residue", kind: model.KindDev, status: model.CardFailed},
+		{name: "dev canceled residue", kind: model.KindDev, status: model.CardCanceled},
+		{name: "dev merged empty gitfile", kind: model.KindDev, status: model.CardMerged, gitFileContent: strPtr("")},
+		{name: "review done residue", kind: model.KindReview, status: model.CardDone},
+		{name: "review failed residue", kind: model.KindReview, status: model.CardFailed},
+		{name: "design done residue", kind: model.KindDesign, status: model.CardDone},
+		{name: "research done residue", kind: model.KindResearch, status: model.CardDone},
+		{name: "repair merged residue", kind: model.KindRepair, status: model.CardMerged},
+		{name: "rebase failed residue", kind: model.KindRebase, status: model.CardFailed},
+		{name: "ranking done residue", kind: model.KindRanking, status: model.CardDone},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			home, db, repo := newHome(t)
+			_, objID := seedRepo(t, db, repo, "true")
+			seedRoutes(t, db)
+			// Freeze a design node so loop.Step does not enqueue an unrelated
+			// initial inventory research card during advance().
+			node := model.DesignNode{
+				ID:        "n-frozen",
+				Objective: objID,
+				Layer:     model.LayerDirection,
+				Title:     "frozen",
+				DocPath:   "docs/design/direction.md",
+				Status:    model.NodeFrozen,
+			}
+			if err := db.CreateNode(ctx, &node); err != nil {
+				t.Fatal(err)
+			}
+
+			card := model.Card{
+				ID:        "c-term",
+				Objective: objID,
+				Node:      node.ID,
+				Kind:      tc.kind,
+				Title:     "terminal " + string(tc.kind),
+				Tier:      model.TierT2,
+				Channel:   "cha",
+				Status:    tc.status,
+			}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+
+			wt := filepath.Join(t.TempDir(), "residue-wt")
+			if err := os.MkdirAll(wt, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("## 结论\nstale residue\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.gitFileContent != nil {
+				if err := os.WriteFile(filepath.Join(wt, ".git"), []byte(*tc.gitFileContent), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			exitCode := 1
+			attempt := model.Attempt{
+				ID:        "a-term",
+				Card:      card.ID,
+				Index:     0,
+				Route:     model.Route{Channel: "cha", Model: "model-a"},
+				Worktree:  wt,
+				Exit:      &exitCode,
+				StartedAt: now.Add(-time.Minute),
+				EndedAt:   now,
+			}
+			if err := db.CreateAttempt(ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+
+			r := New(home)
+			r.Now = func() time.Time { return now }
+
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("harvest failed: %v", err)
+			}
+			if err := r.advance(ctx, db); err != nil {
+				t.Fatalf("advance failed: %v", err)
+			}
+			// Run a second harvest + advance cycle to prove idempotency.
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("second harvest failed: %v", err)
+			}
+			if err := r.advance(ctx, db); err != nil {
+				t.Fatalf("second advance failed: %v", err)
+			}
+
+			gotCard, err := db.GetCard(ctx, card.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotCard.Status != tc.status {
+				t.Fatalf("terminal card revived after advance(): got status=%s (channel=%s), want %s", gotCard.Status, gotCard.Channel, tc.status)
+			}
+			if gotCard.Channel != "cha" {
+				t.Fatalf("terminal card channel mutated: got %q, want %q", gotCard.Channel, "cha")
+			}
+
+			gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotAtt.Outcome != model.OutcomeNoOutput {
+				t.Fatalf("attempt outcome = %q, want %q", gotAtt.Outcome, model.OutcomeNoOutput)
+			}
+
+			events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seenTypes := map[string]bool{}
+			for _, ev := range events {
+				seenTypes[ev.Type] = true
+			}
+			if !seenTypes["dev_disposed"] || !seenTypes["loop.absorbed"] {
+				t.Fatalf("missing disposition markers on settled attempt: events=%+v", events)
+			}
+
+			attempts, err := db.ListAttempts(ctx, card.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(attempts) != 1 {
+				t.Fatalf("expected 1 attempt, got %+v", attempts)
+			}
+
+			questions, err := db.ListQuestions(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range questions {
+				if q.Scope == card.ID {
+					t.Fatalf("unexpected question opened for terminal card: %+v", q)
+				}
+			}
+
+			cards, err := db.ListCards(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range cards {
+				if c.ID != card.ID && c.Status == model.CardReady && c.Kind == model.KindReview {
+					t.Fatalf("unexpected follow-up review card created: %+v", c)
+				}
+			}
+
+			tickErrs, err := db.ListEventsByTypes(ctx, model.EventTickError)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tickErrs) != 0 {
+				t.Fatalf("expected 0 tick_error events, got %+v", tickErrs)
+			}
+
+			pending, err := db.ListHarvestableAttempts(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(pending) != 0 {
+				t.Fatalf("expected 0 pending harvestable attempts, got %+v", pending)
+			}
+		})
+	}
+}
+
+func TestHarvestPermissionDeniedDoesNotSettleAttempt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0000 directory permissions")
+	}
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	for _, status := range []model.CardStatus{model.CardMerged, model.CardRunning} {
+		t.Run(string(status), func(t *testing.T) {
+			ctx := context.Background()
+			home := t.TempDir()
+			db, err := store.Open(filepath.Join(home, "cardex.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+
+			if err := db.CreateProject(ctx, &model.Project{ID: "p1", RepoPath: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CreateObjective(ctx, &model.Objective{
+				ID:         "o1",
+				Project:    "p1",
+				Title:      "perm denied",
+				Mode:       model.ModeManual,
+				FreezeMode: model.FreezeSafe,
+				Status:     model.ObjectiveActive,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			card := model.Card{
+				ID:        "c-perm",
+				Objective: "o1",
+				Kind:      model.KindDev,
+				Title:     "perm denied card",
+				Tier:      model.TierT2,
+				Status:    status,
+			}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+
+			parent := filepath.Join(t.TempDir(), "locked-parent")
+			wt := filepath.Join(parent, "valid-wt")
+			if err := os.MkdirAll(wt, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: /somewhere\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+			if err := os.Chmod(parent, 0o000); err != nil {
+				t.Fatal(err)
+			}
+
+			exitCode := 0
+			attempt := model.Attempt{
+				ID:        "a-perm",
+				Card:      card.ID,
+				Index:     0,
+				Worktree:  wt,
+				Exit:      &exitCode,
+				StartedAt: now.Add(-time.Minute),
+				EndedAt:   now,
+			}
+			if err := db.CreateAttempt(ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+
+			r := New(home)
+			r.Now = func() time.Time { return now }
+			if err := r.harvest(ctx, db); err == nil {
+				t.Fatalf("expected permission error from harvest, got nil")
+			}
+
+			gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotAtt.Outcome != "" {
+				t.Fatalf("permission-denied worktree must not settle attempt: got outcome=%q excerpt=%q", gotAtt.Outcome, gotAtt.ErrorExcerpt)
+			}
+
+			gotCard, err := db.GetCard(ctx, card.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotCard.Status != status {
+				t.Fatalf("card status mutated on permission error: got %s want %s", gotCard.Status, status)
+			}
+
+			if err := os.Chmod(parent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			state, err := inspectGitCheckout(wt)
+			if err != nil || state != checkoutPresent {
+				t.Fatalf("after restoring permissions inspectGitCheckout=%v err=%v", state, err)
+			}
+		})
 	}
 }

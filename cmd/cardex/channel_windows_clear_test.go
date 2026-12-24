@@ -200,6 +200,62 @@ func TestChannelSetClearWindows(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects trailing positional arguments with --clear-windows without writing", func(t *testing.T) {
+		home := t.TempDir()
+		seedChannel(t, home, "normal", "quota blocked until 2026-12-24T15:00:00Z")
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{
+				name: "separate false token before --window",
+				args: []string{"channel", "set", "--id", "normal", "--clear-windows", "false", "--window", "daily:fixed:500"},
+			},
+			{
+				name: "extra trailing positional with --clear-windows=false",
+				args: []string{"channel", "set", "--id", "normal", "--clear-windows=false", "extra"},
+			},
+			{
+				name: "extra trailing positional without --id",
+				args: []string{"channel", "set", "--clear-windows", "normal", "extra"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, _, errb := runMain(t, append([]string{"--home", home}, tc.args...)...)
+				if code != 2 || !strings.Contains(errb, "unexpected argument") {
+					t.Fatalf("expected exit 2 with unexpected argument error, got code=%d err=%q", code, errb)
+				}
+			})
+		}
+
+		db, err := store.Open(filepath.Join(home, "cardex.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		ch, err := db.GetChannel(context.Background(), "normal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ch.QuotaWindows) != 1 || ch.QuotaWindows[0].Name != "5h" || ch.LastError != "quota blocked until 2026-12-24T15:00:00Z" {
+			t.Fatalf("malformed --clear-windows invocation mutated channel: %+v", ch)
+		}
+
+		// Single positional channel id without --id still works cleanly.
+		code, out, errb := runMain(t, "--home", home, "--json", "channel", "set", "--clear-windows", "normal")
+		if code != 0 || errb != "" {
+			t.Fatalf("positional id clear failed: code=%d out=%q err=%q", code, out, errb)
+		}
+		var cleared model.Channel
+		if err := json.Unmarshal([]byte(out), &cleared); err != nil {
+			t.Fatal(err)
+		}
+		if len(cleared.QuotaWindows) != 0 || cleared.LastError != "" {
+			t.Fatalf("positional id clear did not clear windows/last_error: %+v", cleared)
+		}
+	})
+
 	t.Run("channel help documents --clear-windows", func(t *testing.T) {
 		code, out, errb := runMain(t, "channel", "--help")
 		if code != 0 || errb != "" || !strings.Contains(out, "--clear-windows") {

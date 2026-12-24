@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -519,6 +520,80 @@ func TestHeldReviewUnmetPreservesFilteredReasons(t *testing.T) {
 		}
 		if !strings.Contains(got, " more") {
 			t.Fatalf("expected truncation summary in %q", got)
+		}
+
+		// Boundary cases: single oversized item, multiple oversized items,
+		// exact-boundary first item + trailing items, and multi-byte UTF-8.
+		cases := []struct {
+			name       string
+			candidates []model.FilteredCandidate
+			wantSuffix string
+		}{
+			{
+				name: "single oversized ASCII item",
+				candidates: []model.FilteredCandidate{
+					{Channel: "ch-a", Model: strings.Repeat("m", 450), Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...",
+			},
+			{
+				name: "multiple oversized ASCII items",
+				candidates: []model.FilteredCandidate{
+					{Channel: "ch-a", Model: strings.Repeat("m", 450), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: strings.Repeat("n", 450), Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +1 more",
+			},
+			{
+				name: "exact 400-byte first item with second item",
+				candidates: []model.FilteredCandidate{
+					// "ch-a/" (5) + model + ": redline" (9) = 400 => len(model) = 386
+					{Channel: "ch-a", Model: strings.Repeat("x", 386), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "short", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +1 more",
+			},
+			{
+				name: "398-byte first item with second item",
+				candidates: []model.FilteredCandidate{
+					// "ch-a/" (5) + model + ": redline" (9) = 398 => len(model) = 384
+					{Channel: "ch-a", Model: strings.Repeat("x", 384), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "short", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +1 more",
+			},
+			{
+				name: "391-byte first item fits exactly with '; +1 more'",
+				candidates: []model.FilteredCandidate{
+					// "ch-a/" (5) + model + ": redline" (9) = 391 => len(model) = 377; 391 + len("; +1 more") (9) = 400
+					{Channel: "ch-a", Model: strings.Repeat("x", 377), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "short", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "; +1 more",
+			},
+			{
+				name: "multi-byte UTF-8 oversized item with more remaining",
+				candidates: []model.FilteredCandidate{
+					{Channel: "ch-a", Model: strings.Repeat("界", 200), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "m-b", Reason: route.ReasonRedline},
+					{Channel: "ch-c", Model: "m-c", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +2 more",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out := formatHeldReviewFiltered(nil, tc.candidates)
+				if len(out) > maxHeldReviewFilteredLen {
+					t.Fatalf("len=%d exceeds %d: %q", len(out), maxHeldReviewFilteredLen, out)
+				}
+				if !utf8.ValidString(out) {
+					t.Fatalf("invalid UTF-8 output: %q", out)
+				}
+				if !strings.HasSuffix(out, tc.wantSuffix) {
+					t.Fatalf("output %q missing suffix %q", out, tc.wantSuffix)
+				}
+			})
 		}
 	})
 }

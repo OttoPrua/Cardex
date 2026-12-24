@@ -544,31 +544,35 @@ func formatHeldReviewFiltered(channels []model.Channel, filtered []model.Filtere
 		return ""
 	}
 	sort.Strings(parts)
+	if len(parts) == 1 {
+		if len(parts[0]) <= maxHeldReviewFilteredLen {
+			return parts[0]
+		}
+		return textclip.TruncateHead(parts[0], maxHeldReviewFilteredLen-3) + "..."
+	}
 	var b strings.Builder
-	shown := 0
-	for i, item := range parts {
-		sep := ""
-		if shown > 0 {
-			sep = "; "
+	firstSuffix := fmt.Sprintf("; +%d more", len(parts)-1)
+	if len(parts[0])+len(firstSuffix) > maxHeldReviewFilteredLen {
+		budget := maxHeldReviewFilteredLen - len(firstSuffix) - 3
+		if budget <= 0 {
+			return textclip.TruncateHead(firstSuffix, maxHeldReviewFilteredLen)
 		}
+		return textclip.TruncateHead(parts[0], budget) + "..." + firstSuffix
+	}
+	b.WriteString(parts[0])
+	shown := 1
+	for i := 1; i < len(parts); i++ {
+		item := parts[i]
 		remaining := len(parts) - (i + 1)
-		suffix := ""
+		afterSuffix := ""
 		if remaining > 0 {
-			suffix = fmt.Sprintf("; +%d more", remaining)
+			afterSuffix = fmt.Sprintf("; +%d more", remaining)
 		}
-		if shown > 0 && b.Len()+len(sep)+len(item)+len(suffix) > maxHeldReviewFilteredLen {
+		if b.Len()+len("; ")+len(item)+len(afterSuffix) > maxHeldReviewFilteredLen {
 			fmt.Fprintf(&b, "; +%d more", len(parts)-shown)
 			break
 		}
-		if shown == 0 && len(item) > maxHeldReviewFilteredLen {
-			b.WriteString(textclip.TruncateHead(item, maxHeldReviewFilteredLen-3) + "...")
-			shown = 1
-			if remaining > 0 {
-				fmt.Fprintf(&b, "; +%d more", remaining)
-			}
-			break
-		}
-		b.WriteString(sep)
+		b.WriteString("; ")
 		b.WriteString(item)
 		shown++
 	}

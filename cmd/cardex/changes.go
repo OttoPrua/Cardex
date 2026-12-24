@@ -52,11 +52,27 @@ type changesPending struct {
 	Text      string             `json:"text"`
 }
 
+// changesCursorOverlap shifts the returned cursor slightly earlier than the
+// pre-read snapshot timestamp so a concurrent SQLite WAL writer that stamps a
+// card or event shortly before a poll and commits after the reader's snapshot
+// is still returned on the next poll. Because cursors overlap recent writes,
+// callers should deduplicate identical records across polls (for status
+// records, use id and changed_at rather than id alone). This bounded window
+// covers typical WAL commit latency rather than arbitrary multi-minute paused
+// transactions.
+const changesCursorOverlap = 5 * time.Second
+
 func cmdChanges(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("changes", "list compact status changes, new blockers, pending decisions, and counts", "[--objective <id>] [--since <RFC3339>] [--cursor <cursor>] [--include-paused] --json", stdout, stderr)
+	fs := newFlagSet(
+		"changes",
+		"list compact status changes, new blockers, pending decisions, and counts (returned cursors overlap recent writes to avoid skipping late WAL commits; deduplicate identical records, using id + changed_at for status changes)",
+		"[--objective <id>] [--since <RFC3339>] [--cursor <cursor>] [--include-paused] --json",
+		stdout,
+		stderr,
+	)
 	objective := fs.String("objective", "", "only report this objective")
-	sinceRaw := fs.String("since", "", "RFC3339 time; list changes after it")
-	cursorRaw := fs.String("cursor", "", "cursor from a previous changes query")
+	sinceRaw := fs.String("since", "", "RFC3339 time; list changes strictly after it")
+	cursorRaw := fs.String("cursor", "", "cursor from a previous changes query (inclusive lower bound; overlaps recent writes; deduplicate identical records, using id + changed_at for status changes)")
 	includePaused := fs.Bool("include-paused", false, "include paused objectives and paused cards")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
@@ -113,7 +129,7 @@ func cmdChanges(home string, asJSON bool, args []string, stdout, stderr io.Write
 	var view changesView
 	var readErr error
 	err = store.Inspect(dbPath, func(db *store.Store) {
-		view, readErr = loadChanges(db, *objective, cutoff, *includePaused, queryAt)
+		view, readErr = loadChanges(db, *objective, cutoff, flagSeen(fs, "cursor"), *includePaused, queryAt)
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, changesReadMessage(err))
@@ -158,9 +174,13 @@ func changesReadMessage(err error) string {
 	return err.Error()
 }
 
-func loadChanges(db *store.Store, objective string, cutoff *time.Time, includePaused bool, queryAt time.Time) (changesView, error) {
+func loadChanges(db *store.Store, objective string, cutoff *time.Time, inclusiveCutoff, includePaused bool, queryAt time.Time) (changesView, error) {
+	matchesCutoff := changedAfter
+	if inclusiveCutoff {
+		matchesCutoff = changedAtOrAfter
+	}
 	view := changesView{
-		Cursor:           formatCLITime(queryAt),
+		Cursor:           formatCLITime(changesCursor(queryAt, cutoff)),
 		StatusChanges:    []changesStatus{},
 		Blockers:         []blockerRow{},
 		PendingDecisions: []changesPending{},
@@ -232,7 +252,7 @@ func loadChanges(db *store.Store, objective string, cutoff *time.Time, includePa
 				continue
 			}
 			view.Counts.Cards++
-			if cutoff != nil && !changedAfter(card.ChangedAt, *cutoff) {
+			if cutoff != nil && !matchesCutoff(card.ChangedAt, *cutoff) {
 				continue
 			}
 			view.StatusChanges = append(view.StatusChanges, changesStatus{
@@ -254,7 +274,7 @@ func loadChanges(db *store.Store, objective string, cutoff *time.Time, includePa
 				continue
 			}
 			view.Counts.BlockersTotal++
-			if cutoff != nil && !changedAfter(card.ChangedAt, *cutoff) {
+			if cutoff != nil && !matchesCutoff(card.ChangedAt, *cutoff) {
 				continue
 			}
 			view.Blockers = append(view.Blockers, blocker)
@@ -286,7 +306,7 @@ func loadChanges(db *store.Store, objective string, cutoff *time.Time, includePa
 			}
 			view.Counts.PendingTotal++
 			at := changed[projected.ID]
-			if cutoff != nil && !at.IsZero() && !at.After(*cutoff) {
+			if cutoff != nil && !matchesCutoff(at, *cutoff) {
 				continue
 			}
 			view.PendingDecisions = append(view.PendingDecisions, changesPending{
@@ -337,10 +357,31 @@ func cardInScope(card store.CardRevision, obj model.Objective, includePaused boo
 	return true
 }
 
+func changesCursor(queryAt time.Time, cutoff *time.Time) time.Time {
+	if queryAt.IsZero() {
+		if cutoff != nil {
+			return cutoff.UTC()
+		}
+		return time.Time{}
+	}
+	cursor := queryAt.UTC().Add(-changesCursorOverlap)
+	// Clamp to cutoff so an explicit --since/--cursor (including a future
+	// cutoff or rapid back-to-back polls) never causes the cursor to regress.
+	if cutoff != nil && cursor.Before(*cutoff) {
+		return cutoff.UTC()
+	}
+	return cursor
+}
+
 func changedAfter(at, cutoff time.Time) bool {
-	// Untimed rows stay visible so a poll cannot drop a change that has
-	// never been timestamped.
 	return at.IsZero() || at.After(cutoff)
+}
+
+func changedAtOrAfter(at, cutoff time.Time) bool {
+	// The inclusive >= boundary pairs with the cursor overlap window so writes
+	// stamped at the exact cursor instant are not skipped. Explicit --since
+	// queries use changedAfter to preserve their strict lower bound.
+	return at.IsZero() || !at.Before(cutoff)
 }
 
 func writeChanges(stdout io.Writer, view changesView) {

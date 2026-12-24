@@ -61,6 +61,13 @@ func (e *gitError) Error() string {
 
 func (e *gitError) Unwrap() error { return e.err }
 
+// IsNotRepository reports whether err is a structured GitFailure whose kind is
+// not_repository.
+func IsNotRepository(err error) bool {
+	var ge *gitError
+	return errors.As(err, &ge) && ge.kind == "not_repository"
+}
+
 // GitFailure renders a failed Git invocation. Only allowlisted command names
 // and fixed reasons are printed: argv and command output may contain secrets
 // (including Git URLs, config values, and content printed by hooks).
@@ -115,7 +122,10 @@ func gitCause(command string, quietBase bool, err error, output string) (string,
 			line = strings.TrimPrefix(line, prefix)
 		}
 		switch {
-		case strings.HasPrefix(line, "not a git repository"), strings.HasPrefix(line, "this operation must be run in a work tree"):
+		case strings.HasPrefix(line, "not a git repository"),
+			strings.HasPrefix(line, "this operation must be run in a work tree"),
+			strings.HasPrefix(line, "invalid gitfile format:"),
+			strings.HasPrefix(line, "no path in gitfile:"):
 			return "not_repository", "not a Git working tree or repository"
 		case strings.HasPrefix(line, "cannot change to ") && strings.HasSuffix(line, "no such file or directory"):
 			return "not_repository", "checkout directory does not exist"

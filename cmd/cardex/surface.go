@@ -600,7 +600,7 @@ purpose: list, show, set, or check channels. set changes redline, windows, and c
 parameters:
   list   --json
   show   <id> --json
-  set    --id --runner --redline --concurrency --window name:rule[:tokens] --model
+  set    --id --runner --redline --concurrency --window name:rule[:tokens] --clear-windows --model
   set    --id <id> --dry-run --model <name> [--model <name> ...]
   set    --id <id> --dry-run [--add-model <name>] [--remove-model <name>]
   set    --id <id> --if-models <token> [--add-model <name>] [--remove-model <name>]
@@ -701,6 +701,7 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 	fs.Var(concurrency, "concurrency", "concurrency limit")
 	health := fs.String("health", "", "ok, auth_failed, or degraded")
 	var windows, models, addModels, removeModels stringsFlag
+	clearWindows := fs.Bool("clear-windows", false, "clear configured quota windows and stale quota-block last_error")
 	dryRun := fs.Bool("dry-run", false, "preview only from an existing checkpointed database; never write")
 	expected := fs.String("if-models", "", "apply only the add/remove edit approved by the preview token")
 	fs.Var(&windows, "window", "name:rule or name:rule:token-limit")
@@ -712,6 +713,14 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 	}
 	if code, ok := parseSet(fs, args); !ok {
 		return code
+	}
+	if flagSeen(fs, "clear-windows") && (fs.NArg() > 1 || (flagSeen(fs, "id") && fs.NArg() != 0)) {
+		extra := fs.Arg(0)
+		if !flagSeen(fs, "id") && fs.NArg() > 1 {
+			extra = fs.Arg(1)
+		}
+		fmt.Fprintf(stderr, "unexpected argument %q; boolean flags like --clear-windows require --clear-windows=false instead of a separate value\n", extra)
+		return 2
 	}
 	if *id == "" && fs.NArg() == 1 {
 		*id = fs.Arg(0)
@@ -729,7 +738,7 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 			fmt.Fprintln(stderr, "supply exactly one channel id")
 			return 2
 		}
-		for _, unrelated := range []string{"runner", "engine-profile", "family", "redline", "concurrency", "health", "window"} {
+		for _, unrelated := range []string{"runner", "engine-profile", "family", "redline", "concurrency", "health", "window", "clear-windows"} {
 			if flagSeen(fs, unrelated) {
 				fmt.Fprintf(stderr, "--%s cannot be mixed with a model preview or add/remove edit\n", unrelated)
 				return 2
@@ -737,6 +746,10 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 		}
 		return channelModelChange(home, asJSON, *dryRun, *id, *expected,
 			modelEdit{replace: models, add: addModels, remove: removeModels}, stdout, stderr)
+	}
+	if *clearWindows && flagSeen(fs, "window") {
+		fmt.Fprintln(stderr, "--clear-windows cannot be combined with --window")
+		return 2
 	}
 	applyCommandProxy(home, stderr)
 	requestedHealth := model.Health(strings.TrimSpace(*health))
@@ -855,7 +868,13 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 		if flagSeen(fs, "model") {
 			ch.Models = models
 		}
-		if flagSeen(fs, "window") {
+		if *clearWindows {
+			ch.QuotaWindows = []model.QuotaWindow{}
+			scope, scopedModels, diagnostic := model.SplitHealthScope(ch.LastError)
+			if strings.HasPrefix(diagnostic, "quota blocked until ") {
+				ch.LastError = model.JoinHealthScope(scope, scopedModels, "")
+			}
+		} else if flagSeen(fs, "window") {
 			parsed, bad := splitWindows(windows)
 			notes = append(notes, bad...)
 			if len(parsed) > 0 {

@@ -9,12 +9,15 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 const (
@@ -362,6 +365,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 	probe.Channel, probe.Model = route.EffectivePin(reviewRequest(ctx, launchRequest(probe, obj, channels, pos, inUse, quotas, classified, r.now())))
 
 	routed := channels
+	var preFiltered []model.FilteredCandidate
 	if probe.Channel != "" || probe.Model != "" {
 		routed = nil
 		for _, ch := range channels {
@@ -370,8 +374,23 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 			}
 			var eligible []string
 			for _, name := range ch.Models {
-				if (probe.Model == "" || probe.Model == name) &&
-					loop.ReviewFloorMet([]model.Channel{ch}, pos, ch.ID, name, probe.Tier) {
+				if probe.Model != "" && probe.Model != name {
+					continue
+				}
+				if ch.HealthBlocksModel(name) {
+					healthy := ch
+					healthy.Health = model.HealthOK
+					healthy.LastError = ""
+					if loop.ReviewFloorMet([]model.Channel{healthy}, pos, ch.ID, name, probe.Tier) {
+						preFiltered = append(preFiltered, model.FilteredCandidate{
+							Channel: ch.ID,
+							Model:   name,
+							Reason:  route.ReasonHealth,
+						})
+					}
+					continue
+				}
+				if loop.ReviewFloorMet([]model.Channel{ch}, pos, ch.ID, name, probe.Tier) {
 					eligible = append(eligible, name)
 				}
 			}
@@ -382,10 +401,15 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 			if err != nil {
 				return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 			}
-			if !blocked {
-				ch.Models = eligible
-				routed = append(routed, ch)
+			if blocked {
+				preFiltered = append(preFiltered, model.FilteredCandidate{
+					Channel: ch.ID,
+					Reason:  "quota_blocked",
+				})
+				continue
 			}
+			ch.Models = eligible
+			routed = append(routed, ch)
 		}
 	}
 
@@ -413,17 +437,26 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		errors.Is(err, route.ErrNoCandidate) {
 		return model.Route{}, reason, pinRelease{}, false, err
 	}
+	filtered := reason.Filtered
 	if len(inUse) > 0 {
 		req.InUse = nil
-		_, _, withoutOccupancy := selectHeldReviewRoute(ctx, req)
+		_, withoutReason, withoutOccupancy := selectHeldReviewRoute(ctx, req)
 		if withoutOccupancy == nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 		if !errors.Is(withoutOccupancy, route.ErrNoCandidate) && !errors.Is(withoutOccupancy, route.ErrPinnedUnavailable) {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, withoutOccupancy
 		}
+		if len(withoutReason.Filtered) > 0 {
+			filtered = withoutReason.Filtered
+		}
 	}
-	err = r.settleHeldReview(ctx, db, card, obj, probe.Tier, probe.Channel, probe.Model, "no available channel/model meets the retained tier and pins")
+	allFiltered := append(append([]model.FilteredCandidate(nil), preFiltered...), filtered...)
+	reasonText := "no available channel/model meets the retained tier and pins"
+	if detail := formatHeldReviewFiltered(channels, allFiltered); detail != "" {
+		reasonText += "; filtered: " + detail
+	}
+	err = r.settleHeldReview(ctx, db, card, obj, probe.Tier, probe.Channel, probe.Model, reasonText)
 	return model.Route{}, model.RouteReason{}, pinRelease{}, err == nil, err
 }
 
@@ -445,6 +478,13 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 		req.Card.Tier = model.TierT1
 		next, nextReason, nextErr := chooseRoute(ctx, req)
 		if !errors.Is(nextErr, route.ErrNoCandidate) || subscriptionRefusal(reason, card, req.Classified) == nil {
+			if nextErr != nil && len(reason.Filtered) > 0 {
+				for _, item := range reason.Filtered {
+					if !slices.Contains(nextReason.Filtered, item) {
+						nextReason.Filtered = append(nextReason.Filtered, item)
+					}
+				}
+			}
 			rt, reason, err = next, nextReason, nextErr
 		}
 	}
@@ -454,6 +494,89 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 		err = route.ErrNoCandidate
 	}
 	return rt, reason, err
+}
+
+const maxHeldReviewFilteredLen = 400
+
+func formatHeldReviewFiltered(channels []model.Channel, filtered []model.FilteredCandidate) string {
+	if len(filtered) == 0 {
+		return ""
+	}
+	health := make(map[string]string, len(channels))
+	for _, ch := range channels {
+		if ch.Health != "" {
+			health[ch.ID] = string(ch.Health)
+		}
+	}
+	parts := make([]string, 0, len(filtered))
+	seen := make(map[string]bool, len(filtered))
+	for _, f := range filtered {
+		reason := strings.TrimSpace(f.Reason)
+		if reason == "" {
+			continue
+		}
+		if reason == route.ReasonHealth {
+			if h := health[f.Channel]; h != "" {
+				reason = "health " + h
+			}
+		}
+		channelID := strings.TrimSpace(f.Channel)
+		modelName := strings.TrimSpace(route.SubscriptionModelName(f.Model, f.Channel))
+		var target string
+		switch {
+		case channelID != "" && modelName != "":
+			target = channelID + "/" + modelName
+		case channelID != "":
+			target = channelID
+		case modelName != "":
+			target = modelName
+		default:
+			continue
+		}
+		item := target + ": " + reason
+		if seen[item] {
+			continue
+		}
+		seen[item] = true
+		parts = append(parts, item)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	sort.Strings(parts)
+	if len(parts) == 1 {
+		if len(parts[0]) <= maxHeldReviewFilteredLen {
+			return parts[0]
+		}
+		return textclip.TruncateHead(parts[0], maxHeldReviewFilteredLen-3) + "..."
+	}
+	var b strings.Builder
+	firstSuffix := fmt.Sprintf("; +%d more", len(parts)-1)
+	if len(parts[0])+len(firstSuffix) > maxHeldReviewFilteredLen {
+		budget := maxHeldReviewFilteredLen - len(firstSuffix) - 3
+		if budget <= 0 {
+			return textclip.TruncateHead(firstSuffix, maxHeldReviewFilteredLen)
+		}
+		return textclip.TruncateHead(parts[0], budget) + "..." + firstSuffix
+	}
+	b.WriteString(parts[0])
+	shown := 1
+	for i := 1; i < len(parts); i++ {
+		item := parts[i]
+		remaining := len(parts) - (i + 1)
+		afterSuffix := ""
+		if remaining > 0 {
+			afterSuffix = fmt.Sprintf("; +%d more", remaining)
+		}
+		if b.Len()+len("; ")+len(item)+len(afterSuffix) > maxHeldReviewFilteredLen {
+			fmt.Fprintf(&b, "; +%d more", len(parts)-shown)
+			break
+		}
+		b.WriteString("; ")
+		b.WriteString(item)
+		shown++
+	}
+	return b.String()
 }
 
 func (r *Runner) settleHeldReview(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, tier model.Tier, channel, modelName, reason string) error {

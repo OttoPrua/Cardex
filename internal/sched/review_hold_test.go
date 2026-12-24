@@ -8,11 +8,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
 )
 
@@ -287,4 +289,311 @@ func TestReviewSummaryIgnoresAuthorPinAndRetainsRetryTier(t *testing.T) {
 	if err != nil || settled || rt.Channel != "reviewer" || reason.SelectedTier(rt) != model.TierT2 {
 		t.Fatalf("held route %+v reason %+v settled %v err %v", rt, reason, settled, err)
 	}
+}
+
+type stubHeldQuotas map[string]quota.Estimate
+
+func (s stubHeldQuotas) Remaining(_ context.Context, channelID string) (quota.Estimate, error) {
+	if est, ok := s[channelID]; ok {
+		return est, nil
+	}
+	return quota.Estimate{Ratio: 1, Unknown: true}, nil
+}
+
+func TestHeldReviewUnmetPreservesFilteredReasons(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	const baseText = "no available channel/model meets the retained tier and pins"
+
+	t.Run("unpinned redline preserves all filtered candidates and prefers without-occupancy probe", func(t *testing.T) {
+		home, db, repo := newHome(t)
+		ctx := context.Background()
+		_, objID := seedRepo(t, db, repo, "true")
+		obj, err := db.GetObjective(ctx, objID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		channels := []model.Channel{
+			{ID: "ch-beta", Runner: model.RunnerFake, Family: "fam-b", Models: []string{"m-beta"}, Health: model.HealthOK, Concurrency: 1, Redline: 0.2},
+			{ID: "ch-alpha", Runner: model.RunnerFake, Family: "fam-a", Models: []string{"m-alpha"}, Health: model.HealthOK, Concurrency: 1, Redline: 0.2},
+		}
+		pos := []model.Positioning{
+			{Model: "m-beta", Family: "fam-b", Tiers: []model.Tier{model.TierT1}},
+			{Model: "m-alpha", Family: "fam-a", Tiers: []model.Tier{model.TierT1}},
+		}
+		quotas := stubHeldQuotas{
+			"ch-alpha": {Ratio: 0.05, LimitTokens: 100, UsedTokens: 95, Reset: now.Add(time.Hour)},
+			"ch-beta":  {Ratio: 0.10, LimitTokens: 100, UsedTokens: 90, Reset: now.Add(time.Hour)},
+		}
+		card := model.Card{
+			ID: "rv-redline", Objective: objID, Kind: model.KindReview, Tier: model.TierT1, Status: model.CardReady,
+			Body: loop.AppendReviewHold("held", model.TierT1, "", ""),
+		}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		// Mark ch-alpha busy too; without-occupancy probe still fails with redline and should be preferred.
+		_, _, _, asked, err := r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, map[string]int{"ch-alpha": 1}, quotas, model.TierT1)
+		if err != nil || !asked {
+			t.Fatalf("asked=%v err=%v", asked, err)
+		}
+		qs, err := db.ListQuestions(ctx, objID)
+		if err != nil || len(qs) != 1 {
+			t.Fatalf("questions=%+v err=%v", qs, err)
+		}
+		text := qs[0].Text
+		wantSuffix := baseText + "; filtered: ch-alpha/m-alpha: redline; ch-beta/m-beta: redline"
+		if !strings.Contains(text, wantSuffix) {
+			t.Fatalf("question text = %q, want substring %q", text, wantSuffix)
+		}
+		if strings.Contains(text, "concurrency") {
+			t.Fatalf("transient concurrency leaked into settled question: %q", text)
+		}
+	})
+
+	t.Run("unpinned health degraded appears in question text", func(t *testing.T) {
+		home, db, repo := newHome(t)
+		ctx := context.Background()
+		_, objID := seedRepo(t, db, repo, "true")
+		obj, err := db.GetObjective(ctx, objID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		channels := []model.Channel{
+			{ID: "ch-deg", Runner: model.RunnerFake, Family: "fam-d", Models: []string{"m-deg"}, Health: model.HealthDegraded, Concurrency: 1},
+		}
+		pos := []model.Positioning{
+			{Model: "m-deg", Family: "fam-d", Tiers: []model.Tier{model.TierT1}},
+		}
+		card := model.Card{
+			ID: "rv-deg", Objective: objID, Kind: model.KindReview, Tier: model.TierT1, Status: model.CardReady,
+			Body: loop.AppendReviewHold("held", model.TierT1, "", ""),
+		}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		_, _, _, asked, err := r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, nil, nil, model.TierT1)
+		if err != nil || !asked {
+			t.Fatalf("asked=%v err=%v", asked, err)
+		}
+		qs, err := db.ListQuestions(ctx, objID)
+		if err != nil || len(qs) != 1 {
+			t.Fatalf("questions=%+v err=%v", qs, err)
+		}
+		if !strings.Contains(qs[0].Text, baseText) || !strings.Contains(qs[0].Text, "ch-deg/m-deg: health degraded") {
+			t.Fatalf("question text = %q", qs[0].Text)
+		}
+	})
+
+	t.Run("pinned health degraded appears in question text", func(t *testing.T) {
+		home, db, repo := newHome(t)
+		ctx := context.Background()
+		_, objID := seedRepo(t, db, repo, "true")
+		obj, err := db.GetObjective(ctx, objID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		channels := []model.Channel{
+			{ID: "ch-deg", Runner: model.RunnerFake, Family: "fam-d", Models: []string{"m-deg"}, Health: model.HealthDegraded, Concurrency: 1},
+		}
+		pos := []model.Positioning{
+			{Model: "m-deg", Family: "fam-d", Tiers: []model.Tier{model.TierT1}},
+		}
+		card := model.Card{
+			ID: "rv-pin-deg", Objective: objID, Kind: model.KindReview, Tier: model.TierT1, Status: model.CardReady,
+			Channel: "ch-deg", Model: "m-deg",
+			Body: loop.AppendReviewHold("held", model.TierT1, "ch-deg", "m-deg"),
+		}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		_, _, _, asked, err := r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, nil, nil, model.TierT1)
+		if err != nil || !asked {
+			t.Fatalf("asked=%v err=%v", asked, err)
+		}
+		qs, err := db.ListQuestions(ctx, objID)
+		if err != nil || len(qs) != 1 {
+			t.Fatalf("questions=%+v err=%v", qs, err)
+		}
+		if !strings.Contains(qs[0].Text, baseText) || !strings.Contains(qs[0].Text, "ch-deg/m-deg: health degraded") {
+			t.Fatalf("question text = %q", qs[0].Text)
+		}
+	})
+
+	t.Run("pinned quotaBlocked surfaces quota_blocked reason", func(t *testing.T) {
+		home, db, repo := newHome(t)
+		ctx := context.Background()
+		_, objID := seedRepo(t, db, repo, "true")
+		obj, err := db.GetObjective(ctx, objID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		channels := []model.Channel{
+			{ID: "ch-q", Runner: model.RunnerFake, Family: "fam-q", Models: []string{"m-q"}, Health: model.HealthOK, Concurrency: 1},
+		}
+		pos := []model.Positioning{
+			{Model: "m-q", Family: "fam-q", Tiers: []model.Tier{model.TierT1}},
+		}
+		quotas := stubHeldQuotas{
+			"ch-q": {Blocked: true, Reset: now.Add(time.Hour)},
+		}
+		card := model.Card{
+			ID: "rv-pin-qb", Objective: objID, Kind: model.KindReview, Tier: model.TierT1, Status: model.CardReady,
+			Channel: "ch-q", Model: "m-q",
+			Body: loop.AppendReviewHold("held", model.TierT1, "ch-q", "m-q"),
+		}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		_, _, _, asked, err := r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, nil, quotas, model.TierT1)
+		if err != nil || !asked {
+			t.Fatalf("asked=%v err=%v", asked, err)
+		}
+		qs, err := db.ListQuestions(ctx, objID)
+		if err != nil || len(qs) != 1 {
+			t.Fatalf("questions=%+v err=%v", qs, err)
+		}
+		if !strings.Contains(qs[0].Text, baseText) || !strings.Contains(qs[0].Text, "ch-q: quota_blocked") {
+			t.Fatalf("question text = %q", qs[0].Text)
+		}
+	})
+
+	t.Run("negative case without filtered candidates omits filtered suffix", func(t *testing.T) {
+		home, db, repo := newHome(t)
+		ctx := context.Background()
+		_, objID := seedRepo(t, db, repo, "true")
+		obj, err := db.GetObjective(ctx, objID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		channels := []model.Channel{
+			{ID: "ch-low", Runner: model.RunnerFake, Family: "fam-l", Models: []string{"m-low"}, Health: model.HealthOK, Concurrency: 1},
+		}
+		pos := []model.Positioning{
+			{Model: "m-low", Family: "fam-l", Tiers: []model.Tier{model.TierT3}},
+		}
+		card := model.Card{
+			ID: "rv-no-filter", Objective: objID, Kind: model.KindReview, Tier: model.TierT1, Status: model.CardReady,
+			Channel: "ch-low", Model: "m-low",
+			Body: loop.AppendReviewHold("held", model.TierT1, "ch-low", "m-low"),
+		}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		_, _, _, asked, err := r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, nil, nil, model.TierT1)
+		if err != nil || !asked {
+			t.Fatalf("asked=%v err=%v", asked, err)
+		}
+		qs, err := db.ListQuestions(ctx, objID)
+		if err != nil || len(qs) != 1 {
+			t.Fatalf("questions=%+v err=%v", qs, err)
+		}
+		if !strings.Contains(qs[0].Text, baseText) {
+			t.Fatalf("missing base text in %q", qs[0].Text)
+		}
+		if strings.Contains(qs[0].Text, "; filtered:") {
+			t.Fatalf("unexpected filtered suffix in %q", qs[0].Text)
+		}
+	})
+
+	t.Run("formatHeldReviewFiltered deduplicates sorts and bounds length", func(t *testing.T) {
+		var many []model.FilteredCandidate
+		for i := 0; i < 30; i++ {
+			id := "channel-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/10)))
+			many = append(many,
+				model.FilteredCandidate{Channel: id, Model: "long-model-name-for-bounds-test", Reason: route.ReasonRedline},
+				model.FilteredCandidate{Channel: id, Model: "long-model-name-for-bounds-test", Reason: route.ReasonRedline},
+			)
+		}
+		got := formatHeldReviewFiltered(nil, many)
+		if len(got) > maxHeldReviewFilteredLen {
+			t.Fatalf("formatted length %d exceeds bound %d: %q", len(got), maxHeldReviewFilteredLen, got)
+		}
+		if !strings.Contains(got, " more") {
+			t.Fatalf("expected truncation summary in %q", got)
+		}
+
+		// Boundary cases: single oversized item, multiple oversized items,
+		// exact-boundary first item + trailing items, and multi-byte UTF-8.
+		cases := []struct {
+			name       string
+			candidates []model.FilteredCandidate
+			wantSuffix string
+		}{
+			{
+				name: "single oversized ASCII item",
+				candidates: []model.FilteredCandidate{
+					{Channel: "ch-a", Model: strings.Repeat("m", 450), Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...",
+			},
+			{
+				name: "multiple oversized ASCII items",
+				candidates: []model.FilteredCandidate{
+					{Channel: "ch-a", Model: strings.Repeat("m", 450), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: strings.Repeat("n", 450), Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +1 more",
+			},
+			{
+				name: "exact 400-byte first item with second item",
+				candidates: []model.FilteredCandidate{
+					// "ch-a/" (5) + model + ": redline" (9) = 400 => len(model) = 386
+					{Channel: "ch-a", Model: strings.Repeat("x", 386), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "short", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +1 more",
+			},
+			{
+				name: "398-byte first item with second item",
+				candidates: []model.FilteredCandidate{
+					// "ch-a/" (5) + model + ": redline" (9) = 398 => len(model) = 384
+					{Channel: "ch-a", Model: strings.Repeat("x", 384), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "short", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +1 more",
+			},
+			{
+				name: "391-byte first item fits exactly with '; +1 more'",
+				candidates: []model.FilteredCandidate{
+					// "ch-a/" (5) + model + ": redline" (9) = 391 => len(model) = 377; 391 + len("; +1 more") (9) = 400
+					{Channel: "ch-a", Model: strings.Repeat("x", 377), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "short", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "; +1 more",
+			},
+			{
+				name: "multi-byte UTF-8 oversized item with more remaining",
+				candidates: []model.FilteredCandidate{
+					{Channel: "ch-a", Model: strings.Repeat("界", 200), Reason: route.ReasonRedline},
+					{Channel: "ch-b", Model: "m-b", Reason: route.ReasonRedline},
+					{Channel: "ch-c", Model: "m-c", Reason: route.ReasonRedline},
+				},
+				wantSuffix: "...; +2 more",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out := formatHeldReviewFiltered(nil, tc.candidates)
+				if len(out) > maxHeldReviewFilteredLen {
+					t.Fatalf("len=%d exceeds %d: %q", len(out), maxHeldReviewFilteredLen, out)
+				}
+				if !utf8.ValidString(out) {
+					t.Fatalf("invalid UTF-8 output: %q", out)
+				}
+				if !strings.HasSuffix(out, tc.wantSuffix) {
+					t.Fatalf("output %q missing suffix %q", out, tc.wantSuffix)
+				}
+			})
+		}
+	})
 }

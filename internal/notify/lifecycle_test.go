@@ -524,6 +524,233 @@ func TestLifecycleHermesWriteSurvivesInboxFailure(t *testing.T) {
 	}
 }
 
+func TestLifecycleUnknownAdapterNoRetryAndPerHopIdempotency(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	obj, err := db.GetObjective(ctx, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Origin = "antigravity:session-1"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddReceiver(home, Receiver{
+		ID: "valid", Adapter: "codex", Target: "thread-valid", Enabled: true, Scope: Scope{All: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	calls := installExec(t)
+	inboxCalls := 0
+	previousWrite := inboxWrite
+	inboxWrite = func(name string, data []byte, perm os.FileMode) error {
+		inboxCalls++
+		return previousWrite(name, data, perm)
+	}
+	t.Cleanup(func() { inboxWrite = previousWrite })
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Attempts != 1 {
+		t.Fatalf("unknown origin outbox %+v %v", states, err)
+	}
+	if *calls != 1 || inboxCalls != 1 {
+		t.Fatalf("receiver calls=%d inbox calls=%d, want one each", *calls, inboxCalls)
+	}
+	receipts := lifecycleHopReceipts(t, db, states[0].ID)
+	if len(receipts) != 2 || receipts["receiver:valid"] != 1 || receipts["inbox"] != 1 {
+		t.Fatalf("hop receipts %+v", receipts)
+	}
+	events, err := db.ListEvents(ctx, "card:c1")
+	if err != nil || !eventDataHas(events, "lifecycle_skip", "unknown_adapter:antigravity") {
+		t.Fatalf("warning events %+v %v", events, err)
+	}
+	if err := FlushLifecycle(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 1 || inboxCalls != 1 {
+		t.Fatalf("completed row retried: receiver calls=%d inbox calls=%d", *calls, inboxCalls)
+	}
+}
+
+func TestLifecycleRetrySkipsDeliveredNonHermesHops(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	obj, err := db.GetObjective(ctx, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Origin = "hermes:profile-a/example-manager"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	fileTarget := filepath.Join(home, "receiver.txt")
+	for _, receiver := range []Receiver{
+		{ID: "example-manager", Adapter: "hermes", Target: "profile-a/example-manager", Enabled: true, Scope: Scope{All: true}},
+		{ID: "file", Adapter: "file", Target: fileTarget, Enabled: true, Scope: Scope{All: true}},
+		{ID: "lark", Adapter: "lark", Target: "chat-1", Enabled: true, Scope: Scope{All: true}},
+	} {
+		if err := AddReceiver(home, receiver); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startFakeHermes(t, home, "example-manager")
+	installExec(t)
+	larkCalls := 0
+	lifecycleExec = func(context.Context, []string) error {
+		larkCalls++
+		if larkCalls == 1 {
+			return errors.New("transient receiver failure")
+		}
+		return nil
+	}
+	inboxCalls := 0
+	previousWrite := inboxWrite
+	inboxWrite = func(name string, data []byte, perm os.FileMode) error {
+		inboxCalls++
+		return previousWrite(name, data, perm)
+	}
+	t.Cleanup(func() { inboxWrite = previousWrite })
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != 1 {
+		t.Fatalf("partial delivery outbox %+v %v", states, err)
+	}
+	if larkCalls != 1 || inboxCalls != 1 {
+		t.Fatalf("first attempt lark calls=%d inbox calls=%d", larkCalls, inboxCalls)
+	}
+	payload := states[0].Payload
+	readWakes := func() map[string]string {
+		entries, err := os.ReadDir(hermesInboxDir(home, "example-manager"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wakes := map[string]string{}
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".ack.json") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(hermesInboxDir(home, "example-manager"), entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wakes[entry.Name()] = string(raw)
+		}
+		return wakes
+	}
+	firstWakes := readWakes()
+	if len(firstWakes) != 1 {
+		t.Fatalf("first Hermes wakes %+v", firstWakes)
+	}
+	for _, raw := range firstWakes {
+		var wake hermesInboundFile
+		if err := json.Unmarshal([]byte(raw), &wake); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(wake.Message, lifecycleHermesHeader(payload)) || wake.InboundDigest != inboundDigest(wake.Message) {
+			t.Fatalf("Hermes header or digest changed: %+v", wake)
+		}
+	}
+	const sentinel = "delivered file must not be rewritten"
+	if err := os.WriteFile(fileTarget, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	receipts := lifecycleHopReceipts(t, db, states[0].ID)
+	if len(receipts) != 2 || receipts["receiver:file"] != 1 || receipts["inbox"] != 1 {
+		t.Fatalf("first attempt receipts %+v", receipts)
+	}
+	if err := flushLifecycle(ctx, db, time.Now().Add(2*lifecycleRetry)); err != nil {
+		t.Fatal(err)
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Attempts != 2 || states[0].Payload != payload {
+		t.Fatalf("retry outbox %+v %v", states, err)
+	}
+	if larkCalls != 2 || inboxCalls != 1 {
+		t.Fatalf("retry lark calls=%d inbox calls=%d", larkCalls, inboxCalls)
+	}
+	if raw, err := os.ReadFile(fileTarget); err != nil || string(raw) != sentinel {
+		t.Fatalf("file hop was resent: %q %v", raw, err)
+	}
+	secondWakes := readWakes()
+	if len(secondWakes) != len(firstWakes) {
+		t.Fatalf("Hermes hop was resent: first=%+v second=%+v", firstWakes, secondWakes)
+	}
+	for name, raw := range firstWakes {
+		if secondWakes[name] != raw {
+			t.Fatalf("Hermes wake %s changed across retry", name)
+		}
+	}
+	receipts = lifecycleHopReceipts(t, db, states[0].ID)
+	if len(receipts) != 3 || receipts["receiver:lark"] != 1 {
+		t.Fatalf("retry receipts %+v", receipts)
+	}
+}
+
+func TestLifecycleUnknownAdapterHermesAckMissingRetries(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	db := openLifeDB(t, home)
+	seedLife(t, db, "", "on")
+	obj, err := db.GetObjective(ctx, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Origin = "antigravity:session-1"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddReceiver(home, Receiver{
+		ID: "example-manager", Adapter: "hermes", Target: "profile-a/example-manager", Enabled: true, Scope: Scope{All: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previousWait := lifecycleHermesWait
+	lifecycleHermesWait = 100 * time.Millisecond
+	t.Cleanup(func() { lifecycleHermesWait = previousWait })
+	inboxCalls := 0
+	previousWrite := inboxWrite
+	inboxWrite = func(name string, data []byte, perm os.FileMode) error {
+		inboxCalls++
+		return previousWrite(name, data, perm)
+	}
+	t.Cleanup(func() { inboxWrite = previousWrite })
+	card := mustLifeCard(t, db)
+	card.Status = model.CardMerged
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != 0 || states[0].Attempts != 1 {
+		t.Fatalf("missing ACK must remain retryable: %+v %v", states, err)
+	}
+	startFakeHermes(t, home, "example-manager")
+	if err := flushLifecycle(ctx, db, time.Now().Add(2*lifecycleRetry)); err != nil {
+		t.Fatal(err)
+	}
+	states, err = db.ListLifecycle(ctx)
+	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Attempts != 2 {
+		t.Fatalf("ACK retry outbox %+v %v", states, err)
+	}
+	if inboxCalls != 1 {
+		t.Fatalf("ACK retry repeated inbox %d times", inboxCalls)
+	}
+}
+
 func TestLifecycleSkipIsNotSilentFailure(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
@@ -1174,6 +1401,28 @@ func holdLifecycleFailure(t *testing.T) (<-chan struct{}, func()) {
 		lifecycleFailGate = prev
 	})
 	return entered, release
+}
+
+func lifecycleHopReceipts(t *testing.T, db *store.Store, outboxID int64) map[string]int {
+	t.Helper()
+	events, err := db.ListEvents(context.Background(), "lifecycle:"+strconv.FormatInt(outboxID, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipts := map[string]int{}
+	for _, event := range events {
+		if event.Type != "lifecycle_hop_delivered" {
+			continue
+		}
+		var body struct {
+			Hop string `json:"hop"`
+		}
+		if err := json.Unmarshal(event.Data, &body); err != nil {
+			t.Fatal(err)
+		}
+		receipts[body.Hop]++
+	}
+	return receipts
 }
 
 func eventDataHas(events []model.Event, kind, text string) bool {

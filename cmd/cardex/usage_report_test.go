@@ -757,6 +757,66 @@ func TestUsageReportTruncatedTestStreamInRetryChainLeavesTestUnknown(t *testing.
 	}
 }
 
+func TestUsageReportTruncatedJSONAfterTurnCompletedLeavesTestUnknown(t *testing.T) {
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 7, 8, 0, 0, 0, 0, time.UTC)
+	attempt := model.Attempt{ID: "dev-trunc-next-turn", Card: "dev", Index: 0, Outcome: model.OutcomeTimeout, StartedAt: started}
+	createUsageReportAttempt(t, ctx, db, attempt, knownUsageReceipt(20, 2))
+	logPath := filepath.Join(filepath.Dir(harvest.SummaryPath(home, attempt)), "output.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stream := strings.Join([]string{
+		`{"type":"thread.started","thread_id":"th_1"}`,
+		`{"type":"turn.started"}`,
+		`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":1000}}`,
+		`{"type":"turn.completed"}`,
+		`{"type":"turn.started"`,
+	}, "\n")
+	if err := os.WriteFile(logPath, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	before := snapshotHome(t, home)
+	code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report", "--objective", "o1"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("usage report: %d %s", code, stderr)
+	}
+	assertHomeUnchanged(t, before, snapshotHome(t, home))
+	var report usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.CompletedTasks != 1 || len(report.Tasks) != 1 || report.Total.AttemptCount != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	task := report.Tasks[0]
+	if task.TestSeconds != nil || task.KnownTestSeconds != nil || report.Total.TestSeconds != nil || report.Total.KnownTestSeconds != nil {
+		t.Fatalf("truncated stream after turn.completed reported test seconds: task=%+v total=%+v", task, report.Total)
+	}
+	if task.TestCoverage.KnownAttempts != 0 || task.TestCoverage.TotalAttempts != 1 || task.TestCoverage.Percent == nil || *task.TestCoverage.Percent != 0 {
+		t.Fatalf("task test coverage=%+v", task.TestCoverage)
+	}
+	if report.Total.TestCoverage.KnownAttempts != 0 || report.Total.TestCoverage.TotalAttempts != 1 || report.Total.TestCoverage.Percent == nil || *report.Total.TestCoverage.Percent != 0 {
+		t.Fatalf("total test coverage=%+v", report.Total.TestCoverage)
+	}
+	if strings.Contains(raw, `"test_seconds":`) || strings.Contains(raw, `"known_test_seconds":`) {
+		t.Fatalf("unknown test_seconds should be omitted in JSON: %s", raw)
+	}
+}
+
 func TestUsageReportMissingHomeAndFlags(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing-home")
 	t.Setenv("CARDEX_HOME", missing)

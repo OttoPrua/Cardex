@@ -34,7 +34,7 @@ func parseToolStream(stream string, trustedInput *int64) *ToolReport {
 		pending: map[string][]*callState{},
 		seen:    map[[32]byte]struct{}{},
 	}
-	scanTopLevel([]byte(stream), p.event)
+	p.truncated = scanTopLevel([]byte(stream), p.event)
 	return p.report(trustedInput)
 }
 
@@ -305,6 +305,7 @@ type toolParser struct {
 	openThread       bool
 	sawEnd           bool
 	afterEnd         bool
+	truncated        bool
 	byID             map[string]*callState
 	order            []*callState
 	pending          map[string][]*callState
@@ -785,9 +786,9 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 		}
 		out.UnclassifiedBPS = cloneInt(other * 10000 / calls)
 	}
-	out.streamCompleted = (p.sawTurn || p.sawEnd) && !p.inTurn && !p.openThread && !p.afterEnd
-	out.streamUnclosed = p.inTurn || p.openThread || p.afterEnd
-	out.interrupted = p.inTurn || (calls == 0 && (p.openThread || (!p.sawTurn && !p.sawEnd)))
+	out.streamCompleted = (p.sawTurn || p.sawEnd) && !p.inTurn && !p.openThread && !p.afterEnd && !p.truncated
+	out.streamUnclosed = p.inTurn || p.openThread || p.afterEnd || p.truncated
+	out.interrupted = p.inTurn || p.truncated || (calls == 0 && (p.openThread || (!p.sawTurn && !p.sawEnd)))
 	if all.missing || out.Overflow || out.interrupted {
 		out.Coverage = CoveragePartial
 	} else {
@@ -1254,21 +1255,22 @@ func jsonInt(raw json.RawMessage) (int64, bool) {
 
 // scanTopLevel yields only top-level JSON objects. A nested object, a JSON
 // array, and JSON inside a string are not events. This is the same boundary
-// the usage receipt uses so model prose cannot mint a tool call.
-func scanTopLevel(output []byte, fn func(map[string]json.RawMessage, []byte)) {
+// the usage receipt uses so model prose cannot mint a tool call. It reports
+// whether a top-level JSON object was truncated or malformed.
+func scanTopLevel(output []byte, fn func(map[string]json.RawMessage, []byte)) (truncated bool) {
 	trimmed := bytes.TrimSpace(output)
 	if len(trimmed) == 0 {
-		return
+		return false
 	}
 	if trimmed[0] == '[' && json.Valid(trimmed) {
-		return
+		return false
 	}
 	if completeJSONObject(output) {
 		var doc map[string]json.RawMessage
 		if json.Unmarshal(trimmed, &doc) == nil {
 			fn(doc, trimmed)
 		}
-		return
+		return false
 	}
 	i := 0
 	n := len(output)
@@ -1298,12 +1300,17 @@ func scanTopLevel(output []byte, fn func(map[string]json.RawMessage, []byte)) {
 						var doc map[string]json.RawMessage
 						if json.Unmarshal(raw, &doc) == nil {
 							fn(doc, raw)
+						} else {
+							truncated = true
 						}
 					}
 					i = end
 					allowLeadingSpace = true
 					continue
 				}
+			}
+			if output[i] == '{' {
+				truncated = true
 			}
 		}
 		nl := bytes.IndexByte(output[i:], '\n')
@@ -1313,6 +1320,7 @@ func scanTopLevel(output []byte, fn func(map[string]json.RawMessage, []byte)) {
 		i += nl + 1
 		allowLeadingSpace = false
 	}
+	return truncated
 }
 
 func completeJSONObject(output []byte) bool {

@@ -295,6 +295,33 @@ func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T
 				receipt: terminal(10, 1),
 			},
 			{
+				name: "truncated turn.started after turn.completed stays unknown without receipt",
+				stream: `{"type":"thread.started","thread_id":"th"}` + "\n" +
+					`{"type":"turn.started"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./a","aggregated_output":"ok","duration_ms":1000}}` + "\n" +
+					`{"type":"turn.completed"}` + "\n" +
+					`{"type":"turn.started"`,
+				receipt: nil,
+			},
+			{
+				name: "truncated turn.started after turn.completed stays unknown with terminal receipt",
+				stream: `{"type":"thread.started","thread_id":"th"}` + "\n" +
+					`{"type":"turn.started"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./a","aggregated_output":"ok","duration_ms":1000}}` + "\n" +
+					`{"type":"turn.completed"}` + "\n" +
+					`{"type":"turn.started"`,
+				receipt: terminal(10, 1),
+			},
+			{
+				name: "truncated item before turn.completed stays unknown",
+				stream: `{"type":"thread.started","thread_id":"th"}` + "\n" +
+					`{"type":"turn.started"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./a","aggregated_output":"ok","duration_ms":1000}}` + "\n" +
+					`{"type":"item.completed","item":{"id":"t2","type":"command_execution","command":"go test ./b"` + "\n" +
+					`{"type":"turn.completed"}`,
+				receipt: terminal(10, 1),
+			},
+			{
 				name: "cursor completed test call without result event or terminal receipt",
 				stream: `{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."}}}}` + "\n" +
 					`{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."},"result":{"success":{"stdout":"ok\n","stderr":"","exitCode":0}}}},"duration_ms":1500}`,

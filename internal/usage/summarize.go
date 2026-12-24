@@ -14,12 +14,23 @@ func Summarize(g Graph) Report {
 		root     Card
 		shared   bool
 		cards    []Card
+		cardSet  map[string]bool
 		attempts []resolved
+	}
+	addCard := func(b *bucket, card Card) {
+		if b.cardSet == nil {
+			b.cardSet = map[string]bool{}
+		}
+		if !b.cardSet[card.ID] {
+			b.cardSet[card.ID] = true
+			b.cards = append(b.cards, card)
+		}
 	}
 	roots := map[string]*bucket{}
 	shared := map[string]*bucket{}
 	var unknownCards []UnattributedCard
 	var unknownAttempts []resolved
+	pinnedPlacedCards := map[string]bool{}
 
 	ids := make([]string, 0, len(idx.cards))
 	for id := range idx.cards {
@@ -40,7 +51,7 @@ func Summarize(g Graph) Report {
 				b = &bucket{root: root, shared: true}
 				shared[root.ObjectiveID] = b
 			}
-			b.cards = append(b.cards, card)
+			addCard(b, card)
 			continue
 		}
 		b := roots[root.ID]
@@ -48,7 +59,7 @@ func Summarize(g Graph) Report {
 			b = &bucket{root: root}
 			roots[root.ID] = b
 		}
-		b.cards = append(b.cards, card)
+		addCard(b, card)
 	}
 
 	prepared, dupConflict := dedupeAttempts(g.Attempts)
@@ -81,7 +92,7 @@ func Summarize(g Graph) Report {
 		}
 		item.Stage = card.Kind
 		item.ObjectiveID = card.ObjectiveID
-		rootID, reason := idx.place(cardID)
+		rootID, reason := idx.placeAttempt(cardID, attempt.ReviewPin)
 		if reason != "" {
 			item.Reason = reason
 			noteDuplicate(&item, dupConflict)
@@ -95,6 +106,10 @@ func Summarize(g Graph) Report {
 				b = &bucket{root: root, shared: true}
 				shared[root.ObjectiveID] = b
 			}
+			if card.Kind == kindReview && attempt.ReviewPin != nil {
+				addCard(b, card)
+				pinnedPlacedCards[card.ID] = true
+			}
 			item.ObjectiveID = root.ObjectiveID
 			noteDuplicate(&item, dupConflict)
 			b.attempts = append(b.attempts, item)
@@ -105,8 +120,21 @@ func Summarize(g Graph) Report {
 			b = &bucket{root: root}
 			roots[root.ID] = b
 		}
+		if card.Kind == kindReview && attempt.ReviewPin != nil {
+			addCard(b, card)
+			pinnedPlacedCards[card.ID] = true
+		}
 		noteDuplicate(&item, dupConflict)
 		b.attempts = append(b.attempts, item)
+	}
+	if len(pinnedPlacedCards) > 0 {
+		filtered := unknownCards[:0]
+		for _, uc := range unknownCards {
+			if !pinnedPlacedCards[uc.ID] {
+				filtered = append(filtered, uc)
+			}
+		}
+		unknownCards = filtered
 	}
 
 	report := Report{}
@@ -210,6 +238,40 @@ func (idx index) place(id string) (string, string) {
 	return idx.walk(id, map[string]bool{})
 }
 
+func (idx index) placeAttempt(cardID string, pin *ReviewPin) (string, string) {
+	if reason := idx.bad[cardID]; reason != "" {
+		return "", reason
+	}
+	card, ok := idx.cards[cardID]
+	if !ok {
+		return "", "card_missing"
+	}
+	if card.Kind == kindReview && pin != nil {
+		return idx.pinnedReviewRoot(card, *pin)
+	}
+	return idx.place(cardID)
+}
+
+func (idx index) pinnedReviewRoot(card Card, pin ReviewPin) (string, string) {
+	if pin.Invalid {
+		return "", "review_subject_mismatch"
+	}
+	if pin.Standalone {
+		return "", "review_standalone"
+	}
+	subject := strings.TrimSpace(pin.SubjectCardID)
+	if subject == "" || subject == card.ID {
+		return "", "review_subject_mismatch"
+	}
+	if reason := idx.bad[subject]; reason != "" {
+		return "", reason
+	}
+	if _, ok := idx.cards[subject]; !ok {
+		return "", "review_subject_missing"
+	}
+	return idx.walk(subject, map[string]bool{card.ID: true})
+}
+
 func (idx index) walk(id string, seen map[string]bool) (string, string) {
 	if seen[id] {
 		return "", "cycle"
@@ -282,23 +344,30 @@ type resolved struct {
 	Comparable   bool
 	Overflow     bool
 	Tools        *ToolReport
+
+	totalTokens          *int64
+	nonCacheTokens       *int64
+	acceptanceDurationMS *int64
 }
 
 func resolveAttempt(a Attempt) resolved {
 	item := resolved{
-		ID:       strings.TrimSpace(a.ID),
-		Evidence: evidenceOf(a.Evidence),
-		Index:    a.Index,
-		Quality:  QualityUnknown,
+		ID:                   strings.TrimSpace(a.ID),
+		Evidence:             evidenceOf(a.Evidence),
+		Index:                a.Index,
+		Quality:              QualityUnknown,
+		acceptanceDurationMS: cloneIntPtr(a.AcceptanceDurationMS),
 	}
-	receipt, quality, cumulative, overflow := combineReadings(readingsOf(a))
-	item.Quality = quality
-	item.Cumulative = cumulative
-	item.Overflow = overflow
+	combined := combineReadings(readingsOf(a))
+	receipt := combined.receipt
+	item.Quality = combined.quality
+	item.Cumulative = combined.cumulative
+	item.Overflow = combined.overflow
+	item.nonCacheTokens = cloneIntPtr(combined.nonCache)
 	if receipt != nil {
 		item.Terminal = receipt.Terminal
 		item.ReceiptTotal = cloneIntPtr(receipt.Total)
-		if quality == QualityPartial || quality == QualityTerminal {
+		if combined.quality == QualityPartial || combined.quality == QualityTerminal {
 			item.Input = cloneIntPtr(receipt.Input)
 			item.CacheRead = cloneIntPtr(receipt.CacheRead)
 			item.CacheWrite = cloneIntPtr(receipt.CacheWrite)
@@ -325,6 +394,14 @@ func resolveAttempt(a Attempt) resolved {
 	}
 	if item.Quality == QualityConflict {
 		item.Cumulative = false
+		item.nonCacheTokens = nil
+	}
+	if (item.Quality == QualityPartial || item.Quality == QualityTerminal) && !item.Cumulative && !item.Overflow {
+		if item.ReceiptTotal != nil {
+			item.totalTokens = cloneIntPtr(item.ReceiptTotal)
+		} else if !combined.hasStructured && item.LegacyTokens != nil {
+			item.totalTokens = cloneIntPtr(item.LegacyTokens)
+		}
 	}
 	if strings.TrimSpace(a.ToolStream) != "" {
 		var trusted *int64
@@ -391,10 +468,13 @@ func clearTrusted(item *resolved) {
 	item.Comparable = false
 	item.Overflow = false
 	item.Tools = nil
+	item.totalTokens = nil
+	item.nonCacheTokens = nil
+	item.acceptanceDurationMS = nil
 }
 
 func attemptEqual(a, b Attempt) bool {
-	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) {
+	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) || !intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) || !reviewPinEqual(a.ReviewPin, b.ReviewPin) {
 		return false
 	}
 	if !legacyEqual(a.Legacy, b.Legacy) {
@@ -420,6 +500,14 @@ func legacyEqual(a, b *LegacyUsage) bool {
 	return a.Tokens == b.Tokens && a.Source == b.Source && a.Confidence == b.Confidence
 }
 
+func reviewPinEqual(a, b *ReviewPin) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return strings.TrimSpace(a.SubjectCardID) == strings.TrimSpace(b.SubjectCardID) &&
+		a.Standalone == b.Standalone && a.Invalid == b.Invalid
+}
+
 func readingsOf(a Attempt) []Reading {
 	if len(a.Readings) > 0 {
 		out := make([]Reading, len(a.Readings))
@@ -432,17 +520,30 @@ func readingsOf(a Attempt) []Reading {
 	return nil
 }
 
-func combineReadings(in []Reading) (*Receipt, string, bool, bool) {
+type combinedReading struct {
+	receipt       *Receipt
+	quality       string
+	cumulative    bool
+	overflow      bool
+	hasStructured bool
+	nonCache      *int64
+}
+
+func combineReadings(in []Reading) combinedReading {
 	list, conflict := dedupeReadings(in)
 	if conflict {
-		return nil, QualityConflict, false, false
+		return combinedReading{quality: QualityConflict, hasStructured: true}
 	}
 	if len(list) == 0 {
-		return nil, QualityUnknown, false, false
+		return combinedReading{quality: QualityUnknown}
 	}
 	var cumulative []Reading
 	var increments []Reading
+	hasStructured := false
 	for _, reading := range list {
+		if qualityOf(&reading.Receipt) != QualityUnknown {
+			hasStructured = true
+		}
 		if reading.Cumulative || reading.Receipt.Scope == ScopeCumulativeThreadLast {
 			cumulative = append(cumulative, reading)
 		} else {
@@ -452,29 +553,59 @@ func combineReadings(in []Reading) (*Receipt, string, bool, bool) {
 	if len(cumulative) > 0 {
 		for i := 1; i < len(cumulative); i++ {
 			if !monotonicReceipt(cumulative[i-1].Receipt, cumulative[i].Receipt) {
-				return nil, QualityConflict, true, false
+				return combinedReading{quality: QualityConflict, cumulative: true, hasStructured: true}
 			}
 		}
 		chosen := cumulative[len(cumulative)-1].Receipt
 		if hasNegative(chosen) || cacheExceedsInput(chosen) {
-			return nil, QualityConflict, true, false
+			return combinedReading{quality: QualityConflict, cumulative: true, hasStructured: true}
 		}
-		return &chosen, qualityOf(&chosen), true, false
+		q := qualityOf(&chosen)
+		var nc *int64
+		if q == QualityPartial || q == QualityTerminal {
+			nc = NonCacheTokens(chosen)
+		}
+		return combinedReading{receipt: &chosen, quality: q, cumulative: true, hasStructured: true, nonCache: nc}
 	}
 	for i := range increments {
 		if hasNegative(increments[i].Receipt) || cacheExceedsInput(increments[i].Receipt) || qualityOf(&increments[i].Receipt) == QualityConflict {
-			return nil, QualityConflict, false, false
+			return combinedReading{quality: QualityConflict, hasStructured: true}
 		}
 	}
 	if len(increments) == 1 {
 		chosen := increments[0].Receipt
-		return &chosen, qualityOf(&chosen), false, false
+		q := qualityOf(&chosen)
+		var nc *int64
+		if q == QualityPartial || q == QualityTerminal {
+			nc = NonCacheTokens(chosen)
+		}
+		return combinedReading{receipt: &chosen, quality: q, hasStructured: q != QualityUnknown, nonCache: nc}
 	}
 	summed, overflow := sumIncrements(increments)
 	if overflow {
-		return nil, QualityPartial, false, true
+		return combinedReading{quality: QualityPartial, overflow: true, hasStructured: true}
 	}
-	return &summed, qualityOf(&summed), false, false
+	q := qualityOf(&summed)
+	var nc *int64
+	if q == QualityPartial || q == QualityTerminal {
+		nc = sumNonCache(increments)
+	}
+	return combinedReading{receipt: &summed, quality: q, hasStructured: hasStructured, nonCache: nc}
+}
+
+func sumNonCache(in []Reading) *int64 {
+	if len(in) == 0 {
+		return nil
+	}
+	var total int64
+	for _, reading := range in {
+		part := NonCacheTokens(reading.Receipt)
+		if part == nil || *part < 0 || *part > math.MaxInt64-total {
+			return nil
+		}
+		total += *part
+	}
+	return &total
 }
 
 func dedupeReadings(in []Reading) ([]Reading, bool) {
@@ -687,8 +818,71 @@ func (f fieldAcc) full() *int64 {
 	return cloneIntPtr(f.known)
 }
 
+func (f *fieldAcc) merge(other fieldAcc) {
+	if f.overflow || other.overflow {
+		f.overflow = true
+		f.missing = true
+		f.known = nil
+		return
+	}
+	if other.missing {
+		f.missing = true
+	}
+	if other.known != nil {
+		if f.known == nil {
+			f.known = cloneInt(*other.known)
+		} else if *other.known > math.MaxInt64-*f.known {
+			f.overflow = true
+			f.missing = true
+			f.known = nil
+		} else {
+			*f.known += *other.known
+		}
+	}
+}
+
 type fieldSet struct {
 	input, uncached, cacheRead, cacheWrite, output, reasoning fieldAcc
+}
+
+func (s *fieldSet) addView(a AttemptView) {
+	if a.overflow {
+		s.input.overflow = true
+		s.input.missing = true
+		s.input.known = nil
+		s.uncached.overflow = true
+		s.uncached.missing = true
+		s.uncached.known = nil
+		s.cacheRead.overflow = true
+		s.cacheRead.missing = true
+		s.cacheRead.known = nil
+		s.cacheWrite.overflow = true
+		s.cacheWrite.missing = true
+		s.cacheWrite.known = nil
+		s.output.overflow = true
+		s.output.missing = true
+		s.output.known = nil
+		s.reasoning.overflow = true
+		s.reasoning.missing = true
+		s.reasoning.known = nil
+		return
+	}
+	use := a.Quality == QualityPartial || a.Quality == QualityTerminal
+	s.input.observe(a.Input, use && a.Input != nil)
+	s.output.observe(a.Output, use && a.Output != nil)
+	s.cacheRead.observe(a.CacheRead, use && a.CacheRead != nil)
+	s.cacheWrite.observe(a.CacheWrite, use && a.CacheWrite != nil)
+	s.reasoning.observe(a.Reasoning, use && a.Reasoning != nil)
+	s.uncached.observe(a.UncachedInput, use && a.UncachedInput != nil)
+}
+
+func (s *fieldSet) merge(other fieldSet) {
+	s.input.merge(other.input)
+	s.uncached.merge(other.uncached)
+	s.cacheRead.merge(other.cacheRead)
+	s.cacheWrite.merge(other.cacheWrite)
+	s.output.merge(other.output)
+	s.reasoning.merge(other.reasoning)
 }
 
 func (s *fieldSet) add(item resolved) {
@@ -1096,6 +1290,11 @@ func views(items []resolved) []AttemptView {
 			ReceiptTotal:  cloneIntPtr(item.ReceiptTotal),
 			LegacyMatch:   item.LegacyMatch,
 			Tools:         item.Tools,
+
+			overflow:             item.Overflow,
+			totalTokens:          cloneIntPtr(item.totalTokens),
+			nonCacheTokens:       cloneIntPtr(item.nonCacheTokens),
+			acceptanceDurationMS: cloneIntPtr(item.acceptanceDurationMS),
 		}
 		out = append(out, view)
 	}

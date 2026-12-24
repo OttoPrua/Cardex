@@ -1,0 +1,320 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/harvest"
+	"github.com/OttoPrua/Cardex/internal/homeguard"
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/runner"
+	"github.com/OttoPrua/Cardex/internal/store"
+	usagepkg "github.com/OttoPrua/Cardex/internal/usage"
+)
+
+func cmdUsageReport(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("usage report", "print read-only cost per completed original task, including repair, review, retry, and merged attempts; unknown values stay unknown", "[--objective <id>] [--since <RFC3339>] [--until <RFC3339>] [--json]", stdout, stderr)
+	objective := fs.String("objective", "", "only report this objective")
+	sinceRaw := fs.String("since", "", "RFC3339 time; include attempts started at or after it")
+	untilRaw := fs.String("until", "", "RFC3339 time; include attempts started before it")
+	if code, ok := parseSet(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage report [--objective <id>] [--since <RFC3339>] [--until <RFC3339>] [--json]")
+		return 2
+	}
+	var since, until *time.Time
+	if flagSeen(fs, "since") {
+		parsed, err := parseChangesSince(*sinceRaw, "--since")
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		since = &parsed
+	}
+	if flagSeen(fs, "until") {
+		parsed, err := parseChangesSince(*untilRaw, "--until")
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		until = &parsed
+	}
+	if since != nil && until != nil && !since.Before(*until) {
+		fmt.Fprintln(stderr, "--since must be before --until")
+		return 2
+	}
+	dir, err := homePath(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if err := homeguard.Check(dir); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	dbPath := filepath.Join(dir, "cardex.db")
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintln(stderr, "usage report: database does not exist")
+		} else {
+			fmt.Fprintln(stderr, err)
+		}
+		return 1
+	}
+	if !info.Mode().IsRegular() {
+		fmt.Fprintln(stderr, "usage report: database does not exist")
+		return 1
+	}
+
+	var graph usagepkg.Graph
+	var readErr error
+	err = store.Inspect(dbPath, func(db *store.Store) {
+		readErr = db.WithTx(context.Background(), func(ctx context.Context) error {
+			var err error
+			graph, err = loadUsageGraph(ctx, db, dir, strings.TrimSpace(*objective), since, until)
+			return err
+		})
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, usageReportReadMessage(err))
+		return 1
+	}
+	if readErr != nil {
+		fmt.Fprintln(stderr, usageReportReadMessage(readErr))
+		return 1
+	}
+	report := usagepkg.SummarizeTasks(graph)
+	if asJSON {
+		return writeJSON(stdout, report)
+	}
+	writeUsageReport(stdout, report)
+	return 0
+}
+
+func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string, since, until *time.Time) (usagepkg.Graph, error) {
+	graph := usagepkg.Graph{Cards: []usagepkg.Card{}, Attempts: []usagepkg.Attempt{}}
+	if objective != "" {
+		if _, err := db.GetObjective(ctx, objective); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return graph, fmt.Errorf("objective %q not found: %w", objective, err)
+			}
+			return graph, err
+		}
+	}
+	cards, err := db.ListCards(ctx, objective)
+	if err != nil {
+		return graph, err
+	}
+	cardIDs := map[string]bool{}
+	for _, card := range cards {
+		cardIDs[card.ID] = true
+		graph.Cards = append(graph.Cards, usagepkg.Card{
+			ID: card.ID, ObjectiveID: card.Objective, Kind: string(card.Kind),
+			Deps: append([]string(nil), card.Deps...), Status: string(card.Status),
+		})
+	}
+	var attempts []model.Attempt
+	if objective == "" {
+		attempts, err = db.ListAttempts(ctx, "")
+	} else {
+		attempts, err = db.ListAttemptsForObjective(ctx, objective)
+	}
+	if err != nil {
+		return graph, err
+	}
+	for _, attempt := range attempts {
+		if !usageAttemptInRange(attempt.StartedAt, since, until) {
+			continue
+		}
+		item := usagepkg.Attempt{
+			ID: attempt.ID, CardID: attempt.Card, Index: attempt.Index, Outcome: string(attempt.Outcome),
+			Legacy:               &usagepkg.LegacyUsage{Tokens: attempt.Usage.Tokens, Source: attempt.Usage.Source, Confidence: attempt.Usage.Confidence},
+			AcceptanceDurationMS: recordedAcceptanceDuration(home, attempt),
+		}
+		if attempt.StrictComparison() {
+			item.Evidence = usagepkg.EvidenceStrict
+		}
+		receipt, ok, err := usageAttemptReceipt(ctx, db, attempt.ID)
+		if err != nil {
+			return graph, err
+		}
+		if ok {
+			converted := runner.ReceiptFromUsage(receipt)
+			item.Receipt = &converted
+		}
+		graph.Attempts = append(graph.Attempts, item)
+	}
+	binds, err := db.ListEventsByTypes(ctx, "loop.review_bind")
+	if err != nil {
+		return graph, err
+	}
+	for _, event := range binds {
+		reviewID := strings.TrimPrefix(event.Entity, "card:")
+		if reviewID == event.Entity || !cardIDs[reviewID] {
+			continue
+		}
+		var note struct {
+			Design        string `json:"design"`
+			SubjectCardID string `json:"subject_card_id"`
+		}
+		if json.Unmarshal(event.Data, &note) != nil {
+			continue
+		}
+		subject := strings.TrimSpace(note.Design)
+		if subject == "" {
+			subject = strings.TrimSpace(note.SubjectCardID)
+		}
+		if subject != "" && cardIDs[subject] {
+			graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
+		}
+	}
+	return graph, nil
+}
+
+func usageAttemptInRange(at time.Time, since, until *time.Time) bool {
+	if since == nil && until == nil {
+		return true
+	}
+	if at.IsZero() {
+		return false
+	}
+	if since != nil && at.Before(*since) {
+		return false
+	}
+	return until == nil || at.Before(*until)
+}
+
+func usageAttemptReceipt(ctx context.Context, db *store.Store, attemptID string) (runner.UsageReceipt, bool, error) {
+	events, err := db.ListEvents(ctx, "attempt:"+attemptID)
+	if err != nil {
+		return runner.UsageReceipt{}, false, err
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type != "host_finish" && events[i].Type != "host_lost" {
+			continue
+		}
+		var payload struct {
+			Receipt runner.UsageReceipt `json:"usage_receipt"`
+		}
+		if json.Unmarshal(events[i].Data, &payload) != nil || payload.Receipt.Version == 0 && payload.Receipt.Source == "" && payload.Receipt.Total == nil {
+			continue
+		}
+		return payload.Receipt, true, nil
+	}
+	return runner.UsageReceipt{}, false, nil
+}
+
+func recordedAcceptanceDuration(home string, attempt model.Attempt) *int64 {
+	if !cardSafeID(attempt.ID) {
+		return nil
+	}
+	path := harvest.SummaryPath(home, attempt)
+	body, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		body, err = os.ReadFile(filepath.Join(home, "attempts", attempt.ID, "summary.json"))
+	}
+	if err != nil {
+		return nil
+	}
+	var summary struct {
+		Acceptance []struct {
+			DurationMS *int64 `json:"duration_ms"`
+		} `json:"acceptance"`
+	}
+	if json.Unmarshal(body, &summary) != nil || len(summary.Acceptance) == 0 {
+		return nil
+	}
+	var total int64
+	for _, result := range summary.Acceptance {
+		if result.DurationMS == nil || *result.DurationMS < 0 || *result.DurationMS > math.MaxInt64-total {
+			return nil
+		}
+		total += *result.DurationMS
+	}
+	return &total
+}
+
+func usageReportReadMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		if strings.Contains(err.Error(), "objective") {
+			return "usage report: " + err.Error()
+		}
+		return "usage report: database does not exist"
+	}
+	if os.IsNotExist(err) {
+		return "usage report: database does not exist"
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") || strings.Contains(msg, "schema_migrations") || strings.Contains(msg, "not a database") {
+		return "usage report: database schema cannot be queried: " + err.Error()
+	}
+	return err.Error()
+}
+
+func writeUsageReport(stdout io.Writer, report usagepkg.TaskReport) {
+	writeUsageTask(stdout, "total", report.Total, report.CompletedTasks)
+	for _, task := range report.Tasks {
+		writeUsageTask(stdout, "task", task, 0)
+	}
+}
+
+func writeUsageTask(stdout io.Writer, label string, task usagepkg.TaskUsage, completed int) {
+	id := task.RootCardID
+	if label == "total" {
+		id = "-"
+	}
+	line := fmt.Sprintf("%s\t%s\tobjective=%s\tattempts=%d", label, id, emptyDash(task.ObjectiveID), task.AttemptCount)
+	if label == "total" {
+		line += fmt.Sprintf("\tcompleted_tasks=%d", completed)
+	}
+	line += "\ttoken_coverage=" + formatUsageCoverage(task.TokenCoverage)
+	line += fmt.Sprintf("\ttotal_tokens=%s\tknown_total_tokens=%s", formatUsageInt(task.TotalTokens), formatUsageInt(task.KnownTotalTokens))
+	line += fmt.Sprintf("\tinput=%s\tknown_input=%s\tuncached_input=%s\tknown_uncached_input=%s\toutput=%s\tknown_output=%s",
+		formatUsageInt(task.Tokens.Input), formatUsageInt(task.Tokens.KnownInput),
+		formatUsageInt(task.Tokens.UncachedInput), formatUsageInt(task.Tokens.KnownUncachedInput),
+		formatUsageInt(task.Tokens.Output), formatUsageInt(task.Tokens.KnownOutput))
+	line += fmt.Sprintf("\tnon_cache=%s\tknown_non_cache=%s\tnon_cache_coverage=%s",
+		formatUsageInt(task.NonCacheTokens), formatUsageInt(task.KnownNonCacheTokens), formatUsageCoverage(task.NonCacheCoverage))
+	line += fmt.Sprintf("\tacceptance_seconds=%s\tknown_acceptance_seconds=%s\ttest_seconds=%s\tknown_test_seconds=%s",
+		formatUsageSeconds(task.AcceptanceSeconds), formatUsageSeconds(task.KnownAcceptanceSeconds),
+		formatUsageSeconds(task.TestSeconds), formatUsageSeconds(task.KnownTestSeconds))
+	fmt.Fprintln(stdout, line)
+}
+
+func formatUsageCoverage(c usagepkg.Coverage) string {
+	percent := "unknown"
+	if c.Percent != nil {
+		percent = strconv.FormatFloat(*c.Percent, 'f', -1, 64) + "%"
+	}
+	return fmt.Sprintf("%s (%d/%d)", percent, c.KnownAttempts, c.TotalAttempts)
+}
+
+func formatUsageInt(v *int64) string {
+	if v == nil {
+		return "unknown"
+	}
+	return strconv.FormatInt(*v, 10)
+}
+
+func formatUsageSeconds(v *float64) string {
+	if v == nil {
+		return "unknown"
+	}
+	return strconv.FormatFloat(*v, 'f', -1, 64)
+}

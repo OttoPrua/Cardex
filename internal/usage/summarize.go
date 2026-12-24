@@ -394,7 +394,7 @@ func clearTrusted(item *resolved) {
 }
 
 func attemptEqual(a, b Attempt) bool {
-	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) {
+	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) || !intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) {
 		return false
 	}
 	if !legacyEqual(a.Legacy, b.Legacy) {

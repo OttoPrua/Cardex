@@ -34,6 +34,24 @@ import (
 	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
+const usageGroupUsage = `usage — read operator reports
+purpose: report cost per completed original task without changing the store
+
+parameters:
+  report [--objective <id>] [--since <RFC3339>] [--until <RFC3339>] [--json]
+`
+
+func cmdUsage(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	if groupHelp(stdout, args, usageGroupUsage) {
+		return 0
+	}
+	if args[0] != "report" {
+		fmt.Fprintf(stderr, "unknown usage verb %q\n", args[0])
+		return 2
+	}
+	return cmdUsageReport(home, asJSON, args[1:], stdout, stderr)
+}
+
 const nodeGroupUsage = `node — read and change design nodes
 purpose: list, show, freeze, reopen, or report similar open questions on a design node
 

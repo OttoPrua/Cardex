@@ -117,6 +117,9 @@ type Attempt struct {
 	// before this field existed. The capture is not a model transcript to
 	// be mined for JSON.
 	ToolStream string `json:"tool_stream,omitempty"`
+	// AcceptanceDurationMS is the sum of recorded acceptance command durations.
+	// Nil means the summary or at least one duration was not recorded.
+	AcceptanceDurationMS *int64 `json:"acceptance_duration_ms,omitempty"`
 }
 
 // ReviewBind is the stored subject binding for a review card. The subject

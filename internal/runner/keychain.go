@@ -8,9 +8,11 @@ import (
 )
 
 var (
-	errKeychainNotFound   = errors.New("keychain item not found")
-	errKeychainAmbiguous  = errors.New("keychain service matches more than one item; set credential.account")
-	errKeychainPermission = errors.New("keychain permission denied")
+	errKeychainNotFound    = errors.New("keychain item not found")
+	errKeychainAmbiguous   = errors.New("keychain service matches more than one item; set credential.account")
+	errKeychainPermission  = errors.New("keychain permission denied")
+	errKeychainTimeout     = errors.New("keychain lookup timed out")
+	errKeychainUnavailable = errors.New("keychain unavailable")
 )
 
 func errKeychainUnsupported() error {
@@ -39,6 +41,8 @@ func SetSecurityRunnerForTest(s SecurityRunner) func() {
 func keychainCommandError(stderr string) error {
 	low := strings.ToLower(stderr)
 	switch {
+	case strings.Contains(low, "errsecitemnotfound"):
+		return errKeychainNotFound
 	case strings.Contains(low, "user interaction is not allowed"),
 		strings.Contains(low, "interaction not allowed"),
 		strings.Contains(low, "errsecauth"),
@@ -46,7 +50,7 @@ func keychainCommandError(stderr string) error {
 		strings.Contains(low, "permission"):
 		return errKeychainPermission
 	default:
-		return errKeychainNotFound
+		return errKeychainUnavailable
 	}
 }
 

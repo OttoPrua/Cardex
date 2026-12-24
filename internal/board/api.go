@@ -339,7 +339,7 @@ func render(w http.ResponseWriter, page pageData) {
 		// Diagnostics are for the local operator, not the browser. A template
 		// failure must not publish the partial HTML or start two responses.
 		log.Printf("cardex board render failed: %.240q", strings.Join(strings.Fields(err.Error()), " "))
-		http.Error(w, "Unable to load board data.", http.StatusInternalServerError)
+		http.Error(w, "board rendering failed", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

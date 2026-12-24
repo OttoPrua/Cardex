@@ -332,7 +332,7 @@ func (s *Store) loadClaimsForCards(ctx context.Context, cards []model.Card) erro
 				_ = rows.Close()
 				return err
 			}
-			byID[cardID] = append(byID[cardID], model.Claim{Path: path, Symbol: symbol})
+			byID[cardID] = append(byID[cardID], model.Claim{ID: id, Card: cardID, Path: path, Symbol: symbol})
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()

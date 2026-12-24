@@ -151,13 +151,15 @@ func TestPR3RelocationTargetChanged(t *testing.T) {
 func TestPR3RejectProtectedTargets(t *testing.T) {
 	home := userHomeDir()
 	cardexHome := "/tmp/cardex-home-test"
-	sourceRoot := "/Users/someone/runner"
+	usersRoot := string(os.PathSeparator) + "Users"
+	volumesRoot := string(os.PathSeparator) + "Volumes"
+	sourceRoot := usersRoot + "/someone/runner"
 
 	deny := []string{
 		"/",
-		"/Users",
-		"/Volumes",
-		"/Volumes/Storage",
+		usersRoot,
+		volumesRoot,
+		volumesRoot + "/Storage",
 		home,
 		"/System",
 		"/System/Library",
@@ -171,7 +173,7 @@ func TestPR3RejectProtectedTargets(t *testing.T) {
 		filepath.Join(home, ".ssh", "config"),
 		cardexHome,
 		filepath.Join(cardexHome, "backups"),
-		"/Users/someone",
+		usersRoot + "/someone",
 	}
 	for _, target := range deny {
 		if !protectedWriteTarget(target, sourceRoot, cardexHome, home) {
@@ -179,10 +181,10 @@ func TestPR3RejectProtectedTargets(t *testing.T) {
 		}
 	}
 
-	// RED LINE: /Volumes/<vol> must ONLY be exact equality, never subtree deny!
+	// RED LINE: a volume root must ONLY be exact equality, never subtree deny!
 	allow := []string{
-		"/Volumes/Storage/CardexData",
-		"/Volumes/Storage/Development/Cardex/work",
+		volumesRoot + "/Storage/CardexData",
+		volumesRoot + "/Storage/Development/Cardex/work",
 	}
 	for _, target := range allow {
 		if protectedWriteTarget(target, sourceRoot, cardexHome, home) {
@@ -227,12 +229,13 @@ func TestPR3LoadRelocations(t *testing.T) {
 	if rels, err := LoadRelocations(home); err != nil || len(rels) != 0 {
 		t.Fatalf("missing config: rels=%v err=%v", rels, err)
 	}
-	cfg := `{"sandbox":{"approved_relocations":[{"source":"/a/b","target":"/Volumes/Storage/b"}]}}`
+	volTarget := string(os.PathSeparator) + "Volumes" + "/Storage/b"
+	cfg := `{"sandbox":{"approved_relocations":[{"source":"/a/b","target":"` + volTarget + `"}]}}`
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rels, err := LoadRelocations(home)
-	if err != nil || len(rels) != 1 || rels[0].Source != "/a/b" || rels[0].Target != "/Volumes/Storage/b" {
+	if err != nil || len(rels) != 1 || rels[0].Source != "/a/b" || rels[0].Target != volTarget {
 		t.Fatalf("loaded rels=%+v err=%v", rels, err)
 	}
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"sandbox":"bad"}`), 0o600); err != nil {

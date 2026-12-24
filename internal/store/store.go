@@ -99,9 +99,15 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return nil, err
 	}
-	layout, err := roots.LoadChecked(filepath.Dir(abs))
-	if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
+	var layout roots.Layout
+	if backupBeforeWrite || tierUpgrade {
+		var err error
+		layout, err = roots.LoadChecked(filepath.Dir(abs))
+		if err != nil {
+			return nil, fmt.Errorf("load config: %w", err)
+		}
+	} else {
+		layout = roots.Load(filepath.Dir(abs))
 	}
 	// SQLite can return SQLITE_BUSY immediately while the new file and WAL mode are created, before busy_timeout applies. Hold an exclusive lock across that setup.
 	lockPath := abs + ".lock"

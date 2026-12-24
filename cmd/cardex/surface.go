@@ -739,17 +739,6 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 			modelEdit{replace: models, add: addModels, remove: removeModels}, stdout, stderr)
 	}
 	applyCommandProxy(home, stderr)
-	db, err := openStoreForWrite(home)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer db.Close()
-	dir, err := resolveHome(home)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
 	requestedHealth := model.Health(strings.TrimSpace(*health))
 	deactivationOnly := requestedHealth == model.HealthDegraded || requestedHealth == model.HealthAuthFailed
 	fs.Visit(func(f *flag.Flag) {
@@ -757,6 +746,22 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 			deactivationOnly = false
 		}
 	})
+	dir, err := resolveHome(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	var db *store.Store
+	if deactivationOnly {
+		db, err = store.Open(filepath.Join(dir, "cardex.db"))
+	} else {
+		db, err = openStoreForWrite(home)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer db.Close()
 	var ch model.Channel
 	var notes []string
 	exit := 1

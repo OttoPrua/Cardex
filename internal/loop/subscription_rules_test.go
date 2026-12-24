@@ -235,7 +235,11 @@ func TestSubscriptionRuleMonthlyBoost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			ch := model.Channel{ID: "cursor", Health: model.HealthOK, Models: []string{"grok-4.7-high"}}
-			other := model.Channel{ID: "codex", Health: model.HealthOK, Models: []string{"fixture"}}
+			otherObserved := now
+			other := model.Channel{
+				ID: "codex", Health: model.HealthOK, Models: []string{"fixture"},
+				QuotaWindows: []model.QuotaWindow{{Name: "5h", ResetRule: "rolling", LimitTokens: 100, UsedTokens: 0, Remaining: 1, ObservedAt: &otherObserved, ResetAt: now.Add(time.Hour)}},
+			}
 			channels := []model.Channel{ch, other}
 			s := quota.Subscription{Provider: "cursor", Source: "web", CapturedAt: now, Windows: []quota.SubscriptionWindow{
 				{ID: "primary", Period: tc.period, Remaining: &tc.remaining, ResetAt: now.Add(tc.ttl)},
@@ -251,7 +255,10 @@ func TestSubscriptionRuleMonthlyBoost(t *testing.T) {
 				{Model: ch.Models[0], Preference: 50, Tiers: []model.Tier{model.TierT2}},
 				{Model: other.Models[0], Preference: 1, Tiers: []model.Tier{model.TierT2}},
 			}
-			got, why, err := route.Select(t.Context(), route.Request{Card: model.Card{Kind: model.KindDev, Tier: model.TierT2}, Channels: channels, Positioning: rows, Now: now, SubscriptionPolicy: p})
+			led := quota.New()
+			led.SetClock(func() time.Time { return now })
+			led.Configure(other)
+			got, why, err := route.Select(t.Context(), route.Request{Card: model.Card{Kind: model.KindDev, Tier: model.TierT2}, Channels: channels, Positioning: rows, Quota: led, Now: now, SubscriptionPolicy: p})
 			if err != nil || (got.Channel == ch.ID) != tc.want || (len(why.SubscriptionRules) == 1) != tc.want {
 				t.Fatalf("route %+v reason %+v: %v", got, why, err)
 			}

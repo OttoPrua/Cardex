@@ -29,7 +29,7 @@ func TestAPI2ComparisonNeverSubstitutesChannelOrModel(t *testing.T) {
 		{"objective pin must not substitute", func(req *Request) { req.Card.Channel = "" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := Request{Card: card, Channels: []model.Channel{base, alt}, Objective: model.Objective{Channel: "fixture-b", Model: "model-exact"}}
+			req := Request{Card: card, Channels: []model.Channel{base, alt}, Objective: model.Objective{Channel: "fixture-b", Model: "model-exact"}, UnknownQuota: "allow"}
 			tc.edit(&req)
 			rt, _, err := Select(context.Background(), req)
 			if tc.pass {

@@ -306,7 +306,9 @@ func TestSelectFiltersAndOrder(t *testing.T) {
 			{id: "mystery", modelName: "mystery-m", family: "f", pref: 2},
 		})
 		card := model.Card{Kind: model.KindDev, Tier: model.TierT2}
-		rt, reason, err := call(t, now, led, channels, pos, card, nil)
+		rt, reason, err := call(t, now, led, channels, pos, card, func(r *Request) {
+			r.UnknownQuota = "allow"
+		})
 		if err != nil || rt.Channel != "known" {
 			t.Fatalf("allow %+v err %v", rt, err)
 		}
@@ -335,6 +337,7 @@ func TestSelectFiltersAndOrder(t *testing.T) {
 		}
 		rt, _, err = call(t, now, led, channels, pos, card, func(r *Request) {
 			r.Quota = quota.Stub{}
+			r.UnknownQuota = "allow"
 		})
 		if err != nil || rt.Channel == "" {
 			t.Fatalf("stub quota %+v err %v", rt, err)

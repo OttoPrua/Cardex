@@ -881,6 +881,10 @@ func (st *step) blockQuota(ch model.Channel, excerpt string) error {
 		payload["reset"] = resetUTC.Format(time.RFC3339Nano)
 		payload["source"] = "runner_error"
 		ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked until "+resetUTC.Format(time.RFC3339Nano))
+		for i := range ch.QuotaWindows {
+			ch.QuotaWindows[i].Remaining = 0
+			ch.QuotaWindows[i].ResetAt = resetUTC
+		}
 	} else {
 		retryAfter := st.now.UTC().Add(5 * time.Minute)
 		payload["reset"] = ""

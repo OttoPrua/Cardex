@@ -159,7 +159,7 @@ func TestHeldReviewWaitsForConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	channels := []model.Channel{{ID: "reviewer", Family: "reviewer", Models: []string{"strong"}, Health: model.HealthOK, Concurrency: 1}}
+	channels := []model.Channel{{ID: "reviewer", Family: "reviewer", Runner: model.RunnerFake, Models: []string{"strong"}, Health: model.HealthOK, Concurrency: 1}}
 	pos := []model.Positioning{{Model: "strong", Tiers: []model.Tier{model.TierT1}}}
 	r := New(home)
 	for _, pin := range []struct{ id, channel, name string }{

@@ -589,7 +589,7 @@ func TestLaunchResilienceStartup(t *testing.T) {
 		stderr := captureStderr(t)
 		err := Serve(context.Background(), home, "127.0.0.1:0")
 		text := stderr()
-		if err == nil || !strings.Contains(text, "cannot parse") {
+		if err == nil || !strings.Contains(text, "parse config.json") {
 			t.Fatalf("err %v stderr %q", err, text)
 		}
 	})
@@ -627,7 +627,7 @@ func TestLaunchResilienceStartup(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("serve did not return")
 		}
-		if text := stderr(); strings.Contains(text, "cannot parse") || strings.Contains(text, "database:") {
+		if text := stderr(); strings.Contains(text, "parse config.json") || strings.Contains(text, "database:") {
 			t.Fatalf("stderr %q", text)
 		}
 	})

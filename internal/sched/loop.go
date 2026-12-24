@@ -816,7 +816,14 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 	}
 	sortCards(ready, objByID)
-	if len(ready) == 0 && !r.starterNeeded(ctx, db) {
+	hasBacklogReady := false
+	for _, card := range cards {
+		if card.Kind == model.KindBacklog && canDispatch(card) && card.Status == model.CardReady {
+			hasBacklogReady = true
+			break
+		}
+	}
+	if len(ready) == 0 && !hasBacklogReady && !r.starterNeeded(ctx, db) {
 		return used, nil
 	}
 	channels, err := db.ListChannels(ctx)
@@ -2960,43 +2967,38 @@ func detachHead(ctx context.Context, worktree string) error {
 // so dispatch, failover, and route simulation share the exact same facts.
 func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []model.Channel) (route.Quotas, error) {
 	now := r.now().UTC()
-	var earliest time.Time
-	hasWindow := false
+	// Always scan at least the last 7 days of ended attempts so quota_hit
+	// resets are still observed when no channel configures QuotaWindows.
+	earliest := now.Add(-7 * 24 * time.Hour)
 	for _, ch := range channels {
 		for _, w := range ch.QuotaWindows {
 			start, _, ok := quota.WindowBounds(w, now)
 			if !ok {
 				continue
 			}
-			if !hasWindow || start.Before(earliest) {
+			if start.Before(earliest) {
 				earliest = start
-				hasWindow = true
 			}
 		}
 	}
-	var attempts []model.Attempt
-	if hasWindow {
-		rows, err := db.ListRoutingUsage(ctx, earliest)
-		if err != nil {
-			return nil, err
-		}
-		attempts = make([]model.Attempt, 0, len(rows))
-		for _, row := range rows {
-			attempts = append(attempts, model.Attempt{
-				ID:           row.ID,
-				Card:         row.Card,
-				Route:        model.Route{Channel: row.Channel, Model: row.Model},
-				StartedAt:    row.StartedAt,
-				EndedAt:      row.EndedAt,
-				Outcome:      row.Outcome,
-				ErrorClass:   row.ErrorClass,
-				ErrorExcerpt: row.ErrorExcerpt,
-				PromptPath:   row.PromptPath,
-				Usage:        row.Usage,
-			})
-		}
-	} else {
-		attempts = []model.Attempt{}
+	rows, err := db.ListRoutingUsage(ctx, earliest)
+	if err != nil {
+		return nil, err
+	}
+	attempts := make([]model.Attempt, 0, len(rows))
+	for _, row := range rows {
+		attempts = append(attempts, model.Attempt{
+			ID:           row.ID,
+			Card:         row.Card,
+			Route:        model.Route{Channel: row.Channel, Model: row.Model},
+			StartedAt:    row.StartedAt,
+			EndedAt:      row.EndedAt,
+			Outcome:      row.Outcome,
+			ErrorClass:   row.ErrorClass,
+			ErrorExcerpt: row.ErrorExcerpt,
+			PromptPath:   row.PromptPath,
+			Usage:        row.Usage,
+		})
 	}
 	events, err := db.ListEventsByTypes(ctx, "quota_block")
 	if err != nil {

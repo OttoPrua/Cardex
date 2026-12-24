@@ -731,7 +731,7 @@ func TestFinishedAttemptWithoutSnapshotReleasesAfterSettleGrace(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	ended := model.Card{ID: "ended", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	ended := model.Card{ID: "ended", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardFailed}
 	if err := db.CreateCard(ctx, &ended); err != nil {
 		t.Fatal(err)
 	}

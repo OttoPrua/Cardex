@@ -20,6 +20,7 @@ func TestSelectManualOnlyAutomaticAndPins(t *testing.T) {
 	req := Request{
 		Card: model.Card{Kind: model.KindDev, Tier: model.TierT2}, Channels: []model.Channel{ch},
 		Positioning: pos, Now: now, SubscriptionPolicy: policy,
+		ChannelBilling: map[string]string{"main": string(BillingSubscription)},
 	}
 
 	got, reason, err := Select(context.Background(), req)
@@ -66,6 +67,7 @@ func TestSelectEmptyManualOnlyKeepsBaselineOrder(t *testing.T) {
 			{ID: "a", Family: "f", Health: model.HealthOK, Models: []string{"a-m"}},
 			{ID: "b", Family: "f", Health: model.HealthOK, Models: []string{"b-m"}},
 		},
+		ChannelBilling: map[string]string{"a": string(BillingSubscription), "b": string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "a-m", Tiers: []model.Tier{model.TierT2}, Preference: 1},
 			{Model: "b-m", Tiers: []model.Tier{model.TierT2}, Preference: 2},

@@ -24,9 +24,9 @@ func TestLaunchKeepsStoredPinUntilHardReleaseWithoutReopeningFailedChannel(t *te
 	r := New(home)
 	r.Now = func() time.Time { return now }
 	channels := []model.Channel{
-		{ID: "first", Family: "first", Models: []string{"ma"}, Health: model.HealthOK},
-		{ID: "second", Family: "second", Models: []string{"mb"}, Health: model.HealthOK, Concurrency: 1},
-		{ID: "third", Family: "third", Models: []string{"mc"}, Health: model.HealthOK},
+		{ID: "first", Family: "first", Runner: model.RunnerFake, Models: []string{"ma"}, Health: model.HealthOK},
+		{ID: "second", Family: "second", Runner: model.RunnerFake, Models: []string{"mb"}, Health: model.HealthOK, Concurrency: 1},
+		{ID: "third", Family: "third", Runner: model.RunnerFake, Models: []string{"mc"}, Health: model.HealthOK},
 	}
 	rows := []model.Positioning{
 		{Model: "ma", Tiers: []model.Tier{model.TierT2}, Preference: 1},

@@ -127,6 +127,7 @@ func TestCardImportCleanPreviewLeavesHomeUnchanged(t *testing.T) {
 
 func TestCardImportDispatchPreview(t *testing.T) {
 	home, _ := seedImportHome(t)
+	seedDispatchChannelQuota(t, home)
 	mustHome(t, home, "objective", "add", "--id", "o2", "--project", "p1", "--title", "dispatch")
 	withDB(t, home, func(db *store.Store) {
 		ctx := context.Background()
@@ -182,6 +183,7 @@ func TestCardImportDispatchPreview(t *testing.T) {
 
 func TestCardImportDispatchPreviewPinnedChannelIgnoresCapacity(t *testing.T) {
 	home, _ := seedImportHome(t)
+	seedDispatchChannelQuota(t, home)
 	mustHome(t, home, "objective", "add", "--id", "pinned", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
 	withDB(t, home, func(db *store.Store) {
 		ctx := t.Context()
@@ -209,6 +211,7 @@ func TestCardImportDispatchPreviewPinnedChannelIgnoresCapacity(t *testing.T) {
 
 func TestCardImportDispatchPreviewEstimatesOnlyNewNonReviewCards(t *testing.T) {
 	home, _ := seedImportHome(t)
+	seedDispatchChannelQuota(t, home)
 	mustHome(t, home, "objective", "add", "--id", "imported", "--project", "p1", "--title", "dispatch")
 	withDB(t, home, func(db *store.Store) {
 		ctx := t.Context()
@@ -268,6 +271,7 @@ func TestCardImportDispatchPreviewEstimatesOnlyNewNonReviewCards(t *testing.T) {
 
 func TestCardImportDispatchPreviewQuotesClaimDetails(t *testing.T) {
 	home, _ := seedImportHome(t)
+	seedDispatchChannelQuota(t, home)
 	mustHome(t, home, "objective", "add", "--id", "pinned", "--project", "p1", "--title", "dispatch", "--channel", "ch-deploy")
 	path := "dir/line\n\x1b[2J.go"
 	var cards []any
@@ -952,6 +956,30 @@ func openLiteralSQLite(t *testing.T, home string) *sql.DB {
 		t.Fatalf("opened %s, want a file inside %s", opened, home)
 	}
 	return db
+}
+
+func seedDispatchChannelQuota(t *testing.T, home string) {
+	t.Helper()
+	now := time.Now().UTC()
+	withDB(t, home, func(db *store.Store) {
+		ctx := context.Background()
+		ch, err := db.GetChannel(ctx, "ch-deploy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.QuotaWindows = []model.QuotaWindow{{
+			Name:        "5h",
+			ResetRule:   "rolling",
+			ResetAt:     now.Add(time.Hour),
+			LimitTokens: 100,
+			UsedTokens:  0,
+			Remaining:   1,
+			ObservedAt:  &now,
+		}}
+		if err := db.UpdateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func seedImportHome(t *testing.T) (string, string) {

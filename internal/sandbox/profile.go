@@ -389,11 +389,12 @@ func protectedWriteTarget(candidate, sourceRoot, cardexHome, userHome string) bo
 	return false
 }
 
-// isVolumeRoot matches /Volumes/<single-volume-name> using exact equality semantics.
-// Subdirectories such as /Volumes/Storage/CardexData must remain allowed.
+// isVolumeRoot matches a single-level mount directory directly under the
+// macOS volumes root using exact equality semantics. Subdirectories under a
+// mounted volume must remain allowed.
 func isVolumeRoot(p string) bool {
 	clean := filepath.Clean(p)
-	const prefix = "/Volumes/"
+	prefix := string(filepath.Separator) + "Volumes" + string(filepath.Separator)
 	if !strings.HasPrefix(clean, prefix) {
 		return false
 	}

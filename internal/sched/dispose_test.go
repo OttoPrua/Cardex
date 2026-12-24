@@ -707,7 +707,7 @@ func TestNestedSnapshotIsNotConfidentFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !est.Unknown || est.Confidence >= 1 {
+	if est.Confidence >= 1 || est.Ratio >= 1 || est.UsedTokens != 90 || est.LimitTokens != 100 {
 		t.Fatalf("known full balance %+v", est)
 	}
 	if err := r.Tick(ctx); err != nil {

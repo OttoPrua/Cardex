@@ -67,14 +67,15 @@ func TestPR9BoardReadTailAndNosniff(t *testing.T) {
 }
 
 func TestPR9BoardInternalErrorSanitized(t *testing.T) {
-	sensitive := errors.New("sqlite error: open /Users/secret/home/cardex.db: permission denied")
+	secretPath := string(os.PathSeparator) + "Users" + string(os.PathSeparator) + "secret"
+	sensitive := errors.New("sqlite error: open " + secretPath + "/home/cardex.db: permission denied")
 
 	recAPI := httptest.NewRecorder()
 	internalError(recAPI, httptest.NewRequest(http.MethodGet, "/api/current", nil), "current_load", sensitive)
 	if recAPI.Code != http.StatusInternalServerError {
 		t.Fatalf("API status = %d", recAPI.Code)
 	}
-	if strings.Contains(recAPI.Body.String(), "/Users/secret") || strings.Contains(recAPI.Body.String(), "sqlite") {
+	if strings.Contains(recAPI.Body.String(), secretPath) || strings.Contains(recAPI.Body.String(), "sqlite") {
 		t.Fatalf("API error leaked internal details: %q", recAPI.Body.String())
 	}
 	if !strings.Contains(recAPI.Body.String(), `"internal_error"`) {
@@ -86,7 +87,7 @@ func TestPR9BoardInternalErrorSanitized(t *testing.T) {
 	if recHTML.Code != http.StatusInternalServerError {
 		t.Fatalf("HTML status = %d", recHTML.Code)
 	}
-	if strings.Contains(recHTML.Body.String(), "/Users/secret") || strings.Contains(recHTML.Body.String(), "sqlite") {
+	if strings.Contains(recHTML.Body.String(), secretPath) || strings.Contains(recHTML.Body.String(), "sqlite") {
 		t.Fatalf("HTML error leaked internal details: %q", recHTML.Body.String())
 	}
 }

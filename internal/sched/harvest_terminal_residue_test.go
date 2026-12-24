@@ -950,4 +950,115 @@ func TestHarvestPermissionAndNestedGitfileErrorsDoNotSettle(t *testing.T) {
 			assertNotSettled(t, home, db, card, attempt)
 		})
 	})
+
+	t.Run("parseGitDirPointer matches git whitespace rules", func(t *testing.T) {
+		t.Run("missing space after gitdir colon settles cleanly on terminal card", func(t *testing.T) {
+			ctx := context.Background()
+			realRepo := filepath.Join(t.TempDir(), "real-repo")
+			initRepo(t, realRepo)
+			wt := filepath.Join(t.TempDir(), "no-space-gitfile")
+			if err := os.MkdirAll(wt, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Real target exists, but missing the mandatory space after "gitdir:".
+			if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir:"+filepath.Join(realRepo, ".git")+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("git", "-C", wt, "rev-parse", "--is-inside-work-tree").CombinedOutput(); err == nil {
+				t.Fatalf("expected git to reject missing space after gitdir:, got %q", string(out))
+			}
+			state, err := inspectGitCheckout(wt)
+			if err != nil || state != checkoutMissing {
+				t.Fatalf("inspectGitCheckout = (%v, %v), want (checkoutMissing, nil)", state, err)
+			}
+
+			home, db, card, attempt := seedAttempt(t, model.CardMerged, realRepo, wt, "")
+			r := New(home)
+			r.Now = func() time.Time { return now }
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("harvest failed: %v", err)
+			}
+			gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotAtt.Outcome != model.OutcomeNoOutput {
+				t.Fatalf("attempt outcome = %q, want %q", gotAtt.Outcome, model.OutcomeNoOutput)
+			}
+			gotCard, err := db.GetCard(ctx, card.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotCard.Status != model.CardMerged {
+				t.Fatalf("card status = %s, want %s", gotCard.Status, model.CardMerged)
+			}
+			tickErrs, err := db.ListEventsByTypes(ctx, model.EventTickError)
+			if err != nil || len(tickErrs) != 0 {
+				t.Fatalf("expected 0 tick_error events, got %+v err=%v", tickErrs, err)
+			}
+			pending, err := db.ListHarvestableAttempts(ctx)
+			if err != nil || len(pending) != 0 {
+				t.Fatalf("expected 0 pending attempts, got %+v err=%v", pending, err)
+			}
+		})
+
+		t.Run("separate-git-dir with trailing space is valid checkoutPresent and not settled as unavailable", func(t *testing.T) {
+			ctx := context.Background()
+			parent := t.TempDir()
+			metaDir := filepath.Join(parent, "meta ")
+			wt := filepath.Join(parent, "wt-trail")
+			cmd := exec.Command("git", "init", "-q", "--separate-git-dir="+metaDir, wt)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git init --separate-git-dir failed: %v\n%s", err, out)
+			}
+			if err := os.WriteFile(filepath.Join(wt, "README.md"), []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{
+				{"add", "README.md"},
+				{"-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init"},
+			} {
+				if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
+					t.Fatalf("git %v failed: %v\n%s", args, err, out)
+				}
+			}
+			out, err := exec.Command("git", "-C", wt, "rev-parse", "--is-inside-work-tree").CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "true" {
+				t.Fatalf("git rev-parse --is-inside-work-tree = %q, err=%v", string(out), err)
+			}
+			baseOut, err := exec.Command("git", "-C", wt, "rev-parse", "HEAD").CombinedOutput()
+			if err != nil {
+				t.Fatalf("git rev-parse HEAD failed: %v\n%s", err, baseOut)
+			}
+			base := strings.TrimSpace(string(baseOut))
+
+			state, err := inspectGitCheckout(wt)
+			if err != nil || state != checkoutPresent {
+				t.Fatalf("inspectGitCheckout = (%v, %v), want (checkoutPresent, nil)", state, err)
+			}
+
+			// Harvest on a canceled card with this valid checkout flows through
+			// normal harvest/Dispose rather than the unavailable-worktree shortcut.
+			home, db, card, attempt := seedAttempt(t, model.CardCanceled, wt, wt, base)
+			r := New(home)
+			r.Now = func() time.Time { return now }
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("harvest valid trailing-space gitdir failed: %v", err)
+			}
+			gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(gotAtt.ErrorExcerpt, "worktree unavailable") {
+				t.Fatalf("valid trailing-space gitdir was mistakenly treated as unavailable: %+v", gotAtt)
+			}
+			gotCard, err := db.GetCard(ctx, card.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotCard.Status != model.CardCanceled {
+				t.Fatalf("card status = %s, want %s", gotCard.Status, model.CardCanceled)
+			}
+		})
+	})
 }

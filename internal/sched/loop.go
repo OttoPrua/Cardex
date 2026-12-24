@@ -661,11 +661,11 @@ func parseGitDirPointer(raw []byte) (string, bool) {
 	if strings.ContainsAny(line, "\r\n") {
 		return "", false
 	}
-	const prefix = "gitdir:"
+	const prefix = "gitdir: "
 	if !strings.HasPrefix(line, prefix) {
 		return "", false
 	}
-	target := strings.TrimSpace(line[len(prefix):])
+	target := line[len(prefix):]
 	if target == "" {
 		return "", false
 	}

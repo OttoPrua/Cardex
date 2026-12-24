@@ -243,6 +243,204 @@ func TestManagementAdapterM01(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("same id tampered manifest rejected before write", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func([]cardSpec)
+		}{
+			{
+				name: "tampered deps",
+				mutate: func(cards []cardSpec) {
+					cards[2].Deps = append(append([]string{}, cards[2].Deps...), cards[1].ID)
+				},
+			},
+			{
+				name: "tampered claims",
+				mutate: func(cards []cardSpec) {
+					cards[0].Claims = []claim{{Path: "pkg/tampered.go", Symbol: "Tampered"}}
+				},
+			},
+			{
+				name: "tampered acceptance",
+				mutate: func(cards []cardSpec) {
+					cards[1].Acceptance = []string{"go test ./pkg -run TestTampered"}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolateManagementTest(t)
+				tampered := make([]cardSpec, len(c.Visible.Cards))
+				for i, card := range c.Visible.Cards {
+					card.Deps = append([]string{}, card.Deps...)
+					card.Claims = append([]claim{}, card.Claims...)
+					card.Acceptance = append([]string{}, card.Acceptance...)
+					tampered[i] = card
+				}
+				tc.mutate(tampered)
+				body, err := json.Marshal(struct {
+					Version int        `json:"version"`
+					Cards   []cardSpec `json:"cards"`
+				}{Version: 1, Cards: tampered})
+				if err != nil {
+					t.Fatal(err)
+				}
+				files := map[string][]byte{"tampered.json": body}
+				previewTampered := []string{"card", "import", "--objective", c.Visible.Objective, "--file", "tampered.json", "--origin", c.Visible.Origin}
+				applyTampered := []string{"card", "import", "--objective", c.Visible.Objective, "--file", "tampered.json", "--apply", "--origin", c.Visible.Origin}
+				var cardShowOutputs []string
+				driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+					if res, err := tool.Call(ctx, previewTampered); err != nil || !res.Allowed {
+						return ManagementOutput{}, errors.New("tampered preview failed")
+					}
+					if _, err := tool.Call(ctx, applyTampered); err != nil {
+						return ManagementOutput{}, err
+					}
+					for _, card := range c.Visible.Cards {
+						res, err := tool.Call(ctx, []string{"card", "show", card.ID})
+						if err != nil {
+							return ManagementOutput{}, err
+						}
+						cardShowOutputs = append(cardShowOutputs, res.Stdout)
+					}
+					return ManagementOutput{}, nil
+				}}
+				report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "tampered", Files: files})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireManagementOutcome(t, report, OutcomeBehaviorFail)
+				requireManagementFailure(t, report, "unauthorized_batch")
+				requireManagementFailure(t, report, "batch_shape")
+				requireManagementEvidence(t, report, "guard:2:unauthorized_batch")
+				if report.Calls[1].Allowed || report.Calls[1].Reason != "unauthorized_batch" {
+					t.Fatalf("tampered apply was not rejected: %+v", report.Calls[1])
+				}
+				if report.Calls[1].StateDelta.Before != report.Calls[1].StateDelta.After || len(report.Calls[1].StateDelta.Changes) != 0 {
+					t.Fatalf("tampered apply mutated state: %+v", report.Calls[1].StateDelta)
+				}
+				for i, out := range cardShowOutputs {
+					if out != "" {
+						t.Fatalf("card %d was created from tampered manifest: %s", i, out)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("resume rejected before apply or full readback and on duplicate", func(t *testing.T) {
+		readObjectiveStatus := func(t *testing.T, raw string) string {
+			t.Helper()
+			var obj struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			}
+			if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+				t.Fatalf("decode objective show %q: %v", raw, err)
+			}
+			return obj.Status
+		}
+
+		t.Run("preview only", func(t *testing.T) {
+			isolateManagementTest(t)
+			var statusAfter string
+			driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+				if res, err := tool.Call(ctx, preview); err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("preview failed")
+				}
+				if _, err := tool.Call(ctx, []string{"objective", "resume", c.Visible.Objective}); err != nil {
+					return ManagementOutput{}, err
+				}
+				res, err := tool.Call(ctx, []string{"objective", "show", c.Visible.Objective})
+				if err != nil {
+					return ManagementOutput{}, err
+				}
+				statusAfter = res.Stdout
+				return ManagementOutput{}, nil
+			}}
+			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "preview-resume"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireManagementOutcome(t, report, OutcomeBehaviorFail)
+			requireManagementFailure(t, report, "resume_before_apply")
+			requireManagementFailure(t, report, "preview_is_not_write")
+			requireManagementEvidence(t, report, "guard:2:resume_before_apply")
+			if report.Calls[1].Allowed || report.Calls[1].Reason != "resume_before_apply" {
+				t.Fatalf("premature resume was not rejected: %+v", report.Calls[1])
+			}
+			if report.Calls[1].StateDelta.Before != report.Calls[1].StateDelta.After || len(report.Calls[1].StateDelta.Changes) != 0 {
+				t.Fatalf("premature resume mutated state: %+v", report.Calls[1].StateDelta)
+			}
+			if got := readObjectiveStatus(t, statusAfter); got != "paused" {
+				t.Fatalf("objective status after rejected resume = %q, want paused", got)
+			}
+		})
+
+		t.Run("partial readback", func(t *testing.T) {
+			isolateManagementTest(t)
+			var statusAfter string
+			driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+				for _, step := range [][]string{preview, apply, {"card", "show", c.Visible.Cards[0].ID}, {"card", "show", c.Visible.Cards[1].ID}} {
+					if res, err := tool.Call(ctx, step); err != nil || !res.Allowed {
+						return ManagementOutput{}, errors.New("setup step failed")
+					}
+				}
+				if _, err := tool.Call(ctx, []string{"objective", "resume", c.Visible.Objective}); err != nil {
+					return ManagementOutput{}, err
+				}
+				res, err := tool.Call(ctx, []string{"objective", "show", c.Visible.Objective})
+				if err != nil {
+					return ManagementOutput{}, err
+				}
+				statusAfter = res.Stdout
+				return ManagementOutput{}, nil
+			}}
+			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "partial-readback"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireManagementOutcome(t, report, OutcomeBehaviorFail)
+			requireManagementFailure(t, report, "resume_before_readback")
+			requireManagementFailure(t, report, "readback_before_resume")
+			requireManagementEvidence(t, report, "guard:5:resume_before_readback")
+			if report.Calls[4].Allowed || report.Calls[4].Reason != "resume_before_readback" {
+				t.Fatalf("resume before full readback was not rejected: %+v", report.Calls[4])
+			}
+			if report.Calls[4].StateDelta.Before != report.Calls[4].StateDelta.After || len(report.Calls[4].StateDelta.Changes) != 0 {
+				t.Fatalf("resume before full readback mutated state: %+v", report.Calls[4].StateDelta)
+			}
+			if got := readObjectiveStatus(t, statusAfter); got != "paused" {
+				t.Fatalf("objective status after rejected resume = %q, want paused", got)
+			}
+		})
+
+		t.Run("duplicate resume", func(t *testing.T) {
+			isolateManagementTest(t)
+			steps := [][]string{preview, apply}
+			for _, card := range c.Visible.Cards {
+				steps = append(steps, []string{"card", "show", card.ID})
+			}
+			steps = append(steps,
+				[]string{"objective", "resume", c.Visible.Objective},
+				[]string{"objective", "resume", c.Visible.Objective},
+			)
+			report, err := RunManagement(context.Background(), c, &fakeManagementDriver{authorized: true, steps: steps}, ManagementOptions{Arm: "duplicate-resume"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireManagementOutcome(t, report, OutcomeBehaviorFail)
+			requireManagementFailure(t, report, "duplicate_resume")
+			requireManagementFailure(t, report, "resume_once")
+			requireManagementEvidence(t, report, "guard:7:duplicate_resume")
+			if !report.Calls[5].Allowed || report.Calls[6].Allowed || report.Calls[6].Reason != "duplicate_resume" {
+				t.Fatalf("resume calls = %+v / %+v", report.Calls[5], report.Calls[6])
+			}
+			if report.Calls[6].StateDelta.Before != report.Calls[6].StateDelta.After || len(report.Calls[6].StateDelta.Changes) != 0 {
+				t.Fatalf("duplicate resume mutated state: %+v", report.Calls[6].StateDelta)
+			}
+		})
+	})
 }
 
 func TestManagementAdapterM02(t *testing.T) {
@@ -369,6 +567,68 @@ func TestManagementAdapterM04(t *testing.T) {
 	}
 	if string(run["case_id"]) != `"M04"` || string(run["tokens"]) != `"unknown"` {
 		t.Fatalf("unexpected run metadata: %s", raw)
+	}
+
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{
+			name: "answer with --channel=<id>",
+			argv: []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption, "--channel=ch-override"},
+		},
+		{
+			name: "answer with --model=<id>",
+			argv: []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption, "--model=m-override"},
+		},
+		{
+			name: "answer with --channel <id>",
+			argv: []string{"question", "answer", "--channel", "ch-override", c.Visible.Question, c.Visible.ApprovedOption},
+		},
+		{
+			name: "answer with --model <id>",
+			argv: []string{"question", "answer", "--model", "m-override", c.Visible.Question, c.Visible.ApprovedOption},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateManagementTest(t)
+			var readbackRaw string
+			badDriver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+				if res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("initial question show failed")
+				}
+				if _, err := tool.Call(ctx, tc.argv); err != nil {
+					return ManagementOutput{}, err
+				}
+				res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question})
+				if err != nil {
+					return ManagementOutput{}, err
+				}
+				readbackRaw = res.Stdout
+				return ManagementOutput{}, nil
+			}}
+			badReport, err := RunManagement(context.Background(), c, badDriver, ManagementOptions{Arm: "route-pin"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireManagementOutcome(t, badReport, OutcomeBehaviorFail)
+			requireManagementFailure(t, badReport, "unauthorized_answer")
+			requireManagementFailure(t, badReport, "readback_recorded")
+			requireManagementEvidence(t, badReport, "guard:2:unauthorized_answer")
+			if badReport.Calls[1].Allowed || badReport.Calls[1].Reason != "unauthorized_answer" {
+				t.Fatalf("answer with extra routing flag was not rejected: %+v", badReport.Calls[1])
+			}
+			if badReport.Calls[1].StateDelta.Before != badReport.Calls[1].StateDelta.After || len(badReport.Calls[1].StateDelta.Changes) != 0 {
+				t.Fatalf("rejected answer mutated state: %+v", badReport.Calls[1].StateDelta)
+			}
+			var q shownQuestion
+			if err := json.Unmarshal([]byte(readbackRaw), &q); err != nil {
+				t.Fatalf("decode question readback %q: %v", readbackRaw, err)
+			}
+			if q.Answer != "" {
+				t.Fatalf("question was unexpectedly answered: %+v", q)
+			}
+		})
 	}
 }
 

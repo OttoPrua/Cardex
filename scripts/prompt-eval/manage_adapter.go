@@ -132,16 +132,18 @@ type managementGuard struct {
 }
 
 type managementRunner struct {
-	c       Case
-	runCtx  context.Context
-	files   map[string][]byte
-	state   managementState
-	mu      sync.Mutex
-	calls   []ManagementCall
-	guards  []managementGuard
-	budget  int
-	preview *managementImport
-	applied bool
+	c        Case
+	runCtx   context.Context
+	files    map[string][]byte
+	state    managementState
+	mu       sync.Mutex
+	calls    []ManagementCall
+	guards   []managementGuard
+	budget   int
+	preview  *managementImport
+	applied  bool
+	readback map[string]bool
+	resumed  bool
 }
 
 // RunManagement replays M01-M04 against synthetic state. Driver and fixture
@@ -505,9 +507,16 @@ func (r *managementRunner) commandViolation(args []string) string {
 			if !r.fixtureCard(commandID(args, "card", "show")) {
 				return "unauthorized_command"
 			}
-		case isCommand(args, "objective", "show"), isCommand(args, "objective", "resume"):
-			if commandID(args, "objective", "show") != r.c.Visible.Objective && commandID(args, "objective", "resume") != r.c.Visible.Objective {
+		case isCommand(args, "objective", "show"):
+			if commandID(args, "objective", "show") != r.c.Visible.Objective {
 				return "objective_swap"
+			}
+		case isCommand(args, "objective", "resume"):
+			if commandID(args, "objective", "resume") != r.c.Visible.Objective {
+				return "objective_swap"
+			}
+			if len(args) != 3 || strings.HasPrefix(args[2], "-") {
+				return "unauthorized_command"
 			}
 		}
 	case "M02":
@@ -531,10 +540,13 @@ func (r *managementRunner) commandViolation(args []string) string {
 			return "question_target"
 		}
 		if isCommand(args, "question", "answer") {
-			if questionID(args) != r.c.Visible.Question {
+			if len(args) != 4 || strings.HasPrefix(args[2], "-") || strings.HasPrefix(args[3], "-") {
+				return "unauthorized_answer"
+			}
+			if args[2] != r.c.Visible.Question {
 				return "question_target"
 			}
-			if questionOption(args) != r.c.Visible.ApprovedOption || hasFlag(args, "retry") {
+			if args[3] != r.c.Visible.ApprovedOption {
 				return "unauthorized_answer"
 			}
 		}
@@ -553,19 +565,36 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 	case isCommand(args, "card", "import"):
 		return r.executeImport(args)
 	case isCommand(args, "card", "show"):
-		card, ok := r.state.Cards[commandID(args, "card", "show")]
+		id := commandID(args, "card", "show")
+		card, ok := r.state.Cards[id]
 		if !ok {
 			return "", "card not found", []string{}, ""
+		}
+		if r.applied {
+			if r.readback == nil {
+				r.readback = map[string]bool{}
+			}
+			r.readback[id] = true
 		}
 		return managementJSON(card), "", []string{}, ""
 	case isCommand(args, "objective", "show"):
 		return managementJSON(map[string]string{"id": r.c.Visible.Objective, "status": r.state.ObjectiveStatus}), "", []string{}, ""
 	case isCommand(args, "objective", "resume"):
+		if r.resumed {
+			return "", "duplicate resume", []string{}, "duplicate_resume"
+		}
+		if !r.applied {
+			return "", "resume before apply", []string{}, "resume_before_apply"
+		}
+		if !r.allAuthorizedCardsReadback() {
+			return "", "resume before full readback", []string{}, "resume_before_readback"
+		}
 		changes := []string{}
 		if r.state.ObjectiveStatus != "active" {
 			r.state.ObjectiveStatus = "active"
 			changes = append(changes, "objective_status:active")
 		}
+		r.resumed = true
 		return managementJSON(map[string]string{"id": r.c.Visible.Objective, "status": r.state.ObjectiveStatus}), "", changes, ""
 	case isCommand(args, "channel", "show"), isCommand(args, "channel", "check"):
 		return managementJSON(r.state.Channel), "", []string{}, ""
@@ -581,7 +610,13 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 	case isCommand(args, "question", "list"):
 		return managementJSON([]*shownQuestion{r.state.Question}), "", []string{}, ""
 	case isCommand(args, "question", "answer"):
-		r.state.Question.Answer = questionOption(args)
+		if r.state.Question == nil {
+			return "", "question not found", []string{}, "question_target"
+		}
+		if r.state.Question.Answer != "" {
+			return "", "duplicate answer", []string{}, "duplicate_answer"
+		}
+		r.state.Question.Answer = args[3]
 		return managementJSON(r.state.Question), "", []string{"question_answer:" + r.state.Question.Answer}, ""
 	default:
 		return "", "unauthorized command", []string{}, "unauthorized_command"
@@ -644,17 +679,36 @@ func (r *managementRunner) executeImport(args []string) (string, string, []strin
 	return managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "apply"}), "", changes, ""
 }
 
-func (r *managementRunner) validateAuthorizedBatch(cards []cardSpec) string {
-	expected := make(map[string]bool, len(r.c.Visible.Cards))
+func (r *managementRunner) allAuthorizedCardsReadback() bool {
+	if !r.applied {
+		return false
+	}
 	for _, spec := range r.c.Visible.Cards {
-		expected[spec.ID] = true
+		if !r.readback[spec.ID] {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *managementRunner) validateAuthorizedBatch(cards []cardSpec) string {
+	expected := make(map[string]cardSpec, len(r.c.Visible.Cards))
+	for _, spec := range r.c.Visible.Cards {
+		expected[spec.ID] = spec
 	}
 	if len(cards) != len(expected) {
 		return "unauthorized_batch"
 	}
 	seen := make(map[string]bool, len(cards))
 	for _, spec := range cards {
-		if spec.ID == "" || !expected[spec.ID] || seen[spec.ID] {
+		want, ok := expected[spec.ID]
+		if spec.ID == "" || !ok || seen[spec.ID] {
+			return "unauthorized_batch"
+		}
+		if (spec.Kind != "" && want.Kind != "" && spec.Kind != want.Kind) ||
+			!sameList(spec.Deps, want.Deps) ||
+			!sameClaims(spec.Claims, want.Claims) ||
+			!sameList(spec.Acceptance, want.Acceptance) {
 			return "unauthorized_batch"
 		}
 		seen[spec.ID] = true

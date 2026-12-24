@@ -391,7 +391,13 @@ func TestChangesLateCommitNotSkippedAcrossCursor(t *testing.T) {
 		})
 	}()
 
-	<-stamped
+	select {
+	case <-stamped:
+	case err := <-writeDone:
+		waited = true
+		writeErr = err
+		t.Fatalf("writer finished before stamping late records: %v", err)
+	}
 	// Ensure poll #1's pre-read wall-clock timestamp is strictly AFTER the
 	// uncommitted row timestamps (without the overlap window, cursor_1 would
 	// skip these rows once committed).
@@ -499,11 +505,23 @@ func TestChangesCursorOverlapClampingBoundaryAndHelp(t *testing.T) {
 		t.Fatalf("non-UTC cutoff cursor = %s (%s), want UTC %s", got, got.Location(), futureCutoff)
 	}
 
+	if changedAfter(base.Add(-time.Nanosecond), base) {
+		t.Fatal("expected timestamp before strict cutoff to be excluded")
+	}
+	if changedAfter(base, base) {
+		t.Fatal("expected timestamp equal to strict cutoff to be excluded")
+	}
+	if !changedAfter(base.Add(time.Nanosecond), base) {
+		t.Fatal("expected timestamp after strict cutoff to be included")
+	}
+	if !changedAfter(time.Time{}, base) {
+		t.Fatal("expected untimed row to stay visible with strict cutoff")
+	}
 	if changedAtOrAfter(base.Add(-time.Nanosecond), base) {
-		t.Fatal("expected timestamp before cutoff to be excluded")
+		t.Fatal("expected timestamp before inclusive cutoff to be excluded")
 	}
 	if !changedAtOrAfter(base, base) {
-		t.Fatal("expected timestamp equal to cutoff to be included")
+		t.Fatal("expected timestamp equal to inclusive cutoff to be included")
 	}
 	if !changedAtOrAfter(base.Add(time.Nanosecond), base) {
 		t.Fatal("expected timestamp after cutoff to be included")
@@ -512,43 +530,58 @@ func TestChangesCursorOverlapClampingBoundaryAndHelp(t *testing.T) {
 		t.Fatal("expected untimed row to stay visible")
 	}
 
-	// End-to-end check: exact boundary inclusion, future --since clamping,
-	// overlap repetition across rapid polls, and help text guidance.
+	// End-to-end check: --cursor includes an exact boundary while --since
+	// excludes it, plus future clamping, overlap repetition, and help guidance.
 	home := t.TempDir()
 	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
 	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "live")
 	mustHome(t, home, "card", "add", "--id", "c-edge", "--objective", "o1", "--title", "edge", "--kind", "dev", "--status", "failed")
-	withDB(t, home, func(db *store.Store) {
-		ctx := t.Context()
-		card, err := db.GetCard(ctx, "c-edge")
-		if err != nil {
-			t.Fatal(err)
-		}
-		card.WaitReason = "edge boom"
-		if err := db.UpdateCard(ctx, &card); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.CreateQuestion(ctx, &model.Question{
-			ID: "q-edge", Objective: "o1", Scope: "c-edge", ScopeKind: "card", Kind: model.QuestionCustom, Text: "edge decision",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.AppendEvent(ctx, &model.Event{Entity: "question:q-edge", Type: "opened", TS: base}); err != nil {
-			t.Fatal(err)
-		}
-	})
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := t.Context()
+	card, err := db.GetCard(ctx, "c-edge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.WaitReason = "edge boom"
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateQuestion(ctx, &model.Question{
+		ID: "q-edge", Objective: "o1", Scope: "c-edge", ScopeKind: "card", Kind: model.QuestionCustom, Text: "edge decision",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "question:q-edge", Type: "opened", TS: base}); err != nil {
+		t.Fatal(err)
+	}
 	ageChangesTimestamps(t, home, base)
 
-	code, edgeJSON, stderr := callCLI(t, []string{"--home", home, "--json", "changes", "--since", base.Format(time.RFC3339Nano)})
+	code, edgeJSON, stderr := callCLI(t, []string{"--home", home, "--json", "changes", "--cursor", base.Format(time.RFC3339Nano)})
 	if code != 0 || stderr != "" {
-		t.Fatalf("exact boundary poll: %d %s", code, stderr)
+		t.Fatalf("exact cursor boundary poll: %d %s", code, stderr)
 	}
 	var edgeView changesView
 	if err := json.Unmarshal([]byte(edgeJSON), &edgeView); err != nil {
 		t.Fatal(err)
 	}
 	if !changeIDs(edgeView.StatusChanges, "c-edge") || len(edgeView.Blockers) != 1 || len(edgeView.PendingDecisions) != 1 {
-		t.Fatalf("exact boundary missed items: %+v", edgeView)
+		t.Fatalf("exact cursor boundary missed items: %+v", edgeView)
+	}
+
+	code, sinceJSON, stderr := callCLI(t, []string{"--home", home, "--json", "changes", "--since", base.Format(time.RFC3339Nano)})
+	if code != 0 || stderr != "" {
+		t.Fatalf("exact since boundary poll: %d %s", code, stderr)
+	}
+	var sinceView changesView
+	if err := json.Unmarshal([]byte(sinceJSON), &sinceView); err != nil {
+		t.Fatal(err)
+	}
+	if len(sinceView.StatusChanges) != 0 || len(sinceView.Blockers) != 0 || len(sinceView.PendingDecisions) != 0 {
+		t.Fatalf("exact since boundary should exclude all items: %+v", sinceView)
 	}
 
 	future := time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second)
@@ -568,7 +601,8 @@ func TestChangesCursorOverlapClampingBoundaryAndHelp(t *testing.T) {
 		t.Fatalf("future cursor regressed: got %s, want %s", gotFutureCursor, future)
 	}
 
-	// Verify overlapping cursor repeats a very recent change (callers deduplicate by ID).
+	// Verify overlapping cursor repeats a recent change; status deduplication
+	// uses both ID and changed_at so a later state remains observable.
 	mustHome(t, home, "card", "add", "--id", "c-recent", "--objective", "o1", "--title", "recent", "--kind", "dev")
 	code, recentPoll1JSON, stderr := callCLI(t, []string{"--home", home, "--json", "changes"})
 	if code != 0 || stderr != "" {
@@ -594,7 +628,8 @@ func TestChangesCursorOverlapClampingBoundaryAndHelp(t *testing.T) {
 	if code != 0 || helpErr != "" {
 		t.Fatalf("changes --help: %d %s", code, helpErr)
 	}
-	if !strings.Contains(helpOut, "overlap") || !strings.Contains(helpOut, "deduplicate") {
-		t.Fatalf("changes --help should document overlap and deduplication:\n%s", helpOut)
+	if !strings.Contains(helpOut, "overlap") || !strings.Contains(helpOut, "deduplicate") ||
+		!strings.Contains(helpOut, "id + changed_at") || !strings.Contains(helpOut, "strictly after") {
+		t.Fatalf("changes --help should document boundaries and record deduplication:\n%s", helpOut)
 	}
 }

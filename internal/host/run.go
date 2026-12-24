@@ -1016,25 +1016,31 @@ type CaptureFailure struct {
 	Excerpt    string           `json:"excerpt,omitempty"`
 }
 
-// ReadCaptureFailure reads a persisted local capture-failure receipt for an attempt.
-func ReadCaptureFailure(home, attemptID, promptPath string) (CaptureFailure, bool) {
+// ReadCaptureFailure reads a persisted local capture-failure receipt for an
+// attempt. It distinguishes an absent receipt (false, nil) from an unreadable
+// or malformed receipt (false, err) so reconcile and harvest defer instead of
+// treating the attempt as a clean capture.
+func ReadCaptureFailure(home, attemptID, promptPath string) (CaptureFailure, bool, error) {
 	if strings.TrimSpace(home) == "" || strings.TrimSpace(attemptID) == "" {
-		return CaptureFailure{}, false
+		return CaptureFailure{}, false, nil
 	}
 	dir := roots.AttemptDir(home, attemptID, promptPath)
 	raw, err := os.ReadFile(filepath.Join(dir, captureFailureName))
 	if err != nil {
-		return CaptureFailure{}, false
+		if errors.Is(err, os.ErrNotExist) {
+			return CaptureFailure{}, false, nil
+		}
+		return CaptureFailure{}, false, fmt.Errorf("read capture failure receipt: %w", err)
 	}
 	var receipt CaptureFailure
 	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return CaptureFailure{}, false
+		return CaptureFailure{}, false, fmt.Errorf("decode capture failure receipt: %w", err)
 	}
 	receipt.Error = strings.TrimSpace(receipt.Error)
 	if receipt.Error == "" {
-		return CaptureFailure{}, false
+		return CaptureFailure{}, false, errors.New("invalid capture failure receipt: empty error")
 	}
-	return receipt, true
+	return receipt, true, nil
 }
 
 func persistCaptureFailure(attemptDir string, receipt CaptureFailure) error {
@@ -1187,28 +1193,30 @@ func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *mo
 	if driveErr != nil && !errors.Is(driveErr, context.Canceled) {
 		finishEvent["drive_error"] = driveErr.Error()
 	}
-	var commitEvent any
-	var receiptErr error
-	if commitErr != nil {
-		errText := trimExcerpt(commitErr.Error())
-		if errText == "" {
-			errText = "workspace commit failed"
+	if commitErr == nil {
+		if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
+			return err
 		}
-		commitEvent = map[string]any{
-			"error":       errText,
-			"error_class": string(attempt.ErrorClass),
-			"exit":        code,
-		}
-		exitCopy := code
-		receiptErr = persistCaptureFailure(attemptDir, CaptureFailure{
-			Error:      errText,
-			ErrorClass: attempt.ErrorClass,
-			Exit:       &exitCopy,
-			Excerpt:    attempt.ErrorExcerpt,
-		})
-	} else {
-		commitEvent = map[string]string{"head": head}
+		appendEvent(writeCtx, db, attempt.ID, "host_finish", finishEvent)
+		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"head": head})
+		return nil
 	}
+	errText := trimExcerpt(commitErr.Error())
+	if errText == "" {
+		errText = "workspace commit failed"
+	}
+	commitEvent := map[string]any{
+		"error":       errText,
+		"error_class": string(attempt.ErrorClass),
+		"exit":        code,
+	}
+	exitCopy := code
+	receiptErr := persistCaptureFailure(attemptDir, CaptureFailure{
+		Error:      errText,
+		ErrorClass: attempt.ErrorClass,
+		Exit:       &exitCopy,
+		Excerpt:    attempt.ErrorExcerpt,
+	})
 	txErr := db.WithWriteTx(writeCtx, func(tx context.Context) error {
 		if err := db.UpdateAttempt(tx, attempt); err != nil {
 			return err
@@ -1218,7 +1226,7 @@ func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *mo
 		}
 		return insertEvent(tx, db, attempt.ID, "workspace_commit", commitEvent)
 	})
-	if txErr == nil && commitErr != nil {
+	if txErr == nil {
 		_ = removeCaptureFailure(attemptDir)
 	}
 	if txErr != nil && receiptErr != nil {

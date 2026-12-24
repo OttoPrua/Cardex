@@ -205,7 +205,7 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		}
 		if dec.Action == ActionVoid {
 			if attempt.ErrorClass == model.ErrorQuotaHit {
-				if ch, ok := st.snap.channel(attempt.Route.Channel); ok {
+				if ch, ok := st.snap.channel(attempt.Route.Channel); ok && st.matchesDispatchQuotaTarget(attempt, ch) {
 					if ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "" {
 						if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
 							return err
@@ -233,7 +233,8 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		if !ok {
 			return fmt.Errorf("quota_hit channel %s missing", attempt.Route.Channel)
 		}
-		if ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "" {
+		if st.matchesDispatchQuotaTarget(attempt, ch) &&
+			(ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "") {
 			if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
 				return err
 			}
@@ -879,6 +880,26 @@ func rowsWithModel(rows []model.Positioning) []model.Positioning {
 		out = append(out, row)
 	}
 	return out
+}
+
+func (st *step) matchesDispatchQuotaTarget(attempt model.Attempt, ch model.Channel) bool {
+	d := attempt.RouteReason.Dispatch
+	if d == nil {
+		return true
+	}
+	if d.Runner != "" && d.Runner != ch.Runner {
+		return false
+	}
+	if d.ExhaustionPoolID != "" {
+		home := st.home
+		if strings.TrimSpace(home) == "" {
+			home = HomeFrom(st.ctx)
+		}
+		if d.ExhaustionPoolID != quota.PoolForChannel(home, ch).Identity() {
+			return false
+		}
+	}
+	return true
 }
 
 func (st *step) blockQuota(ch model.Channel, excerpt string) error {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/sandbox"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -489,8 +490,8 @@ func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
 	if err != nil || fresh.Status != model.CardRunning || len(questions) != 0 {
 		t.Fatalf("host mutated the card: status=%s questions=%d err=%v", fresh.Status, len(questions), err)
 	}
-	if receipt, ok := host.ReadCaptureFailure(home, id, attempt.PromptPath); ok {
-		t.Fatalf("local capture receipt should be cleaned after DB commit: %+v", receipt)
+	if receipt, ok, err := host.ReadCaptureFailure(home, id, attempt.PromptPath); err != nil || ok {
+		t.Fatalf("local capture receipt should be cleaned after DB commit: ok=%v err=%v receipt=%+v", ok, err, receipt)
 	}
 }
 
@@ -590,9 +591,147 @@ func TestManagedCaptureFailurePersistsAtomically(t *testing.T) {
 	if ev, ok := eventType(events, "workspace_commit"); ok {
 		t.Fatalf("unexpected workspace_commit event: %+v", ev)
 	}
-	receipt, ok := host.ReadCaptureFailure(home, id, attempt.PromptPath)
-	if !ok || receipt.Error != "untracked product file" || receipt.Exit == nil || *receipt.Exit != 0 {
-		t.Fatalf("durable capture receipt missing after rollback: ok=%v receipt=%+v", ok, receipt)
+	receipt, ok, err := host.ReadCaptureFailure(home, id, attempt.PromptPath)
+	if err != nil || !ok || receipt.Error != "untracked product file" || receipt.Exit == nil || *receipt.Exit != 0 {
+		t.Fatalf("durable capture receipt missing after rollback: ok=%v err=%v receipt=%+v", ok, err, receipt)
+	}
+}
+
+func TestReadCaptureFailureDistinguishesAbsentFromUnreadableAndMalformed(t *testing.T) {
+	home := t.TempDir()
+	const id = "a-receipt"
+	dir := roots.AttemptDirFor(home, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if receipt, ok, err := host.ReadCaptureFailure(home, id, ""); err != nil || ok || receipt.Error != "" {
+		t.Fatalf("absent receipt = (%+v, %v, %v), want (zero, false, nil)", receipt, ok, err)
+	}
+	path := filepath.Join(dir, "capture-failure.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := host.ReadCaptureFailure(home, id, ""); err == nil || ok {
+		t.Fatalf("malformed receipt = (ok=%v, err=%v), want (false, non-nil)", ok, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"error":"   "}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := host.ReadCaptureFailure(home, id, ""); err == nil || ok {
+		t.Fatalf("empty-error receipt = (ok=%v, err=%v), want (false, non-nil)", ok, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"error":"untracked file","exit":3}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(path, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+		if _, ok, err := host.ReadCaptureFailure(home, id, ""); err == nil || ok {
+			t.Fatalf("unreadable receipt = (ok=%v, err=%v), want (false, non-nil)", ok, err)
+		}
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receipt, ok, err := host.ReadCaptureFailure(home, id, "")
+	if err != nil || !ok || receipt.Error != "untracked file" || receipt.Exit == nil || *receipt.Exit != 3 {
+		t.Fatalf("valid receipt = (%+v, %v, %v)", receipt, ok, err)
+	}
+}
+
+func TestManagedCaptureSuccessPreservesHeadAndExitOnEventInsertFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		eventType string
+		exitCode  int
+	}{
+		{name: "workspace_commit insert fails", eventType: "workspace_commit", exitCode: 0},
+		{name: "host_finish insert fails", eventType: "host_finish", exitCode: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			home, id, work := seedPreparedCard(t, home, model.RunnerFake, "", 1, func(c *model.Card) { c.Sandbox = "off" }, func(string) any {
+				return map[string]any{
+					"attempts": map[string]any{
+						"0": map[string]any{
+							"output":    "ok\n",
+							"exit_code": tc.exitCode,
+						},
+					},
+				}
+			})
+			dbPath := filepath.Join(home, "cardex.db")
+			db, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			setupDB := db
+			t.Cleanup(func() { _ = setupDB.Close() })
+			ctx := context.Background()
+			proj := model.Project{ID: "p", RepoPath: work}
+			obj := model.Objective{ID: "o", Project: "p", Title: "o", Mode: model.ModeAuto, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+			if err := db.CreateProject(ctx, &proj); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CreateObjective(ctx, &obj); err != nil {
+				t.Fatal(err)
+			}
+			card, err := db.GetCard(ctx, "c1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			card.Status = model.CardRunning
+			if err := db.UpdateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rawDB.Close() })
+			if _, err := rawDB.ExecContext(ctx, fmt.Sprintf(`
+				CREATE TRIGGER fail_event_insert
+				BEFORE INSERT ON events
+				WHEN NEW.event_type = '%s'
+				BEGIN
+					SELECT RAISE(ABORT, 'injected %s write failure');
+				END;
+			`, tc.eventType, tc.eventType)); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			const wantHead = "0123456789abcdef0123456789abcdef01234567"
+			mgr := &captureFailManager{recordingManager: &recordingManager{}, head: wantHead, err: nil}
+			if err := host.Run(host.WithWorkspace(ctx, mgr), home, id); err != nil {
+				t.Fatalf("host.Run failed on non-fatal event insert error: %v", err)
+			}
+
+			verifyDB, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = verifyDB.Close() })
+			attempt, err := verifyDB.GetAttempt(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attempt.HeadCommit != wantHead || attempt.Exit == nil || *attempt.Exit != tc.exitCode || attempt.EndedAt.IsZero() || attempt.Outcome != "" {
+				t.Fatalf("captured attempt lost coordinates or exit: %+v", attempt)
+			}
+			if receipt, ok, err := host.ReadCaptureFailure(home, id, attempt.PromptPath); err != nil || ok {
+				t.Fatalf("unexpected capture-failure receipt on capture success: ok=%v err=%v receipt=%+v", ok, err, receipt)
+			}
+		})
 	}
 }
 

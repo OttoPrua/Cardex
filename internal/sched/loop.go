@@ -364,7 +364,14 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		}
 		captureDetail, captureFailed, commitSucceeded := commitCaptureState(commitEvents)
 		if !commitSucceeded {
-			if receipt, ok := host.ReadCaptureFailure(r.Home, attempt.ID, attempt.PromptPath); ok {
+			receipt, ok, receiptErr := host.ReadCaptureFailure(r.Home, attempt.ID, attempt.PromptPath)
+			if receiptErr != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, receiptErr, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if ok {
 				if !captureFailed {
 					captureDetail = receipt.Error
 					captureFailed = true

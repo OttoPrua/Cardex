@@ -56,6 +56,7 @@ func reconcile(ctx context.Context, home string) error {
 }
 
 func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attempts []model.Attempt, now time.Time) error {
+	var first error
 	for i := range attempts {
 		a := attempts[i]
 		if !LiveHost(a) || processAlive(a.PID) {
@@ -101,10 +102,16 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 		// supervisor to stop its own process group. An ordinal in a file
 		// cannot prove identity after a crash.
 		if err := persistLostHost(ctx, db, home, a, now); err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if first == nil {
+				first = err
+			}
+			continue
 		}
 	}
-	return nil
+	return first
 }
 
 func sameReconcileClaim(observed, current model.Attempt) bool {
@@ -114,7 +121,8 @@ func sameReconcileClaim(observed, current model.Attempt) bool {
 // persistLostHost compares the exact live claim under the SQLite writer;
 // post-scan terminal receipts and released claims have authority.
 func persistLostHost(ctx context.Context, db *store.Store, home string, observed model.Attempt, now time.Time) error {
-	return db.WithWriteTx(ctx, func(ctx context.Context) error {
+	var removeReceipt bool
+	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
 		current, err := db.GetAttempt(ctx, observed.ID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -138,7 +146,10 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 				Data: json.RawMessage(`{"strict_token_budget":true,"usage":"unknown"}`)})
 		}
 		recovered := recoverLostHostOutput(ctx, db, home, current)
-		captureFail, hasCaptureFail := ReadCaptureFailure(home, current.ID, current.PromptPath)
+		captureFail, hasCaptureFail, err := ReadCaptureFailure(home, current.ID, current.PromptPath)
+		if err != nil {
+			return err
+		}
 		current.EndedAt = now
 		if current.Usage.Source == "" && recovered.usage.Source != "" {
 			current.Usage = recovered.usage
@@ -178,6 +189,7 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 			"usage_receipt": recovered.receipt,
 		}
 		if hasCaptureFail {
+			removeReceipt = true
 			payload["capture_error"] = captureFail.Error
 			if captureFail.ErrorClass != "" {
 				payload["capture_error_class"] = string(captureFail.ErrorClass)
@@ -192,6 +204,10 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 		}
 		return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + current.ID, Type: "host_lost", TS: now, Data: raw})
 	})
+	if err == nil && removeReceipt {
+		_ = removeCaptureFailure(roots.AttemptDir(home, observed.ID, observed.PromptPath))
+	}
+	return err
 }
 
 type lostHostRecovery struct {

@@ -802,3 +802,584 @@ func TestCaptureFailureDeletedChannelBetweenQuotaHitAndHarvest(t *testing.T) {
 	}
 	assertUnknownResetQuotaBlock(t, db, "cha", 0)
 }
+
+func TestCaptureFailureUnreadableReceiptDefersUntilReadable(t *testing.T) {
+	cases := []struct {
+		name      string
+		corrupt   func(t *testing.T, path string) (restore func())
+		directEnd bool
+	}{
+		{
+			name: "reconcile defers unreadable receipt permissions",
+			corrupt: func(t *testing.T, path string) func() {
+				if os.Geteuid() == 0 {
+					t.Skip("chmod 0000 is readable as root")
+				}
+				if err := os.Chmod(path, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+				return func() {
+					if err := os.Chmod(path, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			name: "reconcile defers malformed receipt",
+			corrupt: func(t *testing.T, path string) func() {
+				orig, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return func() {
+					if err := os.WriteFile(path, orig, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			name:      "harvest defers unreadable receipt on ended attempt",
+			directEnd: true,
+			corrupt: func(t *testing.T, path string) func() {
+				orig, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return func() {
+					if err := os.WriteFile(path, orig, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, db, repo, obj := dispositionHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			ch := model.Channel{
+				ID: "ch-fake", Runner: model.RunnerFake, Family: "fake-fam", SourceGroup: "fake-fam",
+				Models: []string{"fake"}, Concurrency: 4, Health: model.HealthOK, Tier: model.TierT2,
+			}
+			if err := db.CreateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			card := devCard(obj, "c-unreadable")
+			card.Status = model.CardRunning
+			card.Sandbox = "off"
+			card.Budget = model.Budget{SoftTokens: 1, HardTokens: 100}
+			card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			const attemptID = "a-unreadable"
+			dir := roots.AttemptDirFor(home, attemptID)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "hard-duration"), []byte("30s"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			scriptRaw, err := json.Marshal(map[string]any{
+				"attempts": map[string]any{
+					"0": map[string]any{
+						"output":    "ok\n",
+						"exit_code": 0,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "script.json"), scriptRaw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			promptPath := filepath.Join(dir, "prompt.md")
+			if err := os.WriteFile(promptPath, []byte("normal task\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			head := rev(t, repo, "HEAD")
+			attempt := model.Attempt{
+				ID: attemptID, Card: card.ID, Index: 0,
+				Route:      model.Route{Channel: ch.ID, Model: "fake"},
+				Worktree:   repo,
+				BaseCommit: head,
+				PromptPath: promptPath,
+			}
+			if err := db.CreateAttempt(ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+			kept := filepath.Join(repo, "untracked-capture.txt")
+			if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			dbPath := filepath.Join(home, "cardex.db")
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rawDB.Close() })
+			if _, err := rawDB.ExecContext(ctx, `
+				CREATE TRIGGER fail_workspace_commit_insert
+				BEFORE INSERT ON events
+				WHEN NEW.event_type = 'workspace_commit'
+				BEGIN
+					SELECT RAISE(ABORT, 'injected workspace_commit write failure');
+				END;
+			`); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			mgr := &captureFailWorkspace{head: "should-not-stick", err: errors.New("untracked product file")}
+			if runErr := host.Run(host.WithWorkspace(ctx, mgr), home, attemptID); runErr == nil || !strings.Contains(runErr.Error(), "injected workspace_commit write failure") {
+				t.Fatalf("host.Run error = %v, want injected workspace_commit write failure", runErr)
+			}
+
+			afterRun := mustAttempt(t, db, attemptID)
+			afterRun.PID = findDeadPID(t)
+			if tc.directEnd {
+				exitZero := 0
+				afterRun.Exit = &exitZero
+				afterRun.EndedAt = time.Now().UTC()
+			}
+			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
+				t.Fatal(err)
+			}
+
+			receiptPath := filepath.Join(dir, "capture-failure.json")
+			restore := tc.corrupt(t, receiptPath)
+
+			r := New(home)
+			launches := 0
+			r.Launch = func(context.Context, string, string) (int, error) {
+				launches++
+				return 0, nil
+			}
+			r.Engine = func(ctx context.Context, id string) error {
+				return loop.DevStep(ctx, id)
+			}
+
+			if err := r.Tick(ctx); err == nil {
+				t.Fatal("tick with unreadable capture receipt succeeded, want error")
+			}
+			if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+				t.Fatalf("acceptance ran while capture receipt was unreadable: %v", err)
+			}
+			if got := mustAttempt(t, db, attemptID); got.Outcome != "" {
+				t.Fatalf("attempt finalized while receipt unreadable: %+v", got)
+			}
+			if !tc.directEnd {
+				if got := mustAttempt(t, db, attemptID); !got.EndedAt.IsZero() || got.Exit != nil {
+					t.Fatalf("reconcile ended attempt while receipt unreadable: %+v", got)
+				}
+			}
+			if got := mustCard(t, db, card.ID); got.Status != model.CardRunning {
+				t.Fatalf("card status changed while receipt unreadable: %s", got.Status)
+			}
+			questions, err := db.ListQuestions(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(questions) != 0 {
+				t.Fatalf("questions created while receipt unreadable: %+v", questions)
+			}
+
+			restore()
+			if err := r.Tick(ctx); err != nil {
+				events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+				t.Fatalf("recovery tick failed: %v events=%s", err, tickErrorText(events))
+			}
+			if err := r.Tick(ctx); err != nil {
+				events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+				t.Fatalf("repeat recovery tick failed: %v events=%s", err, tickErrorText(events))
+			}
+
+			if launches != 0 {
+				t.Fatalf("capture failure launched %d attempts", launches)
+			}
+			if rev(t, repo, "HEAD") != head {
+				t.Fatal("capture failure moved HEAD")
+			}
+			if body, err := os.ReadFile(kept); err != nil || string(body) != "preserve\n" {
+				t.Fatalf("checkout not preserved: %q %v", body, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+				t.Fatalf("acceptance ran after capture receipt recovered: %v", err)
+			}
+			if got := mustCard(t, db, card.ID); got.Status != model.CardNeedsInput {
+				t.Fatalf("card status = %s, want needs_input", got.Status)
+			}
+			if got := mustAttempt(t, db, attemptID); got.Outcome != model.OutcomeViolation || got.HeadCommit != "" {
+				t.Fatalf("attempt = %+v", got)
+			}
+			questions, err = db.ListQuestions(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := 0
+			text := ""
+			for _, q := range questions {
+				if q.Answer == "" && q.Scope == card.ID {
+					open++
+					text = q.Text
+				}
+			}
+			if open != 1 || !strings.Contains(text, "Candidate capture failed") || !strings.Contains(text, "untracked product file") {
+				t.Fatalf("questions = %+v", questions)
+			}
+			events, err := db.ListEvents(ctx, "attempt:"+attemptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disposed := 0
+			for _, event := range events {
+				if event.Type == "dev_disposed" {
+					disposed++
+				}
+			}
+			if disposed != 1 {
+				t.Fatalf("dev_disposed count = %d, want 1", disposed)
+			}
+		})
+	}
+}
+
+func TestCaptureSuccessWithEventInsertFailurePreservesCandidateForReview(t *testing.T) {
+	ctx, home, db, repo, obj := dispositionHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	seedRoutes(t, db)
+	ch := model.Channel{
+		ID: "ch-fake", Runner: model.RunnerFake, Family: "fake-fam", SourceGroup: "fake-fam",
+		Models: []string{"fake"}, Concurrency: 4, Health: model.HealthOK, Tier: model.TierT2,
+	}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	baseHead := rev(t, repo, "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "candidate.txt"), []byte("change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".cardex-result.md"), []byte("## 结论\n\ncandidate ready\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "candidate.txt", ".cardex-result.md")
+	git(t, repo, "commit", "-m", "candidate commit")
+	candidateHead := rev(t, repo, "HEAD")
+	if candidateHead == baseHead {
+		t.Fatal("candidate commit did not advance HEAD")
+	}
+
+	card := devCard(obj, "c-capture-ok")
+	card.Status = model.CardRunning
+	card.Sandbox = "off"
+	card.Budget = model.Budget{SoftTokens: 1, HardTokens: 100}
+	card.Acceptance = []string{"printf passed > acceptance-ran.txt"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	const attemptID = "a-capture-ok"
+	dir := roots.AttemptDirFor(home, attemptID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hard-duration"), []byte("30s"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scriptRaw, err := json.Marshal(map[string]any{
+		"attempts": map[string]any{
+			"0": map[string]any{
+				"output":    "ok\n",
+				"exit_code": 0,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "script.json"), scriptRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	promptPath := filepath.Join(dir, "prompt.md")
+	if err := os.WriteFile(promptPath, []byte("normal task\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{
+		ID: attemptID, Card: card.ID, Index: 0,
+		Route:      model.Route{Channel: ch.ID, Model: "fake"},
+		Worktree:   repo,
+		BaseCommit: baseHead,
+		PromptPath: promptPath,
+	}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(home, "cardex.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TRIGGER fail_host_events_insert
+		BEFORE INSERT ON events
+		WHEN NEW.event_type IN ('host_finish', 'workspace_commit')
+		BEGIN
+			SELECT RAISE(ABORT, 'injected host event write failure');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &captureFailWorkspace{head: candidateHead, err: nil}
+	if err := host.Run(host.WithWorkspace(ctx, mgr), home, attemptID); err != nil {
+		t.Fatalf("host.Run failed after successful capture: %v", err)
+	}
+
+	afterRun := mustAttempt(t, db, attemptID)
+	if afterRun.HeadCommit != candidateHead || afterRun.Exit == nil || *afterRun.Exit != 0 || afterRun.EndedAt.IsZero() {
+		t.Fatalf("successful capture coordinates lost: %+v", afterRun)
+	}
+
+	r := New(home)
+	r.Launch = func(context.Context, string, string) (int, error) {
+		return 0, nil
+	}
+	r.Engine = func(ctx context.Context, id string) error {
+		return loop.DevStep(ctx, id)
+	}
+	if err := r.Tick(ctx); err != nil {
+		events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+		t.Fatalf("tick failed: %v events=%s", err, tickErrorText(events))
+	}
+	if err := r.Tick(ctx); err != nil {
+		events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+		t.Fatalf("second tick failed: %v events=%s", err, tickErrorText(events))
+	}
+
+	gotAttempt := mustAttempt(t, db, attemptID)
+	if gotAttempt.Outcome != model.OutcomePassed || gotAttempt.HeadCommit != candidateHead || gotAttempt.Exit == nil || *gotAttempt.Exit != 0 {
+		t.Fatalf("harvested attempt = %+v, want passed with head=%s exit=0", gotAttempt, candidateHead)
+	}
+	if gotCard := mustCard(t, db, card.ID); gotCard.Status != model.CardReviewing {
+		t.Fatalf("card status = %s, want reviewing", gotCard.Status)
+	}
+	cards, err := db.ListCards(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviews := 0
+	for _, c := range cards {
+		if c.Kind == model.KindReview {
+			reviews++
+		}
+	}
+	if reviews != 1 {
+		t.Fatalf("review cards created = %d, want 1", reviews)
+	}
+}
+
+func TestCaptureFailureQuotaHitAfterChannelRebindDoesNotBlockNewAccount(t *testing.T) {
+	cases := []struct {
+		name        string
+		rebind      func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time)
+		output      string
+		excerpt     string
+		expectSus   bool
+	}{
+		{
+			name:    "rebound account pool confirmed quota hit",
+			output:  "quota exceeded\n",
+			excerpt: "quota exceeded",
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+				if err := quota.RevokeMappingConfirmation(home, *ch); err != nil {
+					t.Fatal(err)
+				}
+				ch.SourceGroup = "acct-new"
+				if err := db.UpdateChannel(ctx, ch); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := quota.SaveMappingConfirmation(home, *ch, "codex", now.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:      "rebound account pool suspected quota hit",
+			output:    "{\"type\":\"error\",\"message\":\"session limit\"}\n",
+			excerpt:   "session limit",
+			expectSus: true,
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+				if err := quota.RevokeMappingConfirmation(home, *ch); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := quota.SaveMappingConfirmation(home, *ch, "codex", now.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "rebound runner on same channel id",
+			output:  "quota exceeded\n",
+			excerpt: "quota exceeded",
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+				ch.Runner = model.RunnerClaude
+				if err := db.UpdateChannel(ctx, ch); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, db, repo, obj := dispositionHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			now := time.Now().UTC()
+			ch := model.Channel{
+				ID: "ch-rebind", Runner: model.RunnerCodex, Family: "codex-fam", SourceGroup: "acct-old",
+				Models: []string{"model-a"}, Concurrency: 4, Health: model.HealthOK, Tier: model.TierT2,
+			}
+			if err := db.CreateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := quota.SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+				t.Fatal(err)
+			}
+			oldPool := quota.PoolForChannel(home, ch)
+
+			card := devCard(obj, "c-rebind")
+			card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+			exit := 3
+			attempt := model.Attempt{
+				ID:    "a-rebind",
+				Route: model.Route{Channel: ch.ID, Model: "model-a"},
+				RouteReason: model.RouteReason{
+					Dispatch: &model.RouteDispatch{
+						Runner:           ch.Runner,
+						ExhaustionPoolID: oldPool.Identity(),
+					},
+				},
+				ErrorClass:   model.ErrorQuotaHit,
+				ErrorExcerpt: tc.excerpt,
+				Exit:         &exit,
+				EndedAt:      now.Add(2 * time.Minute),
+			}
+			head := rev(t, repo, "HEAD")
+			finishHarvest(t, db, home, repo, card, attempt, "", tc.output, false, nil)
+			kept := filepath.Join(repo, "untracked-capture.txt")
+			if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(map[string]any{
+				"error":       "untracked file left in checkout",
+				"error_class": string(model.ErrorQuotaHit),
+				"exit":        exit,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "workspace_commit", Data: raw}); err != nil {
+				t.Fatal(err)
+			}
+
+			tc.rebind(t, ctx, home, db, &ch, now)
+			newPool := quota.PoolForChannel(home, ch)
+			if newPool.Identity() == oldPool.Identity() && ch.Runner == model.RunnerCodex {
+				t.Fatalf("test setup did not change pool identity: %+v", newPool)
+			}
+
+			r := New(home)
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("first harvest: %v", err)
+			}
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("second harvest: %v", err)
+			}
+
+			if rev(t, repo, "HEAD") != head {
+				t.Fatal("capture failure moved HEAD")
+			}
+			if body, err := os.ReadFile(kept); err != nil || string(body) != "preserve\n" {
+				t.Fatalf("checkout not preserved: %q %v", body, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+				t.Fatalf("acceptance ran on capture failure: %v", err)
+			}
+			if got := mustCard(t, db, card.ID); got.Status != model.CardNeedsInput {
+				t.Fatalf("card status = %s, want needs_input", got.Status)
+			}
+			gotAttempt := mustAttempt(t, db, attempt.ID)
+			if gotAttempt.Outcome != model.OutcomeViolation || gotAttempt.ErrorClass != model.ErrorQuotaHit || gotAttempt.HeadCommit != "" {
+				t.Fatalf("attempt = %+v", gotAttempt)
+			}
+
+			questions, err := db.ListQuestions(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := 0
+			text := ""
+			for _, q := range questions {
+				if q.Answer == "" && q.Scope == card.ID {
+					open++
+					text = q.Text
+				}
+			}
+			if open != 1 ||
+				!strings.Contains(text, "Candidate capture failed") ||
+				!strings.Contains(text, "untracked file left in checkout") ||
+				!strings.Contains(text, string(model.ErrorQuotaHit)) {
+				t.Fatalf("questions = %+v", questions)
+			}
+
+			events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disposed := 0
+			for _, event := range events {
+				if event.Type == "dev_disposed" {
+					disposed++
+				}
+			}
+			if disposed != 1 {
+				t.Fatalf("dev_disposed count = %d, want 1", disposed)
+			}
+
+			chEvents, err := db.ListEvents(ctx, "channel:"+ch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range chEvents {
+				if event.Type == "quota_block" {
+					t.Fatalf("rebound channel received stale quota_block: %s", event.Data)
+				}
+			}
+			if quota.ActiveExhaustion(home, newPool, time.Now()).Blocks(newPool, "model-a") {
+				t.Fatalf("rebound channel pool %+v was blocked by old attempt", newPool)
+			}
+			if states := quota.SuspectedExhaustions(home, newPool); len(states) != 0 {
+				t.Fatalf("rebound channel pool gained suspected exhaustion: %+v", states)
+			}
+			if policy := r.poolPolicy(ctx, []model.Channel{ch}); policy.PoolBlocked(ch.ID, "model-a") {
+				t.Fatalf("pool policy blocked rebound channel %s", ch.ID)
+			}
+		})
+	}
+}

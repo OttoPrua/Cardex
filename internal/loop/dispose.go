@@ -585,7 +585,9 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 		hostExcerpt := strings.TrimSpace(attempt.ErrorExcerpt)
 		attempt.ErrorExcerpt = captureNote
 		if hostExcerpt != "" && hostExcerpt != captureNote {
-			attempt.ErrorExcerpt += "\nExecutor error: " + hostExcerpt
+			// Put hostExcerpt on its own line so line-anchored diagnostics
+			// (such as Cursor model-level usage exhaustion) remain detectable.
+			attempt.ErrorExcerpt += "\nExecutor error:\n" + hostExcerpt
 		}
 	} else if captureNote != "" &&
 		!(attempt.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") != "") {

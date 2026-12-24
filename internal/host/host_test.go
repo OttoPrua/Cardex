@@ -2,6 +2,7 @@ package host_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -429,6 +430,8 @@ func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	firstDB := db
+	t.Cleanup(func() { _ = firstDB.Close() })
 	ctx := context.Background()
 	proj := model.Project{ID: "p", RepoPath: work}
 	obj := model.Objective{ID: "o", Project: "p", Title: "o", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
@@ -476,7 +479,8 @@ func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	secondDB := db
+	t.Cleanup(func() { _ = secondDB.Close() })
 	fresh, err := db.GetCard(ctx, "c1")
 	if err != nil {
 		t.Fatal(err)
@@ -484,6 +488,104 @@ func TestManagedCaptureFailureLeavesDispositionToHarvest(t *testing.T) {
 	questions, err := db.ListQuestions(ctx, "o")
 	if err != nil || fresh.Status != model.CardRunning || len(questions) != 0 {
 		t.Fatalf("host mutated the card: status=%s questions=%d err=%v", fresh.Status, len(questions), err)
+	}
+}
+
+func TestManagedCaptureFailurePersistsAtomically(t *testing.T) {
+	home := t.TempDir()
+	home, id, work := seedPreparedCard(t, home, model.RunnerFake, "", 1, func(c *model.Card) { c.Sandbox = "off" }, func(string) any {
+		return map[string]any{
+			"attempts": map[string]any{
+				"0": map[string]any{
+					"output":    "ok\n",
+					"exit_code": 0,
+				},
+			},
+		}
+	})
+	dbPath := filepath.Join(home, "cardex.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupDB := db
+	t.Cleanup(func() { _ = setupDB.Close() })
+	ctx := context.Background()
+	proj := model.Project{ID: "p", RepoPath: work}
+	obj := model.Objective{ID: "o", Project: "p", Title: "o", Mode: model.ModeAuto, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+	if err := db.CreateProject(ctx, &proj); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.Status = model.CardRunning
+	if err := db.UpdateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TRIGGER fail_workspace_commit_insert
+		BEFORE INSERT ON events
+		WHEN NEW.event_type = 'workspace_commit'
+		BEGIN
+			SELECT RAISE(ABORT, 'injected workspace_commit write failure');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &captureFailManager{recordingManager: &recordingManager{}, head: "should-not-stick", err: errors.New("untracked product file")}
+	runErr := host.Run(host.WithWorkspace(ctx, mgr), home, id)
+	if runErr == nil || !strings.Contains(runErr.Error(), "injected workspace_commit write failure") {
+		t.Fatalf("host.Run error = %v, want injected workspace_commit write failure", runErr)
+	}
+
+	verifyDB, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = verifyDB.Close() })
+	attempt, err := verifyDB.GetAttempt(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempt.Exit != nil || !attempt.EndedAt.IsZero() || attempt.HeadCommit != "" || attempt.Outcome != "" {
+		t.Fatalf("attempt finish was not rolled back on workspace_commit write error: %+v", attempt)
+	}
+	harvestable, err := verifyDB.ListHarvestableAttempts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range harvestable {
+		if a.ID == id {
+			t.Fatalf("rolled-back attempt appeared harvestable without workspace_commit receipt: %+v", a)
+		}
+	}
+	events, err := verifyDB.ListEvents(ctx, "attempt:"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev, ok := eventType(events, "host_finish"); ok {
+		t.Fatalf("host_finish was not rolled back: %+v", ev)
+	}
+	if ev, ok := eventType(events, "workspace_commit"); ok {
+		t.Fatalf("unexpected workspace_commit event: %+v", ev)
 	}
 }
 

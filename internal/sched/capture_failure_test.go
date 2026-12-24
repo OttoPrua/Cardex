@@ -12,6 +12,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -223,6 +224,115 @@ func TestCaptureFailurePreservesSuspectedQuotaDisposition(t *testing.T) {
 		t.Fatalf("repeated harvest changed suspected exhaustion %+v", states)
 	}
 	assertUnknownResetQuotaBlock(t, db, "cha", 1)
+}
+
+func TestCaptureFailureCursorModelExhaustionAvoidsChannelQuotaBlock(t *testing.T) {
+	ctx, home, db, repo, obj := dispositionHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	ch := model.Channel{
+		ID: "cursor", Runner: model.RunnerCursor, Family: "cursor-fam", SourceGroup: "cursor-fam",
+		Models: []string{"limited", "auto"}, Concurrency: 4, Health: model.HealthOK, Tier: model.TierT2,
+	}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	card := devCard(obj, "c-cursor")
+	card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+
+	const diagnostic = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."
+	dir := roots.AttemptDirFor(home, "a-cursor")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	promptPath := filepath.Join(dir, "prompt.txt")
+	if err := os.WriteFile(promptPath, []byte("normal task"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ended := time.Now().UTC()
+	exit := 3
+	attempt := model.Attempt{
+		ID: "a-cursor", Route: model.Route{Channel: ch.ID, Model: "limited"},
+		PromptPath: promptPath, ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: diagnostic,
+		Exit: &exit, EndedAt: ended,
+	}
+	finishHarvest(t, db, home, repo, card, attempt, "", diagnostic+"\n", false, nil)
+	raw, err := json.Marshal(map[string]any{
+		"error":       "untracked file left in checkout",
+		"error_class": string(model.ErrorQuotaHit),
+		"exit":        exit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:a-cursor", Type: "workspace_commit", Data: raw}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+		t.Fatalf("acceptance ran on capture failure: %v", err)
+	}
+	if got := mustCard(t, db, card.ID); got.Status != model.CardNeedsInput {
+		t.Fatalf("card status = %s, want needs_input", got.Status)
+	}
+	if got := mustAttempt(t, db, attempt.ID); got.Outcome != model.OutcomeViolation || got.HeadCommit != "" {
+		t.Fatalf("attempt = %+v", got)
+	}
+
+	pool := quota.PoolForChannel(home, ch)
+	states := quota.SuspectedExhaustions(home, pool)
+	if len(states) != 1 || states[0].Model != "limited" || states[0].RecheckAt == nil {
+		t.Fatalf("cursor model exhaustion not recorded: %+v", states)
+	}
+	policy := r.poolPolicy(ctx, []model.Channel{ch})
+	if !policy.PoolBlocked(ch.ID, "limited") || policy.PoolBlocked(ch.ID, "auto") {
+		t.Fatalf("cursor pool policy should block only limited model")
+	}
+
+	assertUnknownResetQuotaBlock(t, db, ch.ID, 0)
+
+	questions, err := db.ListQuestions(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := 0
+	text := ""
+	for _, question := range questions {
+		if question.Answer != "" || question.Scope != card.ID {
+			continue
+		}
+		open++
+		text = question.Text
+	}
+	if open != 1 ||
+		!strings.Contains(text, "Candidate capture failed") ||
+		!strings.Contains(text, "untracked file left in checkout") ||
+		!strings.Contains(text, string(model.ErrorQuotaHit)) ||
+		!strings.Contains(text, diagnostic) {
+		t.Fatalf("questions = %+v", questions)
+	}
+
+	events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disposed := 0
+	for _, event := range events {
+		if event.Type == "dev_disposed" {
+			disposed++
+		}
+	}
+	if disposed != 1 {
+		t.Fatalf("dev_disposed count = %d, want 1", disposed)
+	}
 }
 
 func assertUnknownResetQuotaBlock(t *testing.T, db *store.Store, channel string, want int) {

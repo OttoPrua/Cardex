@@ -1090,11 +1090,8 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	// A failed capture keeps the checkout and leaves outcome, the question, and
 	// dev_disposed to harvest. Pre-writing a violation made harvest skip quota
 	// observation and stranded manual and paused cards without a question.
-	if managed && commitErr != nil {
+	if commitErr != nil {
 		attempt.HeadCommit = ""
-	}
-	if err := db.UpdateAttempt(writeCtx, attempt); err != nil {
-		return err
 	}
 	receipt := runner.DescribeUsage(r, output, attempt.Usage)
 	if unknownBillingEndpoint {
@@ -1116,17 +1113,29 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 	if driveErr != nil && !errors.Is(driveErr, context.Canceled) {
 		finishEvent["drive_error"] = driveErr.Error()
 	}
-	appendEvent(writeCtx, db, attempt.ID, "host_finish", finishEvent)
+	var commitEvent any
 	if commitErr != nil {
-		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]any{
-			"error":       trimExcerpt(commitErr.Error()),
+		errText := trimExcerpt(commitErr.Error())
+		if errText == "" {
+			errText = "workspace commit failed"
+		}
+		commitEvent = map[string]any{
+			"error":       errText,
 			"error_class": string(attempt.ErrorClass),
 			"exit":        code,
-		})
+		}
 	} else {
-		appendEvent(writeCtx, db, attempt.ID, "workspace_commit", map[string]string{"head": head})
+		commitEvent = map[string]string{"head": head}
 	}
-	return nil
+	return db.WithWriteTx(writeCtx, func(tx context.Context) error {
+		if err := db.UpdateAttempt(tx, attempt); err != nil {
+			return err
+		}
+		if err := insertEvent(tx, db, attempt.ID, "host_finish", finishEvent); err != nil {
+			return err
+		}
+		return insertEvent(tx, db, attempt.ID, "workspace_commit", commitEvent)
+	})
 }
 
 func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cause error) error {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/workspace"
 )
 
 const (
@@ -115,6 +116,13 @@ func runOptionalComparisonCandidate(ctx context.Context, db *store.Store, obj mo
 		})
 	}
 	var st *step
+	var pending *pendingComparisonRequalification
+	var seqBefore []model.Event
+	var scopeBefore string
+	var snapBefore *snap
+	home := db.Home()
+	cfg := LoadConfig(home)
+	projCfg := cfg.ObjectiveCompletionFor(obj.Project)
 	err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
 		fresh, err := loadSnap(tx, db, obj.ID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -132,7 +140,7 @@ func runOptionalComparisonCandidate(ctx context.Context, db *store.Store, obj mo
 		if err != nil || !owned {
 			return err
 		}
-		st = &step{ctx: tx, db: db, home: db.Home(), snap: fresh, now: clockFrom(ctx), completionReserved: true}
+		st = &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: clockFrom(ctx), completionReserved: true, pendingComparisonTest: &pending}
 		q, _, accepted := fresh.doneApproval()
 		if q.ID != current.Question {
 			// A previously pinned parent disappeared or lost its exact
@@ -161,10 +169,94 @@ func runOptionalComparisonCandidate(ctx context.Context, db *store.Store, obj mo
 		if !accepted {
 			return nil
 		}
-		return st.complete()
+		if err := st.complete(); err != nil {
+			return err
+		}
+		if pending != nil {
+			seqBefore, err = db.OptionalCompletionEventSequence(tx, fresh.obj.ID)
+			if err != nil {
+				return err
+			}
+			snapBefore = fresh
+			scopeBefore = completionScopeDigest(fresh, pending.pin.Ref, st.acceptanceScratch(), fresh.activeCompletionDispositions(), projCfg)
+		}
+		return nil
 	})
 	if err != nil || st == nil {
 		return err
+	}
+	if pending != nil {
+		// Execute isolated comparison checkout & acceptance commands OUTSIDE any SQLite write tx.
+		accCtx, cancel := context.WithTimeout(ctx, projCfg.AcceptanceTimeout)
+		runnerStep := &step{ctx: accCtx, db: db, home: home, cfg: cfg, snap: snapBefore, now: clockFrom(ctx)}
+		outcome, runErr := runnerStep.testComparisonAcceptance(pending.pin)
+		cancel()
+		if runErr != nil {
+			return runErr
+		}
+		// New short TopLevelWriteTx: re-verify sequence, graph, cards, deps, scope, and ref.
+		var diag error
+		err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+			fresh, err := loadSnap(tx, db, obj.ID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			current, stillMarked := fresh.comparisonCompletionReceipt()
+			if (automatic && fresh.obj.Mode != model.ModeAuto) || fresh.obj.Status != model.ObjectiveDoneCandidate ||
+				!stillMarked || current.Question != pending.approvalID {
+				return nil
+			}
+			seqAfter, err := db.OptionalCompletionEventSequence(tx, fresh.obj.ID)
+			if err != nil {
+				return err
+			}
+			if !comparisonEventSequencesEqual(seqBefore, seqAfter) {
+				return nil
+			}
+			owned, err := db.OptionalParentOwnedBy(tx, current.Question, fresh.obj.ID)
+			if err != nil || !owned {
+				return err
+			}
+			fst := &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: clockFrom(ctx), completionReserved: true}
+			ready, excluded, err := fst.comparisonGraphReady(pending.custody)
+			if err != nil || !ready {
+				return err
+			}
+			fScopeDigest := completionScopeDigest(fresh, pending.pin.Ref, fst.acceptanceScratch(), fresh.activeCompletionDispositions(), projCfg)
+			if fScopeDigest != scopeBefore {
+				// Concurrent edit (e.g. deps change) invalidated this acceptance run.
+				return nil
+			}
+			fScope, err := fst.storedComparisonScope()
+			if err != nil {
+				return err
+			}
+			fPin, fState := fst.currentComparisonAcceptance(fScope)
+			if fState != comparisonRefExact || fPin != pending.pin {
+				return nil
+			}
+			entity := "question:" + pending.approvalID
+			switch outcome {
+			case comparisonQualificationUnverified:
+				err = fst.noteComparisonGitHeld(pending.approvalID, "acceptance_checkout_unverified", workspace.ErrOptionalRefProofAmbiguous)
+			case comparisonQualificationRejected:
+				err = fst.event(entity, comparisonAcceptanceRejected, pending.pin)
+			case comparisonQualificationPassed:
+				err = fst.openComparisonCandidate(pending.pin, excluded, pending.custody)
+			}
+			diag = fst.comparisonDiagnostic
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if automatic {
+			return diag
+		}
+		return nil
 	}
 	if automatic {
 		return st.comparisonDiagnostic // only after the journal write commits

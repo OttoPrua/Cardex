@@ -21,6 +21,10 @@ func subscriptionFixture() Request {
 			{ID: "grok", SourceGroup: "a", Family: "g", Health: model.HealthOK, Models: []string{"m-g"}},
 			{ID: "codex", SourceGroup: "b", Family: "c", Health: model.HealthOK, Models: []string{"m-c"}},
 		},
+		ChannelBilling: map[string]string{
+			"grok":  string(BillingSubscription),
+			"codex": string(BillingSubscription),
+		},
 		Positioning: []model.Positioning{
 			{Model: "m-g", Tiers: []model.Tier{model.TierT2}, Preference: 1},
 			{Model: "m-c", Tiers: []model.Tier{model.TierT2}, Preference: 2},
@@ -152,6 +156,7 @@ func TestSelectSubscriptionResetBoost(t *testing.T) {
 			r.Card = model.Card{Kind: model.KindResearch, Body: "fixture", Requires: []string{model.RequireStrictComparison}, Channel: "grok", Model: "m-g"}
 			r.Channels[0].Runner = model.RunnerClaude
 			r.Channels[0].EngineProfile = "anthropic-compatible:a@" + strings.Repeat("a", 64)
+			r.UnknownQuota = "allow"
 		}, "grok"},
 		{"earliest reset before balance", func(r *Request, _ *quota.SubscriptionSignal) {
 			r.SubscriptionPolicy.Signals["grok"] = subscriptionSignal("group:a", r.Now, .8, .8, r.Now.Add(12*time.Hour), 10080)

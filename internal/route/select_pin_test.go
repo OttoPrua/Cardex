@@ -80,11 +80,12 @@ func TestObjectivePinEmptyModelListChecksRequires(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rt, _, err := Select(context.Background(), Request{
-				Card:        tc.card,
-				Objective:   objective,
-				Channels:    tc.channels,
-				Positioning: pos,
-				Now:         now,
+				Card:           tc.card,
+				Objective:      objective,
+				Channels:       tc.channels,
+				Positioning:    pos,
+				Now:            now,
+				ChannelBilling: map[string]string{"codex": string(BillingSubscription), "webby": string(BillingSubscription)},
 			})
 			if tc.err != nil {
 				if !errors.Is(err, tc.err) || rt.Channel != "" || rt.Model != "" {
@@ -236,11 +237,12 @@ func TestModelOnlyObjectivePinUsesSelectedChannel(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rt, _, err := Select(context.Background(), Request{
-				Card:        tc.card,
-				Objective:   tc.objective,
-				Channels:    tc.channels,
-				Positioning: tc.pos,
-				Now:         now,
+				Card:         tc.card,
+				Objective:    tc.objective,
+				Channels:     tc.channels,
+				Positioning:  tc.pos,
+				Now:          now,
+				UnknownQuota: "allow",
 			})
 			if tc.err != nil {
 				if !errors.Is(err, tc.err) || rt.Channel != "" || rt.Model != "" {

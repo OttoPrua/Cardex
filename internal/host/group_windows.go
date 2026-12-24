@@ -34,24 +34,26 @@ func jobName(pid int) *uint16 {
 }
 
 // joinGroup creates the executor's job and assigns pid to it. A failure leaves
-// the taskkill tree walk as the only way to stop the group.
-func joinGroup(pid int) error {
+// the taskkill tree walk as the only way to stop the group. The returned
+// release closure removes and closes this job handle when no active processes
+// remain in it and pid still maps to the same handle.
+func joinGroup(pid int) (release func(), err error) {
 	if pid <= 1 {
-		return nil
+		return func() {}, nil
 	}
 	job, err := windows.CreateJobObject(nil, jobName(pid))
 	if err != nil {
-		return err
+		return func() {}, err
 	}
 	ph, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
 		_ = windows.CloseHandle(job)
-		return err
+		return func() {}, err
 	}
 	defer windows.CloseHandle(ph)
 	if err := windows.AssignProcessToJobObject(job, ph); err != nil {
 		_ = windows.CloseHandle(job)
-		return err
+		return func() {}, err
 	}
 	jobsMu.Lock()
 	if old, ok := jobs[pid]; ok {
@@ -59,7 +61,26 @@ func joinGroup(pid int) error {
 	}
 	jobs[pid] = job
 	jobsMu.Unlock()
-	return nil
+	return func() {
+		releaseJob(pid, job)
+	}, nil
+}
+
+func releaseJob(pid int, job windows.Handle) {
+	jobsMu.Lock()
+	defer jobsMu.Unlock()
+	if jobs[pid] != job {
+		return
+	}
+	var info jobAccounting
+	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
+		return
+	}
+	if info.ActiveProcesses != 0 {
+		return
+	}
+	delete(jobs, pid)
+	_ = windows.CloseHandle(job)
 }
 
 func openJob(pid int) (windows.Handle, bool) {

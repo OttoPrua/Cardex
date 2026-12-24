@@ -26,7 +26,7 @@ func TestExplainNoCandidate(t *testing.T) {
 	now := time.Now()
 	card := model.Card{ID: "c1", Kind: model.KindDev, Tier: model.TierT3, Status: model.CardReady}
 	obj := model.Objective{ID: "o1"}
-	ok := model.Channel{ID: "grok", Runner: model.RunnerGrok, Models: []string{"grok-4.7"}, Health: model.HealthOK, Concurrency: 1}
+	ok := model.Channel{ID: "grok", Runner: model.RunnerFake, Models: []string{"grok-4.7"}, Health: model.HealthOK, Concurrency: 1}
 	row := model.Positioning{ID: "p", Model: "grok-4.7", Family: "grok", Tiers: []model.Tier{model.TierT3}, Preference: 1}
 
 	if ex, show := explainNoCandidate(ctx, card, obj, nil, nil, nil, nil, now); !show || !strings.Contains(ex.Reason, "no channel") {

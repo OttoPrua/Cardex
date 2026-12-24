@@ -42,6 +42,9 @@ func decide(f facts) model.Outcome {
 	if f.Class == model.ErrorSubscriptionExhausted {
 		return model.OutcomeSubscriptionExhausted
 	}
+	if f.Class == model.ErrorLaunchFailed {
+		return model.OutcomeLaunchFailed
+	}
 	if f.Acceptance == acceptTimeout {
 		return model.OutcomeTimeout
 	}
@@ -113,6 +116,8 @@ func runnerOutcome(class model.ErrorClass) (model.Outcome, bool) {
 		return model.OutcomeBudgetLimited, true
 	case model.ErrorViolation:
 		return model.OutcomeViolation, true
+	case model.ErrorLaunchFailed:
+		return model.OutcomeLaunchFailed, true
 	default:
 		return "", false
 	}

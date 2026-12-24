@@ -1211,10 +1211,13 @@ func TestQuotaEstimateDrivesDispatchAndFill(t *testing.T) {
 		{
 			name: "snapshot ample attempt at redline",
 			now:  base,
-			windows: []model.QuotaWindow{{
-				Name: "5h", ResetRule: "rolling", ResetAt: soon,
-				LimitTokens: 100, UsedTokens: 10, Remaining: 0.9,
-			}},
+			windows: func() []model.QuotaWindow {
+				obs := base.Add(-2 * time.Minute)
+				return []model.QuotaWindow{{
+					Name: "5h", ResetRule: "rolling", ResetAt: soon,
+					LimitTokens: 100, UsedTokens: 10, Remaining: 0.9, ObservedAt: &obs,
+				}}
+			}(),
 			redline: 0.2,
 			spent:   []spentAttempt{{tokens: 70, ended: base.Add(-time.Minute)}},
 			check: func(est quota.Estimate) error {
@@ -1933,14 +1936,48 @@ func TestWindowSnapshotKeepsItsOwnUsage(t *testing.T) {
 			},
 		},
 		{
-			name: "finished attempt counted once",
+			name: "attempt before observed_at is already included in snapshot",
+			windows: func() []model.QuotaWindow {
+				obs := now.Add(-5 * time.Minute)
+				return []model.QuotaWindow{
+					{Name: "5h", ResetRule: "rolling", ResetAt: soon, LimitTokens: 100, UsedTokens: 40, ObservedAt: &obs},
+					{Name: "daily", ResetRule: "rolling", ResetAt: soon, LimitTokens: 1000, UsedTokens: 400, ObservedAt: &obs},
+				}
+			}(),
+			spent: []spentAttempt{{tokens: 15, ended: now.Add(-10 * time.Minute)}},
+			check: func(est quota.Estimate) error {
+				if est.Unknown || est.Blocked || est.LimitTokens != 100 || est.UsedTokens != 40 {
+					return fmt.Errorf("estimate %+v", est)
+				}
+				return nil
+			},
+		},
+		{
+			name: "attempt after observed_at is added to snapshot",
+			windows: func() []model.QuotaWindow {
+				obs := now.Add(-5 * time.Minute)
+				return []model.QuotaWindow{
+					{Name: "5h", ResetRule: "rolling", ResetAt: soon, LimitTokens: 100, UsedTokens: 40, ObservedAt: &obs},
+					{Name: "daily", ResetRule: "rolling", ResetAt: soon, LimitTokens: 1000, UsedTokens: 400, ObservedAt: &obs},
+				}
+			}(),
+			spent: []spentAttempt{{tokens: 15, ended: now.Add(-time.Minute)}},
+			check: func(est quota.Estimate) error {
+				if est.Unknown || est.Blocked || est.LimitTokens != 100 || est.UsedTokens != 55 {
+					return fmt.Errorf("estimate %+v", est)
+				}
+				return nil
+			},
+		},
+		{
+			name: "legacy snapshot without observed_at uses max with lower confidence",
 			windows: []model.QuotaWindow{
 				{Name: "5h", ResetRule: "rolling", ResetAt: soon, LimitTokens: 100, UsedTokens: 40},
 				{Name: "daily", ResetRule: "rolling", ResetAt: soon, LimitTokens: 1000, UsedTokens: 400},
 			},
 			spent: []spentAttempt{{tokens: 15, ended: now.Add(-time.Minute)}},
 			check: func(est quota.Estimate) error {
-				if est.Unknown || est.Blocked || est.LimitTokens != 100 || est.UsedTokens != 55 {
+				if est.Unknown || est.Blocked || est.LimitTokens != 100 || est.UsedTokens != 40 || est.Confidence != 0.5 {
 					return fmt.Errorf("estimate %+v", est)
 				}
 				return nil
@@ -2094,11 +2131,19 @@ func TestSnapshotOverlapIsNotOmission(t *testing.T) {
 			for _, mode := range []string{"dispatch", "fill"} {
 				t.Run(mode, func(t *testing.T) {
 					est, saw, started := runQuotaMode(t, now, tc.windows, 0.2, nil, mode)
+					if !tc.confident && mode == "fill" {
+						// 5h remaining is 0.2 <= redline (0.2) + fillMargin (0.2), so backlog fill skips before routing.
+						if saw || started {
+							t.Fatalf("expected fill to skip at or below redline+fillMargin: est=%+v saw=%v started=%v", est, saw, started)
+						}
+						return
+					}
 					if !saw {
 						t.Fatalf("route did not see the quota estimate %+v started %v", est, started)
 					}
 					if tc.confident {
-						if est.Unknown || est.Confidence != 1 || est.UsedTokens != tc.used || est.LimitTokens != 100 {
+						// PR 4 D-10: legacy snapshot with nil ObservedAt returns Confidence 0.5.
+						if est.Unknown || est.Confidence != 0.5 || est.UsedTokens != tc.used || est.LimitTokens != 100 {
 							t.Fatalf("estimate %+v", est)
 						}
 						return

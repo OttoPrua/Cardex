@@ -3,7 +3,6 @@ package loop
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"time"
 
@@ -147,7 +146,7 @@ func (d Deps) designDispatchAllowedExcluding(ctx context.Context, obj model.Obje
 		s.cards = append(s.cards, card)
 		s.attempts[card.ID] = attempts
 	}
-	st := step{snap: s, now: now, cfg: LoadConfig(os.Getenv("CARDEX_HOME"))}
+	st := step{snap: s, now: now, cfg: LoadConfig(HomeFrom(ctx))}
 	_, tripped := EvaluateBreaker(st.breakerInput(node.ID))
 	return !tripped, nil
 }

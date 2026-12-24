@@ -18,6 +18,23 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
+// ReconcileWithStore compares live host processes with attempts still marked
+// running using the caller's open store without opening or closing a new one.
+func ReconcileWithStore(ctx context.Context, db *store.Store, home string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	home, err := filepath.Abs(home)
+	if err != nil {
+		return err
+	}
+	attempts, err := db.ListLiveHostAttempts(ctx)
+	if err != nil {
+		return err
+	}
+	return reconcileSnapshot(ctx, db, home, attempts, time.Now().UTC())
+}
+
 func reconcile(ctx context.Context, home string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -31,7 +48,7 @@ func reconcile(ctx context.Context, home string) error {
 		return err
 	}
 	defer db.Close()
-	attempts, err := db.ListAttempts(ctx, "")
+	attempts, err := db.ListLiveHostAttempts(ctx)
 	if err != nil {
 		return err
 	}

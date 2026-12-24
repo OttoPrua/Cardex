@@ -145,12 +145,16 @@ func assertSeedFixturesIsolated(t *testing.T, template bool) {
 func assertWorktreeOwned(t *testing.T, repo string) {
 	t.Helper()
 	top := gitOutput(t, repo, "rev-parse", "--show-toplevel")
-	if filepath.Clean(top) != filepath.Clean(repo) {
+	topReal, err1 := filepath.EvalSymlinks(top)
+	repoReal, err2 := filepath.EvalSymlinks(repo)
+	if err1 != nil || err2 != nil || filepath.Clean(topReal) != filepath.Clean(repoReal) {
 		t.Fatalf("worktree %s is not %s", top, repo)
 	}
 	gitDir := gitOutput(t, repo, "rev-parse", "--absolute-git-dir")
 	want := filepath.Join(repo, ".git")
-	if filepath.Clean(gitDir) != filepath.Clean(want) {
+	gitReal, err1 := filepath.EvalSymlinks(gitDir)
+	wantReal, err2 := filepath.EvalSymlinks(want)
+	if err1 != nil || err2 != nil || filepath.Clean(gitReal) != filepath.Clean(wantReal) {
 		t.Fatalf("git dir %s want %s", gitDir, want)
 	}
 	info, err := os.Stat(want)

@@ -47,7 +47,7 @@ func subscriptionConfig(t *testing.T, home, config string) {
 
 func TestSpikeRetrySkipsPoolRecheckExclusion(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
-	ch := model.Channel{ID: "shared", Models: []string{"chat", "first-exec", "next-exec"}, Health: model.HealthOK}
+	ch := model.Channel{ID: "shared", Runner: model.RunnerFake, Models: []string{"chat", "first-exec", "next-exec"}, Health: model.HealthOK}
 	card := model.Card{ID: "spike", Objective: objID, Kind: model.KindSpike, Channel: ch.ID, Tier: model.TierT2, Status: model.CardReady}
 	ctx := t.Context()
 	if err := db.CreateCard(ctx, &card); err != nil {
@@ -85,7 +85,7 @@ func TestSpikeRetrySkipsPoolRecheckExclusion(t *testing.T) {
 		t.Fatalf("retry chose %+v, reason %+v, settled %t: %v", rt, why, settled, err)
 	}
 	excluded[rt] = true
-	other := model.Channel{ID: "other", Models: []string{"fallback"}, Health: model.HealthOK}
+	other := model.Channel{ID: "other", Runner: model.RunnerFake, Models: []string{"fallback"}, Health: model.HealthOK}
 	rows = append(rows, model.Positioning{Model: "fallback", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}})
 	rt, why, _, settled, err = r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch, other}, rows, nil, nil, model.TierT2)
 	if err != nil || settled || rt != (model.Route{Channel: other.ID, Model: "fallback"}) {
@@ -152,6 +152,9 @@ func TestCursorExhaustionPoolOnlyBlocksFailedAutomaticModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch.Runner, ch.Models = model.RunnerCursor, append(ch.Models, "auto")
+	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"cursor":"subscription"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.UpdateChannel(ctx, &ch); err != nil {
 		t.Fatal(err)
 	}
@@ -762,6 +765,9 @@ func TestSubscriptionGrokExhaustionWaitsForFreshBalance(t *testing.T) {
 	if err := db.UpdateChannel(ctx, &ch); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"grok":"subscription"},"subscription_routing":{"redline_mode":"enforce"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	subscriptionCard(t, db, obj, "work", model.TierT1, model.KindDev, "")
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
@@ -853,7 +859,9 @@ func TestSubscriptionGrokHoldsRefreshWithinTick(t *testing.T) {
 func TestSubscriptionGrokEarlierCarrierRecoversAfterSecondExhaustion(t *testing.T) {
 	r, db, obj, now := subscriptionDispatch(t)
 	ctx := t.Context()
-	subscriptionConfig(t, r.Home, `{"redline_mode":"enforce"}`)
+	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"first":"subscription","second":"subscription"},"subscription_routing":{"redline_mode":"enforce"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for i, id := range []string{"first", "second"} {
 		addPinChannel(t, db, pinChannel{id: id, modelName: "grok-" + id, pref: i + 1})
 		ch, err := db.GetChannel(ctx, id)
@@ -960,8 +968,8 @@ func TestSubscriptionRuleAppliesToAutomaticFallbackDefault(t *testing.T) {
 	if rt.Model != ch.Models[1] || len(why.SubscriptionRules) != 1 || why.SubscriptionRules[0].Action != route.RuleExclude {
 		t.Fatalf("fallback launched excluded default: %+v %+v", rt, why)
 	}
-	other := model.Channel{ID: "other", Models: []string{"eligible"}, Health: model.HealthOK}
-	failed := model.Channel{ID: "failed", Models: []string{"already-failed"}, Health: model.HealthOK}
+	other := model.Channel{ID: "other", Runner: model.RunnerFake, Models: []string{"eligible"}, Health: model.HealthOK}
+	failed := model.Channel{ID: "failed", Runner: model.RunnerFake, Models: []string{"already-failed"}, Health: model.HealthOK}
 	rows = []model.Positioning{
 		{Model: ch.Models[0], Tiers: []model.Tier{model.TierT1}},
 		{Model: failed.Models[0], Tiers: []model.Tier{model.TierT1}, Preference: 1},

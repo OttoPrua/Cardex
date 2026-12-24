@@ -7,16 +7,18 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 var errStrictAdmissionChanged = errors.New("strict launch snapshot changed")
 
-// observedStrictCard verifies the complete definition (including claims,
+// observedCard verifies the complete definition (including claims,
 // prerequisites and stored status) while the caller holds the SQLite writer.
-func observedStrictCard(ctx context.Context, db *store.Store, before model.Card) (model.Card, error) {
+func observedCard(ctx context.Context, db *store.Store, before model.Card) (model.Card, error) {
 	current, err := db.GetCard(ctx, before.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return current, errStrictAdmissionChanged
@@ -24,14 +26,27 @@ func observedStrictCard(ctx context.Context, db *store.Store, before model.Card)
 	if err != nil {
 		return current, err
 	}
-	if !current.StrictDeps || !reflect.DeepEqual(current, before) {
+	if !reflect.DeepEqual(current, before) {
 		return current, errStrictAdmissionChanged
 	}
 	return current, nil
 }
 
-// writeObservedCard preserves the normal legacy write path. A strict
-// scheduler transition instead compares and writes under one writer lock.
+// observedStrictCard verifies the complete definition and requires StrictDeps
+// while the caller holds the SQLite writer.
+func observedStrictCard(ctx context.Context, db *store.Store, before model.Card) (model.Card, error) {
+	current, err := observedCard(ctx, db, before)
+	if err != nil {
+		return current, err
+	}
+	if !current.StrictDeps {
+		return current, errStrictAdmissionChanged
+	}
+	return current, nil
+}
+
+// writeObservedCard compares and writes under one SQLite writer lock so a
+// stale snapshot cannot overwrite a concurrent edit.
 func writeObservedCard(ctx context.Context, db *store.Store, before model.Card, after *model.Card) (bool, error) {
 	return withObservedCard(ctx, db, before, func(ctx context.Context) error {
 		return db.UpdateCard(ctx, after)
@@ -39,12 +54,15 @@ func writeObservedCard(ctx context.Context, db *store.Store, before model.Card, 
 }
 
 func withObservedCard(ctx context.Context, db *store.Store, before model.Card, write func(context.Context) error) (bool, error) {
-	if !before.StrictDeps {
-		return true, write(ctx)
-	}
 	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
-		if _, err := observedStrictCard(ctx, db, before); err != nil {
-			return err
+		if before.StrictDeps {
+			if _, err := observedStrictCard(ctx, db, before); err != nil {
+				return err
+			}
+		} else {
+			if _, err := observedCard(ctx, db, before); err != nil {
+				return err
+			}
 		}
 		return write(ctx)
 	})
@@ -108,7 +126,7 @@ func (v strictLaunchView) verify(ctx context.Context, db *store.Store) (model.Ca
 
 // prepareStrictAttempt installs the attempt, review pin, route release and
 // Running state atomically after checking the exact inputs to Git preparation.
-func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v strictLaunchView, history []model.Attempt, card *model.Card, attempt *model.Attempt, pin model.PinnedReviewSubject, rel pinRelease, rt model.Route) error {
+func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v strictLaunchView, history []model.Attempt, card *model.Card, attempt *model.Attempt, pin model.PinnedReviewSubject, rel pinRelease, rt model.Route, policy *route.SubscriptionPolicy, now time.Time) error {
 	return db.WithWriteTx(ctx, func(ctx context.Context) error {
 		current, prior, err := v.verify(ctx, db)
 		if err != nil {
@@ -129,7 +147,7 @@ func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v st
 		if err != nil {
 			return err
 		}
-		if err := r.verifyPoolAdmissionTx(ctx, db, channels, current, rt, attempt.RouteReason, r.now()); err != nil {
+		if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, current, rt, attempt.RouteReason, now); err != nil {
 			return err
 		}
 		if err := db.CreateAttempt(ctx, attempt); err != nil {
@@ -242,7 +260,7 @@ func strictGitPreparation(ctx context.Context, db *store.Store, v strictLaunchVi
 		if branch == "" {
 			return nil
 		}
-		all, err := db.ListAttempts(ctx, "")
+		all, err := db.ListAttemptsForBranch(ctx, branch)
 		if err != nil {
 			return err
 		}

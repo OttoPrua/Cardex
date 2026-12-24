@@ -98,6 +98,32 @@ type Runner struct {
 	// balance.mode is omitted or off so dispatch matches the existing baseline.
 	balanceOcc      BalanceOccupancy
 	balanceOccReady bool
+	// quotaResetCache memoizes parsed output.log reset timestamps by attempt ID.
+	quotaResetCache map[string]cachedQuotaReset
+	// boundDB is the shared store owned by Serve. Runner never closes it.
+	boundDB *store.Store
+}
+
+// bindStore attaches a caller-owned store (e.g. from Serve) so Tick,
+// productionEngine, classify, and deliveries reuse it without opening new pools.
+func (r *Runner) bindStore(db *store.Store) {
+	if r == nil {
+		return
+	}
+	r.boundDB = db
+}
+
+// acquireStore returns the bound store (owned=false) when present, or opens a
+// new store for r.Home (owned=true).
+func (r *Runner) acquireStore() (*store.Store, bool, error) {
+	if r != nil && r.boundDB != nil {
+		return r.boundDB, false, nil
+	}
+	db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		return nil, false, err
+	}
+	return db, true, nil
 }
 
 // New returns the production runner for home with loop.Dispose installed.
@@ -147,6 +173,23 @@ func (r *Runner) Tick(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if r.boundDB != nil {
+		return r.tickWithStore(ctx, r.boundDB, true)
+	}
+	db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		reportServeError(ctx, "store", err)
+		fmt.Fprintf(os.Stderr, "tick_error step=%s object=%s error=%s\n", "store", "tick", clipSummary(err.Error()))
+		return err
+	}
+	defer db.Close()
+	return r.tickWithStore(ctx, db, false)
+}
+
+func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecycle bool) error {
 	ctx = runner.WithCompatibleCredentialEnv(ctx, r.Home)
 	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	var first error
@@ -162,32 +205,11 @@ func (r *Runner) Tick(ctx context.Context) error {
 		}
 		return false
 	}
-	var reconcileErr error
-	if err := host.Reconcile(ctx, r.Home); err != nil {
+	if err := host.ReconcileWithStore(ctx, db, r.Home); err != nil {
 		if keep(err) {
 			return ctx.Err()
 		}
-		reconcileErr = err
-	}
-	db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if reconcileErr != nil {
-			reportServeError(ctx, "reconcile", reconcileErr)
-			fmt.Fprintf(os.Stderr, "tick_error step=%s object=%s error=%s\n", "reconcile", "tick", clipSummary(reconcileErr.Error()))
-		}
-		reportServeError(ctx, "store", err)
-		fmt.Fprintf(os.Stderr, "tick_error step=%s object=%s error=%s\n", "store", "tick", clipSummary(err.Error()))
-		if first == nil {
-			first = err
-		}
-		return first
-	}
-	defer db.Close()
-	if reconcileErr != nil {
-		r.noteTickError(ctx, db, "reconcile", "", "", reconcileErr)
+		r.noteTickError(ctx, db, "reconcile", "", "", err)
 	}
 	if err := r.harvest(ctx, db); err != nil {
 		if keep(err) {
@@ -214,7 +236,7 @@ func (r *Runner) Tick(ctx context.Context) error {
 		}
 	}
 	// A stored 批准 from question.New is applied here, before dispatch, so this tick routes with the new table.
-	if err := loop.FollowRanking(loop.WithHome(ctx, r.Home), db); err != nil {
+	if err := loop.FollowRanking(loop.WithStore(loop.WithHome(ctx, r.Home), db), db); err != nil {
 		if keep(err) {
 			return ctx.Err()
 		}
@@ -243,17 +265,19 @@ func (r *Runner) Tick(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := notify.FlushLifecycle(ctx, db); err != nil {
-		if keep(err) {
-			return ctx.Err()
+	if !asyncLifecycle {
+		if err := notify.FlushLifecycle(ctx, db); err != nil {
+			if keep(err) {
+				return ctx.Err()
+			}
+			r.noteTickError(ctx, db, "lifecycle", "", "", err)
 		}
-		r.noteTickError(ctx, db, "lifecycle", "", "", err)
 	}
 	return first
 }
 
 func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
-	attempts, err := db.ListAttempts(ctx, "")
+	attempts, err := db.ListHarvestableAttempts(ctx)
 	if err != nil {
 		return err
 	}
@@ -354,8 +378,11 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				excerpt = "host lost"
 			}
 			res := harvest.Result{Outcome: model.OutcomeNoOutput, Excerpt: excerpt}
-			if attempt.ErrorClass == model.ErrorSubscriptionExhausted {
+			switch attempt.ErrorClass {
+			case model.ErrorSubscriptionExhausted:
 				res.Outcome, res.ErrorClass = model.OutcomeSubscriptionExhausted, attempt.ErrorClass
+			case model.ErrorLaunchFailed:
+				res.Outcome, res.ErrorClass = model.OutcomeLaunchFailed, attempt.ErrorClass
 			}
 			if err := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, card, attempt, 1, nil)); err != nil {
 				_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, err)
@@ -554,27 +581,31 @@ func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card,
 		return err
 	}
 	var receipt loop.DispositionReceipt
-	ctx = loop.WithDispositionReceipt(loop.WithStore(loop.WithAttempt(ctx, attempt.ID), db), &receipt)
+	ctx = loop.WithAtomicAttempt(loop.WithDispositionReceipt(loop.WithStore(loop.WithAttempt(ctx, attempt.ID), db), &receipt), attempt)
 	if err := r.Dispose(ctx, card, res); err != nil {
 		return err
 	}
 	if receipt.HeldAttempt {
 		return nil
 	}
-	attempt.Outcome = res.Outcome
-	if res.ErrorClass != "" {
-		attempt.ErrorClass = res.ErrorClass
-	}
-	if attempt.ErrorExcerpt == "" {
-		attempt.ErrorExcerpt = res.Excerpt
+	if !receipt.PersistedAttempt {
+		attempt.Outcome = res.Outcome
+		if res.ErrorClass != "" {
+			attempt.ErrorClass = res.ErrorClass
+		}
+		if attempt.ErrorExcerpt == "" {
+			attempt.ErrorExcerpt = res.Excerpt
+		}
 	}
 	if !receipt.IgnoredStale && !receipt.PersistedCard {
 		if err := db.UpdateCard(ctx, card); err != nil {
 			return err
 		}
 	}
-	if err := db.UpdateAttempt(ctx, attempt); err != nil {
-		return err
+	if !receipt.PersistedAttempt {
+		if err := db.UpdateAttempt(ctx, attempt); err != nil {
+			return err
+		}
 	}
 	if card != nil {
 		// Acceptance coordinates only. Integration failures stay on the merge
@@ -618,9 +649,14 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 		var stepErr error
 		switch obj.Status {
 		case model.ObjectiveDoneCandidate:
-			// Only the exact approved optional-comparison continuation may
-			// resume here. It does not call design or a custom engine.
-			stepErr = loop.ResumeOptionalComparisonCandidate(ctx, db, obj)
+			// Comparison candidates keep their exact manual-only continuation.
+			// Ordinary candidates only auto-integrate when the project explicitly
+			// enables auto_after_approval and a bound candidate approval exists.
+			if err := loop.ResumeOptionalComparisonCandidate(ctx, db, obj); err != nil {
+				stepErr = err
+			} else {
+				stepErr = loop.ResumeOrdinaryCandidate(ctx, db, obj)
+			}
 		case model.ObjectiveActive:
 			if r.Engine != nil {
 				stepErr = r.Engine(ctx, obj.ID)
@@ -644,12 +680,17 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 }
 
 func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
+	q := merge.New(db)
+	var first error
+	if err := q.ReconcilePending(ctx); err != nil {
+		if err := r.keepStep(ctx, db, "merge_reconcile", "store", "", err, &first); err != nil {
+			return err
+		}
+	}
 	objs, err := db.ListObjectives(ctx, "")
 	if err != nil {
 		return err
 	}
-	q := merge.New(db)
-	var first error
 	for _, obj := range objs {
 		if obj.Status != model.ObjectiveActive && obj.Status != model.ObjectiveDoneCandidate {
 			continue
@@ -672,7 +713,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	if err != nil {
 		return nil, err
 	}
-	attempts, err := db.ListAttempts(ctx, "")
+	attempts, err := db.ListOpenAttempts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -775,6 +816,16 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 	}
 	sortCards(ready, objByID)
+	hasBacklogReady := false
+	for _, card := range cards {
+		if card.Kind == model.KindBacklog && canDispatch(card) && card.Status == model.CardReady {
+			hasBacklogReady = true
+			break
+		}
+	}
+	if len(ready) == 0 && !hasBacklogReady && !r.starterNeeded(ctx, db) {
+		return used, nil
+	}
 	channels, err := db.ListChannels(ctx)
 	if err != nil {
 		return nil, err
@@ -790,7 +841,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	}
 	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	r.prepareRouteInputs(ctx, db, channels)
-	if err := r.ensureBalanceOccupancy(ctx, db, channels, attempts); err != nil {
+	if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
 		return nil, err
 	}
 	for _, card := range ready {
@@ -1314,8 +1365,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		PromptPath:  promptPath,
 		StartedAt:   r.now().UTC(),
 	}
+	policy := r.liveBalancePolicy(channels)
+	admissionNow := r.now()
 	if card.StrictDeps {
-		if err := r.prepareStrictAttempt(ctx, db, strictView, prev, &card, &attempt, pin, rel, rt); err != nil {
+		if err := r.prepareStrictAttempt(ctx, db, strictView, prev, &card, &attempt, pin, rel, rt, policy, admissionNow); err != nil {
 			// Only discard our newly-created, uniquely named checkout.
 			// The shared branch may now belong to the winning preparation.
 			if ctx.Err() == nil {
@@ -1371,7 +1424,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if err := db.ReserveStrictBudget(ctx, current, attempt); err != nil {
 				return err
 			}
-			if err := r.verifyPoolAdmissionTx(ctx, db, channels, current, rt, reason, r.now()); err != nil {
+			if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, current, rt, reason, admissionNow); err != nil {
 				return err
 			}
 			if err := db.CreateAttempt(ctx, &attempt); err != nil {
@@ -1450,7 +1503,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	} else if !started {
 		if inUse != nil && rt.Channel != "" && r.nativeLaunchPending(attempt.ID) {
 			inUse[rt.Channel]++
-			r.noteBalanceLaunch(card, rt, reason, channels)
+			r.noteBalanceLaunch(policy, card, rt, reason, channels)
 		}
 		return "", nil
 	}
@@ -1472,7 +1525,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if inUse != nil && rt.Channel != "" {
 		inUse[rt.Channel]++
 	}
-	r.noteBalanceLaunch(card, rt, reason, channels)
+	r.noteBalanceLaunch(policy, card, rt, reason, channels)
 	return rt.Channel, nil
 }
 
@@ -2910,97 +2963,163 @@ func detachHead(ctx context.Context, worktree string) error {
 }
 
 // quotaView is the estimator dispatch and fill both pass to routing.
-// Limited windows use configured caps, each unreset snapshot on its own window,
-// finished-attempt usage counted once, and the still-valid quota-hit reset.
-// A window with no token or request limit stays unknown.
+// It delegates snapshot + local attempt + quota_block replay to quota.BuildLedger
+// so dispatch, failover, and route simulation share the exact same facts.
 func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []model.Channel) (route.Quotas, error) {
-	led := quota.New()
-	led.SetClock(func() time.Time { return r.now() })
 	now := r.now().UTC()
-	attempts, err := db.ListAttempts(ctx, "")
+	// Always scan at least the last 7 days of ended attempts so quota_hit
+	// resets are still observed when no channel configures QuotaWindows.
+	earliest := now.Add(-7 * 24 * time.Hour)
+	for _, ch := range channels {
+		for _, w := range ch.QuotaWindows {
+			start, _, ok := quota.WindowBounds(w, now)
+			if !ok {
+				continue
+			}
+			if start.Before(earliest) {
+				earliest = start
+			}
+		}
+	}
+	rows, err := db.ListRoutingUsage(ctx, earliest)
 	if err != nil {
 		return nil, err
 	}
-	omitted := map[string]int64{}
-	for _, ch := range channels {
-		led.Configure(ch)
-		n, err := r.seedChannel(ctx, led, ch, attempts, now)
-		if err != nil {
-			return nil, err
-		}
-		if n > 0 {
-			omitted[ch.ID] = n
-		}
+	attempts := make([]model.Attempt, 0, len(rows))
+	for _, row := range rows {
+		attempts = append(attempts, model.Attempt{
+			ID:           row.ID,
+			Card:         row.Card,
+			Route:        model.Route{Channel: row.Channel, Model: row.Model},
+			StartedAt:    row.StartedAt,
+			EndedAt:      row.EndedAt,
+			Outcome:      row.Outcome,
+			ErrorClass:   row.ErrorClass,
+			ErrorExcerpt: row.ErrorExcerpt,
+			PromptPath:   row.PromptPath,
+			Usage:        row.Usage,
+		})
 	}
-	return uncertainView{Ledger: led, omitted: omitted}, nil
-}
-
-// uncertainView is the ledger dispatch and fill read.
-// A snapshot charge that could not be placed keeps represented usage and
-// marks the unexpressed part uncertain instead of a confidence-1 full window.
-type uncertainView struct {
-	*quota.Ledger
-	omitted map[string]int64
-}
-
-func (v uncertainView) Remaining(ctx context.Context, channelID string) (quota.Estimate, error) {
-	est, err := v.Ledger.Remaining(ctx, channelID)
-	if err != nil || v.omitted[channelID] <= 0 || est.Confidence < 1 {
-		return est, err
-	}
-	est.Confidence = 0
-	if est.UsedTokens == 0 {
-		est.Unknown = true
-	}
-	return est, nil
-}
-
-func (r *Runner) seedChannel(ctx context.Context, led *quota.Ledger, ch model.Channel, attempts []model.Attempt, now time.Time) (int64, error) {
-	omitted, err := recordSnapshot(ctx, led, ch, now)
+	events, err := db.ListEventsByTypes(ctx, "quota_block")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var hits []quotaHit
+	blocks := loop.QuotaBlockObservations(events)
+	chByID := make(map[string]model.Channel, len(channels))
+	for _, ch := range channels {
+		chByID[ch.ID] = ch
+	}
 	for i := range attempts {
 		a := attempts[i]
-		if a.Route.Channel != ch.ID || !attemptFinished(a) {
+		if !attemptFinished(a) {
 			continue
 		}
-		usage := a.Usage
-		if usage.Tokens > 0 && strings.TrimSpace(usage.Source) == "" {
-			usage.Source = "attempt"
-		}
-		ended := a.EndedAt
-		if ended.IsZero() {
-			ended = a.StartedAt
-		}
-		if err := led.Record(ctx, ch.ID, usage, a.StartedAt, ended); err != nil {
-			return 0, err
-		}
 		if a.Outcome != model.OutcomeQuotaHit && a.ErrorClass != model.ErrorQuotaHit {
+			continue
+		}
+		ch, ok := chByID[a.Route.Channel]
+		if !ok {
 			continue
 		}
 		if ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
 			continue
 		}
-		reset, ok := quotaReset(r.Home, a)
+		reset, ok := r.quotaResetCached(a)
 		if !ok {
 			continue
 		}
-		observed := a.EndedAt
-		if observed.IsZero() {
-			observed = a.StartedAt
+		obs := a.EndedAt
+		if obs.IsZero() {
+			obs = a.StartedAt
 		}
-		hits = append(hits, quotaHit{observed: observed, reset: reset})
+		resetUTC := reset.UTC()
+		blocks = append(blocks, quota.LimitObservation{
+			Channel:    ch.ID,
+			AttemptID:  a.ID,
+			ObservedAt: obs.UTC(),
+			ResetAt:    &resetUTC,
+			Source:     "attempt_quota_hit",
+		})
 	}
-	reset, ok := effectiveQuotaBlock(hits, now)
-	if !ok {
-		return omitted, nil
+	var unsent map[string]bool
+	for i := range attempts {
+		a := attempts[i]
+		if a.ID == "" || (a.ErrorClass != model.ErrorLaunchFailed && a.Outcome != model.OutcomeLaunchFailed) {
+			continue
+		}
+		events, err := db.ListEvents(ctx, "attempt:"+a.ID)
+		if err != nil {
+			continue
+		}
+		for j := len(events) - 1; j >= 0; j-- {
+			if events[j].Type != "host_finish" {
+				continue
+			}
+			var payload struct {
+				Started *bool `json:"started"`
+			}
+			if json.Unmarshal(events[j].Data, &payload) == nil && payload.Started != nil && !*payload.Started {
+				if unsent == nil {
+					unsent = map[string]bool{}
+				}
+				unsent[a.ID] = true
+			}
+			break
+		}
 	}
-	if err := led.ObserveLimit(ctx, ch.ID, reset); err != nil {
-		return 0, err
+	return quota.BuildLedger(ctx, quota.BuildInput{
+		Channels: channels,
+		Attempts: attempts,
+		Blocks:   blocks,
+		Unsent:   unsent,
+		Now:      now,
+	})
+}
+
+type cachedQuotaReset struct {
+	reset time.Time
+	ok    bool
+}
+
+func (r *Runner) quotaResetCached(a model.Attempt) (time.Time, bool) {
+	if t, ok := quota.FindReset(a.ErrorExcerpt); ok {
+		return t, true
 	}
-	return omitted, nil
+	if a.ID != "" {
+		r.tickMu.Lock()
+		if cached, hit := r.quotaResetCache[a.ID]; hit {
+			r.tickMu.Unlock()
+			return cached.reset, cached.ok
+		}
+		r.tickMu.Unlock()
+	}
+	reset, ok := quotaReset(r.Home, a)
+	if a.ID != "" {
+		r.tickMu.Lock()
+		if r.quotaResetCache == nil {
+			r.quotaResetCache = map[string]cachedQuotaReset{}
+		}
+		r.quotaResetCache[a.ID] = cachedQuotaReset{reset: reset, ok: ok}
+		r.tickMu.Unlock()
+	}
+	return reset, ok
+}
+
+func (r *Runner) starterNeeded(ctx context.Context, db *store.Store) bool {
+	if r == nil {
+		return false
+	}
+	r.tickMu.Lock()
+	recent := !r.starterAt.IsZero() && r.now().Sub(r.starterAt) < 10*time.Minute
+	r.tickMu.Unlock()
+	if recent {
+		return false
+	}
+	objs, err := db.ListObjectives(ctx, "")
+	if err != nil {
+		return false
+	}
+	return len(objs) == 0
 }
 
 func attemptFinished(a model.Attempt) bool {

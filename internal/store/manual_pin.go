@@ -53,29 +53,48 @@ func (s *Store) loadManualPins(ctx context.Context, cards []model.Card) error {
 	if len(cards) == 0 {
 		return nil
 	}
-	rows, err := s.q(ctx).QueryContext(ctx, `SELECT entity, data FROM events WHERE event_type=? ORDER BY ts, id`, eventManualPin)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
 	pins := map[string]manualPinRecord{}
-	for rows.Next() {
-		var entity, data string
-		if err := rows.Scan(&entity, &data); err != nil {
+	for start := 0; start < len(cards); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(cards) {
+			end = len(cards)
+		}
+		batch := cards[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, eventManualPin)
+		for i, c := range batch {
+			placeholders[i] = "?"
+			args = append(args, "card:"+c.ID)
+		}
+		query := `SELECT entity, data FROM events WHERE event_type=? AND entity IN (` + strings.Join(placeholders, ",") + `) ORDER BY ts, id`
+		rows, err := s.q(ctx).QueryContext(ctx, query, args...)
+		if err != nil {
 			return err
 		}
-		id, ok := strings.CutPrefix(entity, "card:")
-		if !ok || id == "" {
-			continue
+		for rows.Next() {
+			var entity, data string
+			if err := rows.Scan(&entity, &data); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			id, ok := strings.CutPrefix(entity, "card:")
+			if !ok || id == "" {
+				continue
+			}
+			var pin manualPinRecord
+			if json.Unmarshal([]byte(data), &pin) != nil {
+				continue
+			}
+			pins[id] = pin
 		}
-		var pin manualPinRecord
-		if json.Unmarshal([]byte(data), &pin) != nil {
-			continue
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
 		}
-		pins[id] = pin
-	}
-	if err := rows.Err(); err != nil {
-		return err
+		if err := rows.Close(); err != nil {
+			return err
+		}
 	}
 	for i := range cards {
 		if pin, ok := pins[cards[i].ID]; ok {

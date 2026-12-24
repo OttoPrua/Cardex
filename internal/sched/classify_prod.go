@@ -35,11 +35,13 @@ func (r *Runner) productionClassify(ctx context.Context, channelID, prompt strin
 	if strings.TrimSpace(cardID) == "" {
 		return "", fmt.Errorf("sched: classify card is missing")
 	}
-	db, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+	db, owned, err := r.acquireStore()
 	if err != nil {
 		return "", err
 	}
-	defer db.Close()
+	if owned {
+		defer db.Close()
+	}
 	ch, err := db.GetChannel(ctx, channelID)
 	if err != nil {
 		return "", err

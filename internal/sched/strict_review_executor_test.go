@@ -30,6 +30,9 @@ func TestStrictReviewObjectScopeSurvivesPromptToActualExecutor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			home, db, repo := newHome(t)
+			if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"cha":"subscription"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			_, oid := seedRepo(t, db, repo, "true")
 			seedRoutes(t, db)
 			ch, err := db.GetChannel(ctx, "cha")

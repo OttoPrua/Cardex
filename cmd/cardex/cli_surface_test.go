@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -1264,9 +1265,21 @@ func TestDoctorFindingsContinue(t *testing.T) {
 	bin, marker := sentinelBin(t, "grok")
 	t.Setenv("PATH", bin)
 	mustHome(t, home, "channel", "set", "--id", "zero", "--runner", "grok", "--redline", "0", "--window", "daily:fixed:10", "--model", "m-zero")
-	mustHome(t, home, "channel", "set", "--id", "one", "--runner", "grok", "--redline", "1", "--window", "weekly:rolling:10", "--model", "m-one")
-	mustHome(t, home, "channel", "set", "--id", "high", "--runner", "grok", "--redline", "2", "--window", "fortnight:rolling:10", "--model", "m-high")
-	mustHome(t, home, "channel", "set", "--id", "low", "--runner", "grok", "--redline", "-1", "--window", "5h:whenever:10", "--model", "m-low")
+	mustHome(t, home, "channel", "set", "--id", "one", "--runner", "grok", "--redline", "0", "--window", "weekly:rolling:10", "--model", "m-one")
+	mustHome(t, home, "channel", "set", "--id", "high", "--runner", "grok", "--redline", "0", "--window", "fortnight:rolling:10", "--model", "m-high")
+	mustHome(t, home, "channel", "set", "--id", "low", "--runner", "grok", "--redline", "0", "--window", "5h:whenever:10", "--model", "m-low")
+	// Inject invalid persisted redline values directly via SQL since channel set
+	// and UpdateChannel now reject them fail-closed (PR4).
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(home, "cardex.db"))+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for id, bad := range map[string]float64{"one": 1, "high": 2, "low": -1} {
+		if _, err := raw.Exec(`UPDATE channels SET redline = ? WHERE id = ?`, bad, id); err != nil {
+			t.Fatal(err)
+		}
+	}
 	code, out, errb := callCLI(t, []string{"--home", home, "doctor"})
 	if code != 0 {
 		t.Fatalf("doctor exit %d\n%s\n%s", code, out, errb)
@@ -1639,17 +1652,6 @@ func TestSoftBusinessValues(t *testing.T) {
 				}
 			},
 		},
-		{
-			name: "channel set redline keeps concurrency",
-			args: []string{"channel", "set", "--id", "ch1", "--redline", "nope", "--concurrency", "3"},
-			note: "needs correction: redline nope",
-			check: func(t *testing.T, home string) {
-				ch := channelOf(t, home, "ch1")
-				if ch.Redline != 0.25 || ch.Concurrency != 3 || ch.Runner != model.RunnerGrok {
-					t.Fatalf("%+v", ch)
-				}
-			},
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1667,6 +1669,17 @@ func TestSoftBusinessValues(t *testing.T) {
 			tc.check(t, home)
 		})
 	}
+	t.Run("channel set rejects invalid redline fail-closed", func(t *testing.T) {
+		home := setup(t)
+		code, _, errb := callCLI(t, []string{"--home", home, "channel", "set", "--id", "ch1", "--redline", "nope", "--concurrency", "3"})
+		if code != 2 || !strings.Contains(errb, "invalid redline") {
+			t.Fatalf("exit %d stderr %q", code, errb)
+		}
+		ch := channelOf(t, home, "ch1")
+		if ch.Redline != 0.25 || ch.Concurrency != 1 || ch.Runner != model.RunnerGrok {
+			t.Fatalf("%+v", ch)
+		}
+	})
 }
 
 func TestDoctorExecutorNames(t *testing.T) {

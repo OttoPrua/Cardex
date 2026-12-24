@@ -345,6 +345,14 @@ func TestAPI2CompletionReadsPersistedReviewGraph(t *testing.T) {
 	}
 }
 
+func api2EnableAutoAfterApproval(t *testing.T, f *fx) {
+	t.Helper()
+	cfgBody := `{"objective_completion":{"projects":{"` + f.obj.Project + `":{"integration":"auto_after_approval","primary_branch":"main","acceptance_timeout":"2m"}}}}`
+	if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAPI2LateOrdinaryWorkGuardsOnlyMarkedApproval(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		name := "legacy-unmarked"
@@ -356,6 +364,8 @@ func TestAPI2LateOrdinaryWorkGuardsOnlyMarkedApproval(t *testing.T) {
 			if marked {
 				c := api2StandaloneCard(f, nil)
 				api2HoldUnlaunchedCard(f, c)
+			} else {
+				api2EnableAutoAfterApproval(t, f)
 			}
 			f.step()
 			qs := questionsKind(f, model.QuestionDone)
@@ -388,13 +398,15 @@ func TestAPI2LateOrdinaryWorkGuardsOnlyMarkedApproval(t *testing.T) {
 					t.Fatal(err)
 				}
 				api2FixtureFinishManual(t, f, repo, gitSHA(t, repo, "integration"))
+				if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != 0 {
+					t.Fatal("marked completion used the wrong integration lane")
+				}
+				return
 			}
-			wantLegacy := 1
-			if marked {
-				wantLegacy = 0
-			}
-			if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") == main || len(f.events("merged_local")) != wantLegacy {
-				t.Fatal("ordinary or marked completion used the wrong integration lane")
+			// PR 6 completionScopeDigest: adding late ordinary research invalidates the preexisting
+			// auto_after_approval approval and blocks local merge until re-accepted.
+			if f.objective().Status != model.ObjectiveDoneCandidate || gitSHA(t, repo, "main") != main || len(f.events("merged_local")) != 0 {
+				t.Fatalf("legacy approval merged past newly added ordinary research: status=%s merged_local=%d", f.objective().Status, len(f.events("merged_local")))
 			}
 		})
 	}
@@ -616,6 +628,10 @@ func TestAPI2UnreceiptedTerminalComparisonBlocksActualHandoffAndFinal(t *testing
 						t.Fatal(err)
 					}
 				}
+				// Decision #7: canceled card in this objective requires a human waive/exclude disposition.
+				if _, err := RecordCompletionCardDisposition(f.ctx, f.db, f.obj.ID, late.ID, "waive", "canceled comparison waived", "otto"); err != nil {
+					t.Fatal(err)
+				}
 				if phase == "before-handoff" {
 					api2FixtureFinishManual(t, f, repo, target)
 				} else {
@@ -701,6 +717,7 @@ func TestAPI2UnreceiptedStrictCustodyGuardsOrdinaryCompletion(t *testing.T) {
 		for _, mode := range []string{"strict-done", "strict-merged", "strict-failed", "strict-canceled", "ordinary-terminal-control"} {
 			t.Run(phase+"/"+mode, func(t *testing.T) {
 				f, repo, base := api2CompletionFixture(t)
+				api2EnableAutoAfterApproval(t, f)
 				target := gitSHA(t, repo, "integration")
 				askOrdinary := func() model.Question {
 					t.Helper()
@@ -752,15 +769,28 @@ func TestAPI2UnreceiptedStrictCustodyGuardsOrdinaryCompletion(t *testing.T) {
 					if err := f.db.UpdateAttempt(f.ctx, &a); err != nil {
 						t.Fatal(err)
 					}
+					if status == model.CardFailed || status == model.CardCanceled {
+						// Decision #7: failed/canceled card requires a human waive/exclude disposition.
+						if _, err := RecordCompletionCardDisposition(f.ctx, f.db, f.obj.ID, c.ID, "waive", "terminal strict card waived", "otto"); err != nil {
+							t.Fatal(err)
+						}
+					}
 					f.step()
 				}
 				if first {
 					approveComparisonFixture(t, f, askOrdinary())
 					f.step()
+					if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") != target ||
+						len(f.events("merged_local")) != 1 || len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+						t.Fatal("settled strict or non-strict ordinary work lost its existing completion path")
+					}
+					return
 				}
-				if f.objective().Status != model.ObjectiveDone || gitSHA(t, repo, "main") != target ||
-					len(f.events("merged_local")) != 1 || len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
-					t.Fatal("settled strict or non-strict ordinary work lost its existing completion path")
+				// PR 6 completionScopeDigest: an ordinary approval issued before card c was created
+				// is bound to the earlier scope and must NOT auto-merge after the card graph changed.
+				if f.objective().Status != model.ObjectiveDoneCandidate || gitSHA(t, repo, "main") != base ||
+					len(f.events("merged_local")) != 0 || len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+					t.Fatalf("stale preexisting approval merged after card graph changed: status=%s merged_local=%d", f.objective().Status, len(f.events("merged_local")))
 				}
 			})
 		}
@@ -769,6 +799,7 @@ func TestAPI2UnreceiptedStrictCustodyGuardsOrdinaryCompletion(t *testing.T) {
 
 func TestAPI2OldOrdinaryApprovalDoesNotExemptNewActiveStrictCard(t *testing.T) {
 	f, repo, base := api2CompletionFixture(t)
+	api2EnableAutoAfterApproval(t, f)
 	f.step()
 	qs := questionsKind(f, model.QuestionDone)
 	if len(qs) != 1 || len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
@@ -787,10 +818,16 @@ func TestAPI2OldOrdinaryApprovalDoesNotExemptNewActiveStrictCard(t *testing.T) {
 	if err := f.db.UpdateCard(f.ctx, &c); err != nil {
 		t.Fatal(err)
 	}
+	// Decision #7: canceled card requires a human waive/exclude disposition.
+	if _, err := RecordCompletionCardDisposition(f.ctx, f.db, f.obj.ID, c.ID, "waive", "canceled strict card waived", "otto"); err != nil {
+		t.Fatal(err)
+	}
 	f.step()
-	if f.objective().Status != model.ObjectiveDone || len(f.events("merged_local")) != 1 ||
-		len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
-		t.Fatal("settled strict comparison blocked the preexisting ordinary approval")
+	// PR 6 completionScopeDigest: the preexisting approval was bound before strict card c existed
+	// and before its waive disposition was recorded, so it stays done_candidate without auto-merging.
+	if f.objective().Status != model.ObjectiveDoneCandidate || gitSHA(t, repo, "main") != base ||
+		len(f.events("merged_local")) != 0 || len(f.events(model.EventOptionalComparisonCompletion)) != 0 {
+		t.Fatalf("stale preexisting approval merged after strict card was added and waived: status=%s merged_local=%d", f.objective().Status, len(f.events("merged_local")))
 	}
 }
 

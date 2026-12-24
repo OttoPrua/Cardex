@@ -22,6 +22,11 @@ const (
 	lifecycleTimeout    = 20 * time.Second
 	lifecycleHermesWait = 15 * time.Second
 	lifecycleRetry      = time.Second
+
+	// LifecycleWorkerPollInterval and LifecycleWorkerBatchSize match D-18
+	// (single worker, 1s poll, batch of 32).
+	LifecycleWorkerPollInterval = time.Second
+	LifecycleWorkerBatchSize    = 32
 )
 
 var lifecycleExec = CommandExec
@@ -54,11 +59,49 @@ func FlushLifecycle(ctx context.Context, db *store.Store) error {
 	return flushLifecycleClock(ctx, db, lifecycleNow)
 }
 
+// RunLifecycleWorker consumes lifecycle_outbox rows on a single worker (D-18:
+// Concurrency=1, PollInterval=1s, BatchSize=32). It scans immediately on start,
+// then drains whenever wake signals or the poll ticker fires until ctx is done.
+func RunLifecycleWorker(ctx context.Context, db *store.Store, wake <-chan struct{}) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if db == nil {
+		return nil
+	}
+	drain := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = flushLifecycleBatch(ctx, db, lifecycleNow, LifecycleWorkerBatchSize)
+	}
+	drain()
+	ticker := time.NewTicker(LifecycleWorkerPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-wake:
+			drain()
+		case <-ticker.C:
+			drain()
+		}
+	}
+}
+
 func flushLifecycleClock(ctx context.Context, db *store.Store, clock func() time.Time) error {
+	return flushLifecycleBatch(ctx, db, clock, 0)
+}
+
+func flushLifecycleBatch(ctx context.Context, db *store.Store, clock func() time.Time, limit int) error {
 	now := clock()
 	ids, err := db.DueLifecycle(ctx, now)
 	if err != nil {
 		return err
+	}
+	if limit > 0 && len(ids) > limit {
+		ids = ids[:limit]
 	}
 	for _, id := range ids {
 		deliverLifecycle(ctx, db, id, now)

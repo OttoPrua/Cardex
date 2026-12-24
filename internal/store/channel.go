@@ -25,6 +25,9 @@ func prepareChannel(c *model.Channel) error {
 	if !c.Health.Valid() {
 		return invalid("health", c.Health)
 	}
+	if err := model.ValidateRedline(c.Redline); err != nil {
+		return err
+	}
 	c.Models = normStrings(c.Models)
 	if c.QuotaWindows == nil {
 		c.QuotaWindows = []model.QuotaWindow{}
@@ -60,6 +63,9 @@ func (s *Store) UpdateChannel(ctx context.Context, c *model.Channel) error {
 	}
 	if !c.Runner.Valid() || !c.Tier.Valid() || !c.Health.Valid() {
 		return fmt.Errorf("invalid channel enum")
+	}
+	if err := model.ValidateRedline(c.Redline); err != nil {
+		return err
 	}
 	c.Models = normStrings(c.Models)
 	if c.QuotaWindows == nil {

@@ -198,6 +198,19 @@ func snapshotStateReason(state string) string {
 	}
 }
 
+// ValidMappingConfirmation reports whether m is a complete confirmation
+// matching ch's subscription key, provider (when non-empty, otherwise
+// m.Provider), and mapping fingerprint.
+func ValidMappingConfirmation(m *MappingConfirmation, ch model.Channel, provider string) bool {
+	if m == nil {
+		return false
+	}
+	if provider == "" {
+		provider = m.Provider
+	}
+	return mappingDecision(m, SubscriptionKey(ch.SourceGroup, ch.ID), provider, ch) == ""
+}
+
 func mappingDecision(m *MappingConfirmation, key, provider string, ch model.Channel) string {
 	if m == nil || m.Key == "" || m.Provider == "" || m.Fingerprint == "" {
 		return ReasonUnconfirmed

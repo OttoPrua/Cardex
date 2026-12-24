@@ -27,8 +27,8 @@ func TestReviewModelSelectionBySubjectKind(t *testing.T) {
 		t.Fatalf("config warnings: %v", warnings)
 	}
 	channels := []model.Channel{
-		{ID: "main", Models: []string{"author-model"}, Family: "same-family", Health: model.HealthOK},
-		{ID: "peer", Models: []string{"other-model"}, Family: "same-family", Health: model.HealthOK, Concurrency: 1},
+		{ID: "main", Runner: model.RunnerFake, Models: []string{"author-model"}, Family: "same-family", Health: model.HealthOK},
+		{ID: "peer", Runner: model.RunnerFake, Models: []string{"other-model"}, Family: "same-family", Health: model.HealthOK, Concurrency: 1},
 	}
 	pos := []model.Positioning{
 		{Model: "author-model", Tiers: []model.Tier{model.TierT1}},
@@ -84,7 +84,7 @@ func TestReviewModelSelectionRejectsEngineAlias(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"review_model_selection":{"default":"require_different"}}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"unknown_quota":"allow","review_model_selection":{"default":"require_different"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	dev := model.Card{ID: "dev", Objective: objID, Kind: model.KindDev, Title: "dev", Status: model.CardDone}
@@ -135,7 +135,7 @@ func TestHeldReviewWaitsForDifferentModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"review_model_selection":{"default":"require_different"}}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"unknown_quota":"allow","review_model_selection":{"default":"require_different"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	dev := model.Card{ID: "dev", Objective: objID, Kind: model.KindDev, Title: "dev", Status: model.CardReviewing}
@@ -154,8 +154,8 @@ func TestHeldReviewWaitsForDifferentModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	channels := []model.Channel{
-		{ID: "a", Models: []string{"author"}, Health: model.HealthOK},
-		{ID: "b", Models: []string{"reviewer"}, Health: model.HealthAuthFailed},
+		{ID: "a", Runner: model.RunnerFake, Models: []string{"author"}, Health: model.HealthOK},
+		{ID: "b", Runner: model.RunnerFake, Models: []string{"reviewer"}, Health: model.HealthAuthFailed},
 	}
 	pos := []model.Positioning{
 		{Model: "author", Tiers: []model.Tier{model.TierT1}},

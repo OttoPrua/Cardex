@@ -98,6 +98,7 @@ func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (compariso
 		cmd := proc.Shell(ctx, item)
 		cmd.Dir = dir
 		cmd.Env = exactAcceptanceGitEnv(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, env)))
+		prepareAcceptanceCmdGroup(cmd)
 		commandErr := cmd.Run()
 		if ctx.Err() != nil {
 			return comparisonQualificationUnverified, ctx.Err()

@@ -132,7 +132,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if _, inSet := channelByID(channels, saved.Channel); !inSet {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
-	req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	req := r.attachQuotaPolicy(reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now())))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	modelName := saved.Model
 	if modelName == "" && card.Model != "" {
@@ -168,6 +168,19 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	}
 	if ch.Concurrency > 0 && inUse[saved.Channel] >= ch.Concurrency {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
+	}
+	manualModelPin := card.ManualModel != "" && card.Model == rt.Model && !card.StrictComparison()
+	if !manualModelPin {
+		if why := route.CandidateQuotaRefusal(ctx, req, ch, rt.Model); why != "" {
+			chosen, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: rt.Channel, Model: rt.Model, Reason: why})
+			if errors.Is(err, route.ErrNoCandidate) {
+				if blocked := subscriptionRefusal(reason, card, classified); blocked != nil {
+					err = blocked
+				}
+			}
+			return chosen, reason, rel, settled, err
+		}
 	}
 	_, pinModel := route.EffectivePin(req)
 	pinned := pinModel != "" && pinModel == rt.Model
@@ -376,7 +389,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 	}
 
-	req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now())))
+	req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now()))))
 	req.Objective.Channel, req.Objective.Model = "", ""
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	if req.SubscriptionPolicy != nil && len(req.SubscriptionPolicy.PoolBlocks) > 0 {
@@ -463,7 +476,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now())))
+	req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now()))))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	policy, bypass, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
 	if err != nil {
@@ -571,6 +584,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 	}
 	routeErr := errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable)
 	if card.Kind == model.KindBacklog || !routeErr || (!rel.released && !errors.Is(err, route.ErrPinnedUnavailable)) {
+		if routeErr {
+			return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(err, reason, card, classified)
+		}
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
 	if probe.Channel != "" || probe.Model != "" || probeObj.Channel != "" || probeObj.Model != "" {
@@ -589,7 +605,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			probeObj.Channel, probeObj.Model = "", ""
 		}
 		var err2 error
-		req := attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now())))
+		req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))))
 		req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 		if bypass {
 			cloned, _, bypassErr := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
@@ -616,6 +632,16 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
 	return model.Route{}, model.RouteReason{}, pinRelease{}, true, nil
+}
+
+func (r *Runner) attachQuotaPolicy(req route.Request) route.Request {
+	if r == nil || r.Home == "" {
+		return req
+	}
+	cfg := loop.LoadConfig(r.Home)
+	req.UnknownQuota = cfg.UnknownQuota
+	req.ChannelBilling = cfg.ChannelBilling
+	return req
 }
 
 func launchRequest(card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier, now time.Time) route.Request {

@@ -293,15 +293,125 @@ func (s *Store) listCards(ctx context.Context, objectiveID string, since *time.T
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	for i := range out {
-		claims, err := s.claimsFor(ctx, out[i].ID)
-		if err != nil {
-			return nil, err
-		}
-		out[i].Claims = claims
+	if err := s.loadClaimsForCards(ctx, out); err != nil {
+		return nil, err
 	}
 	if err := s.loadManualPins(ctx, out); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+const idBatchSize = 400
+
+func (s *Store) loadClaimsForCards(ctx context.Context, cards []model.Card) error {
+	if len(cards) == 0 {
+		return nil
+	}
+	byID := make(map[string][]model.Claim, len(cards))
+	for start := 0; start < len(cards); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(cards) {
+			end = len(cards)
+		}
+		batch := cards[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, c := range batch {
+			placeholders[i] = "?"
+			args[i] = c.ID
+		}
+		query := `SELECT id, card_id, path, symbol FROM claims WHERE card_id IN (` + strings.Join(placeholders, ",") + `) ORDER BY card_id, id`
+		rows, err := s.q(ctx).QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, cardID, path, symbol string
+			if err := rows.Scan(&id, &cardID, &path, &symbol); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			byID[cardID] = append(byID[cardID], model.Claim{ID: id, Card: cardID, Path: path, Symbol: symbol})
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+	for i := range cards {
+		if claims, ok := byID[cards[i].ID]; ok {
+			cards[i].Claims = claims
+		} else {
+			cards[i].Claims = []model.Claim{}
+		}
+	}
+	return nil
+}
+
+// CardScope is the narrow projection needed by board question rendering.
+type CardScope struct {
+	ID     string
+	Title  string
+	Status model.CardStatus
+}
+
+// ListQuestionCardScopes loads id, title, and status for the requested card IDs
+// in batches of up to 400 IDs.
+func (s *Store) ListQuestionCardScopes(ctx context.Context, ids []string) (map[string]CardScope, error) {
+	out := make(map[string]CardScope, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	for start := 0; start < len(unique); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		batch := unique[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := `SELECT id, title, status FROM cards WHERE id IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := s.q(ctx).QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var scope CardScope
+			var status string
+			if err := rows.Scan(&scope.ID, &scope.Title, &status); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			scope.Status = model.CardStatus(status)
+			out[scope.ID] = scope
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -384,7 +494,49 @@ func (s *Store) SetUnassignedStrictTier(ctx context.Context, id string, tier mod
 	if tier == model.TierNone || !tier.Valid() {
 		return false, invalid("tier", tier)
 	}
-	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET tier=? WHERE id=? AND strict_deps=1 AND tier=''`, wireTier(tier), id)
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET tier=?, changed_at=? WHERE id=? AND strict_deps=1 AND tier=''`, wireTier(tier), formatTime(time.Now()), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := write.RowsAffected()
+	return n == 1, err
+}
+
+// SetUnassignedTier only updates the tier of a card still in expectedStatus
+// with an empty tier. It leaves claims and manual pins untouched.
+func (s *Store) SetUnassignedTier(ctx context.Context, id string, expectedStatus model.CardStatus, tier model.Tier) (bool, error) {
+	if tier == model.TierNone || !tier.Valid() {
+		return false, invalid("tier", tier)
+	}
+	if !expectedStatus.Valid() {
+		return false, invalid("card status", expectedStatus)
+	}
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET tier=?, changed_at=? WHERE id=? AND status=? AND tier=''`, wireTier(tier), formatTime(time.Now()), id, string(expectedStatus))
+	if err != nil {
+		return false, err
+	}
+	n, err := write.RowsAffected()
+	return n == 1, err
+}
+
+// FillEmptyCardBudget only fills soft/hard token budgets on a card still in
+// expectedStatus whose budgets are both zero. It leaves claims and manual pins untouched.
+func (s *Store) FillEmptyCardBudget(ctx context.Context, id string, expectedStatus model.CardStatus, budget model.Budget) (bool, error) {
+	if !expectedStatus.Valid() {
+		return false, invalid("card status", expectedStatus)
+	}
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET soft_tokens=?, hard_tokens=?, changed_at=? WHERE id=? AND status=? AND soft_tokens=0 AND hard_tokens=0`, budget.SoftTokens, budget.HardTokens, formatTime(time.Now()), id, string(expectedStatus))
+	if err != nil {
+		return false, err
+	}
+	n, err := write.RowsAffected()
+	return n == 1, err
+}
+
+// ReleaseCardBackoff promotes a waiting card back to ready only when its
+// wait_reason still matches expectedReason. It leaves claims and manual pins untouched.
+func (s *Store) ReleaseCardBackoff(ctx context.Context, id string, expectedReason string) (bool, error) {
+	write, err := s.q(ctx).ExecContext(ctx, `UPDATE cards SET status='ready', wait_reason='', wait_question_id='', changed_at=? WHERE id=? AND status='waiting' AND wait_reason=?`, formatTime(time.Now()), id, expectedReason)
 	if err != nil {
 		return false, err
 	}

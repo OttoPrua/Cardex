@@ -14,8 +14,9 @@ func TestAPIChannelRuntimeHoldDoesNotDisplaceEligibleRoutes(t *testing.T) {
 	legacy := model.Channel{ID: "z-legacy", Runner: model.RunnerCodex, Family: "provider-z",
 		Health: model.HealthOK, Models: []string{"legacy-model"}}
 	req := Request{
-		Card:     model.Card{Kind: model.KindDev, Requires: []string{"browser"}, Tier: model.TierT2},
-		Channels: []model.Channel{ch, legacy},
+		Card:           model.Card{Kind: model.KindDev, Requires: []string{"browser"}, Tier: model.TierT2},
+		Channels:       []model.Channel{ch, legacy},
+		ChannelBilling: map[string]string{legacy.ID: string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "fixture-model", Family: ch.Family, Tiers: []model.Tier{model.TierT2}, Preference: 0},
 			{Model: "legacy-model", Family: legacy.Family, Tiers: []model.Tier{model.TierT2}, Preference: 99},

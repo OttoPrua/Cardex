@@ -24,10 +24,7 @@ func releaseDueBackoff(ctx context.Context, db *store.Store, now time.Time) erro
 		if !ok || card.Status != model.CardWaiting || until.After(now) {
 			continue
 		}
-		before := card
-		card.Status = model.CardReady
-		card.WaitReason = ""
-		if changed, err := writeObservedCard(ctx, db, before, &card); err != nil {
+		if changed, err := db.ReleaseCardBackoff(ctx, card.ID, card.WaitReason); err != nil {
 			return err
 		} else if changed {
 			reportServeEvent(ctx, "transition state=backoff_released")

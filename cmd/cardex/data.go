@@ -174,8 +174,74 @@ func cmdObjective(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		return objectiveSet(home, asJSON, args[1:], stdout, stderr)
 	case "pause", "resume", "cancel":
 		return objectiveTransition(home, asJSON, args[0], args[1:], stdout, stderr)
+	case "completion":
+		return objectiveCompletion(home, asJSON, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown objective verb %q\n", args[0])
+		return 2
+	}
+}
+
+func objectiveCompletion(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	usage := "objective completion <waive|exclude|revoke|confirm> [flags]"
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	}
+	verb := args[0]
+	switch verb {
+	case "waive", "exclude", "revoke":
+		fs := newFlagSet("objective completion "+verb, "record a human completion disposition for a failed or canceled card", "--json", stdout, stderr)
+		objectiveID := fs.String("objective", "", "objective id (required)")
+		cardID := fs.String("card", "", "card id (required)")
+		reason := fs.String("reason", "", "human reason for this disposition")
+		actor := fs.String("actor", "operator", "actor identity")
+		if code, ok := parseSet(fs, args[1:]); !ok {
+			return code
+		}
+		if strings.TrimSpace(*objectiveID) == "" || strings.TrimSpace(*cardID) == "" {
+			fmt.Fprintln(stderr, "--objective and --card are required")
+			return 2
+		}
+		db, err := openStoreForWrite(home)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer db.Close()
+		disp, err := loop.RecordCompletionCardDisposition(context.Background(), db, *objectiveID, *cardID, verb, *reason, *actor)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return emit(stdout, asJSON, disp, disp.DecisionID+"\t"+disp.Action+"\t"+disp.CardID)
+	case "confirm":
+		fs := newFlagSet("objective completion confirm", "verify manual integration ancestry and mark the objective done", "--json", stdout, stderr)
+		objectiveID := fs.String("objective", "", "objective id (required)")
+		candidateID := fs.String("candidate", "", "optional candidate id to confirm")
+		actor := fs.String("actor", "operator", "actor identity")
+		if code, ok := parseSet(fs, args[1:]); !ok {
+			return code
+		}
+		if strings.TrimSpace(*objectiveID) == "" {
+			fmt.Fprintln(stderr, "--objective is required")
+			return 2
+		}
+		db, err := openStoreForWrite(home)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer db.Close()
+		receipt, err := loop.ConfirmManualObjectiveIntegration(context.Background(), db, home, *objectiveID, *candidateID, *actor)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		summary := fmt.Sprintf("%v\t%v", *objectiveID, receipt["integration_sha"])
+		return emit(stdout, asJSON, receipt, summary)
+	default:
+		fmt.Fprintf(stderr, "unknown objective completion verb %q\n%s\n", verb, usage)
 		return 2
 	}
 }

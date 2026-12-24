@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -68,9 +69,16 @@ func TestServeKeepsLegacyAndLimitsIdleWrites(t *testing.T) {
 }
 
 func serveWithFastHeartbeats(ctx context.Context, home string) error {
+	var mu sync.Mutex
 	current := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
-	return serve(ctx, home, "127.0.0.1:0", func() time.Time { return current }, func(ctx context.Context) bool {
+	return serve(ctx, home, "127.0.0.1:0", func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return current
+	}, func(ctx context.Context) bool {
+		mu.Lock()
 		current = current.Add(time.Minute)
+		mu.Unlock()
 		return waitServeTick(ctx)
 	})
 }

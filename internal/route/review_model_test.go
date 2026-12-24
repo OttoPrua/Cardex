@@ -31,6 +31,12 @@ func TestReviewModelModes(t *testing.T) {
 					{ID: "other", Family: "f", Models: []string{"peer"}, Health: model.HealthOK, Concurrency: 1},
 					{ID: "up", Models: []string{"strong"}, Health: model.HealthOK},
 				},
+				ChannelBilling: map[string]string{
+					"author":         string(BillingSubscription),
+					"second-carrier": string(BillingSubscription),
+					"other":          string(BillingSubscription),
+					"up":             string(BillingSubscription),
+				},
 				Positioning: []model.Positioning{
 					{Model: "draft", Tiers: []model.Tier{model.TierT3}},
 					{Model: "peer", Tiers: []model.Tier{model.TierT3}, Preference: 1},
@@ -59,6 +65,7 @@ func TestReviewModelChannelOnlyRetry(t *testing.T) {
 		Channels: []model.Channel{
 			{ID: "preferred", Models: []string{"author", "reviewer"}, Health: model.HealthOK},
 		},
+		ChannelBilling: map[string]string{"preferred": string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "author", Tiers: []model.Tier{model.TierT1}},
 			{Model: "reviewer", Tiers: []model.Tier{model.TierT1}, Preference: 1},

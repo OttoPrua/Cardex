@@ -12,6 +12,7 @@ func TestDesignTierBorrowLimit(t *testing.T) {
 	req := Request{
 		Card:               model.Card{Kind: model.KindDesign, Tier: model.TierT2},
 		Channels:           []model.Channel{{ID: "scarce", Models: []string{"test-model"}, Health: model.HealthOK}},
+		ChannelBilling:     map[string]string{"scarce": string(BillingSubscription)},
 		Positioning:        []model.Positioning{{Model: "test-model", Tiers: []model.Tier{model.TierT1}}},
 		SubscriptionPolicy: &SubscriptionPolicy{ProtectedChannels: map[string]bool{"scarce": true}},
 	}
@@ -37,7 +38,8 @@ func TestDesignTierBorrowLimit(t *testing.T) {
 func TestSpikeRequiresExecutableRunner(t *testing.T) {
 	req := Request{
 		Card:        model.Card{Kind: model.KindSpike, Requires: []string{"exec"}},
-		Channels:    []model.Channel{{ID: "chat", Models: []string{"chat-model"}, Health: model.HealthOK}},
+		Channels:       []model.Channel{{ID: "chat", Models: []string{"chat-model"}, Health: model.HealthOK}},
+		ChannelBilling: map[string]string{"chat": string(BillingSubscription)},
 		Positioning: []model.Positioning{{Model: "chat-model", Tiers: []model.Tier{model.TierT2}}},
 	}
 	_, why, err := Select(t.Context(), req)
@@ -60,6 +62,7 @@ func TestSpikeSameChannelRetrySelectsExecutableModel(t *testing.T) {
 		Channels: []model.Channel{{
 			ID: "shared", Models: []string{"chat-model", "exec-model"}, Health: model.HealthOK,
 		}},
+		ChannelBilling: map[string]string{"shared": string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
 			{Model: "exec-model", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}},
@@ -83,6 +86,7 @@ func TestLegacySpikeRequiresExecutableRunner(t *testing.T) {
 			{ID: "chat", Models: []string{"chat-model"}, Health: model.HealthOK},
 			{ID: "exec", Models: []string{"exec-model"}, Health: model.HealthOK},
 		},
+		ChannelBilling: map[string]string{"chat": string(BillingSubscription), "exec": string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
 			{Model: "exec-model", Tiers: []model.Tier{model.TierT2}, Preference: 1, Capabilities: []string{"exec"}},
@@ -108,6 +112,7 @@ func TestLegacySpikeRetainsObjectiveChannelWithExecutableModel(t *testing.T) {
 		Channels: []model.Channel{{
 			ID: "shared", Models: []string{"chat-model", "exec-model"}, Health: model.HealthOK,
 		}},
+		ChannelBilling: map[string]string{"shared": string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
 			{Model: "exec-model", Tiers: []model.Tier{model.TierT3}, Capabilities: []string{"exec"}},
@@ -126,6 +131,7 @@ func TestPinnedSpikeRequiresAllCapabilities(t *testing.T) {
 		Channels: []model.Channel{{
 			ID: "shared", Models: []string{"exec-only", "exec-and-web"}, Health: model.HealthOK,
 		}},
+		ChannelBilling: map[string]string{"shared": string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "exec-only", Capabilities: []string{"exec"}},
 			{Model: "exec-and-web", Capabilities: []string{"exec", "web"}},
@@ -147,6 +153,7 @@ func TestPinnedSpikeFiltersEachModelBySubscription(t *testing.T) {
 		Channels: []model.Channel{{
 			ID: "shared", Models: []string{"chat", "exhausted", "excluded", "allowed"}, Health: model.HealthOK,
 		}},
+		ChannelBilling: map[string]string{"shared": string(BillingSubscription)},
 		Positioning: []model.Positioning{
 			{Model: "exhausted", Capabilities: []string{"exec"}},
 			{Model: "excluded", Capabilities: []string{"exec"}},

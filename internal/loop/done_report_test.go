@@ -11,7 +11,6 @@ import (
 )
 
 func TestDoneReport(t *testing.T) {
-	const approval = "objective is a done candidate; approve to merge the integration branch locally"
 	t.Run("auto uses real acceptance and only merged cards", func(t *testing.T) {
 		repo, mainSHA := integrationRepo(t)
 		f := readyDone(t, repo)
@@ -42,7 +41,9 @@ func TestDoneReport(t *testing.T) {
 			t.Fatalf("approval or primary changed: %+v", qs)
 		}
 		text := qs[0].Text
-		for _, want := range []string{approval, "合并卡清单：", "finished：交付完成", "missing-summary：无可读摘要",
+		intSHA := gitSHA(t, repo, "integration")
+		wantApproval := "objective is a done candidate for " + intSHA + "; approve to merge the integration branch locally (manual)"
+		for _, want := range []string{wantApproval, "合并卡清单：", "finished：交付完成", "missing-summary：无可读摘要",
 			"集成验收命令与结果：", `"test -f marker"：通过（exit=0）`, "未验证项：", "执行摘要不可用", "人工验证启动画面"} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("missing %q in %s", want, text)
@@ -60,7 +61,8 @@ func TestDoneReport(t *testing.T) {
 		f := readyDone(t, repo)
 		f.step()
 		qs := questionsKind(f, model.QuestionDone)
-		if len(qs) != 1 || qs[0].Text != approval {
+		wantApproval := "objective is a done candidate for " + gitSHA(t, repo, "integration") + "; approve to merge the integration branch locally (manual)"
+		if len(qs) != 1 || qs[0].Text != wantApproval {
 			t.Fatalf("manual approval text changed: %+v", qs)
 		}
 	})

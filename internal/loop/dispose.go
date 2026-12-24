@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ const (
 	disposeAttemptKey
 	disposeStoreKey
 	disposeReceiptKey
+	disposeAtomicAttemptKey
 	designIssueBoundKey
 )
 
@@ -57,6 +59,17 @@ func WithHome(ctx context.Context, home string) context.Context {
 	return context.WithValue(ctx, disposeHomeKey, home)
 }
 
+// HomeFrom returns the CARDEX_HOME attached via WithHome, falling back to the
+// CARDEX_HOME environment variable when unset.
+func HomeFrom(ctx context.Context) string {
+	if ctx != nil {
+		if home, ok := ctx.Value(disposeHomeKey).(string); ok && strings.TrimSpace(home) != "" {
+			return strings.TrimSpace(home)
+		}
+	}
+	return strings.TrimSpace(os.Getenv("CARDEX_HOME"))
+}
+
 // WithAttempt tells Dispose which harvested attempt to apply.
 func WithAttempt(ctx context.Context, attemptID string) context.Context {
 	if ctx == nil {
@@ -73,12 +86,23 @@ func WithStore(ctx context.Context, db *store.Store) context.Context {
 	return context.WithValue(ctx, disposeStoreKey, db)
 }
 
-// DispositionReceipt tells the synchronous caller whether to skip card
-// writeback because the transaction persisted the card or ignored a stale result.
+// DispositionReceipt tells the synchronous caller whether to skip card or
+// attempt writeback because the transaction persisted them or ignored a stale result.
 type DispositionReceipt struct {
-	IgnoredStale  bool
-	PersistedCard bool
-	HeldAttempt   bool
+	IgnoredStale     bool
+	PersistedCard    bool
+	PersistedAttempt bool
+	HeldAttempt      bool
+}
+
+// WithAtomicAttempt attaches the caller's attempt record so Dispose persists
+// its Outcome/ErrorClass/ErrorExcerpt inside the same write transaction as the
+// disposition and sets DispositionReceipt.PersistedAttempt = true.
+func WithAtomicAttempt(ctx context.Context, attempt *model.Attempt) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, disposeAtomicAttemptKey, attempt)
 }
 
 // WithDispositionReceipt attaches an optional sink for the current Dispose call.
@@ -102,11 +126,8 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 	if card == nil || strings.TrimSpace(card.ID) == "" {
 		return fmt.Errorf("loop: Dispose: card required")
 	}
-	home, _ := ctx.Value(disposeHomeKey).(string)
-	if strings.TrimSpace(home) == "" {
-		home = os.Getenv("CARDEX_HOME")
-	}
-	if strings.TrimSpace(home) == "" {
+	home := HomeFrom(ctx)
+	if home == "" {
 		return fmt.Errorf("CARDEX_HOME is not set")
 	}
 	if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
@@ -121,16 +142,32 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 		defer db.Close()
 	}
 	var notices []Notice
-	write := db.WithTx
-	if designOriginal(card.Kind) || card.Kind == model.KindNormalize {
-		write = db.WithWriteTx
-	}
-	err = write(ctx, func(ctx context.Context) error {
+	receipt, _ := ctx.Value(disposeReceiptKey).(*DispositionReceipt)
+	atomicAttempt, _ := ctx.Value(disposeAtomicAttemptKey).(*model.Attempt)
+	err = db.WithWriteTx(ctx, func(ctx context.Context) error {
 		var n []Notice
 		var callErr error
 		n, callErr = disposeTx(ctx, db, home, card, res)
+		if callErr != nil {
+			return callErr
+		}
 		notices = n
-		return callErr
+		if atomicAttempt != nil && (receipt == nil || !receipt.HeldAttempt) {
+			atomicAttempt.Outcome = res.Outcome
+			if res.ErrorClass != "" {
+				atomicAttempt.ErrorClass = res.ErrorClass
+			}
+			if atomicAttempt.ErrorExcerpt == "" {
+				atomicAttempt.ErrorExcerpt = res.Excerpt
+			}
+			if err := db.UpdateAttempt(ctx, atomicAttempt); err != nil {
+				return err
+			}
+			if receipt != nil {
+				receipt.PersistedAttempt = true
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -138,7 +175,9 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 	n := notifierFrom(ctx, home)
 	for _, notice := range notices {
 		if err := n.Deliver(ctx, notice); err != nil {
-			return err
+			// The disposition, card, attempt outcome, and notice_due event are
+			// already committed; log delivery failure so harvest is not re-run.
+			log.Printf("loop: Dispose notice delivery failed for card %s: %v", card.ID, err)
 		}
 	}
 	return nil
@@ -451,7 +490,7 @@ func designFailureOutcome(outcome model.Outcome) bool {
 	case model.OutcomeTestsFailed, model.OutcomeNoOutput, model.OutcomeQuotaHit, model.OutcomeSubscriptionExhausted,
 		model.OutcomeAuthFailed, model.OutcomeTransport, model.OutcomeTimeout,
 		model.OutcomePermissionDenied, model.OutcomeRefusal, model.OutcomeBudgetLimited,
-		model.OutcomeViolation, model.OutcomeUnavailable:
+		model.OutcomeViolation, model.OutcomeUnavailable, model.OutcomeLaunchFailed:
 		return true
 	default:
 		return false
@@ -556,13 +595,22 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 		if saved, ok := st.snap.card(card.ID); ok {
 			*card = saved
 		}
+		if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
+			receipt.IgnoredStale = true
+		}
 		return nil, nil
 	}
 	if err := st.decideHarvest(current, attempt); err != nil {
 		return nil, err
 	}
 	if saved, ok := st.snap.card(card.ID); ok {
+		if err := db.UpdateCard(ctx, &saved); err != nil {
+			return nil, err
+		}
 		*card = saved
+		if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
+			receipt.PersistedCard = true
+		}
 	}
 	notices := append([]Notice(nil), st.notices...)
 	return notices, nil

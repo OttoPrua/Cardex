@@ -325,14 +325,16 @@ type Attempt struct {
 
 // QuotaWindow is one configured usage window on a channel.
 type QuotaWindow struct {
-	Name          string    `json:"name"`           // 窗口名，例如 5h、daily、weekly、monthly。
-	ResetRule     string    `json:"reset_rule"`     // 重置规则：固定时刻或滚动。
-	ResetAt       time.Time `json:"reset_at"`       // 本窗口的重置时间。
-	LimitTokens   int64     `json:"limit_tokens"`   // token 上限；0 表示未配置。
-	LimitRequests int64     `json:"limit_requests"` // 请求上限；0 表示未配置。
-	UsedTokens    int64     `json:"used_tokens"`    // 窗口内已计入的 token。
-	Remaining     float64   `json:"remaining"`      // 剩余比例，1 表示全满；未配置上限时无意义。
-	Confidence    float64   `json:"confidence"`     // 余量置信度。
+	Name          string     `json:"name"`                    // 窗口名，例如 5h、daily、weekly、monthly。
+	ResetRule     string     `json:"reset_rule"`              // 重置规则：固定时刻或滚动。
+	ResetAt       time.Time  `json:"reset_at"`                // 本窗口的重置时间。
+	LimitTokens   int64      `json:"limit_tokens"`            // token 上限；0 表示未配置。
+	LimitRequests int64      `json:"limit_requests"`          // 请求上限；0 表示未配置。
+	UsedTokens    int64      `json:"used_tokens"`             // 窗口内已计入的 token。
+	UsedRequests  *int64     `json:"used_requests,omitempty"` // 窗口内已计入的请求数；nil 表示未观测。
+	ObservedAt    *time.Time `json:"observed_at,omitempty"`   // 快照采样时间；nil 表示历史未记录。
+	Remaining     float64    `json:"remaining"`               // 剩余比例，1 表示全满；未配置上限时无意义。
+	Confidence    float64    `json:"confidence"`              // 余量置信度。
 }
 
 // Channel is one configured executor account.

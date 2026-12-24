@@ -2,7 +2,10 @@ package loop
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,7 +161,8 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		return st.dispose(attempt)
 	}
 	// A violation voids the normalize attempt and leaves the original waiting.
-	if card.Kind == model.KindNormalize && attempt.Outcome != "" && attempt.Outcome != model.OutcomePassed && attempt.Outcome != model.OutcomeViolation {
+	// Launch failures use ActionLaunchBackoff (3 consecutive failures -> NeedsInput).
+	if card.Kind == model.KindNormalize && attempt.Outcome != "" && attempt.Outcome != model.OutcomePassed && attempt.Outcome != model.OutcomeViolation && attempt.Outcome != model.OutcomeLaunchFailed {
 		if err := st.failNormalize(card, attempt); err != nil {
 			return err
 		}
@@ -260,6 +264,22 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		if err := st.absorb(card, attempt); err != nil {
 			return err
 		}
+	case ActionLaunchBackoff:
+		hist := historyBefore(st.snap.attempts[card.ID], attempt)
+		wait := st.cfg.RetryBackoff
+		if hist.LaunchFailures >= 1 {
+			wait *= 2
+		}
+		if wait <= 0 {
+			card.Status = model.CardReady
+			card.WaitReason = ""
+		} else {
+			card.Status = model.CardWaiting
+			card.WaitReason = "backoff:" + time.Now().UTC().Add(wait).Format(time.RFC3339Nano)
+		}
+		if err := st.saveCard(card); err != nil {
+			return err
+		}
 	default:
 		if dec.NeedsInput {
 			card.Status = model.CardNeedsInput
@@ -313,6 +333,12 @@ func historyBefore(attempts []model.Attempt, cur model.Attempt) History {
 			break
 		}
 		hist.SameChannelRetries++
+	}
+	for i := len(earlier) - 1; i >= 0; i-- {
+		if earlier[i].Outcome != model.OutcomeLaunchFailed {
+			break
+		}
+		hist.LaunchFailures++
 	}
 	return hist
 }
@@ -677,11 +703,25 @@ func (st *step) releaseBackoff() error {
 		if shot.Enabled() {
 			continue
 		}
-		card.Status = model.CardReady
-		card.WaitReason = ""
-		if err := st.saveCard(card); err != nil {
+		changed, err := st.db.ReleaseCardBackoff(st.ctx, card.ID, card.WaitReason)
+		if err != nil {
 			return err
 		}
+		if changed {
+			card.Status = model.CardReady
+			card.WaitReason = ""
+			card.WaitQuestionID = ""
+			st.snap.putCard(card)
+			continue
+		}
+		fresh, err := st.db.GetCard(st.ctx, card.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		st.snap.putCard(fresh)
 	}
 	return nil
 }
@@ -833,38 +873,21 @@ func rowsWithModel(rows []model.Positioning) []model.Positioning {
 }
 
 func (st *step) blockQuota(ch model.Channel, excerpt string) error {
-	reset := resetTime(excerpt, ch, st.now)
-	led := quota.New()
-	led.SetClock(func() time.Time { return st.now })
-	led.Configure(ch)
-	if err := led.ObserveLimit(st.ctx, ch.ID, reset); err != nil {
-		return err
+	payload := map[string]string{
+		"channel":     ch.ID,
+		"observed_at": st.now.UTC().Format(time.RFC3339Nano),
 	}
-	est, err := led.Remaining(st.ctx, ch.ID)
-	if err != nil {
-		return err
+	if reset, ok := quota.FindReset(excerpt); ok && reset.UTC().After(st.now.UTC()) {
+		resetUTC := reset.UTC()
+		payload["reset"] = resetUTC.Format(time.RFC3339Nano)
+		payload["source"] = "runner_error"
+	} else {
+		retryAfter := st.now.UTC().Add(5 * time.Minute)
+		payload["reset"] = ""
+		payload["retry_after"] = retryAfter.Format(time.RFC3339Nano)
+		payload["source"] = "unknown_reset"
 	}
-	if !est.Blocked {
-		return fmt.Errorf("quota block did not apply to %s", ch.ID)
-	}
-	if len(ch.QuotaWindows) == 0 {
-		ch.QuotaWindows = []model.QuotaWindow{{
-			Name: "5h", ResetRule: "rolling", LimitTokens: 1, UsedTokens: 1,
-		}}
-	}
-	for i := range ch.QuotaWindows {
-		ch.QuotaWindows[i].ResetAt = reset
-		ch.QuotaWindows[i].Remaining = 0
-	}
-	ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked until "+reset.Format(time.RFC3339Nano))
-	if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
-		return err
-	}
-	st.snap.putChannel(ch)
-	return st.event("channel:"+ch.ID, "quota_block", map[string]string{
-		"channel": ch.ID,
-		"reset":   reset.Format(time.RFC3339Nano),
-	})
+	return st.event("channel:"+ch.ID, "quota_block", payload)
 }
 
 func resetTime(excerpt string, ch model.Channel, now time.Time) time.Time {
@@ -2508,22 +2531,388 @@ func (st *step) allFrozen() bool {
 	return true
 }
 
+const (
+	// EventObjectiveCompletionCardDisposition records a human waive, exclude, or revoke
+	// action bound to one card's status, latest attempt ID, and definition digest (D-17).
+	EventObjectiveCompletionCardDisposition = "objective_completion_card_disposition"
+	// EventObjectiveCompletionCandidate binds an ordinary done_candidate approval question
+	// to its exact integration SHA, primary ref/before SHA, scope digest, and integration mode.
+	EventObjectiveCompletionCandidate = "objective_completion_candidate"
+	// EventObjectiveIntegrationIntent is committed before git update-ref in auto_after_approval mode.
+	EventObjectiveIntegrationIntent = "objective_integration_intent"
+	// EventObjectiveIntegrationDiagnostic records why an approved candidate remained done_candidate.
+	EventObjectiveIntegrationDiagnostic = "objective_integration_diagnostic"
+	// EventObjectiveMergedLocal is the existing merged_local event type.
+	EventObjectiveMergedLocal = "merged_local"
+)
+
+// CompletionCardDisposition is the payload of EventObjectiveCompletionCardDisposition.
+type CompletionCardDisposition struct {
+	Version        int    `json:"version"`
+	DecisionID     string `json:"decision_id"`
+	ObjectiveID    string `json:"objective_id"`
+	CardID         string `json:"card_id"`
+	Action         string `json:"action"` // "waive" | "exclude" | "revoke"
+	ExpectedStatus string `json:"expected_status,omitempty"`
+	AttemptID      string `json:"attempt_id,omitempty"`
+	CardDigest     string `json:"card_digest,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Actor          string `json:"actor,omitempty"`
+}
+
+// CompletionCandidate is the payload of EventObjectiveCompletionCandidate.
+type CompletionCandidate struct {
+	Version          int    `json:"version"`
+	CandidateID      string `json:"candidate_id"`
+	QuestionID       string `json:"question_id"`
+	ObjectiveID      string `json:"objective_id"`
+	IntegrationRef   string `json:"integration_ref"`
+	IntegrationSHA   string `json:"integration_sha"`
+	PrimaryRef       string `json:"primary_ref"`
+	PrimaryBefore    string `json:"primary_before"`
+	ScopeDigest      string `json:"scope_digest"`
+	AcceptanceDigest string `json:"acceptance_digest"`
+	IntegrationMode  string `json:"integration_mode"`
+}
+
+// ObjectiveIntegrationIntent is the payload of EventObjectiveIntegrationIntent.
+type ObjectiveIntegrationIntent struct {
+	Version        int    `json:"version"`
+	OperationID    string `json:"operation_id"`
+	CandidateID    string `json:"candidate_id"`
+	QuestionID     string `json:"question_id"`
+	IntegrationSHA string `json:"integration_sha"`
+	PrimaryRef     string `json:"primary_ref"`
+	PrimaryBefore  string `json:"primary_before"`
+	ScopeDigest    string `json:"scope_digest"`
+}
+
+func randomHexID(prefix string) string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return prefix + hex.EncodeToString(b[:])
+}
+
+func cardDefinitionDigest(c model.Card) string {
+	deps := slices.Clone(c.Deps)
+	if deps == nil {
+		deps = []string{}
+	}
+	sort.Strings(deps)
+	claims := make([]string, 0, len(c.Claims))
+	for _, cl := range c.Claims {
+		claims = append(claims, cl.Path+"#"+cl.Symbol)
+	}
+	sort.Strings(claims)
+	acc := slices.Clone(c.Acceptance)
+	if acc == nil {
+		acc = []string{}
+	}
+	raw, _ := json.Marshal(struct {
+		ID         string   `json:"id"`
+		Objective  string   `json:"objective"`
+		Kind       string   `json:"kind"`
+		Title      string   `json:"title"`
+		Body       string   `json:"body"`
+		Deps       []string `json:"deps"`
+		Claims     []string `json:"claims"`
+		Acceptance []string `json:"acceptance"`
+		StrictDeps bool     `json:"strict_deps"`
+	}{
+		ID:         c.ID,
+		Objective:  c.Objective,
+		Kind:       string(c.Kind),
+		Title:      c.Title,
+		Body:       c.Body,
+		Deps:       deps,
+		Claims:     claims,
+		Acceptance: acc,
+		StrictDeps: c.StrictDeps,
+	})
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func latestAttemptID(attempts []model.Attempt) string {
+	if len(attempts) == 0 {
+		return ""
+	}
+	best := attempts[0]
+	for _, a := range attempts[1:] {
+		if a.Index > best.Index {
+			best = a
+			continue
+		}
+		if a.Index == best.Index && a.ID > best.ID {
+			best = a
+		}
+	}
+	return best.ID
+}
+
+// activeCompletionDispositions returns currently valid human waive/exclude dispositions
+// keyed by card ID. Any status change, new attempt, definition edit, or revoke invalidates
+// the prior disposition automatically (D-17).
+func (s *snap) activeCompletionDispositions() map[string]CompletionCardDisposition {
+	entity := "objective:" + s.obj.ID
+	raw := map[string]CompletionCardDisposition{}
+	for _, ev := range s.events {
+		if ev.Entity != entity || ev.Type != EventObjectiveCompletionCardDisposition {
+			continue
+		}
+		var d CompletionCardDisposition
+		if json.Unmarshal(ev.Data, &d) != nil || d.CardID == "" || d.ObjectiveID != s.obj.ID {
+			continue
+		}
+		switch d.Action {
+		case "waive", "exclude":
+			raw[d.CardID] = d
+		case "revoke":
+			delete(raw, d.CardID)
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	cards := make(map[string]model.Card, len(s.cards))
+	for _, c := range s.cards {
+		cards[c.ID] = c
+	}
+	active := make(map[string]CompletionCardDisposition, len(raw))
+	for cardID, d := range raw {
+		c, ok := cards[cardID]
+		if !ok {
+			continue
+		}
+		if c.Status != model.CardFailed && c.Status != model.CardCanceled {
+			continue
+		}
+		if d.ExpectedStatus != string(c.Status) {
+			continue
+		}
+		if d.AttemptID != latestAttemptID(s.attempts[c.ID]) {
+			continue
+		}
+		if d.CardDigest != cardDefinitionDigest(c) {
+			continue
+		}
+		active[cardID] = d
+	}
+	return active
+}
+
+func (s *snap) latestCompletionCandidate() (CompletionCandidate, bool) {
+	entity := "objective:" + s.obj.ID
+	for i := len(s.events) - 1; i >= 0; i-- {
+		ev := s.events[i]
+		if ev.Entity != entity || ev.Type != EventObjectiveCompletionCandidate {
+			continue
+		}
+		var c CompletionCandidate
+		if json.Unmarshal(ev.Data, &c) == nil && c.CandidateID != "" && c.QuestionID != "" && c.IntegrationSHA != "" {
+			return c, true
+		}
+	}
+	return CompletionCandidate{}, false
+}
+
+func (s *snap) hasIntegrationIntent(opID, candidateID string) bool {
+	entity := "objective:" + s.obj.ID
+	for i := len(s.events) - 1; i >= 0; i-- {
+		ev := s.events[i]
+		if ev.Entity != entity || ev.Type != EventObjectiveIntegrationIntent {
+			continue
+		}
+		var intent ObjectiveIntegrationIntent
+		if json.Unmarshal(ev.Data, &intent) == nil && intent.OperationID == opID && intent.CandidateID == candidateID {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordCompletionCardDisposition persists a human waive, exclude, or revoke event for a
+// failed/canceled card on an objective. Managed executors are forbidden from self-waiving.
+func RecordCompletionCardDisposition(ctx context.Context, db *store.Store, objectiveID, cardID, action, reason, actor string) (CompletionCardDisposition, error) {
+	if strings.TrimSpace(os.Getenv(proc.ManagedExecutorEnv)) != "" || strings.EqualFold(strings.TrimSpace(actor), "managed_executor") {
+		return CompletionCardDisposition{}, fmt.Errorf("managed executors cannot waive, exclude, or revoke card completion dispositions")
+	}
+	action = strings.ToLower(strings.TrimSpace(action))
+	if action != "waive" && action != "exclude" && action != "revoke" {
+		return CompletionCardDisposition{}, fmt.Errorf("invalid completion disposition action %q (want waive, exclude, or revoke)", action)
+	}
+	if strings.TrimSpace(objectiveID) == "" || strings.TrimSpace(cardID) == "" {
+		return CompletionCardDisposition{}, fmt.Errorf("objective id and card id are required")
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "operator"
+	}
+	var out CompletionCardDisposition
+	err := db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+		obj, err := db.GetObjective(tx, objectiveID)
+		if err != nil {
+			return err
+		}
+		card, err := db.GetCard(tx, cardID)
+		if err != nil {
+			return err
+		}
+		if card.Objective != obj.ID {
+			return fmt.Errorf("card %s belongs to objective %s, not %s", card.ID, card.Objective, obj.ID)
+		}
+		if action == "waive" || action == "exclude" {
+			if card.Status != model.CardFailed && card.Status != model.CardCanceled {
+				return fmt.Errorf("cannot %s card %s in status %s (must be failed or canceled)", action, card.ID, card.Status)
+			}
+		}
+		attempts, err := db.ListAttempts(tx, card.ID)
+		if err != nil {
+			return err
+		}
+		out = CompletionCardDisposition{
+			Version:        1,
+			DecisionID:     randomHexID("disp-"),
+			ObjectiveID:    obj.ID,
+			CardID:         card.ID,
+			Action:         action,
+			ExpectedStatus: string(card.Status),
+			AttemptID:      latestAttemptID(attempts),
+			CardDigest:     cardDefinitionDigest(card),
+			Reason:         strings.TrimSpace(reason),
+			Actor:          strings.TrimSpace(actor),
+		}
+		raw, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		return db.AppendEvent(tx, &model.Event{
+			Entity: "objective:" + obj.ID,
+			Type:   EventObjectiveCompletionCardDisposition,
+			Data:   raw,
+			TS:     clockFrom(tx),
+		})
+	})
+	return out, err
+}
+
+func completionScopeDigest(s *snap, integrationRef, scratch string, activeDisps map[string]CompletionCardDisposition, projCfg ProjectCompletionConfig) string {
+	type nodeScope struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	type cardScope struct {
+		ID        string   `json:"id"`
+		Status    string   `json:"status"`
+		Deps      []string `json:"deps"`
+		AttemptID string   `json:"attempt_id"`
+		Digest    string   `json:"digest"`
+	}
+	type dispScope struct {
+		CardID     string `json:"card_id"`
+		DecisionID string `json:"decision_id"`
+		Action     string `json:"action"`
+	}
+	nodes := make([]nodeScope, 0, len(s.nodes))
+	for _, n := range s.nodes {
+		nodes = append(nodes, nodeScope{ID: n.ID, Status: string(n.Status)})
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
+
+	cards := make([]cardScope, 0, len(s.cards))
+	for _, c := range s.cards {
+		deps := slices.Clone(c.Deps)
+		if deps == nil {
+			deps = []string{}
+		}
+		sort.Strings(deps)
+		cards = append(cards, cardScope{
+			ID:        c.ID,
+			Status:    string(c.Status),
+			Deps:      deps,
+			AttemptID: latestAttemptID(s.attempts[c.ID]),
+			Digest:    cardDefinitionDigest(c),
+		})
+	}
+	sort.Slice(cards, func(i, j int) bool { return cards[i].ID < cards[j].ID })
+
+	disps := make([]dispScope, 0, len(activeDisps))
+	for _, d := range activeDisps {
+		disps = append(disps, dispScope{CardID: d.CardID, DecisionID: d.DecisionID, Action: d.Action})
+	}
+	sort.Slice(disps, func(i, j int) bool { return disps[i].CardID < disps[j].CardID })
+
+	raw, _ := json.Marshal(struct {
+		Version          string      `json:"version"`
+		ObjectiveID      string      `json:"objective_id"`
+		ProjectID        string      `json:"project_id"`
+		Mode             string      `json:"mode"`
+		RepoPath         string      `json:"repo_path"`
+		IntegrationRef   string      `json:"integration_ref"`
+		IntegrationMode  string      `json:"integration_mode"`
+		PrimaryBranch    string      `json:"primary_branch"`
+		AcceptanceDigest string      `json:"acceptance_digest"`
+		EnvDigest        string      `json:"env_digest"`
+		Nodes            []nodeScope `json:"nodes"`
+		Cards            []cardScope `json:"cards"`
+		Dispositions     []dispScope `json:"dispositions"`
+	}{
+		Version:          "cardex-completion-scope-v1",
+		ObjectiveID:      s.obj.ID,
+		ProjectID:        s.obj.Project,
+		Mode:             string(s.obj.Mode),
+		RepoPath:         s.project.RepoPath,
+		IntegrationRef:   integrationRef,
+		IntegrationMode:  projCfg.Integration,
+		PrimaryBranch:    projCfg.PrimaryBranch,
+		AcceptanceDigest: acceptanceContractDigest(s.obj.Acceptance),
+		EnvDigest:        acceptanceEnvDigest(scratch),
+		Nodes:            nodes,
+		Cards:            cards,
+		Dispositions:     disps,
+	})
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func (st *step) completionCardDecision(card model.Card, disps map[string]CompletionCardDisposition) (eligible, excluded bool, err error) {
+	// The weekly ranking card stays on the active objective until it can run.
+	// It is not that objective's unfinished work.
+	if card.Kind == model.KindRanking && strings.HasPrefix(card.ID, "sch-ranking-") {
+		return true, true, nil
+	}
+	if completionSucceeded(card.Status) {
+		return true, false, nil
+	}
+	if card.Status == model.CardFailed || card.Status == model.CardCanceled {
+		if d, ok := disps[card.ID]; ok && (d.Action == "waive" || d.Action == "exclude") {
+			return true, d.Action == "exclude", nil
+		}
+		return false, false, nil
+	}
+	optional, err := st.optionalHeldComparison(card)
+	if err != nil || !optional {
+		return false, false, err
+	}
+	return true, true, nil
+}
+
 func (st *step) anyUnfinished() (bool, []string, error) {
+	disps := st.snap.activeCompletionDispositions()
 	var exempted []string
 	for _, card := range st.snap.cards {
-		// The weekly ranking card stays on the active objective until it can run.
-		// It is not that objective's unfinished work.
 		if card.Kind == model.KindRanking && strings.HasPrefix(card.ID, "sch-ranking-") {
 			continue
 		}
-		if completionTerminalCard(card.Status) {
-			continue
-		}
-		optional, err := st.optionalHeldComparison(card)
-		if err != nil || !optional {
+		eligible, excluded, err := st.completionCardDecision(card, disps)
+		if err != nil || !eligible {
 			return true, nil, err
 		}
-		exempted = append(exempted, card.ID)
+		if excluded && !card.StrictComparison() {
+			continue
+		}
+		if excluded {
+			exempted = append(exempted, card.ID)
+		}
 	}
 	return false, exempted, nil
 }
@@ -2568,12 +2957,12 @@ func (st *step) mergeIfApproved() error {
 	return st.finishObjectiveMerge()
 }
 
+func completionSucceeded(status model.CardStatus) bool {
+	return status == model.CardMerged || status == model.CardDone
+}
+
 func completionTerminalCard(status model.CardStatus) bool {
-	switch status {
-	case model.CardMerged, model.CardDone, model.CardFailed, model.CardCanceled:
-		return true
-	}
-	return false
+	return completionSucceeded(status)
 }
 
 func (st *step) finishObjectiveMerge() error {
@@ -2582,7 +2971,208 @@ func (st *step) finishObjectiveMerge() error {
 		return err
 	}
 	receipt := map[string]string{"branch": st.snap.obj.IntegrationBranch, "repo": st.snap.project.RepoPath}
-	return st.event("objective:"+st.snap.obj.ID, "merged_local", receipt)
+	return st.event("objective:"+st.snap.obj.ID, EventObjectiveMergedLocal, receipt)
+}
+
+func resolvePrimaryRef(ctx context.Context, repo, configured string) (string, error) {
+	name := strings.TrimSpace(configured)
+	if name != "" {
+		ref := name
+		if !strings.HasPrefix(ref, "refs/heads/") {
+			ref = "refs/heads/" + ref
+		}
+		if _, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", ref); err != nil {
+			return "", fmt.Errorf("primary branch %s not found: %w", ref, err)
+		}
+		return ref, nil
+	}
+	main, err := mainBranch(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	return "refs/heads/" + main, nil
+}
+
+func primaryBranchCheckedOut(ctx context.Context, repo, primaryRef string) (bool, error) {
+	out, err := acceptGit(ctx, repo, "worktree", "list", "--porcelain")
+	if err != nil {
+		return false, err
+	}
+	want := "branch " + primaryRef
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isGitAncestor(ctx context.Context, repo, ancestor, descendant string) (bool, error) {
+	cmd := exactAcceptanceGit(proc.WithExactGitObjects(ctx), repo, "merge-base", "--is-ancestor", ancestor, descendant)
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+func updateRefCAS(ctx context.Context, repo, ref, newOID, oldOID string) error {
+	out, err := git(ctx, repo, "update-ref", ref, newOID, oldOID)
+	if err != nil {
+		return fmt.Errorf("git update-ref %s %s %s failed: %s: %w", ref, newOID, oldOID, strings.TrimSpace(out), err)
+	}
+	return nil
+}
+
+func verifyOrdinaryCandidateReady(ctx context.Context, db *store.Store, home string, cfg Config, projCfg ProjectCompletionConfig, s *snap, cand CompletionCandidate, now time.Time) error {
+	if s.obj.Status != model.ObjectiveDoneCandidate {
+		return fmt.Errorf("objective %s is %s (must be done_candidate)", s.obj.ID, s.obj.Status)
+	}
+	if _, marked := s.comparisonCompletionReceipt(); marked {
+		return fmt.Errorf("objective %s is in comparison completion mode and cannot be manually confirmed via ordinary integration", s.obj.ID)
+	}
+	approvedQ := false
+	for _, q := range s.questions {
+		if q.ID == cand.QuestionID && q.Kind == model.QuestionDone && q.Objective == s.obj.ID && approved(q.Answer) {
+			approvedQ = true
+			break
+		}
+	}
+	if !approvedQ {
+		return fmt.Errorf("objective %s question %s is not approved", s.obj.ID, cand.QuestionID)
+	}
+	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: now}
+	if !st.allFrozen() {
+		return fmt.Errorf("objective %s nodes are not all frozen", s.obj.ID)
+	}
+	unfinished, excluded, err := st.anyUnfinished()
+	if err != nil {
+		return err
+	}
+	if unfinished || len(excluded) != 0 {
+		return fmt.Errorf("objective %s has unfinished or unwaived cards", s.obj.ID)
+	}
+	safe, err := st.comparisonCardsSafe(comparisonExemption{})
+	if err != nil {
+		return err
+	}
+	if !safe {
+		return fmt.Errorf("objective %s has unsafe comparison cards", s.obj.ID)
+	}
+	curRef := model.ComparisonIntegrationRef(s.obj.IntegrationBranch)
+	if cand.IntegrationRef != "" && curRef != cand.IntegrationRef {
+		return fmt.Errorf("objective %s integration ref changed from %s to %s since candidate %s was created", s.obj.ID, cand.IntegrationRef, curRef, cand.CandidateID)
+	}
+	scratch := st.acceptanceScratch()
+	curScope := completionScopeDigest(s, curRef, scratch, s.activeCompletionDispositions(), projCfg)
+	if curScope != cand.ScopeDigest {
+		return fmt.Errorf("objective %s scope digest changed since candidate %s was created", s.obj.ID, cand.CandidateID)
+	}
+	return nil
+}
+
+// ConfirmManualObjectiveIntegration verifies that the approved candidate SHA is an
+// ancestor of the current primary branch SHA (D-16) and atomically marks the objective
+// done with a merged_local receipt.
+func ConfirmManualObjectiveIntegration(ctx context.Context, db *store.Store, home, objectiveID, candidateID, actor string) (map[string]any, error) {
+	if strings.TrimSpace(os.Getenv(proc.ManagedExecutorEnv)) != "" || strings.EqualFold(strings.TrimSpace(actor), "managed_executor") {
+		return nil, fmt.Errorf("managed executors cannot confirm manual objective integration")
+	}
+	if strings.TrimSpace(objectiveID) == "" {
+		return nil, fmt.Errorf("objective id required")
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "operator"
+	}
+	now := clockFrom(ctx).UTC()
+	cfg := LoadConfig(home)
+	s, err := loadSnap(ctx, db, objectiveID)
+	if err != nil {
+		return nil, err
+	}
+	cand, ok := s.latestCompletionCandidate()
+	if !ok {
+		return nil, fmt.Errorf("objective %s has no completion candidate event to confirm", s.obj.ID)
+	}
+	if candidateID != "" && cand.CandidateID != candidateID {
+		return nil, fmt.Errorf("candidate %s does not match latest candidate %s", candidateID, cand.CandidateID)
+	}
+	projCfg := cfg.ObjectiveCompletionFor(s.obj.Project)
+	if err := verifyOrdinaryCandidateReady(ctx, db, home, cfg, projCfg, s, cand, now); err != nil {
+		return nil, err
+	}
+	if s.project.RepoPath == "" {
+		return nil, fmt.Errorf("objective %s project has no repo_path", s.obj.ID)
+	}
+	exactCtx := proc.WithExactGitObjects(ctx)
+	primaryRef := cand.PrimaryRef
+	if primaryRef == "" {
+		primaryRef, err = resolvePrimaryRef(exactCtx, s.project.RepoPath, projCfg.PrimaryBranch)
+		if err != nil {
+			return nil, err
+		}
+	}
+	primaryOut, err := acceptGit(exactCtx, s.project.RepoPath, "rev-parse", "--verify", "--quiet", primaryRef)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve primary ref %s: %w", primaryRef, err)
+	}
+	currentPrimarySHA := strings.TrimSpace(primaryOut)
+	anc, err := isGitAncestor(exactCtx, s.project.RepoPath, cand.IntegrationSHA, currentPrimarySHA)
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify ancestry: %w", err)
+	}
+	if !anc {
+		return nil, fmt.Errorf("approved SHA %s is not an ancestor of %s (%s)", cand.IntegrationSHA, primaryRef, currentPrimarySHA)
+	}
+	opID := randomHexID("manual-")
+	receipt := map[string]any{
+		"branch":          s.obj.IntegrationBranch,
+		"repo":            s.project.RepoPath,
+		"candidate_id":    cand.CandidateID,
+		"operation_id":    opID,
+		"integration_sha": cand.IntegrationSHA,
+		"primary_ref":     primaryRef,
+		"primary_sha":     currentPrimarySHA,
+		"manual":          true,
+		"actor":           actor,
+	}
+	err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+		fresh, err := loadSnap(tx, db, objectiveID)
+		if err != nil {
+			return err
+		}
+		latest, ok := fresh.latestCompletionCandidate()
+		if !ok || latest.CandidateID != cand.CandidateID {
+			return fmt.Errorf("objective %s candidate changed during confirmation", fresh.obj.ID)
+		}
+		freshCfg := LoadConfig(home)
+		freshProjCfg := freshCfg.ObjectiveCompletionFor(fresh.obj.Project)
+		if err := verifyOrdinaryCandidateReady(tx, db, home, freshCfg, freshProjCfg, fresh, latest, now); err != nil {
+			return err
+		}
+		fresh.obj.Status = model.ObjectiveDone
+		if err := db.UpdateObjective(tx, &fresh.obj); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(receipt)
+		if err != nil {
+			return err
+		}
+		return db.AppendEvent(tx, &model.Event{
+			Entity: "objective:" + fresh.obj.ID,
+			Type:   EventObjectiveMergedLocal,
+			Data:   raw,
+			TS:     clockFrom(tx),
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return receipt, nil
 }
 
 func approved(answer string) bool { return model.ComparisonApproved(answer) }
@@ -2594,7 +3184,8 @@ func acceptancePasses(ctx context.Context, repo, branch string, commands []strin
 	if repo == "" || branch == "" {
 		return false, nil
 	}
-	if _, err := acceptGit(ctx, repo, "rev-parse", "--verify", "--quiet", branch); err != nil {
+	gitCtx := proc.WithExactGitObjects(ctx)
+	if _, err := acceptGit(gitCtx, repo, "rev-parse", "--verify", "--quiet", branch); err != nil {
 		return false, nil
 	}
 	var parent string
@@ -2618,15 +3209,24 @@ func acceptancePasses(ctx context.Context, repo, branch string, commands []strin
 	}
 	defer cleanup()
 	dir := filepath.Join(parent, "wt")
-	if _, err := acceptGit(ctx, repo, "worktree", "add", "--detach", dir, branch); err != nil {
+	if _, err := acceptGit(gitCtx, repo, "worktree", "add", "--detach", dir, branch); err != nil {
 		return false, err
 	}
-	defer acceptGit(context.WithoutCancel(ctx), repo, "worktree", "remove", "--force", dir)
+	defer acceptGit(context.WithoutCancel(gitCtx), repo, "worktree", "remove", "--force", dir)
 	for _, command := range commands {
 		cmd := proc.Shell(ctx, command)
 		cmd.Dir = dir
-		cmd.Env = append(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, env)), "GIT_TERMINAL_PROMPT=0")
+		cmdEnv := proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, env))
+		if proc.ExactGitObjects(ctx) {
+			// Re-apply exact Git object isolation after AcceptanceEnv strips ambient GIT_*.
+			cmdEnv = append(proc.GitObjectScopeEnv(cmdEnv), "GIT_CONFIG_NOSYSTEM=1")
+		}
+		cmd.Env = append(cmdEnv, "GIT_TERMINAL_PROMPT=0")
+		prepareAcceptanceCmdGroup(cmd)
 		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
 			return false, nil
 		}
 	}

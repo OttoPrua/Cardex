@@ -22,9 +22,10 @@ func TestDegradedChannelKeepsOtherModels(t *testing.T) {
 		{ID: "neon", Model: "gemini-4-neon-high", Family: "gemini", Tiers: []model.Tier{model.TierT2}, Preference: 2},
 	}
 	rt, reason, err := Select(context.Background(), Request{
-		Card:        model.Card{Kind: model.KindDev, Tier: model.TierT2},
-		Channels:    channels,
-		Positioning: pos,
+		Card:           model.Card{Kind: model.KindDev, Tier: model.TierT2},
+		Channels:       channels,
+		Positioning:    pos,
+		ChannelBilling: map[string]string{"agy": string(BillingSubscription)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -47,9 +48,10 @@ func TestDegradedChannelKeepsOtherModels(t *testing.T) {
 
 	channels[0].LastError = ""
 	_, reason, err = Select(context.Background(), Request{
-		Card:        model.Card{Kind: model.KindDev, Tier: model.TierT2},
-		Channels:    channels,
-		Positioning: pos,
+		Card:           model.Card{Kind: model.KindDev, Tier: model.TierT2},
+		Channels:       channels,
+		Positioning:    pos,
+		ChannelBilling: map[string]string{"agy": string(BillingSubscription)},
 	})
 	if err == nil {
 		t.Fatal("manual degraded channel should still exclude every model")
@@ -93,10 +95,11 @@ func TestObjectiveChannelPinChecksReplacementModel(t *testing.T) {
 		{ID: "web", Model: "web-m", Family: "grok", Tiers: []model.Tier{model.TierT2}, Preference: 3, Capabilities: []string{"web"}},
 	}
 	rt, reason, err := Select(context.Background(), Request{
-		Card:        model.Card{Kind: model.KindResearch, Tier: model.TierT2, Requires: []string{"web"}},
-		Objective:   model.Objective{Channel: "agy"},
-		Channels:    channels,
-		Positioning: pos,
+		Card:           model.Card{Kind: model.KindResearch, Tier: model.TierT2, Requires: []string{"web"}},
+		Objective:      model.Objective{Channel: "agy"},
+		Channels:       channels,
+		Positioning:    pos,
+		ChannelBilling: map[string]string{"agy": string(BillingSubscription), "web": string(BillingSubscription)},
 	})
 	if err != nil {
 		t.Fatal(err)

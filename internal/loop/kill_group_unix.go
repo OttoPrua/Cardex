@@ -1,0 +1,22 @@
+//go:build !windows
+
+package loop
+
+import (
+	"os/exec"
+	"syscall"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/proc"
+)
+
+func prepareAcceptanceCmdGroup(cmd *exec.Cmd) {
+	proc.NewGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}

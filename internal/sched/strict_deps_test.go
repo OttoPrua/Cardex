@@ -142,7 +142,8 @@ func TestStrictSchedulerKeepsDeferredPreparationWithoutInventingPID(t *testing.T
 
 func TestStrictDependenciesChooseLocalDefaultWithoutClassifierSideAttempt(t *testing.T) {
 	ctx := t.Context()
-	home, db, _ := newHome(t)
+	home, db, repo := newHome(t)
+	_, obj := seedRepo(t, db, repo, "true")
 	addClassifierChannel(t, db)
 	r := New(home)
 	calls := 0
@@ -163,7 +164,7 @@ func TestStrictDependenciesChooseLocalDefaultWithoutClassifierSideAttempt(t *tes
 		{"strict-explicit", model.KindDev, model.TierT3, true, model.TierT3, model.TierNone, 0},
 		{"ordinary", model.KindDev, model.TierNone, false, model.TierT1, model.TierT1, 1},
 	} {
-		card := model.Card{ID: test.id, Kind: test.kind, Tier: test.configured, StrictDeps: test.strict, Status: model.CardReady}
+		card := model.Card{ID: test.id, Objective: obj, Kind: test.kind, Tier: test.configured, StrictDeps: test.strict, Status: model.CardReady}
 		if err := db.CreateCard(ctx, &card); err != nil {
 			t.Fatal(err)
 		}

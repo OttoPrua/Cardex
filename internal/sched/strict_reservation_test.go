@@ -279,6 +279,9 @@ func TestStrictNeverSpawnRetryReleasesExactPriorCheckout(t *testing.T) {
 	// mistaken lookup cannot read the operator's executor configuration.
 	isolateExecutorConfig(t)
 	home, db, card, _ := seedStrictAdmission(t)
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"cha":"subscription"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	fixture, executorDirs, sentinelLog := installIsolatedCodexFixture(t)
 	card.Channel, card.Sandbox = "cha", "off"
 	if err := db.UpdateCard(ctx, &card); err != nil {

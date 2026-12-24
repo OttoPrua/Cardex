@@ -41,6 +41,17 @@ type Store struct {
 	db                   *sql.DB
 	path                 string
 	singleShotProjection bool
+	lifecycleWake        func()
+}
+
+// SetLifecycleWake installs a non-blocking callback fired after a transaction
+// commits pending lifecycle outbox rows. It must be called once before the
+// store is used concurrently. When unset, PublishCardNote runs synchronously.
+func (s *Store) SetLifecycleWake(fn func()) {
+	if s == nil {
+		return
+	}
+	s.lifecycleWake = fn
 }
 
 // Open opens or creates the database at path and applies migrations.
@@ -56,11 +67,42 @@ func OpenForWrite(path string) (*Store, error) {
 }
 
 func open(path string, backupBeforeWrite bool) (*Store, error) {
-	return openWithSnapshot(path, backupBeforeWrite, (*Store).backup)
+	return openStore(path, backupBeforeWrite, false, nil)
 }
 
 func openWithSnapshot(path string, backupBeforeWrite bool, snapshot func(*Store, context.Context, string) error) (*Store, error) {
 	return openStore(path, backupBeforeWrite, false, snapshot)
+}
+
+// OpenForBackup opens an existing initialized database strictly for backup.
+// It validates config.json via roots.LoadChecked before opening SQLite, and
+// performs no migrations, journal-mode changes, or index DDL.
+func OpenForBackup(path string) (*Store, error) {
+	if err := refuseCardexHome(path); err != nil {
+		return nil, err
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := roots.LoadChecked(filepath.Dir(abs)); err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, errors.New("backup requires an initialized database")
+	}
+	dsn := sqliteURI(abs) + "?_pragma=busy_timeout(30000)&mode=ro"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+	return &Store{db: db, path: abs}, nil
 }
 
 // OpenTierUpgrade is the explicit, backup-backed upgrade entry point for an
@@ -71,8 +113,10 @@ func OpenTierUpgrade(path string) (*Store, error) {
 	} else if !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, errors.New("tier upgrade requires an initialized database")
 	}
-	return openStore(path, false, true, (*Store).backup)
+	return openStore(path, false, true, nil)
 }
+
+type migrationBackupFunc func(ctx context.Context, fromSchema, toSchema int, reason string) error
 
 func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*Store, context.Context, string) error) (*Store, error) {
 
@@ -86,6 +130,16 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return nil, err
 	}
+	var layout roots.Layout
+	if backupBeforeWrite || tierUpgrade {
+		var err error
+		layout, err = roots.LoadChecked(filepath.Dir(abs))
+		if err != nil {
+			return nil, fmt.Errorf("load config: %w", err)
+		}
+	} else {
+		layout = roots.Load(filepath.Dir(abs))
+	}
 	// SQLite can return SQLITE_BUSY immediately while the new file and WAL mode are created, before busy_timeout applies. Hold an exclusive lock across that setup.
 	lockPath := abs + ".lock"
 	unlock, err := lockExclusive(lockPath)
@@ -98,7 +152,7 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 		}
 	}()
 
-	backupDir := roots.Load(filepath.Dir(abs)).BackupsDir
+	backupDir := layout.BackupsDir
 	if tierUpgrade && backupDir == "" {
 		backupDir = filepath.Join(filepath.Dir(abs), "backups")
 	}
@@ -126,11 +180,16 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
 	s := &Store{db: db, path: abs}
-	var migrationBackup func(context.Context) error
+	var migrationBackup migrationBackupFunc
 	var backedUp bool
 	if backupDir != "" {
-		migrationBackup = func(ctx context.Context) error {
-			err := snapshot(s, ctx, backupDir)
+		migrationBackup = func(ctx context.Context, fromSchema, toSchema int, reason string) error {
+			var err error
+			if snapshot != nil {
+				err = snapshot(s, ctx, backupDir)
+			} else {
+				_, err = s.createBackup(ctx, backupDir, migrationBackupPrefix(fromSchema, toSchema, reason), time.Now().UTC(), systemBackupPersistence())
+			}
 			backedUp = err == nil
 			return err
 		}
@@ -143,9 +202,16 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	if backupBeforeWrite && backupDir != "" && !backedUp {
 		// A normal online backup does not need the exclusive setup lock
 		// or a SQLite write lock during copy, verification, or file sync.
+		// Release <abs>.lock before acquiring <abs>.backup.lock.
 		unlock()
 		unlock = nil
-		if err := snapshot(s, context.Background(), backupDir); err != nil {
+		var err error
+		if snapshot != nil {
+			err = snapshot(s, context.Background(), backupDir)
+		} else {
+			_, err = s.backupIfDue(context.Background(), backupDir, time.Now().UTC(), systemBackupPersistence())
+		}
+		if err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("backup before database write: %w", err)
 		}
@@ -182,6 +248,10 @@ func openStore(path string, backupBeforeWrite, tierUpgrade bool, snapshot func(*
 	if busy < 1000 {
 		_ = db.Close()
 		return nil, fmt.Errorf("busy_timeout=%d", busy)
+	}
+	if err := s.ensureV20Indexes(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	return s, nil
 }
@@ -416,6 +486,12 @@ func (s *Store) runTx(ctx context.Context, conn execer, fn func(context.Context)
 	if err := commit(); err != nil {
 		return err
 	}
+	if s.lifecycleWake != nil {
+		if len(immediate) != 0 || len(later) != 0 {
+			s.lifecycleWake()
+		}
+		return nil
+	}
 	publish := PublishCardNote
 	if publish == nil {
 		return nil
@@ -443,7 +519,7 @@ func (s *Store) q(ctx context.Context) execer {
 	return s.db
 }
 
-func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Context) error, tierUpgrade bool) error {
+func (s *Store) migrate(ctx context.Context, beforeMigration migrationBackupFunc, tierUpgrade bool) error {
 	// BEGIN IMMEDIATE takes the write lock before the version is read again, so a
 	// later opener skips DDL that an earlier opener already committed.
 	conn, err := s.db.Conn(ctx)
@@ -510,7 +586,13 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 		}
 	}
 	if (current < latestSchema || missingScratch || scratchOnlyV8 || missingStrictFence) && beforeMigration != nil {
-		if err := beforeMigration(ctx); err != nil {
+		reason := ""
+		if tierUpgrade {
+			reason = "tier"
+		} else if current == latestSchema && (missingScratch || scratchOnlyV8 || missingStrictFence) {
+			reason = "repair"
+		}
+		if err := beforeMigration(ctx, current, latestSchema, reason); err != nil {
 			return fmt.Errorf("backup before schema write: %w", err)
 		}
 	}
@@ -832,11 +914,44 @@ func (s *Store) migrate(ctx context.Context, beforeMigration func(context.Contex
 		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, attemptBudgetSchema, formatTime(time.Now())); err != nil {
 			return err
 		}
+		current = attemptBudgetSchema
+	}
+	if current >= attemptBudgetSchema {
+		if err := verifyAttemptBudgetSchema(ctx, conn); err != nil {
+			return err
+		}
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
 	committed = true
+	return nil
+}
+
+// verifyAttemptBudgetSchema confirms that a v20 database still carries the
+// strict attempt policy/reservation tables and the BEFORE INSERT enforcement
+// trigger. Missing objects are refused rather than silently rebuilt empty.
+func verifyAttemptBudgetSchema(ctx context.Context, conn *sql.Conn) error {
+	for _, table := range []string{"strict_attempt_policies", "strict_attempt_reservations"} {
+		var exists int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?`, table).Scan(&exists); err != nil {
+			return err
+		}
+		if exists != 1 {
+			return fmt.Errorf("database is missing required attempt budget table %q", table)
+		}
+	}
+	var triggerSQL sql.NullString
+	err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='require_strict_attempt_reservation'`).Scan(&triggerSQL)
+	if errors.Is(err, sql.ErrNoRows) || !triggerSQL.Valid {
+		return errors.New("database is missing required trigger require_strict_attempt_reservation")
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(strings.ToUpper(triggerSQL.String), "BEFORE INSERT ON ATTEMPTS") {
+		return errors.New("database trigger require_strict_attempt_reservation has unexpected definition")
+	}
 	return nil
 }
 

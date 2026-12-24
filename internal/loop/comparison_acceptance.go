@@ -194,6 +194,17 @@ func (st *step) prepareAcceptedComparison(approval model.Question) error {
 		if st.acceptanceRejectedAlready(approval.ID, current) {
 			return nil
 		}
+		if st.pendingComparisonTest != nil {
+			// Defer external checkout & acceptance commands until after this
+			// SQLite write transaction commits.
+			*st.pendingComparisonTest = &pendingComparisonRequalification{
+				approvalID: approval.ID,
+				pin:        current,
+				custody:    custody,
+				excluded:   excluded,
+			}
+			return nil
+		}
 		outcome, err := st.testComparisonAcceptance(current)
 		if err != nil {
 			return err

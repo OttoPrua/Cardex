@@ -154,16 +154,39 @@ func TestWrapAllowsWriteThroughSymlinkedChild(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	script := `mkdir -p "$LINK/sub" && echo relocated > "$LINK/sub/f"`
-	cmd := exec.Command("/bin/sh", "-c", script)
-	cmd.Env = append(os.Environ(), "LINK="+link)
-	wrapped, err := sandbox.Wrap(cmd, []string{inside})
+	// Default Wrap treats writable paths as FixedRoots: symlink child write must be denied.
+	denyCmd := exec.Command("/bin/sh", "-c", `mkdir -p "$LINK/sub" && echo bad > "$LINK/sub/f"`)
+	denyCmd.Env = append(os.Environ(), "LINK="+link)
+	denyWrapped, err := sandbox.Wrap(denyCmd, []string{inside})
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, runErr := wrapped.CombinedOutput()
+	if len(sandbox.Consume(denyWrapped)) != 0 {
+		t.Fatal("darwin wrap recorded an unexpected event")
+	}
+	if out, runErr := denyWrapped.CombinedOutput(); runErr == nil {
+		t.Fatalf("default Wrap unexpectedly allowed write through symlinked child: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "sub", "f")); !os.IsNotExist(err) {
+		t.Fatalf("unapproved symlink target was written: %v", err)
+	}
+
+	// WrapScoped with an explicit approved relocation allows the write.
+	allowCmd := exec.Command("/bin/sh", "-c", `mkdir -p "$LINK/sub" && echo relocated > "$LINK/sub/f"`)
+	allowCmd.Env = append(os.Environ(), "LINK="+link)
+	allowWrapped, err := sandbox.WrapScoped(allowCmd, sandbox.Scope{
+		RunnerRoots: []string{inside},
+		Relocations: []sandbox.Relocation{{Source: link, Target: outside}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sandbox.Consume(allowWrapped)) != 0 {
+		t.Fatal("darwin WrapScoped recorded an unexpected event")
+	}
+	out, runErr := allowWrapped.CombinedOutput()
 	if runErr != nil {
-		t.Fatalf("write through symlinked child failed: %v %s", runErr, out)
+		t.Fatalf("write through approved relocation failed: %v %s", runErr, out)
 	}
 	body, err := os.ReadFile(filepath.Join(outside, "sub", "f"))
 	if err != nil || string(body) != "relocated\n" {

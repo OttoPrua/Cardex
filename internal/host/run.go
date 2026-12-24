@@ -540,20 +540,33 @@ func run(ctx context.Context, home, attemptID string) error {
 		}()
 	}
 
-	writable := []string{attempt.Worktree}
-	if apiIsolated {
-		writable = append(writable, spec.ConfigDir)
-	} else {
-		writable = append(writable, r.WritablePaths()...)
+	scope := sandbox.Scope{
+		FixedRoots: []string{attempt.Worktree},
+		CardexHome: home,
 	}
 	if scratchDir != "" {
-		writable = append(writable, scratchDir)
+		scope.FixedRoots = append(scope.FixedRoots, scratchDir)
 	}
-	wrap := sandbox.Wrap
+	if apiIsolated {
+		scope.FixedRoots = append(scope.FixedRoots, spec.ConfigDir)
+	} else {
+		scope.RunnerRoots = r.WritablePaths()
+		approved, relErr := sandbox.LoadRelocations(home)
+		if relErr != nil {
+			closePipe(logWrite, logRead)
+			if copied != nil {
+				<-copied
+			}
+			return failStart(ctx, db, &attempt, relErr)
+		}
+		scope.Relocations = approved
+	}
+	var wrapped *exec.Cmd
 	if !strict && sandboxOff(ctx, db, card) {
-		wrap = func(c *exec.Cmd, _ []string) (*exec.Cmd, error) { return sandbox.Off(c) }
+		wrapped, err = sandbox.Off(cmd)
+	} else {
+		wrapped, err = sandbox.WrapScoped(cmd, scope)
 	}
-	wrapped, err := wrap(cmd, writable)
 	if err != nil {
 		closePipe(logWrite, logRead)
 		if copied != nil {
@@ -643,7 +656,7 @@ func run(ctx context.Context, home, attemptID string) error {
 			killGroup(pid)
 			_ = session.Wait()
 			_ = session.Master.Close()
-			return failStart(ctx, db, &attempt, err)
+			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		pr, pw := io.Pipe()
@@ -719,7 +732,7 @@ func run(ctx context.Context, home, attemptID string) error {
 			killGroup(pid)
 			_ = wrapped.Wait()
 			closePipe(logWrite, logRead)
-			return failStart(ctx, db, &attempt, err)
+			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		if logWrite != nil {
@@ -1127,6 +1140,10 @@ func finish(ctx context.Context, db *store.Store, attempt *model.Attempt, card m
 }
 
 func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cause error) error {
+	return failStartWithState(ctx, db, attempt, cause, false, "executor_start")
+}
+
+func failStartWithState(ctx context.Context, db *store.Store, attempt *model.Attempt, cause error, started bool, stage string) error {
 	if shot, err := db.SingleShot(ctx, attempt.Card); err == nil && shot.Enabled() && shot.HostClaimed {
 		return failSingleShotStart(ctx, db, attempt, cause)
 	}
@@ -1135,14 +1152,17 @@ func failStart(ctx context.Context, db *store.Store, attempt *model.Attempt, cau
 	code := 127
 	attempt.Exit = &code
 	attempt.EndedAt = time.Now().UTC()
+	attempt.ErrorClass = model.ErrorLaunchFailed
 	attempt.ErrorExcerpt = trimExcerpt(cause.Error())
 	if err := db.UpdateAttempt(pctx, attempt); err != nil {
 		return err
 	}
 	appendEvent(pctx, db, attempt.ID, "host_finish", map[string]any{
-		"exit":    code,
-		"error":   attempt.ErrorExcerpt,
-		"started": false,
+		"exit":        code,
+		"error":       attempt.ErrorExcerpt,
+		"started":     started,
+		"error_class": string(attempt.ErrorClass),
+		"stage":       stage,
 	})
 	return cause
 }
@@ -1282,11 +1302,11 @@ func (l *attemptLog) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	l.buf.Write(p)
 	if l.f != nil {
-		if _, err := l.f.Write(p); err != nil {
-			if l.err == nil {
-				l.err = err
-			}
-		} else if err := l.f.Sync(); err != nil && l.err == nil {
+		n, err := l.f.Write(p)
+		if err == nil && n != len(p) {
+			err = io.ErrShortWrite
+		}
+		if err != nil && l.err == nil {
 			l.err = err
 		}
 	}
@@ -1309,9 +1329,7 @@ func (l *attemptLog) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.f != nil {
-		if err := l.f.Close(); err != nil && l.err == nil {
-			l.err = err
-		}
+		l.err = errors.Join(l.err, l.f.Sync(), l.f.Close())
 		l.f = nil
 	}
 	return l.err

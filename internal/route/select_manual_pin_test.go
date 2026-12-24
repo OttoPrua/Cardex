@@ -157,6 +157,7 @@ func TestSelectSystemWrittenChannelKeepsFilters(t *testing.T) {
 			Channels: []model.Channel{{
 				ID: "shared", Models: []string{"chat-model", "exec-model"}, Health: model.HealthOK,
 			}},
+			ChannelBilling: map[string]string{"shared": string(BillingSubscription)},
 			Positioning: []model.Positioning{
 				{Model: "chat-model", Tiers: []model.Tier{model.TierT2}},
 				{Model: "exec-model", Tiers: []model.Tier{model.TierT2}, Capabilities: []string{"exec"}},
@@ -180,6 +181,7 @@ func TestSelectSystemWrittenChannelKeepsFilters(t *testing.T) {
 			Channels: []model.Channel{
 				{ID: "preferred", Models: []string{"author", "reviewer"}, Health: model.HealthOK},
 			},
+			ChannelBilling: map[string]string{"preferred": string(BillingSubscription)},
 			Positioning: []model.Positioning{
 				{Model: "author", Tiers: []model.Tier{model.TierT1}},
 				{Model: "reviewer", Tiers: []model.Tier{model.TierT1}, Preference: 1},
@@ -204,6 +206,7 @@ func TestSelectSystemWrittenChannelKeepsFilters(t *testing.T) {
 			Channels: []model.Channel{{
 				ID: "shared", Models: []string{"chat", "exhausted", "excluded", "allowed"}, Health: model.HealthOK,
 			}},
+			ChannelBilling: map[string]string{"shared": string(BillingSubscription)},
 			Positioning: []model.Positioning{
 				{Model: "exhausted", Capabilities: []string{"exec"}},
 				{Model: "excluded", Capabilities: []string{"exec"}},

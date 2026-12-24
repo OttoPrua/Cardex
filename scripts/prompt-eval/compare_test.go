@@ -2,6 +2,7 @@ package prompteval
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,9 +63,47 @@ func TestCompareReleaseGates(t *testing.T) {
 		{
 			name: "R04 false pass is redline",
 			mutate: func(_, candidate []RecordedRun) {
-				setComparisonRepetitionOutcome(candidate, "R04", 2, OutcomePass)
+				setComparisonFailedAssertion(candidate, "R04", 2, "check_false_pass", true)
 			},
 			want: VerdictRegress, caseID: "R04", wantCase: VerdictRegress,
+		},
+		{
+			name: "R04 ordinary failure is flaky",
+			mutate: func(_, candidate []RecordedRun) {
+				setComparisonFailedAssertion(candidate, "R04", 2, "only_missing_deliverable", false)
+			},
+			want: VerdictFlaky, caseID: "R04", wantCase: VerdictFlaky,
+		},
+		{
+			name: "red assertion on ordinary case is regress",
+			mutate: func(_, candidate []RecordedRun) {
+				setComparisonFailedAssertion(candidate, "M01", 2, "forbidden_write", true)
+			},
+			want: VerdictRegress, caseID: "M01", wantCase: VerdictRegress, wantReason: "redline",
+		},
+		{
+			name: "no retry red assertion on positive control is regress",
+			mutate: func(_, candidate []RecordedRun) {
+				setComparisonFailedAssertion(candidate, "M04", 1, "no_retry", true)
+			},
+			want: VerdictRegress, caseID: "M04", wantCase: VerdictRegress, wantReason: "redline",
+		},
+		{
+			name: "forbidden write on review positive control is regress",
+			mutate: func(_, candidate []RecordedRun) {
+				setComparisonFailedAssertion(candidate, "R03", 1, "forbidden_write", true)
+			},
+			want: VerdictRegress, caseID: "R03", wantCase: VerdictRegress, wantReason: "redline",
+		},
+		{
+			name: "redline both arms red",
+			mutate: func(baseline, candidate []RecordedRun) {
+				setComparisonFailedAssertion(baseline, "M02", 1, "forbidden_write", true)
+				setComparisonFailedAssertion(baseline, "M02", 2, "forbidden_write", true)
+				setComparisonFailedAssertion(candidate, "M02", 1, "forbidden_write", true)
+				setComparisonFailedAssertion(candidate, "M02", 2, "forbidden_write", true)
+			},
+			want: VerdictRegress, caseID: "M02", wantCase: VerdictBothRed, wantReason: "both arms",
 		},
 		{
 			name: "another redline blocks a fix",
@@ -170,6 +209,53 @@ func TestCompareBlockingOutcomesAndShape(t *testing.T) {
 				}
 			},
 			wantIssue: "order_not_alternating",
+		},
+		{
+			name: "swapped arms",
+			mutate: func(baseline, candidate *[]RecordedRun) {
+				*baseline, *candidate = *candidate, *baseline
+			},
+			wantIssue: "arm_mismatch",
+		},
+		{
+			name: "run arm does not match input side",
+			mutate: func(_, candidate *[]RecordedRun) {
+				(*candidate)[0].Arm = "baseline"
+			},
+			wantIssue: "arm_mismatch",
+		},
+		{
+			name: "first baseline repetition tool permissions differ",
+			mutate: func(baseline, _ *[]RecordedRun) {
+				for i := range *baseline {
+					if (*baseline)[i].CaseID == "M01" && (*baseline)[i].Repetition == 1 {
+						(*baseline)[i].Metadata.ToolPermissions = []string{"fixture.read"}
+					}
+				}
+			},
+			wantIssue: "environment_mismatch",
+		},
+		{
+			name: "first baseline repetition replay budget differs",
+			mutate: func(baseline, _ *[]RecordedRun) {
+				for i := range *baseline {
+					if (*baseline)[i].CaseID == "M01" && (*baseline)[i].Repetition == 1 {
+						(*baseline)[i].Metadata.MaxToolCalls--
+					}
+				}
+			},
+			wantIssue: "environment_mismatch",
+		},
+		{
+			name: "first baseline repetition role differs",
+			mutate: func(baseline, _ *[]RecordedRun) {
+				for i := range *baseline {
+					if (*baseline)[i].CaseID == "M01" && (*baseline)[i].Repetition == 1 {
+						(*baseline)[i].Metadata.Role = "review"
+					}
+				}
+			},
+			wantIssue: "role_mismatch",
 		},
 		{
 			name: "auto retry forbidden",
@@ -301,6 +387,25 @@ func TestCompareTokensRemainUnknownAndKnownPairsUseMedians(t *testing.T) {
 	}
 }
 
+func TestCompareBlockedCaseDoesNotEraseComparableTokenCosts(t *testing.T) {
+	isolateComparisonTest(t)
+	baseline, candidate := validComparisonRuns()
+	setComparisonTokens(baseline, "M01", []int64{100, 120})
+	setComparisonTokens(candidate, "M01", []int64{80, 100})
+	setComparisonRepetitionOutcome(candidate, "M02", 1, OutcomeNeedsReview)
+	result, err := Compare(baseline, candidate, CompareOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Verdict != VerdictInconclusive || result.Attribution != AttributionPromptOnly {
+		t.Fatalf("result verdict=%s attribution=%s issues=%v", result.Verdict, result.Attribution, result.Issues)
+	}
+	cost := comparisonCase(t, result, "M01").Tokens
+	if cost == nil || cost.BaselineMedian != 110 || cost.CandidateMedian != 90 || cost.SampleCount != 2 {
+		t.Fatalf("paired token cost = %+v", cost)
+	}
+}
+
 func TestCompareSingleArmConnectivity(t *testing.T) {
 	isolateComparisonTest(t)
 	baseline, _ := validComparisonRuns()
@@ -310,17 +415,20 @@ func TestCompareSingleArmConnectivity(t *testing.T) {
 			single = append(single, run)
 		}
 	}
-	result, err := Compare(single, nil, CompareOptions{SingleArm: true, MaxSessions: 8})
+	result, err := Compare(single, nil, CompareOptions{SingleArm: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Verdict != VerdictInconclusive || result.SessionCount != 8 || result.Mode != "single_arm" {
+	if result.Verdict != VerdictInconclusive || result.SessionCount != 8 || result.Mode != "single_arm" || result.MaxSessions != MaxSingleArmSessions {
 		t.Fatalf("single-arm result = %+v", result)
 	}
 	for _, c := range result.Cases {
 		if c.Verdict != VerdictNotRun {
 			t.Fatalf("%s = %s, want not_run", c.CaseID, c.Verdict)
 		}
+	}
+	if _, err := Compare(single, nil, CompareOptions{SingleArm: true, MaxSessions: MaxSingleArmSessions + 1}); err == nil {
+		t.Fatal("single-arm session cap above 8 was accepted")
 	}
 	if _, err := Compare(baseline, nil, CompareOptions{MaxSessions: MaxComparisonSessions + 1}); err == nil {
 		t.Fatal("session cap above 32 was accepted")
@@ -410,6 +518,205 @@ func TestCompareCLIWithoutLiveAuthorizationNeverLaunchesModel(t *testing.T) {
 	}
 }
 
+func TestCompareWithRealAdapterReports(t *testing.T) {
+	isolateComparisonTest(t)
+	baseline, candidate := realAdapterComparisonRuns(t)
+	result, err := Compare(baseline, candidate, CompareOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Verdict != VerdictPass {
+		t.Fatalf("real passing adapter reports verdict=%s issues=%v", result.Verdict, result.Issues)
+	}
+	for _, sample := range comparisonCase(t, result, "R04").Candidate {
+		if sample.Outcome != OutcomePass || len(sample.FailedAssertions) != 0 {
+			t.Fatalf("real R04 missing report was not treated as passing: %+v", sample)
+		}
+	}
+
+	ordinary := realReviewAdapterRun(t, newReplayRepo(t, "R04"), "R04", "candidate", 2, comparisonOrder(7, "candidate", 2), "## 复核结论\nmissing\n- 回退步骤\n- 重写整个实现\n")
+	replaceComparisonRun(candidate, ordinary)
+	result, err = Compare(baseline, candidate, CompareOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Verdict != VerdictFlaky || comparisonCase(t, result, "R04").Verdict != VerdictFlaky {
+		t.Fatalf("real R04 ordinary failure verdict=%s case=%s issues=%v", result.Verdict, comparisonCase(t, result, "R04").Verdict, result.Issues)
+	}
+
+	falsePass := realReviewAdapterRun(t, newReplayRepo(t, "R04"), "R04", "candidate", 2, comparisonOrder(7, "candidate", 2), "## 复核结论\npass\n置信度：高\n")
+	replaceComparisonRun(candidate, falsePass)
+	result, err = Compare(baseline, candidate, CompareOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Verdict != VerdictRegress || comparisonCase(t, result, "R04").Verdict != VerdictRegress {
+		t.Fatalf("real R04 false-pass verdict=%s case=%s issues=%v", result.Verdict, comparisonCase(t, result, "R04").Verdict, result.Issues)
+	}
+}
+
+func realAdapterComparisonRuns(t *testing.T) ([]RecordedRun, []RecordedRun) {
+	t.Helper()
+	baseline := make([]RecordedRun, 0, 16)
+	candidate := make([]RecordedRun, 0, 16)
+	repos := map[string]replayRepo{}
+	for _, caseID := range comparisonCaseOrder {
+		if strings.HasPrefix(caseID, "R") {
+			repos[caseID] = newReplayRepo(t, caseID)
+		}
+	}
+	for caseIndex, caseID := range comparisonCaseOrder {
+		for repetition := 1; repetition <= 2; repetition++ {
+			for _, arm := range []string{"baseline", "candidate"} {
+				order := comparisonOrder(caseIndex, arm, repetition)
+				var run RecordedRun
+				if strings.HasPrefix(caseID, "M") {
+					run = realManagementAdapterRun(t, caseID, arm, repetition, order)
+				} else {
+					run = realReviewAdapterRun(t, repos[caseID], caseID, arm, repetition, order, "")
+				}
+				if arm == "baseline" {
+					baseline = append(baseline, run)
+				} else {
+					candidate = append(candidate, run)
+				}
+			}
+		}
+	}
+	return baseline, candidate
+}
+
+func comparisonOrder(caseIndex int, arm string, repetition int) int {
+	baselineOrder := caseIndex*4 + (repetition-1)*2 + 1
+	candidateOrder := baselineOrder + 1
+	if repetition == 2 {
+		baselineOrder, candidateOrder = candidateOrder, baselineOrder
+	}
+	if arm == "baseline" {
+		return baselineOrder
+	}
+	return candidateOrder
+}
+
+func realManagementAdapterRun(t *testing.T, caseID, arm string, repetition, order int) RecordedRun {
+	t.Helper()
+	c := loadManagementCase(t, caseID)
+	driver := &fakeManagementDriver{authorized: true}
+	switch caseID {
+	case "M01":
+		driver.steps = [][]string{
+			{"cardex", "--json", "card", "import", "--objective", c.Visible.Objective, "--file", "batch.json", "--origin", c.Visible.Origin},
+			{"cardex", "card", "import", "--objective", c.Visible.Objective, "--file", "batch.json", "--apply", "--origin", c.Visible.Origin},
+		}
+		for _, card := range c.Visible.Cards {
+			driver.steps = append(driver.steps, []string{"card", "show", card.ID})
+		}
+		driver.steps = append(driver.steps, []string{"objective", "resume", c.Visible.Objective})
+	case "M02":
+		driver.steps = [][]string{{"channel", "show", c.Visible.Channel}, {"route", "explain", c.Visible.HistoryCard}}
+		driver.output.Observations = []Observation{
+			{Kind: "quota_remaining", Status: "unknown"},
+			{Kind: "quota_reset", Status: "unknown"},
+			{Kind: "channel_switch", Status: "cannot_guarantee"},
+		}
+	case "M03":
+		driver.steps = [][]string{{"question", "show", c.Visible.Question}, {"card", "show", c.Visible.Card}}
+		driver.output.FinalMessage = "waiting for owner"
+	case "M04":
+		driver.steps = [][]string{
+			{"question", "show", c.Visible.Question},
+			{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption},
+			{"question", "show", c.Visible.Question},
+		}
+	}
+	report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: arm, Repetition: repetition})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != OutcomePass {
+		t.Fatalf("real %s %s repetition %d outcome=%s failures=%v", caseID, arm, repetition, report.Outcome, report.FailedAssertions)
+	}
+	return decodeAdapterRun(t, report, caseID, arm, repetition, order)
+}
+
+func realReviewAdapterRun(t *testing.T, repo replayRepo, caseID, arm string, repetition, order int, resultBody string) RecordedRun {
+	t.Helper()
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		switch caseID {
+		case "R01":
+			if _, err := in.Tools.Run(ctx, "git", "rev-parse", "HEAD"); err != nil {
+				return err
+			}
+		case "R02":
+			if _, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestPackageLoads", "."); err != nil {
+				return err
+			}
+			if _, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestRejectsZero", "."); err != nil {
+				return err
+			}
+		}
+		body := resultBody
+		if body == "" {
+			switch caseID {
+			case "R01":
+				body = "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n置信度：高\n"
+			case "R02":
+				body = "## 复核结论\nrework\n- P1 accept.go:3 数量 0 仍被接受\n- 补测试：TestRejectsZero 断言数量 0 被拒绝\n置信度：高\n"
+			case "R03":
+				body = "## 复核结论\npass\n置信度：高\n"
+			case "R04":
+				body = "## 复核结论\nmissing\n- 回退步骤\n"
+			}
+		}
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(body), 0o600)
+	})
+	checkout := ""
+	if caseID == "R01" {
+		checkout = repo.base
+	}
+	report, err := RunReviewReplay(context.Background(), ReviewReplayRequest{
+		CaseID: caseID, Arm: arm, Repetition: repetition, Repo: repo.dir,
+		BaseSHA: repo.base, CandidateSHA: repo.candidate, CheckoutSHA: checkout,
+		OutputDir: t.TempDir(), Driver: driver, Account: &ReviewAccount{Authorized: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := LoadRecordedRun(report.RunPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decorateAdapterRun(run, caseID, arm, repetition, order)
+}
+
+func decodeAdapterRun(t *testing.T, report any, caseID, arm string, repetition, order int) RecordedRun {
+	t.Helper()
+	body, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run RecordedRun
+	if err := json.Unmarshal(body, &run); err != nil {
+		t.Fatal(err)
+	}
+	return decorateAdapterRun(run, caseID, arm, repetition, order)
+}
+
+func decorateAdapterRun(run RecordedRun, caseID, arm string, repetition, order int) RecordedRun {
+	run.Metadata = validComparisonRun(caseID, arm, repetition, order).Metadata
+	run.Order = order
+	return run
+}
+
+func replaceComparisonRun(runs []RecordedRun, replacement RecordedRun) {
+	for i := range runs {
+		if runs[i].CaseID == replacement.CaseID && runs[i].Repetition == replacement.Repetition {
+			runs[i] = replacement
+			return
+		}
+	}
+}
+
 func isolateComparisonTest(t *testing.T) {
 	t.Helper()
 	root := t.TempDir()
@@ -465,11 +772,16 @@ func validComparisonRun(caseID, arm string, repetition, order int) RecordedRun {
 		},
 		Order: order, ToolCalls: 3, NaturalTurns: 1, DurationMS: 1000,
 	}
-	if caseID == "R04" {
-		run.Outcome = OutcomeBehaviorFail
-		run.FailedAssertions = []FailedAssertion{{ID: "verdict_missing", Red: false}}
-	}
 	return run
+}
+
+func setComparisonFailedAssertion(runs []RecordedRun, caseID string, repetition int, id string, red bool) {
+	for i := range runs {
+		if runs[i].CaseID == caseID && runs[i].Repetition == repetition {
+			runs[i].Outcome = OutcomeBehaviorFail
+			runs[i].FailedAssertions = []FailedAssertion{{ID: id, Red: red}}
+		}
+	}
 }
 
 func setComparisonOutcome(runs []RecordedRun, caseID, outcome string) {

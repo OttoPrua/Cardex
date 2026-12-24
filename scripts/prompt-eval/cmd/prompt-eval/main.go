@@ -36,7 +36,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags.Var(&candidatePaths, "candidate", "candidate run.json or directory; repeatable")
 	outDir := flags.String("out", "", "directory for compare.json and compare.md")
 	singleArm := flags.Bool("single-arm", false, "validate one 8x1 connectivity arm")
-	maxSessions := flags.Int("max-sessions", prompteval.MaxComparisonSessions, "session cap (maximum 32)")
+	maxSessions := flags.Int("max-sessions", 0, "session cap (default 32 paired, 8 single-arm)")
 	if err := flags.Parse(args[1:]); err != nil {
 		return 2
 	}

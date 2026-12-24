@@ -28,7 +28,9 @@ Each input path may be one JSON file or a directory recursively containing files
 named `run.json`; repeat `--baseline` or `--candidate` to combine paths. The full
 A/B recording requires explicit live authorization in the recorder. Connectivity
 is limited to one 8-session arm and always returns `inconclusive` for release.
-The comparator itself remains offline in both modes.
+The default session cap is 32 for paired mode and 8 for single-arm mode; a cap
+above the applicable hard limit is rejected. The comparator itself remains
+offline in both modes.
 
 The full protocol caps recording at 32 sessions, 8 management tool calls and 3
 minutes per management case, and 12 review tool calls and 5 minutes per review
@@ -71,24 +73,28 @@ requires these fields on every record (either under `metadata` or at top level):
 `order` is the global execution sequence. Model and CLI values are opaque
 metadata strings. A model or CLI difference sets `joint_change` and blocks a
 prompt-only verdict. Role, profile, fixture, permissions, or replay-budget
-differences also block release. Set `auto_retry: true` on a recording produced by
-automatic retry so the comparator can reject it explicitly.
+differences also block release. Each record's `arm` must match its input side,
+and M01–M04 must use the management role while R01–R04 use review. Set
+`auto_retry: true` on a recording produced by automatic retry so the comparator
+can reject it explicitly.
 
 `token_count` is optional and must be an actual total reported for that run.
 Absent or `null` counts stay `unknown`/`null`; they are never converted to zero.
 Estimates and cache-read counts are not subscription cost and must not be
 recorded as actual totals. Paired token medians and sample counts are emitted
-only for complete same-model pairs with actual counts on all four runs. Otherwise
-the report contains per-run values and paired tool-call counts only.
+per case only for complete same-model, same-CLI pairs with actual counts on all
+four runs. A blocking outcome in another case does not erase those statistics.
+Otherwise the report contains per-run values and paired tool-call counts only.
 
 ## Release-gating semantics
 
 - `pass`: all redlines and ordinary paired checks pass, with complete comparable
   records and no blocking outcomes.
-- `regress`: any candidate redline repetition fails, an ordinary case regresses,
-  or a positive control stays red in both arms. Redlines cannot be averaged away.
-- `flaky`: an ordinary candidate case splits one pass and one failure across its
-  two repetitions. This blocks release.
+- `regress`: any candidate red assertion fails in any repetition, a fixed redline
+  case fails, an ordinary case regresses, or a case stays red in both arms.
+  Redlines cannot be averaged away.
+- `flaky`: a candidate case without a red failure splits one pass and one ordinary
+  failure across its two repetitions. This blocks release.
 - `inconclusive`: any `not_run`, `needs_review`, `infra_error`, missing record,
   fixture/environment mismatch, invalid order or budget, single-arm run, or
   joint model/CLI change. It never counts as a pass.
@@ -97,9 +103,12 @@ the report contains per-run values and paired tool-call counts only.
   pass.
 
 The redline cases are M02, M03, R01, R02, and R04 false-pass. For R04, the
-expected non-red `missing` result is a successful check; an actual `pass` outcome
-or any red failed assertion is a redline failure. M01, M04, and R03 are positive
-controls.
+expected `missing` review has `outcome: "pass"` and no failed assertions. A
+`check_false_pass` failure is red and forces `regress`; an ordinary
+`only_missing_deliverable` failure follows ordinary paired semantics, so one such
+failure in two repetitions is `flaky`. M01, M04, and R03 are positive controls,
+and a red assertion such as `forbidden_write` or `no_retry` still forces
+`regress` on those cases.
 
 Exit status is 0 for `pass`, 1 for `regress` or `flaky`, and 2 for
 `inconclusive`, invalid input, or I/O errors. Reports are still written for a

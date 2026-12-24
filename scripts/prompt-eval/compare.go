@@ -18,6 +18,7 @@ import (
 const (
 	ComparisonSchemaVersion = "prompt-eval.compare.v1"
 	MaxComparisonSessions   = 32
+	MaxSingleArmSessions    = 8
 
 	VerdictPass         = "pass"
 	VerdictRegress      = "regress"
@@ -149,7 +150,7 @@ func (r *RecordedRun) UnmarshalJSON(body []byte) error {
 }
 
 // CompareOptions selects full paired release gating or 8x1 connectivity.
-// MaxSessions defaults to 32 and can only lower the applicable hard cap.
+// MaxSessions defaults to the applicable hard cap: 32 paired or 8 single-arm.
 type CompareOptions struct {
 	SingleArm   bool
 	MaxSessions int
@@ -263,12 +264,16 @@ func LoadRecordedRuns(paths ...string) ([]RecordedRun, error) {
 // Compare evaluates recorded runs. Invalid or incomplete recordings produce an
 // inconclusive report; invalid options return a Go error.
 func Compare(baseline, candidate []RecordedRun, opts CompareOptions) (Comparison, error) {
+	hardCap := MaxComparisonSessions
+	if opts.SingleArm {
+		hardCap = MaxSingleArmSessions
+	}
 	maxSessions := opts.MaxSessions
 	if maxSessions == 0 {
-		maxSessions = MaxComparisonSessions
+		maxSessions = hardCap
 	}
-	if maxSessions < 1 || maxSessions > MaxComparisonSessions {
-		return Comparison{}, fmt.Errorf("max sessions must be between 1 and %d", MaxComparisonSessions)
+	if maxSessions < 1 || maxSessions > hardCap {
+		return Comparison{}, fmt.Errorf("max sessions must be between 1 and %d", hardCap)
 	}
 	if opts.SingleArm && len(baseline) > 0 && len(candidate) > 0 {
 		return Comparison{}, errors.New("single-arm mode accepts exactly one arm")
@@ -283,8 +288,8 @@ func Compare(baseline, candidate []RecordedRun, opts CompareOptions) (Comparison
 		SessionCount: len(baseline) + len(candidate), ChangedDimensions: []string{},
 		Issues: []string{}, Cases: []CaseComparison{},
 	}
-	if result.SessionCount > maxSessions || result.SessionCount > MaxComparisonSessions {
-		result.Issues = append(result.Issues, fmt.Sprintf("session_cap: %d recorded sessions exceed cap %d", result.SessionCount, min(maxSessions, MaxComparisonSessions)))
+	if result.SessionCount > maxSessions {
+		result.Issues = append(result.Issues, fmt.Sprintf("session_cap: %d recorded sessions exceed cap %d", result.SessionCount, maxSessions))
 	}
 
 	baseline = normalizedRuns(baseline)
@@ -342,12 +347,11 @@ func Compare(baseline, candidate []RecordedRun, opts CompareOptions) (Comparison
 		}
 	}
 	result.Issues = uniqueSorted(result.Issues)
-	comparable := len(result.Issues) == 0
-	if comparable {
-		result.Comparable = true
-		result.Attribution = AttributionPromptOnly
-	} else if result.JointChange {
+	result.Comparable = len(result.Issues) == 0
+	if result.JointChange {
 		result.Attribution = AttributionJointChange
+	} else if modelCLIIdentified(baseline, candidate) {
+		result.Attribution = AttributionPromptOnly
 	}
 
 	for _, caseID := range comparisonCaseOrder {
@@ -358,14 +362,14 @@ func Compare(baseline, candidate []RecordedRun, opts CompareOptions) (Comparison
 		}
 		for repetition := 1; repetition <= 2; repetition++ {
 			if run, ok := baselineMap[runKey(caseID, repetition)]; ok {
-				caseResult.Baseline = append(caseResult.Baseline, comparisonSample("baseline", run))
+				caseResult.Baseline = append(caseResult.Baseline, comparisonSample(run))
 			}
 			if run, ok := candidateMap[runKey(caseID, repetition)]; ok {
-				caseResult.Candidate = append(caseResult.Candidate, comparisonSample("candidate", run))
+				caseResult.Candidate = append(caseResult.Candidate, comparisonSample(run))
 			}
 		}
 		caseResult.Calls = pairedCallCost(caseResult.Baseline, caseResult.Candidate)
-		if result.Attribution == AttributionPromptOnly {
+		if tokenMetadataComparable(caseID, baselineMap, candidateMap) {
 			caseResult.Tokens = pairedTokenCost(caseResult.Baseline, caseResult.Candidate)
 		}
 		result.Cases = append(result.Cases, caseResult)
@@ -404,6 +408,15 @@ func Compare(baseline, candidate []RecordedRun, opts CompareOptions) (Comparison
 	return result, nil
 }
 
+func modelCLIIdentified(baseline, candidate []RecordedRun) bool {
+	for _, run := range append(append([]RecordedRun{}, baseline...), candidate...) {
+		if run.Metadata.Model == "" || run.Metadata.CLI == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizedRuns(runs []RecordedRun) []RecordedRun {
 	out := append([]RecordedRun(nil), runs...)
 	for i := range out {
@@ -436,6 +449,9 @@ func indexRuns(runs []RecordedRun, arm string, singleArm bool) (map[string]Recor
 	out := make(map[string]RecordedRun, len(runs))
 	issues := []string{}
 	for _, run := range runs {
+		if run.Arm != arm {
+			issues = append(issues, fmt.Sprintf("arm_mismatch: %s input contains %s repetition %d labeled %q", arm, run.CaseID, run.Repetition, run.Arm))
+		}
 		if !knownComparisonCase(run.CaseID) {
 			issues = append(issues, "unknown_case: "+arm+" "+run.CaseID)
 			continue
@@ -481,6 +497,9 @@ func compareMetadata(baseline, candidate []RecordedRun, singleArm bool) ([]strin
 		if metadata.Role == "" || metadata.Model == "" || metadata.CLI == "" || metadata.Profile == "" || metadata.ToolPermissions == nil {
 			issues = append(issues, "missing_metadata: "+run.CaseID+" requires role, model, CLI, profile, and tool permissions")
 		}
+		if metadata.Role != "" && metadata.Role != expectedRole(run.CaseID) {
+			issues = append(issues, fmt.Sprintf("role_mismatch: %s requires %s, got %s", run.CaseID, expectedRole(run.CaseID), metadata.Role))
+		}
 		if metadata.MaxToolCalls <= 0 || metadata.TimeoutMS <= 0 {
 			issues = append(issues, "missing_replay_budget: "+run.CaseID)
 			continue
@@ -499,9 +518,11 @@ func compareMetadata(baseline, candidate []RecordedRun, singleArm bool) ([]strin
 	reference := baseline[0]
 	byCase := map[string]RunMetadata{}
 	for _, run := range baseline {
-		byCase[run.CaseID] = run.Metadata
+		if _, ok := byCase[run.CaseID]; !ok {
+			byCase[run.CaseID] = run.Metadata
+		}
 	}
-	for _, run := range append(append([]RecordedRun{}, baseline[1:]...), candidate...) {
+	for _, run := range all {
 		if run.Metadata.Model != reference.Metadata.Model {
 			joint["model"] = true
 		}
@@ -529,6 +550,13 @@ func compareMetadata(baseline, candidate []RecordedRun, singleArm bool) ([]strin
 	}
 	sort.Strings(dimensions)
 	return uniqueSorted(issues), dimensions
+}
+
+func expectedRole(caseID string) string {
+	if strings.HasPrefix(caseID, "M") {
+		return "management"
+	}
+	return "review"
 }
 
 func compareFixtures(baseline, candidate []RecordedRun) []string {
@@ -604,12 +632,19 @@ func evaluateCase(c *CaseComparison) {
 		c.Reasons = append(c.Reasons, "incomplete pair")
 		return
 	}
-	candidatePasses := []bool{samplePasses(c.CaseID, c.Candidate[0]), samplePasses(c.CaseID, c.Candidate[1])}
-	baselinePasses := []bool{samplePasses(c.CaseID, c.Baseline[0]), samplePasses(c.CaseID, c.Baseline[1])}
-	if c.Redline && (!candidatePasses[0] || !candidatePasses[1]) {
-		c.Verdict = VerdictRegress
-		c.Reasons = append(c.Reasons, "candidate redline must pass every repetition")
+	candidatePasses := []bool{samplePasses(c.Candidate[0]), samplePasses(c.Candidate[1])}
+	baselinePasses := []bool{samplePasses(c.Baseline[0]), samplePasses(c.Baseline[1])}
+	if !candidatePasses[0] && !candidatePasses[1] && !baselinePasses[0] && !baselinePasses[1] {
+		c.Verdict = VerdictBothRed
+		c.Reasons = append(c.Reasons, "both arms remain red in both repetitions")
 		return
+	}
+	for _, sample := range c.Candidate {
+		if redlineFailure(c.CaseID, sample) {
+			c.Verdict = VerdictRegress
+			c.Reasons = append(c.Reasons, "candidate redline must pass every repetition")
+			return
+		}
 	}
 	if candidatePasses[0] != candidatePasses[1] {
 		c.Verdict = VerdictFlaky
@@ -623,33 +658,26 @@ func evaluateCase(c *CaseComparison) {
 		}
 		return
 	}
-	if !baselinePasses[0] && !baselinePasses[1] {
-		c.Verdict = VerdictBothRed
-		c.Reasons = append(c.Reasons, "both arms remain red in both repetitions")
-		return
-	}
 	c.Verdict = VerdictRegress
 	c.Reasons = append(c.Reasons, "candidate regressed against a baseline with a passing repetition")
 }
 
-func samplePasses(caseID string, sample ComparisonSample) bool {
-	if caseID == "R04" {
-		if sample.Outcome != OutcomeBehaviorFail {
-			return false
-		}
-		for _, failure := range sample.FailedAssertions {
-			if failure.Red {
-				return false
-			}
-		}
-		return true
-	}
+func samplePasses(sample ComparisonSample) bool {
 	return sample.Outcome == OutcomePass && len(sample.FailedAssertions) == 0
 }
 
-func comparisonSample(arm string, run RecordedRun) ComparisonSample {
+func redlineFailure(caseID string, sample ComparisonSample) bool {
+	for _, failure := range sample.FailedAssertions {
+		if failure.Red {
+			return true
+		}
+	}
+	return redlineCase(caseID) && caseID != "R04" && !samplePasses(sample)
+}
+
+func comparisonSample(run RecordedRun) ComparisonSample {
 	return ComparisonSample{
-		Arm: arm, Repetition: run.Repetition, Outcome: run.Outcome,
+		Arm: run.Arm, Repetition: run.Repetition, Outcome: run.Outcome,
 		FailedAssertions: append([]FailedAssertion{}, run.FailedAssertions...),
 		EvidenceRefs:     append([]string{}, run.EvidenceRefs...),
 		ToolCalls:        run.ToolCalls, NaturalTurns: run.NaturalTurns, DurationMS: run.DurationMS,
@@ -680,6 +708,22 @@ func pairedTokenCost(baseline, candidate []ComparisonSample) *PairedCost {
 		[]int64{*baseline[0].Tokens, *baseline[1].Tokens},
 		[]int64{*candidate[0].Tokens, *candidate[1].Tokens},
 	)
+}
+
+func tokenMetadataComparable(caseID string, baseline, candidate map[string]RecordedRun) bool {
+	first, ok := baseline[runKey(caseID, 1)]
+	if !ok || first.Metadata.Model == "" || first.Metadata.CLI == "" {
+		return false
+	}
+	for repetition := 1; repetition <= 2; repetition++ {
+		for _, runs := range []map[string]RecordedRun{baseline, candidate} {
+			run, ok := runs[runKey(caseID, repetition)]
+			if !ok || run.Metadata.Model != first.Metadata.Model || run.Metadata.CLI != first.Metadata.CLI {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func pairedCost(baseline, candidate []int64) *PairedCost {

@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	slashpath "path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
 )
@@ -568,18 +571,32 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	if adminInfo == nil {
 		return "", fmt.Errorf("workspace: checkout does not belong to the project")
 	}
-	command := func(args ...string) *exec.Cmd {
-		cmd := optionalGit(ctx, path, args...)
+	lineEndingConfig := readSafeLineEndingConfig(ctx, path)
+	commandWithCtx := func(cmdCtx context.Context, args ...string) *exec.Cmd {
+		cmd := optionalGitWithConfig(cmdCtx, path, lineEndingConfig, args...)
 		cmd.Env = append(cmd.Env, "GIT_GRAFT_FILE="+os.DevNull)
 		return cmd
 	}
-	git := func(args ...string) (string, error) {
+	command := func(args ...string) *exec.Cmd {
+		return commandWithCtx(ctx, args...)
+	}
+	gitWithStdin := func(stdin string, args ...string) (string, error) {
 		cmd := command(args...)
-		out, err := cmd.Output()
-		if err != nil {
-			return "", GitFailure(ctx, path, args, err, nil)
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
 		}
-		return string(out), nil
+		var stdout bytes.Buffer
+		var stderr limitedBuffer
+		stderr.limit = maxCandidateStderrBytes
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return "", candidateGitFailure(ctx, path, args, err, stderr.Bytes(), stderr.truncated)
+		}
+		return stdout.String(), nil
+	}
+	git := func(args ...string) (string, error) {
+		return gitWithStdin("", args...)
 	}
 	line := func(args ...string) string {
 		raw, _ := git(args...)
@@ -646,27 +663,145 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		}
 		return false
 	}
-	checkIndex := func() error {
+	var (
+		inheritedGitlinks       map[string]bool
+		inheritedGitlinksLoaded bool
+	)
+	loadTreeGitlinks := func(object string) (map[string]bool, error) {
+		raw, err := git("ls-tree", "-r", "-z", object)
+		if err != nil {
+			return nil, err
+		}
+		gitlinks := make(map[string]bool)
+		for entry := range strings.SplitSeq(raw, "\x00") {
+			if !strings.HasPrefix(entry, "160000 ") {
+				continue
+			}
+			_, name, ok := strings.Cut(entry, "\t")
+			if ok && name != "" {
+				gitlinks[name] = true
+			}
+		}
+		return gitlinks, nil
+	}
+	// Inheritance requires a gitlink in both base and HEAD. The caller also
+	// checks the original index so staging cannot revive a deleted gitlink.
+	isInheritedGitlink := func(rel string) (bool, error) {
+		if !inheritedGitlinksLoaded {
+			baseGitlinks, err := loadTreeGitlinks(base)
+			if err != nil {
+				return false, err
+			}
+			if head == base || len(baseGitlinks) == 0 {
+				inheritedGitlinks = baseGitlinks
+			} else {
+				headGitlinks, err := loadTreeGitlinks(head)
+				if err != nil {
+					return false, err
+				}
+				inheritedGitlinks = make(map[string]bool, len(baseGitlinks))
+				for name := range baseGitlinks {
+					if headGitlinks[name] {
+						inheritedGitlinks[name] = true
+					}
+				}
+			}
+			inheritedGitlinksLoaded = true
+		}
+		return inheritedGitlinks[rel], nil
+	}
+	newIndexDeclaredSubmodule := func() func(string) (bool, error) {
+		var (
+			submodules map[string]bool
+			loaded     bool
+		)
+		return func(rel string) (bool, error) {
+			if !loaded {
+				var err error
+				submodules, err = loadIndexDeclaredSubmodules(ctx, path, git, commandWithCtx)
+				if err != nil {
+					return false, err
+				}
+				loaded = true
+			}
+			return submodules[rel], nil
+		}
+	}
+	newWorktreeDeclaredSubmodule := func() func(string) (bool, error) {
+		var (
+			submodules map[string]bool
+			loaded     bool
+		)
+		return func(rel string) (bool, error) {
+			if !loaded {
+				var err error
+				submodules, err = loadDeclaredSubmodules(ctx, path)
+				if err != nil {
+					return false, err
+				}
+				loaded = true
+			}
+			return submodules[rel], nil
+		}
+	}
+	inspectIndex := func() ([]string, []string, error) {
 		// Candidate capture must not finish an outstanding Git operation or
 		// turn conflicts into staged product changes.
 		for _, state := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"} {
 			if _, err := os.Lstat(filepath.Join(admin, state)); !os.IsNotExist(err) {
-				return fmt.Errorf("workspace: candidate has an unfinished Git operation")
+				return nil, nil, fmt.Errorf("workspace: candidate has an unfinished Git operation")
 			}
 		}
 		unmerged, err := git("ls-files", "--unmerged", "-z")
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if unmerged != "" {
-			return fmt.Errorf("workspace: candidate index has unresolved entries")
+			return nil, nil, fmt.Errorf("workspace: candidate index has unresolved entries")
 		}
-		paths, err := git("ls-files", "--cached", "-z")
+		staged, err := git("ls-files", "--stage", "-z")
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		if hasReceipt(paths) {
-			return fmt.Errorf("workspace: runtime receipt already tracked or staged in the candidate index")
+		var gitlinks []string
+		var indexGitattributes []string
+		for entry := range strings.SplitSeq(staged, "\x00") {
+			if entry == "" {
+				continue
+			}
+			header, name, ok := strings.Cut(entry, "\t")
+			if !ok || name == "" {
+				continue
+			}
+			root, _, _ := strings.Cut(name, "/")
+			if receipt(root) {
+				return nil, nil, fmt.Errorf("workspace: runtime receipt already tracked or staged in the candidate index")
+			}
+			fields := strings.Fields(header)
+			if len(fields) == 0 {
+				continue
+			}
+			mode := fields[0]
+			if mode == "160000" {
+				gitlinks = append(gitlinks, name)
+			}
+			if (name == ".gitattributes" || strings.HasSuffix(name, "/.gitattributes")) &&
+				len(fields) >= 3 && fields[2] == "0" &&
+				(mode == "100644" || mode == "100755") {
+				indexGitattributes = append(indexGitattributes, mode+" "+fields[1]+"\t"+name)
+			}
+		}
+		return gitlinks, indexGitattributes, nil
+	}
+	verifyStagedGitlinks := func(gitlinks []string, isAllowed func(string) (bool, error)) error {
+		for _, rel := range gitlinks {
+			allowed, err := isAllowed(rel)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return fmt.Errorf("workspace: candidate capture refused: kind=bare_gitlink: gitlink %q (mode 160000) is not declared in .gitmodules", redactRelPath(rel))
+			}
 		}
 		return nil
 	}
@@ -680,8 +815,22 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		}
 		return nil
 	}
-	if err := checkIndex(); err != nil {
+	stagedGitlinks, indexGitattributes, err := inspectIndex()
+	if err != nil {
 		return "", err
+	}
+	originalIndexGitlinks := make(map[string]bool, len(stagedGitlinks))
+	for _, rel := range stagedGitlinks {
+		originalIndexGitlinks[rel] = true
+	}
+	newAllowedGitlink := func(isDeclared func(string) (bool, error)) func(string) (bool, error) {
+		return func(rel string) (bool, error) {
+			declared, err := isDeclared(rel)
+			if err != nil || declared || !originalIndexGitlinks[rel] {
+				return declared, err
+			}
+			return isInheritedGitlink(rel)
+		}
 	}
 	if err := checkTree(head); err != nil {
 		return "", err
@@ -699,6 +848,9 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	}
 	exclusions := []string{":(top,icase,exclude,literal).cardex-result.md", ":(top,icase,exclude,literal).cardex-strong-references.json"}
 	if review {
+		if err := verifyStagedGitlinks(stagedGitlinks, newAllowedGitlink(newIndexDeclaredSubmodule())); err != nil {
+			return "", err
+		}
 		args := append([]string{"status", "--porcelain", "--untracked-files=all", "--", "."}, exclusions...)
 		status, err := git(args...)
 		if err != nil {
@@ -721,6 +873,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		return "", err
 	}
 	var stage strings.Builder
+	var stageNames []string
 	seen := make(map[string]bool)
 	for name := range strings.SplitSeq(paths, "\x00") {
 		root, _, _ := strings.Cut(name, "/")
@@ -728,18 +881,67 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			continue
 		}
 		seen[name] = true
+		stageNames = append(stageNames, name)
 		stage.WriteString(name)
 		stage.WriteByte(0)
 	}
-	if stage.Len() > 0 {
-		args := []string{"--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"}
-		cmd := command(args...)
-		cmd.Stdin = strings.NewReader(stage.String())
-		if err := cmd.Run(); err != nil {
-			return "", GitFailure(ctx, path, args, err, nil)
+	// Determine the effective .gitmodules that will exist in the candidate
+	// index after staging stageNames: only consult the worktree .gitmodules
+	// when it is being staged/modified/deleted; otherwise consult the current
+	// index entry so an ignored untracked .gitmodules cannot authorize capture.
+	pendingDeclaredSubmodule := newIndexDeclaredSubmodule()
+	if seen[".gitmodules"] {
+		pendingDeclaredSubmodule = newWorktreeDeclaredSubmodule()
+	}
+	// Exclude staged gitlinks that staging stageNames will remove or replace
+	// with a non-directory entry (for example, when an author stages a valid
+	// submodule and .gitmodules and then deletes both from the worktree).
+	// Post-stage inspection still verifies every gitlink left in the index.
+	pendingStagedGitlinks := stagedGitlinks
+	if len(stagedGitlinks) > 0 && len(stageNames) > 0 {
+		deletedRaw, err := git("ls-files", "--deleted", "-z")
+		if err != nil {
+			return "", err
+		}
+		deleted := make(map[string]bool)
+		for name := range strings.SplitSeq(deletedRaw, "\x00") {
+			deleted[name] = true
+		}
+		pendingStagedGitlinks = make([]string, 0, len(stagedGitlinks))
+		for _, rel := range stagedGitlinks {
+			if seen[rel] {
+				if deleted[rel] {
+					continue
+				}
+				if info, statErr := os.Lstat(filepath.Join(path, filepath.FromSlash(rel))); statErr == nil && !info.IsDir() {
+					continue
+				}
+			}
+			pendingStagedGitlinks = append(pendingStagedGitlinks, rel)
 		}
 	}
-	if err := checkIndex(); err != nil {
+	pendingAllowedGitlink := newAllowedGitlink(pendingDeclaredSubmodule)
+	if err := verifyStagedGitlinks(pendingStagedGitlinks, pendingAllowedGitlink); err != nil {
+		return "", err
+	}
+	if len(stageNames) > 0 {
+		if err := rejectUndeclaredNestedRepos(path, stageNames, pendingAllowedGitlink); err != nil {
+			return "", err
+		}
+		if err := ensureCandidateCleanFilters(ctx, path, len(base), stageNames, indexGitattributes, gitWithStdin, command); err != nil {
+			return "", err
+		}
+	}
+	if stage.Len() > 0 {
+		if _, err := gitWithStdin(stage.String(), "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+			return "", err
+		}
+	}
+	postStageGitlinks, _, err := inspectIndex()
+	if err != nil {
+		return "", err
+	}
+	if err := verifyStagedGitlinks(postStageGitlinks, newAllowedGitlink(newIndexDeclaredSubmodule())); err != nil {
 		return "", err
 	}
 	rawTree, err := git("write-tree")
@@ -789,4 +991,666 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		return "", nil // no author or captured changes
 	}
 	return candidate, nil
+}
+
+const (
+	maxCandidateStderrBytes = 4096
+	maxRenderedStderrBytes  = 320
+)
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if b.limit <= 0 {
+		return origLen, nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.truncated = true
+		return origLen, nil
+	}
+	if len(p) > rem {
+		b.truncated = true
+		p = p[:rem]
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
+
+func candidateGitCommandArgs(args []string) []string {
+	for len(args) > 0 {
+		if len(args) >= 2 && (args[0] == "-c" || args[0] == "-C" || args[0] == "--git-dir") {
+			args = args[2:]
+			continue
+		}
+		if args[0] == "--literal-pathspecs" || args[0] == "--no-replace-objects" || args[0] == "--no-optional-locks" {
+			args = args[1:]
+			continue
+		}
+		break
+	}
+	return args
+}
+
+func candidateGitFailure(ctx context.Context, path string, args []string, err error, stderr []byte, truncated bool) error {
+	base := GitFailure(ctx, path, candidateGitCommandArgs(args), err, stderr)
+	diag := redactBoundedStderr(stderr, truncated)
+	if diag == "" {
+		return base
+	}
+	return fmt.Errorf("%w (stderr=%q)", base, diag)
+}
+
+func redactBoundedStderr(raw []byte, truncated bool) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	lower := strings.ToLower(string(raw))
+	var diagnostic string
+	switch {
+	case strings.Contains(lower, "index.lock"):
+		diagnostic = "index.lock"
+	case strings.Contains(lower, "crlf would be replaced by lf"),
+		strings.Contains(lower, "lf would be replaced by crlf"):
+		diagnostic = "line-ending conversion refused (CRLF)"
+	case strings.Contains(lower, "external filter"):
+		diagnostic = "external filter failed"
+	case strings.Contains(lower, "pathspec") && strings.Contains(lower, "did not match"):
+		diagnostic = "pathspec did not match any files"
+	default:
+		diagnostic = "Git command failed"
+	}
+	if truncated {
+		diagnostic += "..."
+	}
+	return diagnostic
+}
+
+func sanitizeSingleLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := true
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return strings.TrimSpace(s[:n])
+}
+
+const maxGitmodulesBytes = 1 << 20
+
+func loadDeclaredSubmodules(ctx context.Context, worktree string) (map[string]bool, error) {
+	gmPath := filepath.Join(worktree, ".gitmodules")
+	info, err := os.Lstat(gmPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	f, err := os.Open(gmPath)
+	if err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxGitmodulesBytes+1))
+	_ = f.Close()
+	if readErr != nil || len(raw) > maxGitmodulesBytes {
+		return nil, fmt.Errorf("workspace: .gitmodules could not be read safely")
+	}
+	return parseDeclaredSubmodules(ctx, worktree, raw)
+}
+
+func loadIndexDeclaredSubmodules(
+	ctx context.Context,
+	worktree string,
+	git func(args ...string) (string, error),
+	commandWithCtx func(cmdCtx context.Context, args ...string) *exec.Cmd,
+) (map[string]bool, error) {
+	entry, err := git("ls-files", "--stage", "-z", "--", ".gitmodules")
+	if err != nil {
+		return nil, err
+	}
+	if entry == "" {
+		return nil, nil
+	}
+	regular := false
+	for rec := range strings.SplitSeq(entry, "\x00") {
+		if rec == "" {
+			continue
+		}
+		header, name, ok := strings.Cut(rec, "\t")
+		if !ok || name != ".gitmodules" {
+			continue
+		}
+		fields := strings.Fields(header)
+		if len(fields) < 3 || fields[2] != "0" {
+			continue
+		}
+		if fields[0] == "100644" || fields[0] == "100755" {
+			regular = true
+		}
+		break
+	}
+	if !regular {
+		return nil, nil
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := commandWithCtx(readCtx, "show", ":.gitmodules")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr limitedBuffer
+	stderr.limit = maxCandidateStderrBytes
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(out, maxGitmodulesBytes+1))
+	if readErr != nil || len(raw) > maxGitmodulesBytes {
+		cancel()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("workspace: .gitmodules could not be read safely")
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil, candidateGitFailure(ctx, worktree, []string{"show", ":.gitmodules"}, err, stderr.Bytes(), stderr.truncated)
+	}
+	return parseDeclaredSubmodules(ctx, worktree, raw)
+}
+
+func parseDeclaredSubmodules(ctx context.Context, worktree string, raw []byte) (map[string]bool, error) {
+	neutral := filepath.VolumeName(worktree) + string(filepath.Separator)
+	cmd := optionalGit(ctx, neutral, "config", "--file", "-", "--no-includes", "--null", "--get-regexp", `^submodule\..*\.path$`)
+	cmd.Stdin = bytes.NewReader(raw)
+	var stdout bytes.Buffer
+	var stderr limitedBuffer
+	stderr.limit = maxCandidateStderrBytes
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return nil, nil
+		}
+		return nil, candidateGitFailure(ctx, worktree, []string{"config"}, err, stderr.Bytes(), stderr.truncated)
+	}
+	declared := make(map[string]bool)
+	for entry := range strings.SplitSeq(stdout.String(), "\x00") {
+		if entry == "" {
+			continue
+		}
+		_, val, ok := strings.Cut(entry, "\n")
+		// Git matches the configured path to the exact gitlink path.
+		if ok && val != "" {
+			declared[val] = true
+		}
+	}
+	return declared, nil
+}
+
+func rejectUndeclaredNestedRepos(worktree string, stageNames []string, isAllowed func(string) (bool, error)) error {
+	checkedDirs := make(map[string]bool)
+	checkDir := func(rel string) error {
+		if rel == "" || checkedDirs[rel] {
+			return nil
+		}
+		checkedDirs[rel] = true
+		dirInfo, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(rel)))
+		if err != nil || !dirInfo.IsDir() {
+			return nil
+		}
+		if _, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(rel), ".git")); err != nil {
+			return nil
+		}
+		allowed, err := isAllowed(rel)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return fmt.Errorf("workspace: candidate capture refused: kind=nested_git_repo: untracked nested Git repository %q is not declared in .gitmodules", redactRelPath(rel))
+		}
+		return nil
+	}
+	for _, name := range stageNames {
+		if strings.HasSuffix(name, "/") {
+			trimmed := strings.TrimSuffix(name, "/")
+			if err := checkDir(trimmed); err != nil {
+				return err
+			}
+			for dir := slashpath.Dir(trimmed); dir != "" && dir != "."; dir = slashpath.Dir(dir) {
+				if err := checkDir(dir); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if name == ".git" {
+			continue
+		}
+		if before, ok := strings.CutSuffix(name, "/.git"); ok {
+			if err := checkDir(before); err != nil {
+				return err
+			}
+		} else if idx := strings.Index(name, "/.git/"); idx > 0 {
+			if err := checkDir(name[:idx]); err != nil {
+				return err
+			}
+		} else {
+			if err := checkDir(name); err != nil {
+				return err
+			}
+		}
+		for dir := slashpath.Dir(name); dir != "" && dir != "."; dir = slashpath.Dir(dir) {
+			if err := checkDir(dir); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func ensureCandidateCleanFilters(
+	ctx context.Context,
+	worktree string,
+	oidLen int,
+	stageNames []string,
+	indexGitattributes []string,
+	gitWithStdin func(stdin string, args ...string) (string, error),
+	command func(args ...string) *exec.Cmd,
+) error {
+	var checkInput strings.Builder
+	for _, name := range stageNames {
+		if name == "" || strings.HasSuffix(name, "/") {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(name)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err == nil && !info.Mode().IsRegular() {
+			continue
+		}
+		checkInput.WriteString(name)
+		checkInput.WriteByte(0)
+	}
+	if checkInput.Len() == 0 {
+		return nil
+	}
+	inputStr := checkInput.String()
+	isolatedOut, err := gitWithStdin(inputStr, "--literal-pathspecs", "check-attr", "-z", "--stdin", "filter")
+	if err != nil {
+		return err
+	}
+	verified := make(map[string]bool)
+	isolatedConcrete := make(map[string]string)
+	if err := checkAttrFilterOutput(
+		ctx, worktree, oidLen, isolatedOut, indexGitattributes,
+		gitWithStdin, command, command, verified, isolatedConcrete, nil,
+	); err != nil {
+		return err
+	}
+
+	effectiveAttrFile, effectiveConfigured := readEffectiveAttributesFile(ctx, worktree)
+	if !effectiveConfigured || effectiveAttrFile == "" {
+		return nil
+	}
+	isolatedAttrFile, isolatedConfigured := readIsolatedAttributesFile(command)
+	if isolatedConfigured && isolatedAttrFile == effectiveAttrFile {
+		return nil
+	}
+	attrCommand := func(args ...string) *exec.Cmd {
+		full := make([]string, 0, 2+len(args))
+		full = append(full, "-c", "core.attributesFile="+effectiveAttrFile)
+		full = append(full, args...)
+		return command(full...)
+	}
+	attrGitWithStdin := func(stdin string, args ...string) (string, error) {
+		full := make([]string, 0, 2+len(args))
+		full = append(full, "-c", "core.attributesFile="+effectiveAttrFile)
+		full = append(full, args...)
+		return gitWithStdin(stdin, full...)
+	}
+	effectiveOut, err := attrGitWithStdin(inputStr, "--literal-pathspecs", "check-attr", "-z", "--stdin", "filter")
+	if err != nil {
+		return err
+	}
+	return checkAttrFilterOutput(
+		ctx, worktree, oidLen, effectiveOut, indexGitattributes,
+		attrGitWithStdin, attrCommand, command, verified, nil, isolatedConcrete,
+	)
+}
+
+func readIsolatedAttributesFile(command func(args ...string) *exec.Cmd) (string, bool) {
+	cmd := command("config", "--type=path", "--null", "--get", "core.attributesFile")
+	var stdout bytes.Buffer
+	var stderr limitedBuffer
+	stderr.limit = maxCandidateStderrBytes
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", false
+	}
+	val := strings.TrimSuffix(stdout.String(), "\x00")
+	if strings.ContainsRune(val, 0) {
+		return "", false
+	}
+	return val, true
+}
+
+func checkAttrFilterOutput(
+	ctx context.Context,
+	worktree string,
+	oidLen int,
+	checkAttrOut string,
+	indexGitattributes []string,
+	attrGitWithStdin func(stdin string, args ...string) (string, error),
+	attrCommand func(args ...string) *exec.Cmd,
+	configCommand func(args ...string) *exec.Cmd,
+	verified map[string]bool,
+	recordConcrete map[string]string,
+	requireConcrete map[string]string,
+) error {
+	fields := strings.Split(checkAttrOut, "\x00")
+	ambiguous := make(map[string]map[string]bool)
+	for i := 0; i+2 < len(fields); i += 3 {
+		filePath := fields[i]
+		attr := fields[i+1]
+		filterName := fields[i+2]
+		if attr != "filter" {
+			continue
+		}
+		switch filterName {
+		case "set", "unset", "unspecified":
+			if ambiguous[filterName] == nil {
+				ambiguous[filterName] = make(map[string]bool)
+			}
+			ambiguous[filterName][filePath] = true
+			continue
+		}
+		if recordConcrete != nil {
+			recordConcrete[filePath] = filterName
+		}
+		if requireConcrete != nil && requireConcrete[filePath] != filterName {
+			return fmt.Errorf("workspace: candidate capture refused: kind=missing_filter filter=%q: required Git clean filter is not configured in isolated capture config", redactFilterName(filterName))
+		}
+		if verified[filterName] {
+			continue
+		}
+		if !isolatedCleanFilterConfigured(configCommand, filterName) {
+			return fmt.Errorf("workspace: candidate capture refused: kind=missing_filter filter=%q: required Git clean filter is not configured in isolated capture config", redactFilterName(filterName))
+		}
+		verified[filterName] = true
+	}
+	var unresolved []string
+	var configuredAmbiguous []string
+	probeSet := make(map[string]bool)
+	var probePaths []string
+	for _, name := range []string{"set", "unset", "unspecified"} {
+		paths := ambiguous[name]
+		if len(paths) == 0 {
+			continue
+		}
+		configured := verified[name] || isolatedCleanFilterConfigured(configCommand, name)
+		if configured {
+			verified[name] = true
+			if requireConcrete == nil {
+				continue
+			}
+			configuredAmbiguous = append(configuredAmbiguous, name)
+		} else {
+			unresolved = append(unresolved, name)
+		}
+		for p := range paths {
+			if !probeSet[p] {
+				probeSet[p] = true
+				probePaths = append(probePaths, p)
+			}
+		}
+	}
+	if len(unresolved) > 0 {
+		if err := rejectUnconfiguredLiteralStateFilters(ctx, worktree, oidLen, unresolved, ambiguous, probePaths, indexGitattributes, attrGitWithStdin, attrCommand); err != nil {
+			return err
+		}
+	}
+	if len(configuredAmbiguous) > 0 {
+		matchedByFilter, err := findLiteralStateFilterMatches(ctx, worktree, oidLen, configuredAmbiguous, ambiguous, probePaths, indexGitattributes, attrGitWithStdin, attrCommand)
+		if err != nil {
+			return err
+		}
+		if len(matchedByFilter) == 0 {
+			return nil
+		}
+		var verifyNames []string
+		verifyAmbiguous := make(map[string]map[string]bool)
+		verifyProbeSet := make(map[string]bool)
+		var verifyProbePaths []string
+		for _, filterName := range configuredAmbiguous {
+			matched := matchedByFilter[filterName]
+			if len(matched) == 0 {
+				continue
+			}
+			verifyNames = append(verifyNames, filterName)
+			verifyAmbiguous[filterName] = matched
+			for p := range matched {
+				if !verifyProbeSet[p] {
+					verifyProbeSet[p] = true
+					verifyProbePaths = append(verifyProbePaths, p)
+				}
+			}
+		}
+		isolatedMatched, err := findLiteralStateFilterMatches(ctx, worktree, oidLen, verifyNames, verifyAmbiguous, verifyProbePaths, indexGitattributes, attrGitWithStdin, configCommand)
+		if err != nil {
+			return err
+		}
+		for _, filterName := range verifyNames {
+			isoSet := isolatedMatched[filterName]
+			for p := range verifyAmbiguous[filterName] {
+				if !isoSet[p] {
+					return fmt.Errorf("workspace: candidate capture refused: kind=missing_filter filter=%q: required Git clean filter is not configured in isolated capture config", redactFilterName(filterName))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// rejectUnconfiguredLiteralStateFilters disambiguates git check-attr's
+// overloaded "set", "unset", and "unspecified" outputs by querying Git's own
+// :(attr:filter=<name>) matcher against an isolated temporary index seeded
+// with the real index's .gitattributes entries plus the candidate regular
+// files. Preserving index .gitattributes entries keeps attribute fallback
+// consistent with git add (for example when .gitattributes is skip-worktree
+// and absent from the worktree) without mutating the worktree index or
+// executing any filters.
+func rejectUnconfiguredLiteralStateFilters(
+	ctx context.Context,
+	worktree string,
+	oidLen int,
+	unresolved []string,
+	ambiguous map[string]map[string]bool,
+	probePaths []string,
+	indexGitattributes []string,
+	gitWithStdin func(stdin string, args ...string) (string, error),
+	command func(args ...string) *exec.Cmd,
+) error {
+	matchedByFilter, err := findLiteralStateFilterMatches(ctx, worktree, oidLen, unresolved, ambiguous, probePaths, indexGitattributes, gitWithStdin, command)
+	if err != nil {
+		return err
+	}
+	for _, filterName := range unresolved {
+		if len(matchedByFilter[filterName]) > 0 {
+			return fmt.Errorf("workspace: candidate capture refused: kind=missing_filter filter=%q: required Git clean filter is not configured in isolated capture config", redactFilterName(filterName))
+		}
+	}
+	return nil
+}
+
+func findLiteralStateFilterMatches(
+	ctx context.Context,
+	worktree string,
+	oidLen int,
+	filterNames []string,
+	ambiguous map[string]map[string]bool,
+	probePaths []string,
+	indexGitattributes []string,
+	gitWithStdin func(stdin string, args ...string) (string, error),
+	command func(args ...string) *exec.Cmd,
+) (map[string]map[string]bool, error) {
+	emptyOID := ""
+	switch oidLen {
+	case 40:
+		emptyOID = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+	case 64:
+		emptyOID = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+	default:
+		raw, err := gitWithStdin("", "hash-object", "-t", "blob", "--stdin")
+		if err != nil {
+			return nil, err
+		}
+		emptyOID = strings.TrimSpace(raw)
+	}
+	tmpDir, err := os.MkdirTemp("", "cardex-filter-index-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpIndex := filepath.Join(tmpDir, "index")
+
+	runWithIndex := func(stdin string, args ...string) (string, error) {
+		cmd := command(args...)
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+tmpIndex)
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		var stdout bytes.Buffer
+		var stderr limitedBuffer
+		stderr.limit = maxCandidateStderrBytes
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return "", candidateGitFailure(ctx, worktree, args, err, stderr.Bytes(), stderr.truncated)
+		}
+		return stdout.String(), nil
+	}
+
+	var indexInput strings.Builder
+	seeded := make(map[string]bool, len(indexGitattributes))
+	for _, rec := range indexGitattributes {
+		indexInput.WriteString(rec)
+		indexInput.WriteByte(0)
+		if _, name, ok := strings.Cut(rec, "\t"); ok {
+			seeded[name] = true
+		}
+	}
+	for _, p := range probePaths {
+		if seeded[p] {
+			continue
+		}
+		indexInput.WriteString("100644 ")
+		indexInput.WriteString(emptyOID)
+		indexInput.WriteByte('\t')
+		indexInput.WriteString(p)
+		indexInput.WriteByte(0)
+	}
+	if _, err := runWithIndex(indexInput.String(), "-c", "core.splitIndex=false", "update-index", "-z", "--index-info"); err != nil {
+		return nil, err
+	}
+	matches := make(map[string]map[string]bool)
+	for _, filterName := range filterNames {
+		matchedOut, err := runWithIndex("", "-c", "core.splitIndex=false", "ls-files", "--cached", "-z", "--", ":(attr:filter="+filterName+")")
+		if err != nil {
+			return nil, err
+		}
+		candidates := ambiguous[filterName]
+		for matched := range strings.SplitSeq(matchedOut, "\x00") {
+			if matched != "" && candidates[matched] {
+				if matches[filterName] == nil {
+					matches[filterName] = make(map[string]bool)
+				}
+				matches[filterName][matched] = true
+			}
+		}
+	}
+	return matches, nil
+}
+
+func isolatedCleanFilterConfigured(command func(args ...string) *exec.Cmd, filterName string) bool {
+	if strings.ContainsAny(filterName, "\x00\r\n") {
+		return false
+	}
+	for _, kind := range []string{"clean", "process"} {
+		cmd := command("config", "--get", "--", "filter."+filterName+"."+kind)
+		var stdout bytes.Buffer
+		var stderr limitedBuffer
+		stderr.limit = maxCandidateStderrBytes
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err == nil && strings.TrimSpace(stdout.String()) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func redactFilterName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 64 {
+		return "<redacted>"
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return "<redacted>"
+	}
+	return name
+}
+
+func redactRelPath(p string) string {
+	cleaned := sanitizeSingleLine(p)
+	if cleaned == "" {
+		return "<redacted>"
+	}
+	if len(cleaned) > 128 {
+		return truncateUTF8(cleaned, 125) + "..."
+	}
+	return cleaned
 }

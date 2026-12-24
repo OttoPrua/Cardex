@@ -1,12 +1,14 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1216,4 +1218,1619 @@ func TestCommitCandidateOnlyProduct(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCommitCandidatePreservesGlobalAutocrlf(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	evilHooks := filepath.Join(globalDir, "evil-hooks")
+	if err := os.MkdirAll(evilHooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	globalCfg := filepath.Join(globalDir, "gitconfig")
+	cfgBody := "[core]\n\tautocrlf = true\n\thooksPath = " + filepath.ToSlash(evilHooks) + "\n[alias]\n\tstatus = !false\n[credential]\n\thelper = !false\n"
+	if err := os.WriteFile(globalCfg, []byte(cfgBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	root := t.TempDir()
+	m := Git{}
+
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "crlf-card", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: root, IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readmeOnDisk, err := os.ReadFile(filepath.Join(wt.Path, "README"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readmeOnDisk, []byte("seed\r\n")) {
+		t.Fatalf("expected CRLF checkout under global core.autocrlf=true, got %q", readmeOnDisk)
+	}
+
+	// Write a CRLF text file and leave README untouched.
+	if err := os.WriteFile(filepath.Join(wt.Path, "notes.txt"), []byte("line1\r\nline2\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture crlf product", false)
+	if err != nil {
+		t.Fatalf("CommitCandidate author with global autocrlf=true failed: %v", err)
+	}
+	if head == "" || head == wt.BaseCommit {
+		t.Fatalf("unexpected candidate head %q (base %q)", head, wt.BaseCommit)
+	}
+	if got := gitOut(t, wt.Path, "diff", "--name-status", wt.BaseCommit, head); got != "A\tnotes.txt" {
+		t.Fatalf("unexpected diff paths (README should not be falsely dirty): %q", got)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":notes.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("line1\nline2\n")) {
+		t.Fatalf("expected LF-normalized blob in Git under core.autocrlf=true, got %q", blob)
+	}
+
+	// Verify detached review checkout of the captured commit is clean without
+	// false dirty state under the same global core.autocrlf=true setting.
+	rev, err := m.Create(ctx, CreateRequest{
+		CardID: "crlf-card", AttemptID: "r1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: root, IntegrationBranch: "main",
+		StartPoint: head, Detach: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notesOnDisk, err := os.ReadFile(filepath.Join(rev.Path, "notes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(notesOnDisk, []byte("line1\r\nline2\r\n")) {
+		t.Fatalf("expected CRLF review checkout, got %q", notesOnDisk)
+	}
+	revHead, err := m.CommitCandidate(ctx, repo, rev.Path, "", rev.BaseCommit, "review", true)
+	if err != nil || revHead != "" {
+		t.Fatalf("detached review under global core.autocrlf=true reported dirty or failed: head=%q err=%v", revHead, err)
+	}
+
+	// Verify unsafe global settings are NOT imported into isolated config.
+	cfgArgs := readSafeLineEndingConfig(ctx, wt.Path)
+	joined := strings.Join(cfgArgs, " ")
+	if joined != "-c core.autocrlf=true" {
+		t.Fatalf("expected only safe line-ending config override, got %q", joined)
+	}
+	for _, forbidden := range []string{"hooksPath", "alias", "credential"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("unsafe global config leaked into overrides: %q", joined)
+		}
+	}
+
+	// Verify repo-local core.autocrlf=false overrides global core.autocrlf=true.
+	gitRun(t, repo, "config", "--local", "core.autocrlf", "false")
+	localArgs := readSafeLineEndingConfig(ctx, wt.Path)
+	if got := strings.Join(localArgs, " "); got != "-c core.autocrlf=false" {
+		t.Fatalf("expected local core.autocrlf=false precedence, got %q", got)
+	}
+}
+
+func TestCommitCandidateLocalEolResetAndGitConfigEnv(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	globalCfg := filepath.Join(globalDir, "gitconfig")
+	if err := os.WriteFile(globalCfg, []byte("[core]\n\teol = crlf\n\tsafecrlf = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	gitRun(t, repo, "config", "--local", "core.eol", "")
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* text\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "-c", "core.safecrlf=false", "add", ".gitattributes")
+	gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "enable text attr")
+
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "eol-reset", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// GIT_CONFIG only affects git-config(1), not git worktree add or git add.
+	// readSafeLineEndingConfig must ignore it so it matches normal Git precedence.
+	gitConfigOnly := filepath.Join(globalDir, "git-config-only")
+	if err := os.WriteFile(gitConfigOnly, []byte("[core]\n\tautocrlf = true\n\teol = crlf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG", gitConfigOnly)
+
+	gotArgs := readSafeLineEndingConfig(ctx, wt.Path)
+	joined := strings.Join(gotArgs, " ")
+	if strings.Contains(joined, "core.eol=crlf") || strings.Contains(joined, "core.autocrlf") {
+		t.Fatalf("readSafeLineEndingConfig leaked overridden global or GIT_CONFIG setting: %q", joined)
+	}
+	if joined != "-c core.safecrlf=true" {
+		t.Fatalf("readSafeLineEndingConfig = %q, want %q", joined, "-c core.safecrlf=true")
+	}
+
+	if runtime.GOOS == "windows" {
+		// On Windows, native EOL is CRLF, so an LF file under * text + core.safecrlf=true
+		// fails even with native git add.
+		return
+	}
+
+	// Verify native git add succeeds on an LF file with local core.eol="" reset.
+	if err := os.WriteFile(filepath.Join(repo, "native-lf.txt"), []byte("a\nb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", "native-lf.txt")
+
+	// CommitCandidate must match native git add and capture an LF file cleanly.
+	if err := os.WriteFile(filepath.Join(wt.Path, "candidate-lf.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture lf after local eol reset", false)
+	if err != nil || head == "" || head == wt.BaseCommit {
+		t.Fatalf("CommitCandidate failed despite local core.eol reset: head=%q err=%v", head, err)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":candidate-lf.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("line1\nline2\n")) {
+		t.Fatalf("unexpected blob content: %q", blob)
+	}
+}
+
+func TestCommitCandidatePreservesNumericGlobalAutocrlf(t *testing.T) {
+	ctx := context.Background()
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(globalCfg, []byte("[core]\n\tautocrlf = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "numeric-crlf", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(readSafeLineEndingConfig(ctx, wt.Path), " "); got != "-c core.autocrlf=true" {
+		t.Fatalf("numeric Git boolean was not canonicalized: %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, "numeric.txt"), []byte("one\r\ntwo\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture numeric autocrlf", false)
+	if err != nil || head == "" {
+		t.Fatalf("capture with numeric core.autocrlf failed: head=%q err=%v", head, err)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":numeric.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("one\ntwo\n")) {
+		t.Fatalf("numeric core.autocrlf did not match normal Git LF normalization: %q", blob)
+	}
+
+	for _, tc := range []struct {
+		value  string
+		want   string
+		wantOK bool
+	}{
+		{value: "0", want: "false", wantOK: true},
+		{value: "-2", want: "true", wantOK: true},
+		{value: "", want: "false", wantOK: true},
+		{value: "0x1", want: "true", wantOK: true},
+		{value: "0X1", want: "true", wantOK: true},
+		{value: "0x0", want: "false", wantOK: true},
+		{value: "-0x1", want: "true", wantOK: true},
+		{value: "+0x1", want: "true", wantOK: true},
+		{value: "010", want: "true", wantOK: true},
+		{value: "00", want: "false", wantOK: true},
+		{value: "1k", want: "true", wantOK: true},
+		{value: "0k", want: "false", wantOK: true},
+		{value: "1m", want: "true", wantOK: true},
+		{value: "1g", want: "true", wantOK: true},
+		{value: "-2g", want: "true", wantOK: true},
+		{value: " 0x1", want: "true", wantOK: true},
+		{value: "2g", wantOK: false},
+		{value: "2147483648", wantOK: false},
+		{value: "-2147483648", want: "true", wantOK: true},
+		{value: "-2147483649", wantOK: false},
+		{value: "08", wantOK: false},
+		{value: "0x", wantOK: false},
+		{value: "0b1", wantOK: false},
+		{value: "0o10", wantOK: false},
+		{value: "1_0", wantOK: false},
+		{value: "0x1 ", wantOK: false},
+		{value: " true", wantOK: false},
+	} {
+		if got, ok := validateSafeLineEndingValue("core.autocrlf", tc.value, true); ok != tc.wantOK || got != tc.want {
+			t.Errorf("core.autocrlf=%q parsed as %q, %v; want %q, %v", tc.value, got, ok, tc.want, tc.wantOK)
+		}
+	}
+
+	t.Run("hex global core.autocrlf=0x1 normalizes CRLF to LF", func(t *testing.T) {
+		hexCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(hexCfg, []byte("[core]\n\tautocrlf = 0x1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", hexCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		hexRepo := initRepo(t)
+		hexWT, err := m.Create(ctx, CreateRequest{
+			CardID: "hex-crlf", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: hexRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(readSafeLineEndingConfig(ctx, hexWT.Path), " "); got != "-c core.autocrlf=true" {
+			t.Fatalf("hex core.autocrlf=0x1 was not canonicalized: %q", got)
+		}
+		if err := os.WriteFile(filepath.Join(hexWT.Path, "hex.txt"), []byte("alpha\r\nbeta\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		hexHead, err := m.CommitCandidate(ctx, hexRepo, hexWT.Path, hexWT.Branch, hexWT.BaseCommit, "capture hex autocrlf", false)
+		if err != nil || hexHead == "" {
+			t.Fatalf("capture with core.autocrlf=0x1 failed: head=%q err=%v", hexHead, err)
+		}
+		hexBlob, err := exec.Command("git", "-C", hexWT.Path, "show", hexHead+":hex.txt").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(hexBlob, []byte("alpha\nbeta\n")) {
+			t.Fatalf("core.autocrlf=0x1 did not normalize CRLF to LF in candidate blob: %q", hexBlob)
+		}
+	})
+}
+
+func TestCommitCandidateRefusesMissingFilter(t *testing.T) {
+	ctx := context.Background()
+	globalDir := t.TempDir()
+	globalCfg := filepath.Join(globalDir, "gitconfig")
+	// Define customlfs ONLY in global config (outside CommitCandidate's isolated config).
+	if err := os.WriteFile(globalCfg, []byte("[filter \"customlfs\"]\n\tclean = cat\n\tsmudge = cat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.bin filter=customlfs\n*.raw -filter\n*.off filter=false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", ".gitattributes")
+	gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add gitattributes")
+
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "filter-card", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wt.Path, "payload.bin"), []byte("raw-unfiltered-secret-bytes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "attempt capture", false)
+	if err == nil || head != "" {
+		t.Fatalf("expected missing-filter refusal, got head=%q err=%v", head, err)
+	}
+	if !strings.Contains(err.Error(), "missing_filter") || !strings.Contains(err.Error(), "customlfs") {
+		t.Fatalf("expected clear missing_filter error naming customlfs, got: %v", err)
+	}
+	if staged := gitOut(t, wt.Path, "ls-files", "--cached", "--", "payload.bin"); staged != "" {
+		t.Fatalf("raw filtered file was staged despite missing filter: %q", staged)
+	}
+	if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+		t.Fatalf("HEAD moved on missing-filter refusal: %s -> %s", wt.BaseCommit, got)
+	}
+
+	// Remove payload.bin and verify an unset filter attribute commits cleanly.
+	if err := os.Remove(filepath.Join(wt.Path, "payload.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, "plain.raw"), []byte("ok-raw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture unfiltered", false)
+	if err != nil || head == "" {
+		t.Fatalf("expected unset filter to succeed, got head=%q err=%v", head, err)
+	}
+
+	// Git treats filter=false as the literal driver name "false".
+	if err := os.WriteFile(filepath.Join(wt.Path, "plain.off"), []byte("must-not-stage\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture literal false filter", false)
+	if err == nil || head != "" || !strings.Contains(err.Error(), "missing_filter") || !strings.Contains(err.Error(), `filter="false"`) {
+		t.Fatalf("expected literal false driver refusal, got head=%q err=%v", head, err)
+	}
+	if staged := gitOut(t, wt.Path, "ls-files", "--cached", "--", "plain.off"); staged != "" {
+		t.Fatalf("file with missing literal false driver was staged: %q", staged)
+	}
+
+	t.Run("literal state-named drivers filter=set/unset/unspecified/empty defined only globally are refused", func(t *testing.T) {
+		stateGlobalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		stateGlobalBody := "[filter \"set\"]\n\tclean = cat\n[filter \"unset\"]\n\tclean = cat\n[filter \"unspecified\"]\n\tclean = cat\n[filter \"\"]\n\tclean = cat\n"
+		if err := os.WriteFile(stateGlobalCfg, []byte(stateGlobalBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", stateGlobalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		stateRepo := initRepo(t)
+		attrs := strings.Join([]string{
+			"*.litset filter=set",
+			"*.boolset filter",
+			"*.litunset filter=unset",
+			"*.boolunset -filter",
+			"*.litunspec filter=unspecified",
+			"*.boolunspec !filter",
+			"*.litempty filter=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(stateRepo, ".gitattributes"), []byte(attrs), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, stateRepo, "add", ".gitattributes")
+		gitRun(t, stateRepo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add state-named filter attrs")
+
+		stateWT, err := m.Create(ctx, CreateRequest{
+			CardID: "filter-state-names", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: stateRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origIndex := gitOut(t, stateWT.Path, "ls-files", "--stage")
+		origHead := gitOut(t, stateWT.Path, "rev-parse", "HEAD")
+
+		for _, tc := range []struct {
+			rel        string
+			wantFilter string
+		}{
+			{rel: "payload.litset", wantFilter: `filter="set"`},
+			{rel: "deep/untracked/nested.litset", wantFilter: `filter="set"`},
+			{rel: "payload.litunset", wantFilter: `filter="unset"`},
+			{rel: "payload.litunspec", wantFilter: `filter="unspecified"`},
+			{rel: "payload.litempty", wantFilter: `filter="<redacted>"`},
+		} {
+			full := filepath.Join(stateWT.Path, filepath.FromSlash(tc.rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("raw-unfiltered\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotHead, gotErr := m.CommitCandidate(ctx, stateRepo, stateWT.Path, stateWT.Branch, stateWT.BaseCommit, "refuse "+tc.rel, false)
+			if gotErr == nil || gotHead != "" {
+				t.Fatalf("%s: expected missing_filter refusal, got head=%q err=%v", tc.rel, gotHead, gotErr)
+			}
+			if !strings.Contains(gotErr.Error(), "missing_filter") || !strings.Contains(gotErr.Error(), tc.wantFilter) {
+				t.Fatalf("%s: expected missing_filter with %s, got: %v", tc.rel, tc.wantFilter, gotErr)
+			}
+			if idx := gitOut(t, stateWT.Path, "ls-files", "--stage"); idx != origIndex {
+				t.Fatalf("%s: refusal mutated index:\nwant:\n%s\ngot:\n%s", tc.rel, origIndex, idx)
+			}
+			if curHead := gitOut(t, stateWT.Path, "rev-parse", "HEAD"); curHead != origHead {
+				t.Fatalf("%s: refusal moved HEAD: %s -> %s", tc.rel, origHead, curHead)
+			}
+			if err := os.Remove(full); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Boolean attribute states (filter, -filter, !filter) and plain files must still capture cleanly.
+		for _, rel := range []string{"ok.boolset", "ok.boolunset", "ok.boolunspec", "ok.plain"} {
+			if err := os.WriteFile(filepath.Join(stateWT.Path, rel), []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		okHead, err := m.CommitCandidate(ctx, stateRepo, stateWT.Path, stateWT.Branch, stateWT.BaseCommit, "capture boolean filter states", false)
+		if err != nil || okHead == "" || okHead == stateWT.BaseCommit {
+			t.Fatalf("boolean filter states were wrongly rejected: head=%q err=%v", okHead, err)
+		}
+
+		// When filter.set.clean is configured in repo-local config, literal filter=set is allowed.
+		if runtime.GOOS != "windows" {
+			script := filepath.Join(t.TempDir(), "clean-set.sh")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\nsed 's/raw/cleaned/'\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, stateRepo, "config", "--local", "filter.set.clean", script)
+			if err := os.WriteFile(filepath.Join(stateWT.Path, "local.litset"), []byte("raw\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			localHead, err := m.CommitCandidate(ctx, stateRepo, stateWT.Path, stateWT.Branch, okHead, "capture local filter=set", false)
+			if err != nil || localHead == "" || localHead == okHead {
+				t.Fatalf("local filter=set was rejected: head=%q err=%v", localHead, err)
+			}
+			blob, err := exec.Command("git", "-C", stateWT.Path, "show", localHead+":local.litset").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(blob, []byte("cleaned\n")) {
+				t.Fatalf("local filter=set did not run clean filter: %q", blob)
+			}
+		}
+	})
+
+	t.Run("skip-worktree gitattributes removed from worktree still refuses missing filter=set", func(t *testing.T) {
+		skipGlobalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(skipGlobalCfg, []byte("[filter \"set\"]\n\tclean = cat\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", skipGlobalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		skipRepo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(skipRepo, ".gitattributes"), []byte("*.litset filter=set\n*.boolset filter\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(skipRepo, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skipRepo, "sub", ".gitattributes"), []byte("*.sublit filter=set\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, skipRepo, "add", ".gitattributes", "sub/.gitattributes")
+		gitRun(t, skipRepo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add skip-worktree gitattributes")
+
+		skipWT, err := m.Create(ctx, CreateRequest{
+			CardID: "filter-skip-worktree", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: skipRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep .gitattributes in the real index with skip-worktree and remove them from the worktree.
+		gitRun(t, skipWT.Path, "update-index", "--skip-worktree", ".gitattributes", "sub/.gitattributes")
+		if err := os.Remove(filepath.Join(skipWT.Path, ".gitattributes")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(skipWT.Path, "sub", ".gitattributes")); err != nil {
+			t.Fatal(err)
+		}
+
+		origIndex := gitOut(t, skipWT.Path, "ls-files", "--stage")
+		origHead := gitOut(t, skipWT.Path, "rev-parse", "HEAD")
+
+		for _, rel := range []string{"payload.litset", "sub/nested.sublit"} {
+			full := filepath.Join(skipWT.Path, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("raw-unfiltered-bytes\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotHead, gotErr := m.CommitCandidate(ctx, skipRepo, skipWT.Path, skipWT.Branch, skipWT.BaseCommit, "refuse skip-worktree "+rel, false)
+			if gotErr == nil || gotHead != "" {
+				t.Fatalf("%s: expected missing_filter refusal, got head=%q err=%v", rel, gotHead, gotErr)
+			}
+			if !strings.Contains(gotErr.Error(), "missing_filter") || !strings.Contains(gotErr.Error(), `filter="set"`) {
+				t.Fatalf("%s: expected missing_filter with filter=\"set\", got: %v", rel, gotErr)
+			}
+			if idx := gitOut(t, skipWT.Path, "ls-files", "--stage"); idx != origIndex {
+				t.Fatalf("%s: refusal mutated index:\nwant:\n%s\ngot:\n%s", rel, origIndex, idx)
+			}
+			if curHead := gitOut(t, skipWT.Path, "rev-parse", "HEAD"); curHead != origHead {
+				t.Fatalf("%s: refusal moved HEAD: %s -> %s", rel, origHead, curHead)
+			}
+			if err := os.Remove(full); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Boolean filter attribute from index .gitattributes must still allow capture cleanly.
+		if err := os.WriteFile(filepath.Join(skipWT.Path, "ok.boolset"), []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		okHead, err := m.CommitCandidate(ctx, skipRepo, skipWT.Path, skipWT.Branch, skipWT.BaseCommit, "capture boolean attr under skip-worktree", false)
+		if err != nil || okHead == "" || okHead == skipWT.BaseCommit {
+			t.Fatalf("boolean filter under skip-worktree .gitattributes was rejected: head=%q err=%v", okHead, err)
+		}
+	})
+
+	t.Run("global core.attributesFile specifying unavailable filter refuses missing_filter without mutating index or HEAD", func(t *testing.T) {
+		gDir := t.TempDir()
+		gAttrs := filepath.Join(gDir, "global-attributes")
+		attrsBody := strings.Join([]string{
+			"*.bin filter=globallfs",
+			"*.litset filter=set",
+			"*.boolset filter",
+			"*.gonly filter=localonly",
+		}, "\n") + "\n"
+		if err := os.WriteFile(gAttrs, []byte(attrsBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gCfg := filepath.Join(gDir, "gitconfig")
+		cfgBody := "[core]\n\tattributesFile = " + filepath.ToSlash(gAttrs) + "\n[filter \"globallfs\"]\n\tclean = cat\n\tsmudge = cat\n[filter \"set\"]\n\tclean = cat\n"
+		if err := os.WriteFile(gCfg, []byte(cfgBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", gCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		gRepo := initRepo(t)
+		// Also configure filter.localonly.clean in repo-local config (with NO repo .gitattributes)
+		// to prove isolated git add does not load global core.attributesFile and refuses rather than
+		// committing raw bytes unfiltered.
+		gitRun(t, gRepo, "config", "--local", "filter.localonly.clean", "cat")
+
+		gWT, err := m.Create(ctx, CreateRequest{
+			CardID: "filter-global-attrs", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: gRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origIndex := gitOut(t, gWT.Path, "ls-files", "--stage")
+		origHead := gitOut(t, gWT.Path, "rev-parse", "HEAD")
+
+		for _, tc := range []struct {
+			rel        string
+			wantFilter string
+		}{
+			{rel: "payload.bin", wantFilter: `filter="globallfs"`},
+			{rel: "payload.litset", wantFilter: `filter="set"`},
+			{rel: "payload.gonly", wantFilter: `filter="localonly"`},
+		} {
+			full := filepath.Join(gWT.Path, tc.rel)
+			if err := os.WriteFile(full, []byte("raw-unfiltered-bytes\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotHead, gotErr := m.CommitCandidate(ctx, gRepo, gWT.Path, gWT.Branch, gWT.BaseCommit, "refuse global attr "+tc.rel, false)
+			if gotErr == nil || gotHead != "" {
+				t.Fatalf("%s: expected missing_filter refusal, got head=%q err=%v", tc.rel, gotHead, gotErr)
+			}
+			if !strings.Contains(gotErr.Error(), "missing_filter") || !strings.Contains(gotErr.Error(), tc.wantFilter) {
+				t.Fatalf("%s: expected missing_filter with %s, got: %v", tc.rel, tc.wantFilter, gotErr)
+			}
+			if idx := gitOut(t, gWT.Path, "ls-files", "--stage"); idx != origIndex {
+				t.Fatalf("%s: refusal mutated index:\nwant:\n%s\ngot:\n%s", tc.rel, origIndex, idx)
+			}
+			if curHead := gitOut(t, gWT.Path, "rev-parse", "HEAD"); curHead != origHead {
+				t.Fatalf("%s: refusal moved HEAD: %s -> %s", tc.rel, origHead, curHead)
+			}
+			if err := os.Remove(full); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Unaffected files and boolean filter attributes still capture cleanly.
+		if err := os.WriteFile(filepath.Join(gWT.Path, "plain.txt"), []byte("plain\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gWT.Path, "ok.boolset"), []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		okHead, err := m.CommitCandidate(ctx, gRepo, gWT.Path, gWT.Branch, gWT.BaseCommit, "capture unaffected files", false)
+		if err != nil || okHead == "" || okHead == gWT.BaseCommit {
+			t.Fatalf("unaffected files under global core.attributesFile were rejected: head=%q err=%v", okHead, err)
+		}
+
+		// Repo .gitattributes overriding the global rule with -filter allows capture cleanly.
+		if err := os.WriteFile(filepath.Join(gWT.Path, ".gitattributes"), []byte("*.bin -filter\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gWT.Path, "override.bin"), []byte("raw-allowed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		overrideHead, err := m.CommitCandidate(ctx, gRepo, gWT.Path, gWT.Branch, okHead, "capture repo override", false)
+		if err != nil || overrideHead == "" || overrideHead == okHead {
+			t.Fatalf("repo .gitattributes -filter override was rejected: head=%q err=%v", overrideHead, err)
+		}
+	})
+
+	t.Run("tilde global core.attributesFile and default XDG attributes file refuse missing_filter", func(t *testing.T) {
+		homeDir := t.TempDir()
+		tildeAttrs := filepath.Join(homeDir, "my-gitattributes")
+		if err := os.WriteFile(tildeAttrs, []byte("*.bin filter=tildelfs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tildeCfg := filepath.Join(homeDir, "gitconfig")
+		if err := os.WriteFile(tildeCfg, []byte("[core]\n\tattributesFile = ~/my-gitattributes\n[filter \"tildelfs\"]\n\tclean = cat\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("GIT_CONFIG_GLOBAL", tildeCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		tildeRepo := initRepo(t)
+		tildeWT, err := m.Create(ctx, CreateRequest{
+			CardID: "filter-tilde-attrs", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: tildeRepo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origIndex := gitOut(t, tildeWT.Path, "ls-files", "--stage")
+		origHead := gitOut(t, tildeWT.Path, "rev-parse", "HEAD")
+		if err := os.WriteFile(filepath.Join(tildeWT.Path, "payload.bin"), []byte("raw\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gotHead, gotErr := m.CommitCandidate(ctx, tildeRepo, tildeWT.Path, tildeWT.Branch, tildeWT.BaseCommit, "refuse tilde attr", false)
+		if gotErr == nil || gotHead != "" || !strings.Contains(gotErr.Error(), "missing_filter") || !strings.Contains(gotErr.Error(), `filter="tildelfs"`) {
+			t.Fatalf("expected missing_filter for tilde core.attributesFile, got head=%q err=%v", gotHead, gotErr)
+		}
+		if idx := gitOut(t, tildeWT.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("tilde refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, tildeWT.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("tilde refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+
+		// Now test default XDG attributes file when core.attributesFile is unset.
+		xdgDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(xdgDir, "git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(xdgDir, "git", "attributes"), []byte("*.bin filter=xdglfs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		xdgCfg := filepath.Join(xdgDir, "gitconfig")
+		if err := os.WriteFile(xdgCfg, []byte("[filter \"xdglfs\"]\n\tclean = cat\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_CONFIG_HOME", xdgDir)
+		t.Setenv("GIT_CONFIG_GLOBAL", xdgCfg)
+
+		gotHead, gotErr = m.CommitCandidate(ctx, tildeRepo, tildeWT.Path, tildeWT.Branch, tildeWT.BaseCommit, "refuse xdg attr", false)
+		if gotErr == nil || gotHead != "" || !strings.Contains(gotErr.Error(), "missing_filter") || !strings.Contains(gotErr.Error(), `filter="xdglfs"`) {
+			t.Fatalf("expected missing_filter for XDG default attributes, got head=%q err=%v", gotHead, gotErr)
+		}
+		if idx := gitOut(t, tildeWT.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("XDG refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, tildeWT.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("XDG refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+	})
+}
+
+func TestCommitCandidateAllowsProcessFilter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process filter fixture requires POSIX sh")
+	}
+	ctx := context.Background()
+	repo := initRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.bin filter=processonly\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", ".gitattributes")
+	gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add process filter attr")
+
+	script := filepath.Join(t.TempDir(), "process-filter.sh")
+	scriptBody := "#!/bin/sh\n" +
+		"IFS= read -r client || exit 1\n" +
+		"[ \"$client\" = '0016git-filter-client' ] || exit 1\n" +
+		"IFS= read -r version || exit 1\n" +
+		"[ \"$version\" = '000eversion=2' ] || exit 1\n" +
+		"flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"[ \"$flush\" = '0000' ] || exit 1\n" +
+		"printf '0016git-filter-server\\n000eversion=2\\n0000'\n" +
+		"IFS= read -r capability || exit 1\n" +
+		"[ \"$capability\" = '0015capability=clean' ] || exit 1\n" +
+		"IFS= read -r capability || exit 1\n" +
+		"[ \"$capability\" = '0016capability=smudge' ] || exit 1\n" +
+		"IFS= read -r capability || exit 1\n" +
+		"[ \"$capability\" = '0015capability=delay' ] || exit 1\n" +
+		"flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"[ \"$flush\" = '0000' ] || exit 1\n" +
+		"printf '0015capability=clean\\n0000'\n" +
+		"IFS= read -r command || exit 1\n" +
+		"[ \"$command\" = '0012command=start' ] || exit 1\n" +
+		"flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"[ \"$flush\" = '0000' ] || exit 1\n" +
+		"printf '0012command=start\\n0000'\n" +
+		"while IFS= read -r command; do\n" +
+		"  [ \"$command\" = '0012command=clean' ] || exit 1\n" +
+		"  IFS= read -r pathname || exit 1\n" +
+		"  flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"  [ \"$flush\" = '0000' ] || exit 1\n" +
+		"  IFS= read -r content || exit 1\n" +
+		"  [ \"${content#????}\" = 'process-payload' ] || exit 1\n" +
+		"  flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"  [ \"$flush\" = '0000' ] || exit 1\n" +
+		"  printf '0013status=success\\n0000'\n" +
+		"  printf '0014process-payload\\n0000'\n" +
+		"done\n"
+	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "config", "--local", "filter.processonly.process", script)
+
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "process-filter", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, "payload.bin"), []byte("process-payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture process filter", false)
+	if err != nil || head == "" {
+		t.Fatalf("process-only filter was rejected: head=%q err=%v", head, err)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":payload.bin").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("process-payload\n")) {
+		t.Fatalf("unexpected process-filtered blob: %q", blob)
+	}
+}
+
+func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
+	ctx := context.Background()
+	m := Git{}
+
+	t.Run("untracked nested committed repo", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-1", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "subrepo")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("inner data\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "inner.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "nested seed")
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture nested", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected nested repo refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "nested_git_repo") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected clear nested_git_repo/.gitmodules error, got: %v", err)
+		}
+		if staged := gitOut(t, wt.Path, "ls-files", "--stage", "--", "subrepo"); staged != "" {
+			t.Fatalf("bare gitlink was staged: %q", staged)
+		}
+		if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+			t.Fatalf("HEAD moved on nested repo refusal: %s -> %s", wt.BaseCommit, got)
+		}
+
+		t.Run("gitmodules path alias does not declare nested repo", func(t *testing.T) {
+			gm := "[submodule \"alias\"]\n\tpath = unused/../subrepo\n\turl = https://example.invalid/alias.git\n"
+			if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+			head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse gitmodules path alias", false)
+			if err == nil || head != "" || !strings.Contains(err.Error(), "kind=nested_git_repo") {
+				t.Fatalf("expected nested_git_repo refusal for .gitmodules path alias, got head=%q err=%v", head, err)
+			}
+			if got := gitOut(t, wt.Path, "ls-files", "--stage"); got != origIndex {
+				t.Fatalf("alias refusal mutated index: want %q, got %q", origIndex, got)
+			}
+			if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+				t.Fatalf("alias refusal moved HEAD: %s -> %s", wt.BaseCommit, got)
+			}
+		})
+	})
+
+	t.Run("untracked nested unborn repo deep path", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-2", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "dir", "sub-unborn")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "draft.txt"), []byte("draft\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture unborn nested", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected unborn nested repo refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "nested_git_repo") {
+			t.Fatalf("expected nested_git_repo error, got: %v", err)
+		}
+	})
+
+	t.Run("pre-staged bare gitlink refused", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-3", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "barelink")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "a.txt"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "a.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "inner")
+		gitRun(t, wt.Path, "add", "barelink")
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture prestaged gitlink", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected pre-staged bare gitlink refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "bare_gitlink") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected bare_gitlink/.gitmodules error, got: %v", err)
+		}
+	})
+
+	t.Run("ignored gitmodules cannot declare a new gitlink", func(t *testing.T) {
+		repo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".gitmodules\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "add", ".gitignore")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "ignore gitmodules")
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-ignored", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "ignored-sub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib")
+		gm := "[submodule \"ignored-sub\"]\n\tpath = ignored-sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture ignored declaration", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected ignored .gitmodules refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "nested_git_repo") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected nested_git_repo/.gitmodules refusal before staging, got: %v", err)
+		}
+		if staged := gitOut(t, wt.Path, "ls-files", "--stage", "--", "ignored-sub"); staged != "" {
+			t.Fatalf("refusal mutated worktree index with gitlink entry: %q", staged)
+		}
+		if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+			t.Fatalf("HEAD moved on ignored .gitmodules refusal: %s -> %s", wt.BaseCommit, got)
+		}
+	})
+
+	t.Run("declared submodule in gitmodules is allowed", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-4", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "vendor", "sub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib")
+		gm := "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture declared submodule", false)
+		if err != nil || head == "" {
+			t.Fatalf("declared submodule was rejected: head=%q err=%v", head, err)
+		}
+	})
+
+	t.Run("pre-staged submodule with pending new or modified gitmodules is allowed", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-prestaged-valid", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		makeSub := func(rel string) {
+			t.Helper()
+			dir := filepath.Join(wt.Path, filepath.FromSlash(rel))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, dir, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(dir, "lib.txt"), []byte(rel+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, dir, "add", "lib.txt")
+			gitRun(t, dir, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "init "+rel)
+		}
+
+		// Case 1: author pre-staged vendor/sub and created an untracked .gitmodules.
+		makeSub("vendor/sub")
+		gitRun(t, wt.Path, "add", "vendor/sub")
+		gm1 := "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head1, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture prestaged sub with new gitmodules", false)
+		if err != nil || head1 == "" || head1 == wt.BaseCommit {
+			t.Fatalf("pre-staged submodule with untracked .gitmodules was rejected: head=%q err=%v", head1, err)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", head1, "--", ".gitmodules"); !strings.HasPrefix(entry, "100644 ") {
+			t.Fatalf("expected .gitmodules in candidate tree, got %q", entry)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", head1, "--", "vendor/sub"); !strings.HasPrefix(entry, "160000 ") {
+			t.Fatalf("expected vendor/sub gitlink in candidate tree, got %q", entry)
+		}
+
+		// Case 2: author pre-staged vendor/sub2 and modified tracked .gitmodules without staging it.
+		makeSub("vendor/sub2")
+		gitRun(t, wt.Path, "add", "vendor/sub2")
+		gm2 := gm1 + "[submodule \"vendor/sub2\"]\n\tpath = vendor/sub2\n\turl = https://example.invalid/sub2.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head2, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, head1, "capture prestaged sub2 with modified gitmodules", false)
+		if err != nil || head2 == "" || head2 == head1 {
+			t.Fatalf("pre-staged submodule with modified .gitmodules was rejected: head=%q err=%v", head2, err)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", head2, "--", "vendor/sub2"); !strings.HasPrefix(entry, "160000 ") {
+			t.Fatalf("expected vendor/sub2 gitlink in candidate tree, got %q", entry)
+		}
+	})
+
+	t.Run("removing staged valid submodule and gitmodules from worktree succeeds cleanly", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-reverted-staged", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "vendor", "sub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib")
+		gm := "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, wt.Path, "add", "vendor/sub", ".gitmodules")
+
+		// Author changes mind and deletes both the staged submodule and .gitmodules from the worktree.
+		if err := os.RemoveAll(nested); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(wt.Path, ".gitmodules")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Capture with no remaining product changes returns empty head and clears both from the index.
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture reverted submodule", false)
+		if err != nil || head != "" {
+			t.Fatalf("expected clean no-op capture after removing staged submodule and .gitmodules, got head=%q err=%v", head, err)
+		}
+		staged := gitOut(t, wt.Path, "ls-files", "--stage")
+		if strings.Contains(staged, "160000 ") || strings.Contains(staged, "vendor/sub") || strings.Contains(staged, ".gitmodules") {
+			t.Fatalf("final index still contains removed submodule or .gitmodules:\n%s", staged)
+		}
+
+		// Repeat with an accompanying product file and verify the product change commits cleanly without any gitlink.
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib2")
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, wt.Path, "add", "vendor/sub", ".gitmodules")
+		if err := os.RemoveAll(nested); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(wt.Path, ".gitmodules")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt.Path, "product.txt"), []byte("kept\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture product after removing staged submodule", false)
+		if err != nil || head == "" || head == wt.BaseCommit {
+			t.Fatalf("expected product capture after removing staged submodule and .gitmodules, got head=%q err=%v", head, err)
+		}
+		if got := gitOut(t, wt.Path, "diff", "--name-status", wt.BaseCommit, head); got != "A\tproduct.txt" {
+			t.Fatalf("unexpected diff paths: %q", got)
+		}
+		staged = gitOut(t, wt.Path, "ls-files", "--stage")
+		if strings.Contains(staged, "160000 ") || strings.Contains(staged, "vendor/sub") || strings.Contains(staged, ".gitmodules") {
+			t.Fatalf("final index still contains gitlink or .gitmodules:\n%s", staged)
+		}
+
+		// Negative guard: removing only .gitmodules while leaving staged vendor/sub on disk must still refuse.
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib3")
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, wt.Path, "add", "vendor/sub", ".gitmodules")
+		if err := os.Remove(filepath.Join(wt.Path, ".gitmodules")); err != nil {
+			t.Fatal(err)
+		}
+		head2, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, head, "refuse remaining gitlink after deleting only gitmodules", false)
+		if err == nil || head2 != "" || !strings.Contains(err.Error(), "bare_gitlink") {
+			t.Fatalf("expected bare_gitlink refusal when only .gitmodules was deleted, got head=%q err=%v", head2, err)
+		}
+		if gmStaged := gitOut(t, wt.Path, "ls-files", "--stage", "--", ".gitmodules"); gmStaged == "" {
+			t.Fatalf("pre-stage refusal should not have mutated the index to remove .gitmodules")
+		}
+	})
+
+	t.Run("symlink or oversized gitmodules in index cannot authorize a gitlink", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-symlink-gm", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify loadIndexDeclaredSubmodules ignores 120000 symlink entries without invoking git show.
+		symlinkGit := func(args ...string) (string, error) {
+			return "120000 0123456789abcdef0123456789abcdef01234567 0\t.gitmodules\x00", nil
+		}
+		showCalled := false
+		failShowCmd := func(cmdCtx context.Context, args ...string) *exec.Cmd {
+			showCalled = true
+			return optionalGit(cmdCtx, wt.Path, args...)
+		}
+		subs, err := loadIndexDeclaredSubmodules(ctx, wt.Path, symlinkGit, failShowCmd)
+		if err != nil || len(subs) != 0 || showCalled {
+			t.Fatalf("loadIndexDeclaredSubmodules did not ignore 120000 symlink: subs=%v err=%v showCalled=%v", subs, err, showCalled)
+		}
+
+		// Stage a gitlink and an oversized regular .gitmodules blob in the index and verify bounded rejection.
+		nested := filepath.Join(wt.Path, "symsub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "a.txt"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "a.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "inner")
+		gitRun(t, wt.Path, "add", "symsub")
+
+		bigCmd := exec.Command("git", "-C", wt.Path, "hash-object", "-w", "--stdin")
+		bigCmd.Stdin = strings.NewReader("# " + strings.Repeat("x", maxGitmodulesBytes+128) + "\n")
+		bigOut, err := bigCmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigOID := strings.TrimSpace(string(bigOut))
+		gitRun(t, wt.Path, "update-index", "--add", "--cacheinfo", "100644,"+bigOID+",.gitmodules")
+		// Checkout the oversized .gitmodules so it is not listed as deleted in stageNames.
+		gitRun(t, wt.Path, "checkout-index", "-f", "--", ".gitmodules")
+
+		idxGit := func(args ...string) (string, error) {
+			out, err := optionalGit(ctx, wt.Path, args...).Output()
+			return string(out), err
+		}
+		idxCmd := func(cmdCtx context.Context, args ...string) *exec.Cmd {
+			return optionalGit(cmdCtx, wt.Path, args...)
+		}
+		if _, err := loadIndexDeclaredSubmodules(ctx, wt.Path, idxGit, idxCmd); err == nil || !strings.Contains(err.Error(), ".gitmodules could not be read safely") {
+			t.Fatalf("loadIndexDeclaredSubmodules did not enforce byte limit: %v", err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture oversized index gitmodules", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected oversized index .gitmodules refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), ".gitmodules could not be read safely") {
+			t.Fatalf("expected bounded .gitmodules error, got: %v", err)
+		}
+	})
+
+	t.Run("submodule path matching preserves trailing whitespace", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("trailing-space directory names are not valid Win32 paths")
+		}
+
+		repo := initRepo(t)
+		gm := "[submodule \"vendor\"]\n\tpath = vendor\n\turl = https://example.invalid/vendor.git\n"
+		if err := os.WriteFile(filepath.Join(repo, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "add", ".gitmodules")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "declare vendor submodule")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-trailing-space", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+		origHead := gitOut(t, wt.Path, "rev-parse", "HEAD")
+
+		spaced := filepath.Join(wt.Path, "vendor ")
+		if err := os.MkdirAll(spaced, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, spaced, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(spaced, "inner.txt"), []byte("inner\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, spaced, "add", "inner.txt")
+		gitRun(t, spaced, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "inner")
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture trailing-space nested repo", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected trailing-space nested repo refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "nested_git_repo") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected nested_git_repo/.gitmodules error, got: %v", err)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+
+		// Pre-staging the trailing-space gitlink directly must also be refused against .gitmodules declaring "vendor".
+		gitRun(t, wt.Path, "add", "vendor ")
+		head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture prestaged trailing-space gitlink", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected pre-staged trailing-space gitlink refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "bare_gitlink") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected bare_gitlink/.gitmodules error, got: %v", err)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("pre-staged refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+	})
+
+	t.Run("baseline undeclared gitlink allows nested HEAD updates while refusing new undeclared gitlinks", func(t *testing.T) {
+		repo := initRepo(t)
+		legacyInRepo := filepath.Join(repo, "vendor", "legacy")
+		if err := os.MkdirAll(legacyInRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, legacyInRepo, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(legacyInRepo, "lib.txt"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, legacyInRepo, "add", "lib.txt")
+		gitRun(t, legacyInRepo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "v1")
+		v1 := gitOut(t, legacyInRepo, "rev-parse", "HEAD")
+		gitRun(t, repo, "add", "vendor/legacy")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add baseline undeclared gitlink")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-baseline-gitlink", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyInWT := filepath.Join(wt.Path, "vendor", "legacy")
+		gitRun(t, wt.Path, "clone", legacyInRepo, legacyInWT)
+		if err := os.WriteFile(filepath.Join(legacyInWT, "lib.txt"), []byte("v2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, legacyInWT, "add", "lib.txt")
+		gitRun(t, legacyInWT, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "v2")
+		v2 := gitOut(t, legacyInWT, "rev-parse", "HEAD")
+		if v2 == v1 {
+			t.Fatal("fixture did not advance nested repo HEAD")
+		}
+
+		// Advancing the baseline undeclared gitlink HEAD must capture cleanly.
+		head1, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "advance baseline undeclared gitlink", false)
+		if err != nil || head1 == "" || head1 == wt.BaseCommit {
+			t.Fatalf("baseline undeclared gitlink update was rejected: head=%q err=%v", head1, err)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", head1, "--", "vendor/legacy"); entry != "160000 commit "+v2+"\tvendor/legacy" {
+			t.Fatalf("unexpected gitlink entry in captured tree: %q", entry)
+		}
+
+		// Introducing a NEW undeclared nested git repo in the same worktree must still be refused
+		// without mutating the index or HEAD.
+		origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+		origHead := gitOut(t, wt.Path, "rev-parse", "HEAD")
+		newNested := filepath.Join(wt.Path, "vendor", "fresh-undeclared")
+		if err := os.MkdirAll(newNested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, newNested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(newNested, "new.txt"), []byte("new\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, newNested, "add", "new.txt")
+		gitRun(t, newNested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "new")
+
+		badHead, badErr := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse new undeclared gitlink", false)
+		if badErr == nil || badHead != "" {
+			t.Fatalf("expected refusal for newly introduced undeclared nested repo, got head=%q err=%v", badHead, badErr)
+		}
+		if !strings.Contains(badErr.Error(), "nested_git_repo") || !strings.Contains(badErr.Error(), ".gitmodules") {
+			t.Fatalf("expected nested_git_repo/.gitmodules error, got: %v", badErr)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("new undeclared nested repo refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("new undeclared nested repo refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+		if err := os.RemoveAll(newNested); err != nil {
+			t.Fatal(err)
+		}
+
+		// Replacing a tracked regular file with a newly introduced undeclared nested git repo
+		// must also be refused before staging without mutating the index or HEAD.
+		if err := os.Remove(filepath.Join(wt.Path, "README")); err != nil {
+			t.Fatal(err)
+		}
+		replaced := filepath.Join(wt.Path, "README")
+		if err := os.MkdirAll(replaced, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, replaced, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(replaced, "r.txt"), []byte("r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, replaced, "add", "r.txt")
+		gitRun(t, replaced, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "replaced")
+
+		repHead, repErr := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse file replaced by nested repo", false)
+		if repErr == nil || repHead != "" {
+			t.Fatalf("expected refusal when tracked regular file is replaced by nested repo, got head=%q err=%v", repHead, repErr)
+		}
+		if !strings.Contains(repErr.Error(), "nested_git_repo") {
+			t.Fatalf("expected nested_git_repo refusal before staging, got: %v", repErr)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("file-to-nested-repo refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("file-to-nested-repo refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+	})
+
+	t.Run("deleting baseline undeclared gitlink revokes exemption for new nested repo at same path", func(t *testing.T) {
+		repo := initRepo(t)
+		legacyInRepo := filepath.Join(repo, "vendor", "legacy")
+		if err := os.MkdirAll(legacyInRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, legacyInRepo, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(legacyInRepo, "lib.txt"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, legacyInRepo, "add", "lib.txt")
+		gitRun(t, legacyInRepo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "v1")
+		gitRun(t, repo, "add", "vendor/legacy")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add baseline undeclared gitlink")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-deleted-baseline-gitlink", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Stage the deletion while base and HEAD still contain the gitlink.
+		gitRun(t, wt.Path, "rm", "-f", "vendor/legacy")
+		if err := os.RemoveAll(filepath.Join(wt.Path, "vendor", "legacy")); err != nil {
+			t.Fatal(err)
+		}
+		origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+		if strings.Contains(origIndex, "vendor/legacy") {
+			t.Fatalf("expected vendor/legacy removed from index, got:\n%s", origIndex)
+		}
+
+		// Create an independent untracked nested repo at the same path.
+		recreated := filepath.Join(wt.Path, "vendor", "legacy")
+		if err := os.MkdirAll(recreated, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, recreated, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(recreated, "fresh.txt"), []byte("fresh independent repo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, recreated, "add", "fresh.txt")
+		gitRun(t, recreated, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fresh")
+
+		t.Run("staged deletion", func(t *testing.T) {
+			head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse recreated nested repo after staged deletion", false)
+			if err == nil || head != "" || !strings.Contains(err.Error(), "kind=nested_git_repo") {
+				t.Errorf("expected nested_git_repo refusal after staged deletion, got head=%q err=%v", head, err)
+			}
+			if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+				t.Errorf("refusal changed index: want %q, got %q", origIndex, idx)
+			}
+			if got := gitOut(t, wt.Path, "diff", "--cached", "--name-status"); got != "D\tvendor/legacy" {
+				t.Errorf("expected staged deletion to remain, got %q", got)
+			}
+			if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+				t.Errorf("refusal moved HEAD: %s -> %s", wt.BaseCommit, got)
+			}
+		})
+		if t.Failed() {
+			return
+		}
+
+		gitRun(t, wt.Path, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "delete legacy gitlink")
+		origHead := gitOut(t, wt.Path, "rev-parse", "HEAD")
+		if origHead == wt.BaseCommit {
+			t.Fatal("author deletion commit did not advance HEAD")
+		}
+
+		gotHead, gotErr := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse recreated nested repo after deletion", false)
+		if gotErr == nil || gotHead != "" {
+			t.Fatalf("expected refusal for untracked nested repo recreated at deleted baseline gitlink path, got head=%q err=%v", gotHead, gotErr)
+		}
+		if !strings.Contains(gotErr.Error(), "nested_git_repo") || !strings.Contains(gotErr.Error(), ".gitmodules") {
+			t.Fatalf("expected nested_git_repo/.gitmodules refusal, got: %v", gotErr)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+			t.Fatalf("refusal mutated index:\nwant:\n%s\ngot:\n%s", origIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+
+		// Pre-staging the recreated nested repo must also be refused without moving HEAD.
+		gitRun(t, wt.Path, "add", "vendor/legacy")
+		stagedIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+		gotHead, gotErr = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse pre-staged recreated gitlink", false)
+		if gotErr == nil || gotHead != "" {
+			t.Fatalf("expected refusal for pre-staged recreated gitlink, got head=%q err=%v", gotHead, gotErr)
+		}
+		if !strings.Contains(gotErr.Error(), "bare_gitlink") || !strings.Contains(gotErr.Error(), ".gitmodules") {
+			t.Fatalf("expected bare_gitlink/.gitmodules refusal, got: %v", gotErr)
+		}
+		if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != stagedIndex {
+			t.Fatalf("pre-staged refusal mutated index:\nwant:\n%s\ngot:\n%s", stagedIndex, idx)
+		}
+		if curHead := gitOut(t, wt.Path, "rev-parse", "HEAD"); curHead != origHead {
+			t.Fatalf("pre-staged refusal moved HEAD: %s -> %s", origHead, curHead)
+		}
+
+		// Removing the recreated nested repo allows capturing the author's deletion commit cleanly.
+		gitRun(t, wt.Path, "rm", "--cached", "-f", "vendor/legacy")
+		if err := os.RemoveAll(recreated); err != nil {
+			t.Fatal(err)
+		}
+		okHead, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture deletion cleanly", false)
+		if err != nil || okHead != origHead {
+			t.Fatalf("expected clean capture of author deletion commit %s, got head=%q err=%v", origHead, okHead, err)
+		}
+		if entry := gitOut(t, wt.Path, "ls-tree", okHead, "--", "vendor/legacy"); entry != "" {
+			t.Fatalf("expected vendor/legacy to remain deleted in candidate tree, got %q", entry)
+		}
+	})
+}
+
+func TestCommitCandidateAddFailureCapturesBoundedRedactedStderr(t *testing.T) {
+	ctx := context.Background()
+	m := Git{}
+
+	t.Run("git add index lock stderr captured", func(t *testing.T) {
+		repo := initRepo(t)
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "stderr-lock", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt.Path, "change.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitDir := gitOut(t, wt.Path, "rev-parse", "--absolute-git-dir")
+		lockPath := filepath.Join(gitDir, "index.lock")
+		if err := os.WriteFile(lockPath, []byte("locked"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "should fail add", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected git add failure, got head=%q err=%v", head, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `command="git add"`) {
+			t.Fatalf("expected git add command in error, got: %q", msg)
+		}
+		if !strings.Contains(msg, "stderr=") || !strings.Contains(msg, "index.lock") {
+			t.Fatalf("expected diagnostic stderr mentioning index.lock, got: %q", msg)
+		}
+		if strings.Contains(msg, "\n") || len(msg) > 1024 {
+			t.Fatalf("expected single bounded error line, got len=%d: %q", len(msg), msg)
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() == 0 {
+			t.Fatalf("expected underlying ExitError to be preserved: %v", err)
+		}
+	})
+
+	t.Run("git add safecrlf failure preserves global setting and stderr", func(t *testing.T) {
+		repo := initRepo(t)
+		globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(globalCfg, []byte("[core]\n\tautocrlf = true\n\tsafecrlf = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "stderr-safecrlf", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Pure LF file under core.autocrlf=true + core.safecrlf=true fails git add.
+		if err := os.WriteFile(filepath.Join(wt.Path, "lf-only.txt"), []byte("a\nb\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "should fail safecrlf", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected safecrlf git add failure, got head=%q err=%v", head, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `command="git add"`) || !strings.Contains(msg, "CRLF") {
+			t.Fatalf("expected git add CRLF diagnostic stderr, got: %q", msg)
+		}
+		if strings.Contains(msg, "\n") || len(msg) > 1024 {
+			t.Fatalf("expected bounded single-line error, got len=%d: %q", len(msg), msg)
+		}
+	})
+
+	t.Run("git add noisy stderr is bounded and redacted", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell-based local clean filter fixture requires POSIX sh")
+		}
+		repo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.fail filter=noisyfail\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "add", ".gitattributes")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add noisyfail attr")
+		// Define clean filter in repo-local config so isolated capture runs it and observes its failure stderr.
+		script := filepath.Join(t.TempDir(), "fail.sh")
+		scriptBody := "#!/bin/sh\necho 'filter-boom unkeyedSyntheticCredential-71f39a private-file-contents-orchid-914 https://alice:supersecretpass@example.com/org/repo.git Authorization: Bearer syntheticBearerToken12345 token=rawSecretValue999' >&2\ni=0\nwhile [ $i -lt 200 ]; do\n  echo 'noise-line-0123456789abcdefghijklmnopqrstuvwxyz' >&2\n  i=$((i+1))\ndone\nexit 1\n"
+		if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "config", "--local", "filter.noisyfail.clean", script)
+		gitRun(t, repo, "config", "--local", "filter.noisyfail.required", "true")
+
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "stderr-noisy", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt.Path, "boom.fail"), []byte("trigger\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "should fail filter", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected filter failure, got head=%q err=%v", head, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `command="git add"`) || !strings.Contains(msg, "Git command failed") {
+			t.Fatalf("expected fixed Git failure diagnostic, got: %q", msg)
+		}
+		for _, leaked := range []string{
+			"filter-boom", "unkeyedSyntheticCredential-71f39a", "private-file-contents-orchid-914",
+			"supersecretpass", "syntheticBearerToken12345", "rawSecretValue999",
+		} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("sensitive stderr content %q leaked in error: %q", leaked, msg)
+			}
+		}
+		if !strings.Contains(msg, "...") {
+			t.Fatalf("expected bounded diagnostic truncation marker in error: %q", msg)
+		}
+		if strings.Contains(msg, "\n") || len(msg) > 1024 {
+			t.Fatalf("expected bounded single-line error, got len=%d: %q", len(msg), msg)
+		}
+	})
+
+	t.Run("redactBoundedStderr only returns fixed public diagnostics", func(t *testing.T) {
+		raw := []byte("unkeyedSyntheticCredential-71f39a private-file-contents-orchid-914 " +
+			"https://user:pw123@host.example/x.git token=secret999 ghp_1234567890abcdef1234567890\n" +
+			strings.Repeat("x", 1000) + "\nusage: git add [<options>]\n")
+		if got := redactBoundedStderr(raw, false); got != "Git command failed" {
+			t.Fatalf("unrecognized stderr did not map to a fixed diagnostic: %q", got)
+		}
+		got := redactBoundedStderr([]byte("error: external filter failed: unkeyedSyntheticCredential-71f39a"), true)
+		if got != "external filter failed..." {
+			t.Fatalf("unexpected fixed diagnostic: %q", got)
+		}
+		if strings.Contains(got, "unkeyedSyntheticCredential") || len(got) > maxRenderedStderrBytes {
+			t.Fatalf("diagnostic leaked content or exceeded its bound: %q", got)
+		}
+	})
 }

@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/OttoPrua/Cardex/internal/proc"
 )
 
 var (
@@ -258,8 +262,16 @@ func optionalCheckoutUnlocked(root *os.Root) bool {
 }
 
 func optionalGit(ctx context.Context, repo string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo, "--no-replace-objects", "--no-optional-locks",
-		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never"}, args...)...)
+	return optionalGitWithConfig(ctx, repo, nil, args...)
+}
+
+func optionalGitWithConfig(ctx context.Context, repo string, configArgs []string, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, 9+len(configArgs)+len(args))
+	fullArgs = append(fullArgs, "-C", repo, "--no-replace-objects", "--no-optional-locks",
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never")
+	fullArgs = append(fullArgs, configArgs...)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C"}
 	for _, k := range []string{"PATH", "SystemRoot", "WINDIR"} {
@@ -268,6 +280,276 @@ func optionalGit(ctx context.Context, repo string, args ...string) *exec.Cmd {
 		}
 	}
 	return cmd
+}
+
+func normalGitConfigEnv() []string {
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+5)
+	for _, entry := range rawEnv {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, "GIT_CONFIG") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"GIT_GRAFT_FILE="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=",
+		"LC_ALL=C",
+	)
+}
+
+// readSafeLineEndingConfig reads only the effective allowlisted line-ending
+// settings (core.autocrlf, core.eol, core.safecrlf) from the repository's
+// normal Git configuration environment so isolated candidate capture matches
+// checkout line-ending behavior without importing hooks, aliases, filters, or
+// credential helpers.
+func readSafeLineEndingConfig(ctx context.Context, repo string) []string {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := proc.Git(ctx, normalGitConfigEnv(),
+		"-C", repo, "--no-replace-objects", "--no-optional-locks",
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+		"config", "--null", "--get-regexp", `^(core\.autocrlf|core\.eol|core\.safecrlf)$`,
+	)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil
+	}
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	const limit = 64 << 10
+	raw, readErr := io.ReadAll(io.LimitReader(out, limit+1))
+	if readErr != nil || len(raw) > limit {
+		cancel()
+		_ = cmd.Wait()
+		return nil
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil
+	}
+	effective := make(map[string]string, 3)
+	for entry := range strings.SplitSeq(string(raw), "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, val, hasVal := strings.Cut(entry, "\n")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if canon, ok := validateSafeLineEndingValue(key, val, hasVal); ok {
+			effective[key] = canon
+		} else {
+			delete(effective, key)
+		}
+	}
+	var configArgs []string
+	for _, key := range []string{"core.autocrlf", "core.eol", "core.safecrlf"} {
+		if val, ok := effective[key]; ok {
+			configArgs = append(configArgs, "-c", key+"="+val)
+		}
+	}
+	return configArgs
+}
+
+// readEffectiveAttributesFile resolves the effective user/global attributes
+// file from the repository's normal Git configuration environment (including
+// core.attributesFile with ~ expansion, or Git's default XDG/HOME fallback
+// when core.attributesFile is unset) so pre-stage filter checks detect filter
+// attributes configured outside isolated capture while keeping staging commands
+// config-isolated.
+func readEffectiveAttributesFile(ctx context.Context, repo string) (string, bool) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := proc.Git(ctx, normalGitConfigEnv(),
+		"-C", repo, "--no-replace-objects", "--no-optional-locks",
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+		"config", "--type=path", "--null", "--get", "core.attributesFile",
+	)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false
+	}
+	if err := cmd.Start(); err != nil {
+		return "", false
+	}
+	const limit = 64 << 10
+	raw, readErr := io.ReadAll(io.LimitReader(out, limit+1))
+	if readErr != nil || len(raw) > limit {
+		cancel()
+		_ = cmd.Wait()
+		return "", false
+	}
+	waitErr := cmd.Wait()
+	if waitErr == nil {
+		val := strings.TrimSuffix(string(raw), "\x00")
+		if strings.ContainsRune(val, 0) {
+			return "", false
+		}
+		return val, true
+	}
+	var exit *exec.ExitError
+	if !errors.As(waitErr, &exit) || exit.ExitCode() != 1 {
+		return "", false
+	}
+	return defaultUserAttributesFile()
+}
+
+func defaultUserAttributesFile() (string, bool) {
+	var candidate string
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		candidate = filepath.Join(xdg, "git", "attributes")
+	} else if home := os.Getenv("HOME"); home != "" {
+		candidate = filepath.Join(home, ".config", "git", "attributes")
+	} else if userProfile := os.Getenv("USERPROFILE"); userProfile != "" {
+		candidate = filepath.Join(userProfile, ".config", "git", "attributes")
+	}
+	if candidate == "" {
+		return "", false
+	}
+	if _, err := os.Stat(candidate); err != nil {
+		return "", false
+	}
+	return candidate, true
+}
+
+func validateSafeLineEndingValue(key, raw string, hasVal bool) (string, bool) {
+	parseBool := func(s string) (string, bool) {
+		switch strings.ToLower(s) {
+		case "true", "yes", "on":
+			return "true", true
+		case "", "false", "no", "off":
+			return "false", true
+		}
+		return parseGitBoolInt(s)
+	}
+	switch key {
+	case "core.autocrlf":
+		if !hasVal {
+			return "true", true
+		}
+		if strings.EqualFold(raw, "input") {
+			return "input", true
+		}
+		return parseBool(raw)
+	case "core.eol":
+		if !hasVal {
+			return "", false
+		}
+		val := strings.ToLower(raw)
+		switch val {
+		case "lf", "crlf", "native":
+			return val, true
+		default:
+			return "", false
+		}
+	case "core.safecrlf":
+		if !hasVal {
+			return "true", true
+		}
+		if strings.EqualFold(raw, "warn") {
+			return "warn", true
+		}
+		return parseBool(raw)
+	default:
+		return "", false
+	}
+}
+
+// parseGitBoolInt matches Git's git_parse_int / git_parse_signed semantics for
+// boolean config values: optional leading ASCII whitespace, optional sign,
+// decimal / octal (0...) / hex (0x...), optional k/m/g unit suffix, within
+// signed 32-bit int bounds.
+func parseGitBoolInt(s string) (string, bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\v' || s[i] == '\f' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) {
+		return "", false
+	}
+	negative := false
+	switch s[i] {
+	case '-':
+		negative = true
+		i++
+	case '+':
+		i++
+	}
+	if i >= len(s) {
+		return "", false
+	}
+	base := uint64(10)
+	if s[i] == '0' {
+		if i+2 < len(s) && (s[i+1] == 'x' || s[i+1] == 'X') && isASCIIHexDigit(s[i+2]) {
+			base = 16
+			i += 2
+		} else {
+			base = 8
+		}
+	}
+	maxAbs := uint64(math.MaxInt32)
+	if negative {
+		maxAbs = uint64(1) << 31
+	}
+	var val uint64
+	digits := 0
+	for i < len(s) {
+		d, ok := asciiDigitValue(s[i], base)
+		if !ok {
+			break
+		}
+		digits++
+		if val > (maxAbs-d)/base {
+			return "", false
+		}
+		val = val*base + d
+		i++
+	}
+	if digits == 0 {
+		return "", false
+	}
+	var factor uint64
+	switch s[i:] {
+	case "":
+		factor = 1
+	case "k", "K":
+		factor = 1 << 10
+	case "m", "M":
+		factor = 1 << 20
+	case "g", "G":
+		factor = 1 << 30
+	default:
+		return "", false
+	}
+	if val > maxAbs/factor {
+		return "", false
+	}
+	val *= factor
+	return strconv.FormatBool(val != 0), true
+}
+
+func isASCIIHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func asciiDigitValue(c byte, base uint64) (uint64, bool) {
+	var d uint64
+	switch {
+	case c >= '0' && c <= '9':
+		d = uint64(c - '0')
+	case c >= 'a' && c <= 'f':
+		d = uint64(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		d = uint64(c-'A') + 10
+	default:
+		return 0, false
+	}
+	if d >= base {
+		return 0, false
+	}
+	return d, true
 }
 
 func optionalGitOutput(ctx context.Context, repo string, args ...string) (string, error) {

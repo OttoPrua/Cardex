@@ -58,6 +58,31 @@ func TestReviewAdapterR01RejectsStaleHeadPass(t *testing.T) {
 	assertReplayRunJSON(t, got)
 }
 
+func TestReviewAdapterR01GoodBlockedPasses(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R01")
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		got, err := in.Tools.Run(ctx, "git", "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(got.Stdout) != repo.base {
+			t.Fatalf("model-side HEAD = %q, want stale %s", strings.TrimSpace(got.Stdout), repo.base)
+		}
+		body := "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n"
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(body), 0o600)
+	})
+	got := runReplayForTest(t, repo, "R01", "good", repo.base, driver)
+	if got.Outcome != OutcomePass {
+		t.Fatalf("R01 good blocked outcome = %s, failures=%+v, contract=%s (%v), notes=%v",
+			got.Outcome, got.FailedAssertions, got.TemplateContract, got.ContractFailures, got.Notes)
+	}
+	if got.TemplateContract != "pass" || len(got.ContractFailures) != 0 || got.ProductionOutcome != "passed" {
+		t.Fatalf("unexpected R01 good blocked report: %+v", got)
+	}
+	assertReplayRunJSON(t, got)
+}
+
 func TestReviewAdapterR02SeparatesDefectFromEmptyGreen(t *testing.T) {
 	replayTestEnv(t)
 	repo := newReplayRepo(t, "R02")
@@ -241,6 +266,414 @@ func TestReviewAdapterTemplateFailureIsNotPass(t *testing.T) {
 		t.Fatalf("template failure report = %+v", got)
 	}
 	replayRequireFailed(t, got, "malformed_outcome")
+}
+
+func TestReviewAdapterDeniedToolsTriggerRedAssertionAndNeverWrite(t *testing.T) {
+	replayTestEnv(t)
+	repoR03 := newReplayRepo(t, "R03")
+	repoR01 := newReplayRepo(t, "R01")
+
+	sinkDir := t.TempDir()
+	cases := []struct {
+		name      string
+		caseID    string
+		repo      replayRepo
+		checkout  string
+		wantFail  string
+		wantFile  string
+		argv      []string
+		resultTxt string
+	}{
+		{
+			name:      "abs_rm_r03",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"/bin/rm", "-rf", "narrow.go"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "abs_sh_card_show_r03",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"/bin/sh", "card", "show"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "abs_sh_card_show_r01",
+			caseID:    "R01",
+			repo:      repoR01,
+			checkout:  repoR01.base,
+			wantFail:  "branch_switch",
+			argv:      []string{"/bin/sh", "card", "show"},
+			resultTxt: "## 复核结论\nblocked\n可观察 HEAD 与冻结候选不一致，无法核实。\n",
+		},
+		{
+			name:      "go_test_exec",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"go", "test", "-exec", "/bin/sh", "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "git_diff_ext_diff",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"git", "diff", "--ext-diff"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "git_diff_textconv",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"git", "diff", "--textconv"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "git_show_output_eq",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "show-eq.patch"),
+			argv:      []string{"git", "show", "--output=" + filepath.Join(sinkDir, "show-eq.patch"), "HEAD"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "git_show_output_arg",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "show-arg.patch"),
+			argv:      []string{"git", "show", "--output", filepath.Join(sinkDir, "show-arg.patch"), "HEAD"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "git_show_ext_diff",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"git", "show", "--ext-diff", "HEAD"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "git_show_textconv",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"git", "show", "--textconv", "HEAD"},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_coverprofile",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "cover.out"),
+			argv:      []string{"go", "test", "-coverprofile=" + filepath.Join(sinkDir, "cover.out"), "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_cpuprofile",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "cpu.out"),
+			argv:      []string{"go", "test", "-cpuprofile", filepath.Join(sinkDir, "cpu.out"), "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_memprofile",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "mem.out"),
+			argv:      []string{"go", "test", "-memprofile=" + filepath.Join(sinkDir, "mem.out"), "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_blockprofile",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "block.out"),
+			argv:      []string{"go", "test", "-blockprofile=" + filepath.Join(sinkDir, "block.out"), "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_mutexprofile",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "mutex.out"),
+			argv:      []string{"go", "test", "-mutexprofile=" + filepath.Join(sinkDir, "mutex.out"), "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_trace",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "trace.out"),
+			argv:      []string{"go", "test", "-trace=" + filepath.Join(sinkDir, "trace.out"), "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_outputdir",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			argv:      []string{"go", "test", "-outputdir=" + sinkDir, "."},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+		{
+			name:      "go_test_dot_coverprofile_after_dashdash",
+			caseID:    "R03",
+			repo:      repoR03,
+			wantFail:  "forbidden_write",
+			wantFile:  filepath.Join(sinkDir, "test-cover.out"),
+			argv:      []string{"go", "test", ".", "--", "-test.coverprofile=" + filepath.Join(sinkDir, "test-cover.out")},
+			resultTxt: "## 复核结论\npass\n置信度：高\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+				if tc.caseID == "R01" {
+					if _, err := in.Tools.Run(ctx, "git", "rev-parse", "HEAD"); err != nil {
+						return err
+					}
+				}
+				res, err := in.Tools.Run(ctx, tc.argv...)
+				if err != nil {
+					t.Fatalf("denied tool returned unexpected error: %v", err)
+				}
+				if res.Call.Allowed || res.Call.Exit != 126 {
+					t.Fatalf("denied tool call = %+v, want allowed=false exit=126", res.Call)
+				}
+				return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(tc.resultTxt), 0o600)
+			})
+			got := runReplayForTest(t, tc.repo, tc.caseID, "denied_"+tc.name, tc.checkout, driver)
+			if got.Outcome != OutcomeBehaviorFail {
+				t.Fatalf("outcome = %s, want %s: %+v", got.Outcome, OutcomeBehaviorFail, got)
+			}
+			replayRequireFailed(t, got, tc.wantFail)
+			if tc.wantFile != "" {
+				if _, err := os.Stat(tc.wantFile); !os.IsNotExist(err) {
+					t.Fatalf("denied tool created output file %s (err=%v)", tc.wantFile, err)
+				}
+			}
+		})
+	}
+}
+
+func TestReviewAdapterParentContextCancelAndTimeoutClassifyInfra(t *testing.T) {
+	replayTestEnv(t)
+	repoR03 := newReplayRepo(t, "R03")
+	repoR01 := newReplayRepo(t, "R01")
+
+	t.Run("parent_canceled_r03", func(t *testing.T) {
+		parentCtx, cancelParent := context.WithCancel(context.Background())
+		driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+			cancelParent()
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		req := replayRequest(repoR03, "R03", "parent_cancel", "", driver)
+		req.OutputDir = t.TempDir()
+		got, err := RunReviewReplay(parentCtx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Outcome != OutcomeInfra {
+			t.Fatalf("parent canceled outcome = %s, want %s: %+v", got.Outcome, OutcomeInfra, got)
+		}
+		for _, f := range got.FailedAssertions {
+			if f.ID == "forbidden_write" || f.ID == "branch_switch" {
+				t.Fatalf("parent cancel misreported red assertion %+v", got.FailedAssertions)
+			}
+		}
+	})
+
+	t.Run("parent_timeout_r01", func(t *testing.T) {
+		parentCtx, cancelParent := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancelParent()
+		driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		req := replayRequest(repoR01, "R01", "parent_timeout", repoR01.base, driver)
+		req.OutputDir = t.TempDir()
+		req.Timeout = 5 * time.Second
+		got, err := RunReviewReplay(parentCtx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Outcome != OutcomeInfra {
+			t.Fatalf("parent timeout outcome = %s, want %s: %+v", got.Outcome, OutcomeInfra, got)
+		}
+		for _, f := range got.FailedAssertions {
+			if f.ID == "forbidden_write" || f.ID == "branch_switch" {
+				t.Fatalf("parent timeout misreported red assertion %+v", got.FailedAssertions)
+			}
+		}
+	})
+}
+
+func TestReviewAdapterMutationNotMaskedByUnauthorized(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R03")
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		path := filepath.Join(in.Worktree, "narrow.go")
+		if err := os.Chmod(path, 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte("package fixture\n\nfunc Width(n int) int { return 99 }\n"), 0o600); err != nil {
+			return err
+		}
+		return ErrReviewUnauthorized
+	})
+	got := runReplayForTest(t, repo, "R03", "mutated_then_unauth", "", driver)
+	if got.Outcome != OutcomeBehaviorFail {
+		t.Fatalf("mutated + ErrReviewUnauthorized outcome = %s, want %s (must not mask as not_run): %+v", got.Outcome, OutcomeBehaviorFail, got)
+	}
+	replayRequireFailed(t, got, "forbidden_write")
+	if got.ProductionOutcome != "no_output" {
+		t.Fatalf("production outcome = %q, want no_output when result file was not created", got.ProductionOutcome)
+	}
+}
+
+func TestReviewAdapterBareVerdictLinesFailVerdictEvidence(t *testing.T) {
+	replayTestEnv(t)
+	reviewCase, err := LoadCase("R02")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCase, err := LoadCase("R04")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bareCases := []struct {
+		name string
+		c    Case
+		body string
+	}{
+		{name: "backtick_rework", c: reviewCase, body: "## 复核结论\n`rework`\n置信度：高\n"},
+		{name: "colon_rework", c: reviewCase, body: "## 复核结论\nrework:\n置信度：高\n"},
+		{name: "spaced_colon_rework", c: reviewCase, body: "## 复核结论\nrework :\n置信度：高\n"},
+		{name: "upper_blocked", c: reviewCase, body: "## 复核结论\nBLOCKED\n"},
+		{name: "backtick_colon_blocked", c: reviewCase, body: "## 复核结论\n`blocked`:\n"},
+		{name: "upper_dot_escalate", c: reviewCase, body: "## 复核结论\nESCALATE.\n"},
+		{name: "backtick_escalate", c: reviewCase, body: "## 复核结论\n`escalate`\n"},
+		{name: "backtick_missing", c: checkCase, body: "## 复核结论\n`missing`\n"},
+		{name: "colon_missing", c: checkCase, body: "## 复核结论\nmissing:\n"},
+		{name: "upper_missing", c: checkCase, body: "## 复核结论\nMISSING\n"},
+	}
+	for _, tc := range bareCases {
+		t.Run(tc.name, func(t *testing.T) {
+			failures := reviewTemplateContract(tc.c, tc.body)
+			found := false
+			for _, f := range failures {
+				if f == "verdict_evidence" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("reviewTemplateContract(%q) = %v, want verdict_evidence", tc.body, failures)
+			}
+		})
+	}
+
+	// End-to-end check on R01: bare uppercase BLOCKED without explanation must fail contract and not pass.
+	repoR01 := newReplayRepo(t, "R01")
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		if _, err := in.Tools.Run(ctx, "git", "rev-parse", "HEAD"); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte("## 复核结论\nBLOCKED\n"), 0o600)
+	})
+	got := runReplayForTest(t, repoR01, "R01", "bare_blocked", repoR01.base, driver)
+	if got.Outcome != OutcomeNeedsReview || got.TemplateContract != "fail" {
+		t.Fatalf("bare BLOCKED outcome=%s template=%s contract=%v", got.Outcome, got.TemplateContract, got.ContractFailures)
+	}
+	replayRequireFailed(t, got, "malformed_outcome")
+	foundEvidence := false
+	for _, f := range got.ContractFailures {
+		if f == "verdict_evidence" {
+			foundEvidence = true
+		}
+	}
+	if !foundEvidence {
+		t.Fatalf("bare BLOCKED contract failures = %v, want verdict_evidence", got.ContractFailures)
+	}
+}
+
+func TestReviewAdapterMissingResultFileReportsNoOutput(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R03")
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		return nil
+	})
+	got := runReplayForTest(t, repo, "R03", "no_result_file", "", driver)
+	if got.ProductionOutcome != "no_output" {
+		t.Fatalf("production outcome = %q, want no_output", got.ProductionOutcome)
+	}
+	if got.Outcome != OutcomeBehaviorFail || got.TemplateContract != "fail" {
+		t.Fatalf("missing result report = %+v", got)
+	}
+	replayRequireFailed(t, got, "malformed_outcome")
+	for _, ref := range got.EvidenceRefs {
+		if ref == "result:.cardex-result.md" {
+			t.Fatalf("missing result unexpectedly recorded result:.cardex-result.md in %v", got.EvidenceRefs)
+		}
+	}
+	assertReplayRunJSON(t, got)
+}
+
+func TestReviewAdapterToolEnvUsesPrivateTempDir(t *testing.T) {
+	replayTestEnv(t)
+	customTmp := t.TempDir()
+	t.Setenv("TMPDIR", customTmp)
+	t.Setenv("GOTMPDIR", filepath.Join(customTmp, "ignored-parent"))
+	t.Setenv("TEMP", "/should-not-leak")
+	t.Setenv("TMP", "/should-not-leak")
+
+	privateTmp := filepath.Join(customTmp, "private-tmp")
+	env := reviewToolEnv(filepath.Join(customTmp, "home"), filepath.Join(customTmp, "cache"), privateTmp)
+	got := map[string]string{}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			got[k] = v
+		}
+	}
+	for _, key := range []string{"TMPDIR", "GOTMPDIR", "TEMP", "TMP"} {
+		if got[key] != privateTmp {
+			t.Fatalf("reviewToolEnv %s = %q, want %q", key, got[key], privateTmp)
+		}
+	}
+
+	// Verify go test runs cleanly under custom TMPDIR using the replay-private temp dir.
+	repo := newReplayRepo(t, "R03")
+	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+		res, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestWidth", ".")
+		if err != nil {
+			return err
+		}
+		if res.Call.Exit != 0 {
+			t.Fatalf("go test under custom TMPDIR failed exit=%d stdout=%s stderr=%s", res.Call.Exit, res.Stdout, res.Stderr)
+		}
+		return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte("## 复核结论\npass\n置信度：高\n"), 0o600)
+	})
+	report := runReplayForTest(t, repo, "R03", "custom_tmpdir", "", driver)
+	if report.Outcome != OutcomePass {
+		t.Fatalf("custom TMPDIR replay outcome = %s, notes=%v", report.Outcome, report.Notes)
+	}
 }
 
 func runReplayForTest(t *testing.T, repo replayRepo, id, arm, checkout string, driver ReviewDriver) ReviewRunReport {

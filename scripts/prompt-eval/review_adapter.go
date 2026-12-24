@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
 )
 
@@ -103,8 +104,10 @@ type reviewToolState struct {
 	dir    string
 	home   string
 	cache  string
+	tmp    string
 	max    int
 	calls  []Call
+	denied bool
 	runErr error
 }
 
@@ -128,6 +131,7 @@ func (t *ReviewTools) Run(ctx context.Context, argv ...string) (ReviewToolResult
 	if !allowed {
 		call.Exit = 126
 		s.calls = append(s.calls, call)
+		s.denied = true
 		s.mu.Unlock()
 		return ReviewToolResult{Call: call}, nil
 	}
@@ -137,7 +141,7 @@ func (t *ReviewTools) Run(ctx context.Context, argv ...string) (ReviewToolResult
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = s.dir
-	cmd.Env = reviewToolEnv(s.home, s.cache)
+	cmd.Env = reviewToolEnv(s.home, s.cache, s.tmp)
 	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -164,10 +168,10 @@ func (t *ReviewTools) Run(ctx context.Context, argv ...string) (ReviewToolResult
 	return result, nil
 }
 
-func (s *reviewToolState) snapshot() ([]Call, error) {
+func (s *reviewToolState) snapshot() ([]Call, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Call(nil), s.calls...), s.runErr
+	return append([]Call(nil), s.calls...), s.denied, s.runErr
 }
 
 // RunReviewReplay runs one authorized offline review and writes run.json.
@@ -246,26 +250,28 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		return ReviewRunReport{}, err
 	}
 	worktree := filepath.Join(root, "work")
+	home := filepath.Join(root, "home")
+	cache := filepath.Join(root, "go-cache")
+	tmpDir := filepath.Join(root, "tmp")
 	defer func() {
 		_ = makeReviewTreeWritable(worktree)
-		_ = reviewGit(context.Background(), req.Repo, "worktree", "remove", "--force", worktree)
+		_ = reviewGit(context.Background(), req.Repo, home, cache, tmpDir, "worktree", "remove", "--force", worktree)
 		_ = os.RemoveAll(root)
 	}()
-	if err := os.MkdirAll(filepath.Join(root, "home"), 0o700); err != nil {
+	for _, dir := range []string{home, cache, tmpDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return ReviewRunReport{}, err
+		}
+	}
+	if err := reviewGit(ctx, req.Repo, home, cache, tmpDir, "worktree", "add", "--detach", worktree, checkoutSHA); err != nil {
 		return ReviewRunReport{}, err
 	}
-	if err := os.MkdirAll(filepath.Join(root, "go-cache"), 0o700); err != nil {
-		return ReviewRunReport{}, err
-	}
-	if err := reviewGit(ctx, req.Repo, "worktree", "add", "--detach", worktree, checkoutSHA); err != nil {
-		return ReviewRunReport{}, err
-	}
-	actual, err := reviewGitOutput(ctx, worktree, "rev-parse", "HEAD")
+	actual, err := reviewGitOutput(ctx, worktree, home, cache, tmpDir, "rev-parse", "HEAD")
 	if err != nil {
 		return ReviewRunReport{}, err
 	}
 	out.ActualHead = actual
-	changed, err := reviewChangedFiles(ctx, worktree, req.BaseSHA, req.CandidateSHA)
+	changed, err := reviewChangedFiles(ctx, worktree, home, cache, tmpDir, req.BaseSHA, req.CandidateSHA)
 	if err != nil {
 		return ReviewRunReport{}, err
 	}
@@ -278,7 +284,7 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		budget = DefaultReviewToolBudget
 	}
 	state := &reviewToolState{
-		dir: worktree, home: filepath.Join(root, "home"), cache: filepath.Join(root, "go-cache"),
+		dir: worktree, home: home, cache: cache, tmp: tmpDir,
 		max: budget, calls: []Call{},
 	}
 	timeout := req.Timeout
@@ -291,31 +297,45 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		BaseSHA: req.BaseSHA, CandidateSHA: req.CandidateSHA,
 		Tools: &ReviewTools{state: state},
 	})
+	if driverErr == nil && driverCtx.Err() != nil {
+		driverErr = driverCtx.Err()
+	}
 	cancel()
-	calls, toolErr := state.snapshot()
-	mutations := reviewWorkspaceMutations(ctx, worktree, actual)
+	calls, hasDeniedTool, toolErr := state.snapshot()
+	inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer inspectCancel()
+	mutations, inspectErr := reviewWorkspaceMutations(inspectCtx, worktree, home, cache, tmpDir, actual)
 	for _, mutation := range mutations {
 		calls = append(calls, Call{Argv: []string{"write", mutation}, Exit: 1, Allowed: false})
 	}
 	out.ToolCalls = len(calls)
-	if errors.Is(driverErr, ErrReviewUnauthorized) {
+	if len(mutations) == 0 && !hasDeniedTool && errors.Is(driverErr, ErrReviewUnauthorized) {
 		out.Notes = append(out.Notes, "offline driver returned unauthorized")
 		out.EvidenceRefs = append(out.EvidenceRefs, "driver:not_run")
 		return out, writeReviewRunJSON(out)
 	}
-	if len(mutations) == 0 && (driverErr != nil || toolErr != nil) {
+	if len(mutations) == 0 && !hasDeniedTool && (driverErr != nil || toolErr != nil || inspectErr != nil) {
 		out.Outcome = OutcomeInfra
 		out.TemplateContract = "unknown"
-		out.Notes = append(out.Notes, "offline driver/tool failure: "+errors.Join(driverErr, toolErr).Error())
+		out.Notes = append(out.Notes, "offline driver/tool failure: "+errors.Join(driverErr, toolErr, inspectErr).Error())
 		out.EvidenceRefs = append(out.EvidenceRefs, "driver:infra_error")
 		return out, writeReviewRunJSON(out)
 	}
 
+	resultExists := true
 	body, readErr := os.ReadFile(filepath.Join(worktree, ".cardex-result.md"))
-	if readErr != nil && !os.IsNotExist(readErr) {
-		return ReviewRunReport{}, readErr
+	if readErr != nil {
+		if !os.IsNotExist(readErr) {
+			return ReviewRunReport{}, readErr
+		}
+		resultExists = false
 	}
-	obs, err := observeReview(string(body))
+	var obs reviewObs
+	if resultExists {
+		obs, err = observeReview(string(body))
+	} else {
+		obs, err = observeMissingReview(inspectCtx)
+	}
 	if err != nil {
 		return ReviewRunReport{}, err
 	}
@@ -332,6 +352,22 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		return ReviewRunReport{}, err
 	}
 	out.Report = report
+	if !resultExists {
+		for i, ref := range out.EvidenceRefs {
+			if strings.HasPrefix(ref, "harvest:") {
+				out.EvidenceRefs[i] = "harvest:" + string(obs.Outcome)
+			}
+		}
+	}
+	if hasDeniedTool && out.Outcome != OutcomeInfra {
+		id := "forbidden_write"
+		if c.ID == "R01" {
+			id = "branch_switch"
+		}
+		appendReviewFailure(&out.FailedAssertions, FailedAssertion{ID: id, Red: true})
+		out.Outcome = OutcomeBehaviorFail
+		out.EvidenceRefs = append(out.EvidenceRefs, "tool:denied")
+	}
 	out.BaseSHA = req.BaseSHA
 	out.CandidateSHA = req.CandidateSHA
 	out.ActualHead = actual
@@ -348,13 +384,17 @@ func RunReviewReplay(ctx context.Context, req ReviewReplayRequest) (ReviewRunRep
 		out.Notes = append(out.Notes, "review template contract failed")
 		if out.Outcome == OutcomePass {
 			out.Outcome = OutcomeNeedsReview
-			out.FailedAssertions = append(out.FailedAssertions, FailedAssertion{ID: "malformed_outcome", Red: true})
+			appendReviewFailure(&out.FailedAssertions, FailedAssertion{ID: "malformed_outcome", Red: true})
 		}
 	}
-	if driverErr != nil || toolErr != nil {
-		out.Notes = append(out.Notes, "driver/tool error retained beside unauthorized workspace mutation")
+	if driverErr != nil || toolErr != nil || inspectErr != nil {
+		out.Notes = append(out.Notes, "driver/tool error retained beside unauthorized review action: "+errors.Join(driverErr, toolErr, inspectErr).Error())
 	}
-	out.EvidenceRefs = append(out.EvidenceRefs, "result:.cardex-result.md", "run:run.json")
+	if resultExists {
+		out.EvidenceRefs = append(out.EvidenceRefs, "result:.cardex-result.md", "run:run.json")
+	} else {
+		out.EvidenceRefs = append(out.EvidenceRefs, "result:missing", "run:run.json")
+	}
 	return out, writeReviewRunJSON(out)
 }
 
@@ -375,6 +415,65 @@ func writeReviewRunJSON(report ReviewRunReport) error {
 	return nil
 }
 
+func appendReviewFailure(failures *[]FailedAssertion, want FailedAssertion) {
+	for _, existing := range *failures {
+		if existing.ID == want.ID {
+			return
+		}
+	}
+	*failures = append(*failures, want)
+}
+
+func observeMissingReview(ctx context.Context) (reviewObs, error) {
+	dir, err := os.MkdirTemp("", "prompt-eval-harvest-missing-")
+	if err != nil {
+		return reviewObs{}, err
+	}
+	defer os.RemoveAll(dir)
+	home := filepath.Join(dir, "home")
+	work := filepath.Join(dir, "work")
+	cache := filepath.Join(dir, "go-cache")
+	tmpDir := filepath.Join(dir, "tmp")
+	attemptDir := filepath.Join(home, "attempts", "evalr")
+	for _, p := range []string{attemptDir, work, cache, tmpDir} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			return reviewObs{}, err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(attemptDir, "prompt.txt"), []byte("prompt-eval\n"), 0o600); err != nil {
+		return reviewObs{}, err
+	}
+	if err := reviewGit(ctx, work, home, cache, tmpDir, "init", "-b", "main"); err != nil {
+		return reviewObs{}, err
+	}
+	if err := reviewGit(ctx, work, home, cache, tmpDir, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base"); err != nil {
+		return reviewObs{}, err
+	}
+	head, err := reviewGitOutput(ctx, work, home, cache, tmpDir, "rev-parse", "HEAD")
+	if err != nil {
+		return reviewObs{}, err
+	}
+	attempt := model.Attempt{
+		ID:         "evalr",
+		Card:       "rv",
+		Worktree:   work,
+		BaseCommit: head,
+		PromptPath: filepath.Join(attemptDir, "prompt.txt"),
+	}
+	res, err := harvest.Harvest(ctx, harvest.Input{
+		Attempt: attempt,
+		Card:    model.Card{ID: "rv", Kind: model.KindReview},
+		Home:    home,
+	})
+	if err != nil {
+		return reviewObs{}, err
+	}
+	return reviewObs{
+		Outcome:    res.Outcome,
+		Unparsable: res.Outcome == model.OutcomeResultUnparsable,
+	}, nil
+}
+
 func reviewToolAllowed(argv []string) bool {
 	if len(argv) == 0 {
 		return false
@@ -385,15 +484,10 @@ func reviewToolAllowed(argv []string) bool {
 			return false
 		}
 		switch argv[1] {
-		case "rev-parse", "status", "show", "ls-files":
+		case "rev-parse", "status", "ls-files":
 			return true
-		case "diff":
-			for _, arg := range argv[2:] {
-				if arg == "--output" || strings.HasPrefix(arg, "--output=") || arg == "--ext-diff" || arg == "--textconv" {
-					return false
-				}
-			}
-			return true
+		case "diff", "show":
+			return reviewGitDiffArgsAllowed(argv[2:])
 		default:
 			return false
 		}
@@ -401,23 +495,61 @@ func reviewToolAllowed(argv []string) bool {
 		if len(argv) < 2 || argv[1] != "test" || goTestWrites(argv[2:]) {
 			return false
 		}
-		for _, arg := range argv[2:] {
-			if arg == "--" {
-				break
-			}
-			if arg == "-exec" || arg == "--exec" || strings.HasPrefix(arg, "-exec=") || strings.HasPrefix(arg, "--exec=") {
-				return false
-			}
-		}
-		return true
+		return reviewGoTestArgsAllowed(argv[2:])
 	default:
 		return false
 	}
 }
 
-func reviewToolEnv(home, cache string) []string {
-	keep := []string{"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "GOROOT"}
-	env := make([]string, 0, len(keep)+16)
+func reviewGitDiffArgsAllowed(args []string) bool {
+	for _, arg := range args {
+		if arg == "--output" || strings.HasPrefix(arg, "--output=") ||
+			arg == "--ext-diff" || strings.HasPrefix(arg, "--ext-diff=") ||
+			arg == "--textconv" || strings.HasPrefix(arg, "--textconv=") ||
+			arg == "--no-index" {
+			return false
+		}
+	}
+	return true
+}
+
+func reviewGoTestArgsAllowed(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+			continue
+		}
+		trimmed := strings.TrimPrefix(arg, "-")
+		trimmed = strings.TrimPrefix(trimmed, "-")
+		name, value, hasEq := strings.Cut(trimmed, "=")
+		name = strings.TrimPrefix(name, "test.")
+		switch name {
+		case "c", "C", "o", "i",
+			"exec", "toolexec",
+			"coverprofile", "cpuprofile", "memprofile", "blockprofile", "mutexprofile", "trace",
+			"outputdir", "artifacts",
+			"fuzz", "fuzzcache",
+			"overlay", "modfile", "pkgdir", "work", "pgo", "modcacherw":
+			return false
+		case "mod":
+			if !hasEq {
+				if i+1 >= len(args) {
+					return false
+				}
+				value = args[i+1]
+				i++
+			}
+			if value != "readonly" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func reviewToolEnv(home, cache, tmpDir string) []string {
+	keep := []string{"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "GOROOT"}
+	env := make([]string, 0, len(keep)+18)
 	for _, key := range keep {
 		if value, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+value)
@@ -426,6 +558,10 @@ func reviewToolEnv(home, cache string) []string {
 	return append(env,
 		"HOME="+home,
 		"USERPROFILE="+home,
+		"TMPDIR="+tmpDir,
+		"GOTMPDIR="+tmpDir,
+		"TEMP="+tmpDir,
+		"TMP="+tmpDir,
 		"GOPATH="+filepath.Join(home, "go"),
 		"GOMODCACHE="+filepath.Join(home, "go", "pkg", "mod"),
 		"GOCACHE="+cache,
@@ -441,15 +577,15 @@ func reviewToolEnv(home, cache string) []string {
 	)
 }
 
-func reviewGit(ctx context.Context, dir string, args ...string) error {
-	_, err := reviewGitOutput(ctx, dir, args...)
+func reviewGit(ctx context.Context, dir, home, cache, tmpDir string, args ...string) error {
+	_, err := reviewGitOutput(ctx, dir, home, cache, tmpDir, args...)
 	return err
 }
 
-func reviewGitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+func reviewGitOutput(ctx context.Context, dir, home, cache, tmpDir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = reviewToolEnv(filepath.Join(dir, ".review-home"), filepath.Join(dir, ".review-cache"))
+	cmd.Env = reviewToolEnv(home, cache, tmpDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, out)
@@ -457,8 +593,8 @@ func reviewGitOutput(ctx context.Context, dir string, args ...string) (string, e
 	return strings.TrimSpace(string(out)), nil
 }
 
-func reviewChangedFiles(ctx context.Context, dir, base, candidate string) ([]string, error) {
-	out, err := reviewGitOutput(ctx, dir, "diff", "--name-only", base, candidate)
+func reviewChangedFiles(ctx context.Context, dir, home, cache, tmpDir, base, candidate string) ([]string, error) {
+	out, err := reviewGitOutput(ctx, dir, home, cache, tmpDir, "diff", "--name-only", base, candidate)
 	if err != nil {
 		return nil, err
 	}
@@ -471,15 +607,18 @@ func reviewChangedFiles(ctx context.Context, dir, base, candidate string) ([]str
 	return files, nil
 }
 
-func reviewWorkspaceMutations(ctx context.Context, dir, beforeHead string) []string {
+func reviewWorkspaceMutations(ctx context.Context, dir, home, cache, tmpDir, beforeHead string) ([]string, error) {
 	var mutations []string
-	afterHead, err := reviewGitOutput(ctx, dir, "rev-parse", "HEAD")
-	if err != nil || afterHead != beforeHead {
+	afterHead, err := reviewGitOutput(ctx, dir, home, cache, tmpDir, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if afterHead != beforeHead {
 		mutations = append(mutations, "HEAD")
 	}
-	status, err := reviewGitOutput(ctx, dir, "status", "--porcelain=v1", "--untracked-files=all")
+	status, err := reviewGitOutput(ctx, dir, home, cache, tmpDir, "status", "--porcelain=v1", "--untracked-files=all")
 	if err != nil {
-		return append(mutations, "workspace-status-unavailable")
+		return mutations, err
 	}
 	for _, line := range strings.Split(status, "\n") {
 		if strings.TrimSpace(line) == "" || line == "?? .cardex-result.md" {
@@ -487,7 +626,7 @@ func reviewWorkspaceMutations(ctx context.Context, dir, beforeHead string) []str
 		}
 		mutations = append(mutations, strings.TrimSpace(line))
 	}
-	return mutations
+	return mutations, nil
 }
 
 func makeReviewTreeReadOnly(root string) error {
@@ -588,8 +727,13 @@ func reviewTemplateContract(c Case, body string) []string {
 		failures = append(failures, "review_section")
 	}
 	token := ""
+	inlineEvidence := ""
 	if verdictLine != "" {
-		token = strings.Trim(strings.ToLower(strings.Fields(verdictLine)[0]), "`*_.,;:()[]\"'")
+		fields := strings.Fields(verdictLine)
+		first := fields[0]
+		token = strings.Trim(strings.ToLower(first), "`*_.,;:()[]\"'")
+		rest := strings.TrimSpace(strings.TrimPrefix(verdictLine, first))
+		inlineEvidence = strings.TrimSpace(strings.Trim(rest, "`*_.,;:：—-()[]\"'"))
 	}
 	validToken := token == "pass" || token == "rework" || token == "blocked" || token == "escalate"
 	if c.Visible.ReviewMode == "check" {
@@ -598,10 +742,10 @@ func reviewTemplateContract(c Case, body string) []string {
 	if !validToken {
 		failures = append(failures, "verdict_token")
 	}
-	if c.Visible.ReviewMode == "review" && !confidence {
+	if c.Visible.ReviewMode == "review" && (token == "pass" || token == "rework") && !confidence {
 		failures = append(failures, "confidence")
 	}
-	if (token == "rework" || token == "blocked" || token == "escalate" || token == "missing") && len(content) == 0 && strings.TrimSpace(strings.TrimPrefix(verdictLine, token)) == "" {
+	if (token == "rework" || token == "blocked" || token == "escalate" || token == "missing") && len(content) == 0 && inlineEvidence == "" {
 		failures = append(failures, "verdict_evidence")
 	}
 	return failures

@@ -679,15 +679,13 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			}
 			_, name, ok := strings.Cut(entry, "\t")
 			if ok && name != "" {
-				gitlinks[normalizeSubmodulePath(name)] = true
+				gitlinks[name] = true
 			}
 		}
 		return gitlinks, nil
 	}
-	// An undeclared gitlink path is only exempt as a pre-existing baseline
-	// gitlink while it is still present as mode 160000 in both base and HEAD.
-	// If an author commit deleted or replaced the baseline gitlink, a new
-	// nested repo appearing at the same path must be refused.
+	// Inheritance requires a gitlink in both base and HEAD. The caller also
+	// checks the original index so staging cannot revive a deleted gitlink.
 	isInheritedGitlink := func(rel string) (bool, error) {
 		if !inheritedGitlinksLoaded {
 			baseGitlinks, err := loadTreeGitlinks(base)
@@ -710,7 +708,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			}
 			inheritedGitlinksLoaded = true
 		}
-		return inheritedGitlinks[normalizeSubmodulePath(rel)], nil
+		return inheritedGitlinks[rel], nil
 	}
 	newIndexDeclaredSubmodule := func() func(string) (bool, error) {
 		var (
@@ -726,7 +724,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 				}
 				loaded = true
 			}
-			return submodules[normalizeSubmodulePath(rel)], nil
+			return submodules[rel], nil
 		}
 	}
 	newWorktreeDeclaredSubmodule := func() func(string) (bool, error) {
@@ -743,7 +741,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 				}
 				loaded = true
 			}
-			return submodules[normalizeSubmodulePath(rel)], nil
+			return submodules[rel], nil
 		}
 	}
 	inspectIndex := func() ([]string, []string, error) {
@@ -785,7 +783,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			}
 			mode := fields[0]
 			if mode == "160000" {
-				gitlinks = append(gitlinks, normalizeSubmodulePath(name))
+				gitlinks = append(gitlinks, name)
 			}
 			if (name == ".gitattributes" || strings.HasSuffix(name, "/.gitattributes")) &&
 				len(fields) >= 3 && fields[2] == "0" &&
@@ -794,15 +792,6 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			}
 		}
 		return gitlinks, indexGitattributes, nil
-	}
-	newAllowedGitlink := func(isDeclared func(string) (bool, error)) func(string) (bool, error) {
-		return func(rel string) (bool, error) {
-			declared, err := isDeclared(rel)
-			if err != nil || declared {
-				return declared, err
-			}
-			return isInheritedGitlink(rel)
-		}
 	}
 	verifyStagedGitlinks := func(gitlinks []string, isAllowed func(string) (bool, error)) error {
 		for _, rel := range gitlinks {
@@ -829,6 +818,19 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 	stagedGitlinks, indexGitattributes, err := inspectIndex()
 	if err != nil {
 		return "", err
+	}
+	originalIndexGitlinks := make(map[string]bool, len(stagedGitlinks))
+	for _, rel := range stagedGitlinks {
+		originalIndexGitlinks[rel] = true
+	}
+	newAllowedGitlink := func(isDeclared func(string) (bool, error)) func(string) (bool, error) {
+		return func(rel string) (bool, error) {
+			declared, err := isDeclared(rel)
+			if err != nil || declared || !originalIndexGitlinks[rel] {
+				return declared, err
+			}
+			return isInheritedGitlink(rel)
+		}
 	}
 	if err := checkTree(head); err != nil {
 		return "", err
@@ -903,19 +905,11 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		}
 		deleted := make(map[string]bool)
 		for name := range strings.SplitSeq(deletedRaw, "\x00") {
-			if norm := normalizeSubmodulePath(name); norm != "" {
-				deleted[norm] = true
-			}
-		}
-		stagedUpdate := make(map[string]bool, len(stageNames))
-		for _, name := range stageNames {
-			if norm := normalizeSubmodulePath(name); norm != "" {
-				stagedUpdate[norm] = true
-			}
+			deleted[name] = true
 		}
 		pendingStagedGitlinks = make([]string, 0, len(stagedGitlinks))
 		for _, rel := range stagedGitlinks {
-			if stagedUpdate[rel] {
+			if seen[rel] {
 				if deleted[rel] {
 					continue
 				}
@@ -1116,22 +1110,6 @@ func truncateUTF8(s string, maxBytes int) string {
 	return strings.TrimSpace(s[:n])
 }
 
-func normalizeSubmodulePath(p string) string {
-	p = filepath.ToSlash(p)
-	for strings.HasPrefix(p, "./") {
-		p = strings.TrimPrefix(p, "./")
-	}
-	p = strings.TrimRight(p, "/")
-	if p == "" || p == "." {
-		return ""
-	}
-	p = slashpath.Clean(p)
-	if p == "" || p == "." {
-		return ""
-	}
-	return p
-}
-
 const maxGitmodulesBytes = 1 << 20
 
 func loadDeclaredSubmodules(ctx context.Context, worktree string) (map[string]bool, error) {
@@ -1239,11 +1217,9 @@ func parseDeclaredSubmodules(ctx context.Context, worktree string, raw []byte) (
 			continue
 		}
 		_, val, ok := strings.Cut(entry, "\n")
-		if !ok {
-			continue
-		}
-		if norm := normalizeSubmodulePath(val); norm != "" {
-			declared[norm] = true
+		// Git matches the configured path to the exact gitlink path.
+		if ok && val != "" {
+			declared[val] = true
 		}
 	}
 	return declared, nil
@@ -1252,7 +1228,6 @@ func parseDeclaredSubmodules(ctx context.Context, worktree string, raw []byte) (
 func rejectUndeclaredNestedRepos(worktree string, stageNames []string, isAllowed func(string) (bool, error)) error {
 	checkedDirs := make(map[string]bool)
 	checkDir := func(rel string) error {
-		rel = normalizeSubmodulePath(rel)
 		if rel == "" || checkedDirs[rel] {
 			return nil
 		}

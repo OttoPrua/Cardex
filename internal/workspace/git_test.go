@@ -2021,6 +2021,24 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
 			t.Fatalf("HEAD moved on nested repo refusal: %s -> %s", wt.BaseCommit, got)
 		}
+
+		t.Run("gitmodules path alias does not declare nested repo", func(t *testing.T) {
+			gm := "[submodule \"alias\"]\n\tpath = unused/../subrepo\n\turl = https://example.invalid/alias.git\n"
+			if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
+			head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse gitmodules path alias", false)
+			if err == nil || head != "" || !strings.Contains(err.Error(), "kind=nested_git_repo") {
+				t.Fatalf("expected nested_git_repo refusal for .gitmodules path alias, got head=%q err=%v", head, err)
+			}
+			if got := gitOut(t, wt.Path, "ls-files", "--stage"); got != origIndex {
+				t.Fatalf("alias refusal mutated index: want %q, got %q", origIndex, got)
+			}
+			if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+				t.Fatalf("alias refusal moved HEAD: %s -> %s", wt.BaseCommit, got)
+			}
+		})
 	})
 
 	t.Run("untracked nested unborn repo deep path", func(t *testing.T) {
@@ -2386,19 +2404,7 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		}
 	})
 
-	t.Run("submodule path matching preserves leading and trailing whitespace", func(t *testing.T) {
-		if got := normalizeSubmodulePath("vendor "); got != "vendor " {
-			t.Fatalf("normalizeSubmodulePath stripped trailing space: %q", got)
-		}
-		if got := normalizeSubmodulePath("vendor /"); got != "vendor " {
-			t.Fatalf("normalizeSubmodulePath did not preserve trailing space before slash: %q", got)
-		}
-		if got := normalizeSubmodulePath(" vendor"); got != " vendor" {
-			t.Fatalf("normalizeSubmodulePath stripped leading space: %q", got)
-		}
-		if normalizeSubmodulePath("vendor ") == normalizeSubmodulePath("vendor") {
-			t.Fatalf("distinct Git paths %q and %q collapsed to the same submodule key", "vendor ", "vendor")
-		}
+	t.Run("submodule path matching preserves trailing whitespace", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("trailing-space directory names are not valid Win32 paths")
 		}
@@ -2504,24 +2510,6 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 			t.Fatalf("unexpected gitlink entry in captured tree: %q", entry)
 		}
 
-		// Even if the baseline gitlink was removed from the index so ls-files --others reports
-		// "vendor/legacy/", pre-check must still allow it because it is a baseline gitlink.
-		if err := os.WriteFile(filepath.Join(legacyInWT, "lib.txt"), []byte("v3\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		gitRun(t, legacyInWT, "add", "lib.txt")
-		gitRun(t, legacyInWT, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "v3")
-		v3 := gitOut(t, legacyInWT, "rev-parse", "HEAD")
-		gitRun(t, wt.Path, "rm", "--cached", "vendor/legacy")
-
-		head2, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "re-stage baseline undeclared gitlink", false)
-		if err != nil || head2 == "" || head2 == head1 {
-			t.Fatalf("unstaged baseline undeclared gitlink update was rejected: head=%q err=%v", head2, err)
-		}
-		if entry := gitOut(t, wt.Path, "ls-tree", head2, "--", "vendor/legacy"); entry != "160000 commit "+v3+"\tvendor/legacy" {
-			t.Fatalf("unexpected re-staged gitlink entry: %q", entry)
-		}
-
 		// Introducing a NEW undeclared nested git repo in the same worktree must still be refused
 		// without mutating the index or HEAD.
 		origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
@@ -2585,7 +2573,7 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		}
 	})
 
-	t.Run("deleting baseline undeclared gitlink in author commit revokes exemption for new nested repo at same path", func(t *testing.T) {
+	t.Run("deleting baseline undeclared gitlink revokes exemption for new nested repo at same path", func(t *testing.T) {
 		repo := initRepo(t)
 		legacyInRepo := filepath.Join(repo, "vendor", "legacy")
 		if err := os.MkdirAll(legacyInRepo, 0o755); err != nil {
@@ -2608,20 +2596,14 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Author deletes the baseline undeclared gitlink in an author commit.
+		// Stage the deletion while base and HEAD still contain the gitlink.
 		gitRun(t, wt.Path, "rm", "-f", "vendor/legacy")
 		if err := os.RemoveAll(filepath.Join(wt.Path, "vendor", "legacy")); err != nil {
 			t.Fatal(err)
 		}
-		gitRun(t, wt.Path, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "delete legacy gitlink")
-
-		origHead := gitOut(t, wt.Path, "rev-parse", "HEAD")
-		if origHead == wt.BaseCommit {
-			t.Fatal("author deletion commit did not advance HEAD")
-		}
 		origIndex := gitOut(t, wt.Path, "ls-files", "--stage")
 		if strings.Contains(origIndex, "vendor/legacy") {
-			t.Fatalf("expected vendor/legacy removed from index after author commit, got:\n%s", origIndex)
+			t.Fatalf("expected vendor/legacy removed from index, got:\n%s", origIndex)
 		}
 
 		// Create an independent untracked nested repo at the same path.
@@ -2635,6 +2617,31 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		}
 		gitRun(t, recreated, "add", "fresh.txt")
 		gitRun(t, recreated, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fresh")
+
+		t.Run("staged deletion", func(t *testing.T) {
+			head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse recreated nested repo after staged deletion", false)
+			if err == nil || head != "" || !strings.Contains(err.Error(), "kind=nested_git_repo") {
+				t.Errorf("expected nested_git_repo refusal after staged deletion, got head=%q err=%v", head, err)
+			}
+			if idx := gitOut(t, wt.Path, "ls-files", "--stage"); idx != origIndex {
+				t.Errorf("refusal changed index: want %q, got %q", origIndex, idx)
+			}
+			if got := gitOut(t, wt.Path, "diff", "--cached", "--name-status"); got != "D\tvendor/legacy" {
+				t.Errorf("expected staged deletion to remain, got %q", got)
+			}
+			if got := gitOut(t, wt.Path, "rev-parse", "HEAD"); got != wt.BaseCommit {
+				t.Errorf("refusal moved HEAD: %s -> %s", wt.BaseCommit, got)
+			}
+		})
+		if t.Failed() {
+			return
+		}
+
+		gitRun(t, wt.Path, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "delete legacy gitlink")
+		origHead := gitOut(t, wt.Path, "rev-parse", "HEAD")
+		if origHead == wt.BaseCommit {
+			t.Fatal("author deletion commit did not advance HEAD")
+		}
 
 		gotHead, gotErr := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "refuse recreated nested repo after deletion", false)
 		if gotErr == nil || gotHead != "" {

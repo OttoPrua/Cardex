@@ -522,7 +522,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		return err
 	}
 	if newHead != preparedSHA {
-		return fmt.Errorf("merge %s: HEAD changed during merge checks (%s -> %s)", card.ID, preparedSHA, newHead)
+		cause := fmt.Errorf("merge %s: HEAD changed during merge checks (%s -> %s)", card.ID, preparedSHA, newHead)
+		fingerprint := fmt.Sprintf("merge %s: HEAD changed during merge checks", card.ID)
+		return q.notePersistentMergeErrorWithFingerprint(ctx, card, cause, fingerprint)
 	}
 	opID := newMergeOperationID()
 	ref := "refs/heads/" + branch
@@ -1152,8 +1154,16 @@ func (q *Service) isolateStreak(ctx context.Context, cardID, fingerprint string)
 // isolatedMergeError so Step can merge an independent later card.
 func (q *Service) notePersistentMergeError(ctx context.Context, card *model.Card, cause error, wt, tmp string) error {
 	raw := strings.TrimSpace(cause.Error())
+	return q.notePersistentMergeErrorWithFingerprint(ctx, card, cause, mergeErrorFingerprint(raw, wt, tmp))
+}
+
+func (q *Service) notePersistentMergeErrorWithFingerprint(ctx context.Context, card *model.Card, cause error, fingerprint string) error {
+	raw := strings.TrimSpace(cause.Error())
 	detail := textclip.TruncateHead(raw, 4000)
-	fingerprint := mergeErrorFingerprint(raw, wt, tmp)
+	fingerprint = textclip.TruncateHead(strings.TrimSpace(fingerprint), 4000)
+	if fingerprint == "" {
+		fingerprint = detail
+	}
 	recorded := false
 	err := q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
 		fresh, err := q.DB.GetCard(ctx, card.ID)

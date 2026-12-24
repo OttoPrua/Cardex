@@ -211,11 +211,14 @@ func (q *Service) openMergeIntents(ctx context.Context, cardID string) ([]mergeI
 // verifyProposedOnRef reports whether proposedSHA is confirmed present on the
 // observed ref (true, nil), confirmed absent (false, nil), or currently
 // unverifiable due to a Git read or ancestor-check error (false, err).
-func verifyProposedOnRef(ctx context.Context, repo, expectedOldSHA, proposedSHA, observedSHA string, refErr error) (bool, error) {
+func verifyProposedOnRef(ctx context.Context, repo, ref, expectedOldSHA, proposedSHA, observedSHA string, refErr error) (bool, error) {
 	if proposedSHA == "" || proposedSHA == expectedOldSHA {
 		return false, nil
 	}
 	if refErr != nil {
+		if gitRefMissing(ctx, repo, ref) {
+			return false, nil
+		}
 		return false, refErr
 	}
 	if observedSHA == expectedOldSHA {
@@ -225,6 +228,44 @@ func verifyProposedOnRef(ctx context.Context, repo, expectedOldSHA, proposedSHA,
 		return true, nil
 	}
 	return gitIsAncestor(ctx, repo, proposedSHA, observedSHA)
+}
+
+// gitRefMissing reports whether ref is confirmed absent in a readable Git
+// repository. When Git cannot verify absence (unreadable repo, corrupt ref,
+// bad/missing target object for an existing ref, or context cancellation),
+// it returns false so callers keep retrying instead of closing the intent.
+func gitRefMissing(ctx context.Context, repo, ref string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return false
+	}
+	out, err := gitCombined(ctx, repo, "show-ref", "--exists", "--", ref)
+	if ctx.Err() != nil || err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	switch exitErr.ExitCode() {
+	case 2:
+		return true
+	case 129:
+		if !strings.Contains(string(out), "exists") {
+			return false
+		}
+		out, err = gitCombined(ctx, repo, "show-ref", "--verify", "--quiet", "--", ref)
+		if ctx.Err() != nil || err == nil {
+			return false
+		}
+		var verifyExit *exec.ExitError
+		return errors.As(err, &verifyExit) && verifyExit.ExitCode() == 1 && len(bytes.TrimSpace(out)) == 0
+	default:
+		return false
+	}
 }
 
 // gitIsAncestor distinguishes a confirmed non-ancestor (git exit code 1 ->
@@ -260,7 +301,7 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 	defer mu.Unlock()
 
 	refSHA, refErr := gitOut(ctx, intent.Repo, "rev-parse", "--verify", "--quiet", intent.Ref+"^{commit}")
-	proposedOnRef, verifyErr := verifyProposedOnRef(ctx, intent.Repo, intent.ExpectedOldSHA, intent.ProposedSHA, refSHA, refErr)
+	proposedOnRef, verifyErr := verifyProposedOnRef(ctx, intent.Repo, intent.Ref, intent.ExpectedOldSHA, intent.ProposedSHA, refSHA, refErr)
 
 	var finalized *model.Card
 	var autoCompleted bool
@@ -551,7 +592,11 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	}
 	preparedSHA, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		cause := fmt.Errorf("merge %s: resolve HEAD after merge: %w", card.ID, err)
+		return q.notePersistentMergeError(ctx, card, cause, wt, tmp)
 	}
 	// deduplicate_appended_test is off unless config.json sets it. An old or
 	// empty config keeps the appended project test.
@@ -627,7 +672,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		// Step 2: run single CAS update-ref outside any SQLite transaction.
 		if _, err := gitOut(ctx, repo, "update-ref", ref, newHead, oldHead); err != nil {
 			observed, revErr := gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
-			proposedOnRef, verifyErr := verifyProposedOnRef(ctx, repo, oldHead, newHead, observed, revErr)
+			proposedOnRef, verifyErr := verifyProposedOnRef(ctx, repo, ref, oldHead, newHead, observed, revErr)
 			status := "reconciliation_required"
 			if revErr == nil && observed == oldHead {
 				status = "aborted"

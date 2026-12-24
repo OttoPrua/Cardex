@@ -707,6 +707,148 @@ func TestCanceledMergedAsksOnceWithoutRevert(t *testing.T) {
 			t.Fatalf("integration ref changed %s -> %s (%v)", extSHA, head, err)
 		}
 	})
+
+	t.Run("reconcile closes canceled intent without alert when integration ref deleted", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "integration")
+		card := commitCard(t, db, repo, obj, "integration", "c-deleted-ref", "a.txt", "shipped\n")
+		old, err := gitRev(repo, "integration")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := New(db)
+		if err := q.Enqueue(ctx, card.ID); err != nil {
+			t.Fatal(err)
+		}
+		q.afterUpdateRef = func(cardID, opID string) error {
+			cur, err := db.GetCard(ctx, cardID)
+			if err != nil {
+				return err
+			}
+			cur.Status = model.CardCanceled
+			if err := db.UpdateCard(ctx, &cur); err != nil {
+				return err
+			}
+			return errors.New("crash after cancel")
+		}
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("expected crash")
+		}
+		moved, err := gitRev(repo, "integration")
+		if err != nil || moved == old {
+			t.Fatalf("integration ref = %s, old %s (%v)", moved, old, err)
+		}
+
+		// Delete the integration branch while keeping the repository readable.
+		if _, err := gitOut(ctx, repo, "branch", "-D", "integration"); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("reconcile with deleted integration ref: %v", err)
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 0 {
+			t.Fatalf("open intents after deleted integration ref = %+v %v, want 0", open, err)
+		}
+		got, err := db.GetCard(ctx, card.ID)
+		if err != nil || got.Status != model.CardCanceled {
+			t.Fatalf("card = %+v %v, want canceled", got, err)
+		}
+		if n := len(mergeSuccesses(t, db, card.ID)); n != 0 {
+			t.Fatalf("merge_success events = %d", n)
+		}
+		if qs := canceledAlertQuestions(t, db, obj, card.ID); len(qs) != 0 {
+			t.Fatalf("unexpected alert for deleted integration ref: %+v", qs)
+		}
+
+		// Subsequent reconcile must stay clean and quiet.
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("repeat reconcile with deleted integration ref: %v", err)
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 0 {
+			t.Fatalf("open intents on repeat = %+v %v, want 0", open, err)
+		}
+		if qs := canceledAlertQuestions(t, db, obj, card.ID); len(qs) != 0 {
+			t.Fatalf("unexpected alert on repeat: %+v", qs)
+		}
+	})
+
+	t.Run("reconcile retries when existing integration ref target is temporarily unreadable", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		card := commitCard(t, db, repo, obj, "main", "c-bad-ref-obj", "a.txt", "shipped\n")
+		old, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := New(db)
+		if err := q.Enqueue(ctx, card.ID); err != nil {
+			t.Fatal(err)
+		}
+		q.afterUpdateRef = func(cardID, opID string) error {
+			cur, err := db.GetCard(ctx, cardID)
+			if err != nil {
+				return err
+			}
+			cur.Status = model.CardCanceled
+			if err := db.UpdateCard(ctx, &cur); err != nil {
+				return err
+			}
+			return errors.New("crash after cancel")
+		}
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("expected crash")
+		}
+		proposed, err := gitRev(repo, "main")
+		if err != nil || proposed == old {
+			t.Fatalf("integration ref = %s, old %s (%v)", proposed, old, err)
+		}
+
+		// Hide the target commit object so refs/heads/main still exists while
+		// rev-parse refs/heads/main^{commit} fails; reconcile must retry.
+		objPath := filepath.Join(repo, ".git", "objects", proposed[:2], proposed[2:])
+		objOffline := objPath + ".offline"
+		if _, err := os.Stat(objPath); err != nil {
+			t.Fatalf("expected loose commit object %s: %v", objPath, err)
+		}
+		if err := os.Rename(objPath, objOffline); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := os.Stat(objPath); os.IsNotExist(err) {
+				_ = os.Rename(objOffline, objPath)
+			}
+		})
+
+		if err := q.ReconcilePending(ctx); err == nil {
+			t.Fatal("expected reconcile error while ref target object unreadable")
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 1 {
+			t.Fatalf("open intents while ref target unreadable = %+v %v, want 1", open, err)
+		}
+		if qs := canceledAlertQuestions(t, db, obj, card.ID); len(qs) != 0 {
+			t.Fatalf("unexpected alert while ref target unreadable: %+v", qs)
+		}
+
+		// Restore object readability; reconcile should close and alert once.
+		if err := os.Rename(objOffline, objPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("reconcile after object restored: %v", err)
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 0 {
+			t.Fatalf("open intents after recovery = %+v %v, want 0", open, err)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != proposed {
+			t.Fatalf("integration ref changed %s -> %s (%v)", proposed, head, err)
+		}
+		questions := canceledAlertQuestions(t, db, obj, card.ID)
+		if len(questions) != 1 || !strings.Contains(questions[0].Text, proposed) || !strings.Contains(questions[0].Text, "not reverted") {
+			t.Fatalf("questions = %+v, want alert for %s", questions, proposed)
+		}
+	})
 }
 
 func TestUnknownReviewedHeadFallsBackWithoutLosingStaleRejection(t *testing.T) {
@@ -2023,6 +2165,232 @@ func TestPersistentMergeUnresolvableHeadAfterChecksIsolation(t *testing.T) {
 			t.Fatalf("main changed %s -> %s (%v)", mainAfterFree, head, err)
 		}
 		if _, err := gitCmd(repo, "show", "main:badhead.txt"); err == nil {
+			t.Fatal("broken-head card commit landed on main")
+		}
+	})
+}
+
+func installBreakHeadPostMergeHook(t *testing.T, repo, triggerFile string) string {
+	t.Helper()
+	counterPath := filepath.Join(t.TempDir(), "post-merge-runs.txt")
+	hookPath := filepath.Join(repo, ".git", "hooks", "post-merge")
+	script := fmt.Sprintf("#!/bin/sh\nif [ -f %q ]; then\n  echo x >> %q\n  git symbolic-ref HEAD refs/heads/missing-before-checks\nfi\n", triggerFile, filepath.ToSlash(counterPath))
+	if err := os.WriteFile(hookPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return counterPath
+}
+
+func TestPersistentMergeUnresolvableHeadBeforeChecksIsolation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell git hook")
+	}
+	ctx := context.Background()
+
+	t.Run("configured backoff skips retries while independent card merges", func(t *testing.T) {
+		db, repo := openFixture(t)
+		writeRetryBackoff(t, db, 3600)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		q := New(db)
+
+		hookCounter := installBreakHeadPostMergeHook(t, repo, "breakhead.txt")
+		accCounter := filepath.Join(t.TempDir(), "acc-runs.txt")
+		bad := commitCard(t, db, repo, obj, "main", "a-bad-precheck", "breakhead.txt", "card\n")
+		badCard, err := db.GetCard(ctx, bad.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badCard.Acceptance = []string{fmt.Sprintf(`echo x >> "%s"`, filepath.ToSlash(accCounter))}
+		if err := db.UpdateCard(ctx, &badCard); err != nil {
+			t.Fatal(err)
+		}
+		dep := commitCard(t, db, repo, obj, "main", "b-dep", "dep.txt", "dep\n")
+		setDeps(t, db, dep.ID, []string{bad.ID})
+		free := commitCard(t, db, repo, obj, "main", "c-free", "free.txt", "free\n")
+		if err := q.Enqueue(ctx, bad.ID); err != nil || q.Enqueue(ctx, dep.ID) != nil || q.Enqueue(ctx, free.ID) != nil {
+			t.Fatal("enqueue")
+		}
+		initialMain, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: post-merge hook corrupts HEAD before checks run; a-bad-precheck
+		// backs off, b-dep stays held, and independent c-free merges cleanly.
+		beforeStep1 := time.Now().UTC()
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+		if runs := countLines(t, hookCounter); runs != 1 {
+			t.Fatalf("post-merge hook runs after step 1 = %d, want 1", runs)
+		}
+		if runs := countLines(t, accCounter); runs != 0 {
+			t.Fatalf("acceptance ran despite unresolvable pre-check HEAD: runs = %d", runs)
+		}
+		if got, err := db.GetCard(ctx, free.ID); err != nil || got.Status != model.CardMerged {
+			t.Fatalf("independent card = %+v %v, want merged", got, err)
+		}
+		if body, err := gitCmd(repo, "show", "main:free.txt"); err != nil || body != "free" {
+			t.Fatalf("free.txt = %q %v", body, err)
+		}
+		if _, err := gitCmd(repo, "show", "main:breakhead.txt"); err == nil {
+			t.Fatal("broken-head card commit landed on main")
+		}
+		if got, err := db.GetCard(ctx, dep.ID); err != nil || got.Status != model.CardMergeQueued {
+			t.Fatalf("dependent card = %+v %v, want merge_queued", got, err)
+		}
+		mainAfterFree, err := gitRev(repo, "main")
+		if err != nil || mainAfterFree == initialMain {
+			t.Fatalf("main did not advance for independent card (%s -> %s, %v)", initialMain, mainAfterFree, err)
+		}
+		ev1 := isolateEvents(t, db, bad.ID)
+		if len(ev1) != 1 || ev1[0].Count != 1 {
+			t.Fatalf("ev1 = %+v", ev1)
+		}
+		if !strings.Contains(ev1[0].Detail, "resolve HEAD after merge:") {
+			t.Fatalf("ev1 detail = %q", ev1[0].Detail)
+		}
+		until1, err := time.Parse(time.RFC3339Nano, ev1[0].Until)
+		if err != nil || !until1.After(beforeStep1.Add(30*time.Minute)) {
+			t.Fatalf("backoff until %q (%v)", ev1[0].Until, err)
+		}
+		if qs := cardQuestions(t, db, obj, bad.ID); len(qs) != 0 {
+			t.Fatalf("unexpected question on first failure: %+v", qs)
+		}
+
+		// Step 2 during active backoff: skips a-bad-precheck without re-running merge/hook.
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step 2 during backoff: %v", err)
+		}
+		if runs := countLines(t, hookCounter); runs != 1 {
+			t.Fatalf("backoff retried merge: hook runs = %d, want 1", runs)
+		}
+		if again := isolateEvents(t, db, bad.ID); len(again) != 1 {
+			t.Fatalf("backoff recorded extra isolate event: %+v", again)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != mainAfterFree {
+			t.Fatalf("main moved during backoff %s -> %s (%v)", mainAfterFree, head, err)
+		}
+		if got, err := db.GetCard(ctx, bad.ID); err != nil || got.Status != model.CardMergeQueued {
+			t.Fatalf("broken-head card during backoff = %+v %v", got, err)
+		}
+		if qs := cardQuestions(t, db, obj, bad.ID); len(qs) != 0 {
+			t.Fatalf("unexpected question during backoff: %+v", qs)
+		}
+	})
+
+	t.Run("reaches threshold with one question while independent card merges", func(t *testing.T) {
+		db, repo := openFixture(t)
+		writeRetryBackoff(t, db, 0)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		q := New(db)
+
+		hookCounter := installBreakHeadPostMergeHook(t, repo, "breakhead.txt")
+		accCounter := filepath.Join(t.TempDir(), "acc-runs.txt")
+		bad := commitCard(t, db, repo, obj, "main", "a-bad-precheck", "breakhead.txt", "card\n")
+		badCard, err := db.GetCard(ctx, bad.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badCard.Acceptance = []string{fmt.Sprintf(`echo x >> "%s"`, filepath.ToSlash(accCounter))}
+		if err := db.UpdateCard(ctx, &badCard); err != nil {
+			t.Fatal(err)
+		}
+		free := commitCard(t, db, repo, obj, "main", "c-free", "free.txt", "free\n")
+		if err := q.Enqueue(ctx, bad.ID); err != nil || q.Enqueue(ctx, free.ID) != nil {
+			t.Fatal("enqueue")
+		}
+
+		// Step 1: a-bad-precheck fails (#1) and independent c-free merges cleanly.
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+		if got, err := db.GetCard(ctx, free.ID); err != nil || got.Status != model.CardMerged {
+			t.Fatalf("independent card = %+v %v, want merged", got, err)
+		}
+		mainAfterFree, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev1 := isolateEvents(t, db, bad.ID)
+		if len(ev1) != 1 || ev1[0].Count != 1 {
+			t.Fatalf("ev1 = %+v", ev1)
+		}
+		if !strings.Contains(ev1[0].Detail, "resolve HEAD after merge:") {
+			t.Fatalf("ev1 detail = %q", ev1[0].Detail)
+		}
+		if qs := cardQuestions(t, db, obj, bad.ID); len(qs) != 0 {
+			t.Fatalf("unexpected question after step 1: %+v", qs)
+		}
+
+		// Step 2: same fingerprint -> count=2, stays merge_queued.
+		if err := q.Step(ctx, obj); err == nil || !strings.Contains(err.Error(), "resolve HEAD after merge:") {
+			t.Fatalf("step 2 error = %v", err)
+		}
+		ev2 := isolateEvents(t, db, bad.ID)
+		if len(ev2) != 2 || ev2[1].Count != 2 || ev2[1].Fingerprint != ev1[0].Fingerprint {
+			t.Fatalf("ev2 = %+v", ev2)
+		}
+		if got, err := db.GetCard(ctx, bad.ID); err != nil || got.Status != model.CardMergeQueued {
+			t.Fatalf("card after step 2 = %+v %v", got, err)
+		}
+		if qs := cardQuestions(t, db, obj, bad.ID); len(qs) != 0 {
+			t.Fatalf("unexpected question after step 2: %+v", qs)
+		}
+
+		// Step 3: reaches threshold -> needs_input with exactly ONE question.
+		if err := q.Step(ctx, obj); err == nil || !strings.Contains(err.Error(), "resolve HEAD after merge:") {
+			t.Fatalf("step 3 error = %v", err)
+		}
+		ev3 := isolateEvents(t, db, bad.ID)
+		if len(ev3) != 3 || ev3[2].Count != 3 || ev3[2].Fingerprint != ev1[0].Fingerprint {
+			t.Fatalf("ev3 = %+v", ev3)
+		}
+		got, err := db.GetCard(ctx, bad.ID)
+		if err != nil || got.Status != model.CardNeedsInput || got.WaitReason != persistentMergeWaitReason || got.WaitQuestionID != "" {
+			t.Fatalf("card after step 3 = %+v %v", got, err)
+		}
+		questions := cardQuestions(t, db, obj, bad.ID)
+		if len(questions) != 1 || questions[0].Answer != "" ||
+			len(questions[0].Options) != 2 || questions[0].Options[0] != "approve" || questions[0].Options[1] != "reject" ||
+			!strings.Contains(questions[0].Text, "persistent merge error on card "+bad.ID) ||
+			!strings.Contains(questions[0].Text, "resolve HEAD after merge:") {
+			t.Fatalf("questions after step 3 = %+v", questions)
+		}
+		if ev3[2].QuestionID != questions[0].ID {
+			t.Fatalf("ev3 question_id = %q, want %q", ev3[2].QuestionID, questions[0].ID)
+		}
+		if runs := countLines(t, hookCounter); runs != 3 {
+			t.Fatalf("post-merge hook runs = %d, want 3", runs)
+		}
+		if runs := countLines(t, accCounter); runs != 0 {
+			t.Fatalf("acceptance ran despite unresolvable pre-check HEAD: runs = %d", runs)
+		}
+
+		// Idle step and manual unanswered requeue must not spam duplicate questions or advance main.
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatalf("idle step after needs_input: %v", err)
+		}
+		got.Status = model.CardMergeQueued
+		got.WaitReason = ""
+		if err := db.UpdateCard(ctx, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Step(ctx, obj); err == nil || !strings.Contains(err.Error(), "resolve HEAD after merge:") {
+			t.Fatalf("requeued step error = %v", err)
+		}
+		if got, err = db.GetCard(ctx, bad.ID); err != nil || got.Status != model.CardNeedsInput || got.WaitReason != persistentMergeWaitReason {
+			t.Fatalf("requeued card = %+v %v", got, err)
+		}
+		if again := cardQuestions(t, db, obj, bad.ID); len(again) != 1 || again[0].ID != questions[0].ID {
+			t.Fatalf("question spam after requeue: %+v", again)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != mainAfterFree {
+			t.Fatalf("main changed %s -> %s (%v)", mainAfterFree, head, err)
+		}
+		if _, err := gitCmd(repo, "show", "main:breakhead.txt"); err == nil {
 			t.Fatal("broken-head card commit landed on main")
 		}
 	})

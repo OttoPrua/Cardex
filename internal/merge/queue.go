@@ -13,8 +13,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -1301,6 +1303,57 @@ func conflictHunks(body string) string {
 	return b.String()
 }
 
+// defaultMergeCheckTimeout matches harvest's acceptance budget. The scheduler
+// tick context has no deadline, so merge checks carry their own.
+const defaultMergeCheckTimeout = 10 * time.Minute
+
+type mergeCheckBudgetKey struct{}
+
+// withMergeCheckBudget overrides the merge-check budget for this context.
+// A missing or non-positive value keeps the ten-minute default. A parent
+// deadline still wins when it is sooner. Production ticks do not set it.
+func withMergeCheckBudget(ctx context.Context, d time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, mergeCheckBudgetKey{}, d)
+}
+
+func mergeCheckBudget(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if d, ok := ctx.Value(mergeCheckBudgetKey{}).(time.Duration); ok && d > 0 {
+			return d
+		}
+	}
+	return defaultMergeCheckTimeout
+}
+
+func mergeCheckContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := mergeCheckBudget(ctx)
+	if dl, ok := ctx.Deadline(); ok {
+		if remain := time.Until(dl); remain < timeout {
+			timeout = remain
+		}
+	}
+	if timeout < 0 {
+		timeout = 0
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func mergeCheckStopLine(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "merge check timed out"
+	}
+	return "merge check canceled"
+}
+
 func runChecks(ctx context.Context, dir string, acceptance []string, testCmd, scratch string) (string, bool) {
 	return runMergeChecks(ctx, dir, acceptance, testCmd, scratch, false)
 }
@@ -1309,16 +1362,22 @@ func runMergeChecks(ctx context.Context, dir string, acceptance []string, testCm
 	if err := model.ValidateAcceptance(acceptance); err != nil {
 		return err.Error(), true
 	}
+	actx, cancel := mergeCheckContext(ctx)
+	defer cancel()
 	var buf bytes.Buffer
 	for _, command := range effectiveMergeChecks(acceptance, testCmd, dedup) {
-		cmd := proc.Shell(ctx, command)
-		cmd.Dir = dir
-		cmd.Env = append(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, os.Environ())), "GIT_TERMINAL_PROMPT=0")
-		if scratch != "" {
-			cmd.Env = roots.ApplyTempEnv(cmd.Env, scratch)
-		}
-		out, err := cmd.CombinedOutput()
+		out, err := runMergeCheckCommand(actx, dir, command, scratch)
 		fmt.Fprintf(&buf, "$ %s\n%s", command, out)
+		// A command that exits, including one that prints its own timeout, is
+		// not a host deadline. Only the check context being done is. Deadline
+		// and cancellation are both failures: neither may merge the card.
+		if actx.Err() != nil {
+			if err != nil {
+				fmt.Fprintf(&buf, "exit: %v\n", err)
+			}
+			fmt.Fprintf(&buf, "%s\n", mergeCheckStopLine(actx.Err()))
+			return buf.String(), true
+		}
 		if err != nil {
 			fmt.Fprintf(&buf, "exit: %v\n", err)
 			var exitErr *exec.ExitError
@@ -1330,7 +1389,33 @@ func runMergeChecks(ctx context.Context, dir string, acceptance []string, testCm
 			return buf.String(), true
 		}
 	}
+	if actx.Err() != nil {
+		fmt.Fprintf(&buf, "%s\n", mergeCheckStopLine(actx.Err()))
+		return buf.String(), true
+	}
 	return buf.String(), false
+}
+
+func runMergeCheckCommand(ctx context.Context, dir, command, scratch string) ([]byte, error) {
+	cmd := proc.Shell(ctx, command)
+	cmd.Dir = dir
+	cmd.Env = append(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, os.Environ())), "GIT_TERMINAL_PROMPT=0")
+	if scratch != "" {
+		cmd.Env = roots.ApplyTempEnv(cmd.Env, scratch)
+	}
+	// The shell is its own process-group leader so one signal reaches the
+	// children that inherit the group. On Windows, SignalGroup walks the live
+	// tree with taskkill; orphaned grandchildren outside that tree need a Job
+	// Object and stay with CX-17.
+	proc.NewGroup(cmd)
+	cmd.WaitDelay = time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return host.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
+	}
+	return cmd.CombinedOutput()
 }
 
 func gitOut(ctx context.Context, dir string, args ...string) (string, error) {

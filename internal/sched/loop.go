@@ -412,6 +412,7 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			// or merge. Disposition still voids the card in every objective mode.
 			// Record quota/pool observations without letting quota-storage I/O
 			// failures block the card from entering needs_input with its question.
+			attempt.HeadCommit = ""
 			res := harvest.Result{
 				Outcome:    model.OutcomeViolation,
 				ErrorClass: attempt.ErrorClass,
@@ -430,19 +431,15 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 					}
 					continue
 				}
-			} else if hasPendingCaptureQuota(commitEvents) {
-				if err := markCaptureQuotaObserved(ctx, db, attempt.ID); err != nil {
-					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
-						return err
-					}
-					continue
-				}
 			}
 			if err := r.deliverResolved(ctx, db, &card, &attempt, res, false); err != nil {
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 					return err
 				}
 				continue
+			}
+			if quotaErr == nil && hasPendingCaptureQuota(commitEvents) {
+				quotaErr = markCaptureQuotaObserved(ctx, db, attempt.ID)
 			}
 			if quotaErr != nil {
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, quotaErr, &first); err != nil {
@@ -857,10 +854,11 @@ func captureFailureExcerpt(detail string, class model.ErrorClass) string {
 	if detail = strings.TrimSpace(detail); detail != "" {
 		text += ": " + detail
 	}
+	suffix := ""
 	if class != "" {
-		text += " (error_class=" + string(class) + ")"
+		suffix = " (error_class=" + string(class) + ")"
 	}
-	return textclip.TruncateHead(text, 400)
+	return textclip.TruncateHead(text, 400-len(suffix)) + suffix
 }
 
 func isTerminalCardStatus(status model.CardStatus) bool {

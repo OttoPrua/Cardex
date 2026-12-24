@@ -85,13 +85,17 @@ func assertCaptureFailure(t *testing.T, mode model.ObjectiveMode, status model.O
 		output = "quota exceeded\n"
 	}
 	head := rev(t, repo, "HEAD")
+	if exitCode == 0 {
+		// A stale head on the attempt cannot override a failed capture receipt.
+		attempt.HeadCommit = head
+	}
 	finishHarvest(t, db, home, repo, card, attempt, "", output, false, nil)
 	kept := filepath.Join(repo, "untracked-capture.txt")
 	if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(map[string]any{
-		"error":       "untracked file left in checkout",
+		"error":       "untracked file left in checkout: " + strings.Repeat("路", 160),
 		"error_class": string(class),
 		"exit":        exitCode,
 	})

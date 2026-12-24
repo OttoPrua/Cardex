@@ -841,7 +841,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	}
 	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	r.prepareRouteInputs(ctx, db, channels)
-	if err := r.ensureBalanceOccupancy(ctx, db, channels, attempts); err != nil {
+	if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
 		return nil, err
 	}
 	for _, card := range ready {
@@ -3041,10 +3041,37 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 			Source:     "attempt_quota_hit",
 		})
 	}
+	var unsent map[string]bool
+	for i := range attempts {
+		a := attempts[i]
+		if a.ID == "" || (a.ErrorClass != model.ErrorLaunchFailed && a.Outcome != model.OutcomeLaunchFailed) {
+			continue
+		}
+		events, err := db.ListEvents(ctx, "attempt:"+a.ID)
+		if err != nil {
+			continue
+		}
+		for j := len(events) - 1; j >= 0; j-- {
+			if events[j].Type != "host_finish" {
+				continue
+			}
+			var payload struct {
+				Started *bool `json:"started"`
+			}
+			if json.Unmarshal(events[j].Data, &payload) == nil && payload.Started != nil && !*payload.Started {
+				if unsent == nil {
+					unsent = map[string]bool{}
+				}
+				unsent[a.ID] = true
+			}
+			break
+		}
+	}
 	return quota.BuildLedger(ctx, quota.BuildInput{
 		Channels: channels,
 		Attempts: attempts,
 		Blocks:   blocks,
+		Unsent:   unsent,
 		Now:      now,
 	})
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/store"
 
@@ -500,9 +501,14 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 	}
 
 	// Run acceptance OUTSIDE any SQLite write transaction with timeout + process-group cleanup.
-	accCtx, cancel := context.WithTimeout(ctx, projCfg.AcceptanceTimeout)
+	// Pin acceptance to the exact commit OID (not the movable branch name) and exact Git objects.
+	acceptTarget := obj.IntegrationBranch
+	if hasSHA {
+		acceptTarget = integrationSHA
+	}
+	accCtx, cancel := context.WithTimeout(proc.WithExactGitObjects(ctx), projCfg.AcceptanceTimeout)
 	st.ctx = accCtx
-	ok, err := st.runObjectiveAcceptance(s.project.RepoPath, obj.IntegrationBranch, obj.Acceptance.Commands, scratch)
+	ok, err := st.runObjectiveAcceptance(s.project.RepoPath, acceptTarget, obj.Acceptance.Commands, scratch)
 	cancel()
 	st.ctx = ctx
 	endedAt := clockFrom(ctx).UTC()
@@ -680,14 +686,15 @@ func resumeOrdinaryCandidate(ctx context.Context, db *store.Store, home, objecti
 		}
 	}
 	// D-15: primary branch checked out in any worktree -> refuse update-ref, stay done_candidate.
-	checkedOut, err := primaryBranchCheckedOut(ctx, s.project.RepoPath, primaryRef)
+	exactCtx := proc.WithExactGitObjects(ctx)
+	checkedOut, err := primaryBranchCheckedOut(exactCtx, s.project.RepoPath, primaryRef)
 	if err != nil {
 		return err
 	}
 	if checkedOut {
 		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "primary_checked_out", primaryRef, now)
 	}
-	primaryOut, err := acceptGit(ctx, s.project.RepoPath, "rev-parse", "--verify", "--quiet", primaryRef)
+	primaryOut, err := acceptGit(exactCtx, s.project.RepoPath, "rev-parse", "--verify", "--quiet", primaryRef)
 	if err != nil {
 		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "primary_ref_missing", primaryRef, now)
 	}
@@ -700,7 +707,7 @@ func resumeOrdinaryCandidate(ctx context.Context, db *store.Store, home, objecti
 		return recordIntegrationDiagnostic(ctx, db, s.obj.ID, cand.CandidateID, "primary_advanced", currentPrimary, now)
 	}
 	// D-14: fast-forward only.
-	isFF, err := isGitAncestor(ctx, s.project.RepoPath, primaryBefore, cand.IntegrationSHA)
+	isFF, err := isGitAncestor(exactCtx, s.project.RepoPath, primaryBefore, cand.IntegrationSHA)
 	if err != nil {
 		return err
 	}
@@ -764,6 +771,7 @@ func resumeOrdinaryCandidate(ctx context.Context, db *store.Store, home, objecti
 	}
 
 	// Finalize objective state in short TopLevelWriteTx.
+	// Re-check all business preconditions so concurrent cancel/pause/revoke is never overwritten.
 	return db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
 		fresh, err := loadSnap(tx, db, objectiveID)
 		if err != nil {
@@ -771,6 +779,70 @@ func resumeOrdinaryCandidate(ctx context.Context, db *store.Store, home, objecti
 		}
 		if fresh.obj.Status == model.ObjectiveDone {
 			return nil
+		}
+		reconcile := func(detail string) error {
+			raw, err := json.Marshal(map[string]string{
+				"candidate_id":    cand.CandidateID,
+				"operation_id":    opID,
+				"integration_sha": cand.IntegrationSHA,
+				"primary_ref":     primaryRef,
+				"reason":          "reconciliation_required",
+				"detail":          detail,
+			})
+			if err != nil {
+				return err
+			}
+			return db.AppendEvent(tx, &model.Event{
+				Entity: "objective:" + fresh.obj.ID,
+				Type:   EventObjectiveIntegrationDiagnostic,
+				Data:   raw,
+				TS:     now.UTC(),
+			})
+		}
+		if fresh.obj.Status != model.ObjectiveDoneCandidate {
+			return reconcile("objective status changed to " + string(fresh.obj.Status))
+		}
+		if _, marked := fresh.comparisonCompletionReceipt(); marked {
+			return reconcile("objective entered comparison completion mode")
+		}
+		latest, ok := fresh.latestCompletionCandidate()
+		if !ok || latest.CandidateID != cand.CandidateID || latest.IntegrationMode != CompletionIntegrationAutoAfterApproval {
+			return reconcile("completion candidate changed")
+		}
+		stillApproved := false
+		for _, q := range fresh.questions {
+			if q.ID == cand.QuestionID && q.Kind == model.QuestionDone && q.Objective == fresh.obj.ID && approved(q.Answer) {
+				stillApproved = true
+				break
+			}
+		}
+		if !stillApproved {
+			return reconcile("done approval question is no longer approved")
+		}
+		if !fresh.hasIntegrationIntent(opID, cand.CandidateID) {
+			return reconcile("committed integration intent missing")
+		}
+		fst := &step{ctx: tx, db: db, home: home, cfg: cfg, snap: fresh, now: now}
+		if !fst.allFrozen() {
+			return reconcile("nodes are no longer all frozen")
+		}
+		fUnfin, fExcl, err := fst.anyUnfinished()
+		if err != nil {
+			return err
+		}
+		if fUnfin || len(fExcl) != 0 {
+			return reconcile("cards are no longer all complete/disposed")
+		}
+		fSafe, err := fst.comparisonCardsSafe(comparisonExemption{})
+		if err != nil {
+			return err
+		}
+		if !fSafe {
+			return reconcile("comparison cards are no longer safe")
+		}
+		fScope := completionScopeDigest(fresh, cand.IntegrationRef, scratch, fresh.activeCompletionDispositions(), projCfg)
+		if fScope != cand.ScopeDigest {
+			return reconcile("scope digest changed after update-ref")
 		}
 		fresh.obj.Status = model.ObjectiveDone
 		if err := db.UpdateObjective(tx, &fresh.obj); err != nil {

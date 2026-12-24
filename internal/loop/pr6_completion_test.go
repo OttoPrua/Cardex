@@ -332,6 +332,47 @@ func TestPR6ManualConfirmCandidateFields(t *testing.T) {
 	// Approve and merge manually, then confirm.
 	gitRun(t, repo, "checkout", "main")
 	gitRun(t, repo, "merge", "--no-edit", f.obj.IntegrationBranch)
+
+	// Negative: unapproved question MUST be rejected.
+	if _, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, cand.CandidateID, "otto"); err == nil {
+		t.Fatal("confirm succeeded without approved QuestionDone")
+	}
+
+	q := questionsKind(f, model.QuestionDone)[0]
+	q.Answer = "approve"
+	if err := f.db.UpdateQuestion(f.ctx, &q); err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative: managed executor MUST be rejected.
+	t.Setenv(proc.ManagedExecutorEnv, "1")
+	if _, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, cand.CandidateID, "otto"); err == nil {
+		t.Fatal("managed executor confirmed manual integration")
+	}
+	t.Setenv(proc.ManagedExecutorEnv, "")
+	if _, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, cand.CandidateID, "managed_executor"); err == nil {
+		t.Fatal("managed_executor actor confirmed manual integration")
+	}
+
+	// Negative: stale scope (card added after candidate) MUST be rejected.
+	extra := model.Card{
+		ID:        "card-stale-scope",
+		Objective: f.obj.ID,
+		Kind:      model.KindDev,
+		Title:     "extra",
+		Body:      "invalidates scope digest",
+		Status:    model.CardDone,
+	}
+	if err := f.db.CreateCard(f.ctx, &extra); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, cand.CandidateID, "otto"); err == nil {
+		t.Fatal("confirm succeeded with stale scope digest")
+	}
+	if err := f.db.DeleteCard(f.ctx, extra.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	receipt, err := ConfirmManualObjectiveIntegration(f.ctx, f.db, f.home, f.obj.ID, cand.CandidateID, "otto")
 	if err != nil {
 		t.Fatal(err)

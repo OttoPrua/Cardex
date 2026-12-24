@@ -161,7 +161,8 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		return st.dispose(attempt)
 	}
 	// A violation voids the normalize attempt and leaves the original waiting.
-	if card.Kind == model.KindNormalize && attempt.Outcome != "" && attempt.Outcome != model.OutcomePassed && attempt.Outcome != model.OutcomeViolation {
+	// Launch failures use ActionLaunchBackoff (3 consecutive failures -> NeedsInput).
+	if card.Kind == model.KindNormalize && attempt.Outcome != "" && attempt.Outcome != model.OutcomePassed && attempt.Outcome != model.OutcomeViolation && attempt.Outcome != model.OutcomeLaunchFailed {
 		if err := st.failNormalize(card, attempt); err != nil {
 			return err
 		}
@@ -880,18 +881,12 @@ func (st *step) blockQuota(ch model.Channel, excerpt string) error {
 		resetUTC := reset.UTC()
 		payload["reset"] = resetUTC.Format(time.RFC3339Nano)
 		payload["source"] = "runner_error"
-		ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked until "+resetUTC.Format(time.RFC3339Nano))
 	} else {
 		retryAfter := st.now.UTC().Add(5 * time.Minute)
 		payload["reset"] = ""
 		payload["retry_after"] = retryAfter.Format(time.RFC3339Nano)
 		payload["source"] = "unknown_reset"
-		ch.LastError = model.PreserveHealthScope(ch.LastError, "quota blocked (reset unknown; retry after "+retryAfter.Format(time.RFC3339Nano)+")")
 	}
-	if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
-		return err
-	}
-	st.snap.putChannel(ch)
 	return st.event("channel:"+ch.ID, "quota_block", payload)
 }
 
@@ -2721,6 +2716,21 @@ func (s *snap) latestCompletionCandidate() (CompletionCandidate, bool) {
 	return CompletionCandidate{}, false
 }
 
+func (s *snap) hasIntegrationIntent(opID, candidateID string) bool {
+	entity := "objective:" + s.obj.ID
+	for i := len(s.events) - 1; i >= 0; i-- {
+		ev := s.events[i]
+		if ev.Entity != entity || ev.Type != EventObjectiveIntegrationIntent {
+			continue
+		}
+		var intent ObjectiveIntegrationIntent
+		if json.Unmarshal(ev.Data, &intent) == nil && intent.OperationID == opID && intent.CandidateID == candidateID {
+			return true
+		}
+	}
+	return false
+}
+
 // RecordCompletionCardDisposition persists a human waive, exclude, or revoke event for a
 // failed/canceled card on an objective. Managed executors are forbidden from self-waiving.
 func RecordCompletionCardDisposition(ctx context.Context, db *store.Store, objectiveID, cardID, action, reason, actor string) (CompletionCardDisposition, error) {
@@ -2998,7 +3008,7 @@ func primaryBranchCheckedOut(ctx context.Context, repo, primaryRef string) (bool
 }
 
 func isGitAncestor(ctx context.Context, repo, ancestor, descendant string) (bool, error) {
-	cmd := proc.Git(ctx, gitEnv(), "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant)
+	cmd := exactAcceptanceGit(proc.WithExactGitObjects(ctx), repo, "merge-base", "--is-ancestor", ancestor, descendant)
 	err := cmd.Run()
 	if err == nil {
 		return true, nil
@@ -3018,23 +3028,67 @@ func updateRefCAS(ctx context.Context, repo, ref, newOID, oldOID string) error {
 	return nil
 }
 
+func verifyOrdinaryCandidateReady(ctx context.Context, db *store.Store, home string, cfg Config, projCfg ProjectCompletionConfig, s *snap, cand CompletionCandidate, now time.Time) error {
+	if s.obj.Status != model.ObjectiveDoneCandidate {
+		return fmt.Errorf("objective %s is %s (must be done_candidate)", s.obj.ID, s.obj.Status)
+	}
+	if _, marked := s.comparisonCompletionReceipt(); marked {
+		return fmt.Errorf("objective %s is in comparison completion mode and cannot be manually confirmed via ordinary integration", s.obj.ID)
+	}
+	approvedQ := false
+	for _, q := range s.questions {
+		if q.ID == cand.QuestionID && q.Kind == model.QuestionDone && q.Objective == s.obj.ID && approved(q.Answer) {
+			approvedQ = true
+			break
+		}
+	}
+	if !approvedQ {
+		return fmt.Errorf("objective %s question %s is not approved", s.obj.ID, cand.QuestionID)
+	}
+	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: now}
+	if !st.allFrozen() {
+		return fmt.Errorf("objective %s nodes are not all frozen", s.obj.ID)
+	}
+	unfinished, excluded, err := st.anyUnfinished()
+	if err != nil {
+		return err
+	}
+	if unfinished || len(excluded) != 0 {
+		return fmt.Errorf("objective %s has unfinished or unwaived cards", s.obj.ID)
+	}
+	safe, err := st.comparisonCardsSafe(comparisonExemption{})
+	if err != nil {
+		return err
+	}
+	if !safe {
+		return fmt.Errorf("objective %s has unsafe comparison cards", s.obj.ID)
+	}
+	scratch := st.acceptanceScratch()
+	curScope := completionScopeDigest(s, cand.IntegrationRef, scratch, s.activeCompletionDispositions(), projCfg)
+	if curScope != cand.ScopeDigest {
+		return fmt.Errorf("objective %s scope digest changed since candidate %s was created", s.obj.ID, cand.CandidateID)
+	}
+	return nil
+}
+
 // ConfirmManualObjectiveIntegration verifies that the approved candidate SHA is an
 // ancestor of the current primary branch SHA (D-16) and atomically marks the objective
 // done with a merged_local receipt.
 func ConfirmManualObjectiveIntegration(ctx context.Context, db *store.Store, home, objectiveID, candidateID, actor string) (map[string]any, error) {
+	if strings.TrimSpace(os.Getenv(proc.ManagedExecutorEnv)) != "" || strings.EqualFold(strings.TrimSpace(actor), "managed_executor") {
+		return nil, fmt.Errorf("managed executors cannot confirm manual objective integration")
+	}
 	if strings.TrimSpace(objectiveID) == "" {
 		return nil, fmt.Errorf("objective id required")
 	}
 	if strings.TrimSpace(actor) == "" {
 		actor = "operator"
 	}
+	now := clockFrom(ctx).UTC()
 	cfg := LoadConfig(home)
 	s, err := loadSnap(ctx, db, objectiveID)
 	if err != nil {
 		return nil, err
-	}
-	if s.obj.Status != model.ObjectiveDoneCandidate {
-		return nil, fmt.Errorf("objective %s is %s (must be done_candidate)", s.obj.ID, s.obj.Status)
 	}
 	cand, ok := s.latestCompletionCandidate()
 	if !ok {
@@ -3043,23 +3097,27 @@ func ConfirmManualObjectiveIntegration(ctx context.Context, db *store.Store, hom
 	if candidateID != "" && cand.CandidateID != candidateID {
 		return nil, fmt.Errorf("candidate %s does not match latest candidate %s", candidateID, cand.CandidateID)
 	}
+	projCfg := cfg.ObjectiveCompletionFor(s.obj.Project)
+	if err := verifyOrdinaryCandidateReady(ctx, db, home, cfg, projCfg, s, cand, now); err != nil {
+		return nil, err
+	}
 	if s.project.RepoPath == "" {
 		return nil, fmt.Errorf("objective %s project has no repo_path", s.obj.ID)
 	}
-	projCfg := cfg.ObjectiveCompletionFor(s.obj.Project)
+	exactCtx := proc.WithExactGitObjects(ctx)
 	primaryRef := cand.PrimaryRef
 	if primaryRef == "" {
-		primaryRef, err = resolvePrimaryRef(ctx, s.project.RepoPath, projCfg.PrimaryBranch)
+		primaryRef, err = resolvePrimaryRef(exactCtx, s.project.RepoPath, projCfg.PrimaryBranch)
 		if err != nil {
 			return nil, err
 		}
 	}
-	primaryOut, err := acceptGit(ctx, s.project.RepoPath, "rev-parse", "--verify", "--quiet", primaryRef)
+	primaryOut, err := acceptGit(exactCtx, s.project.RepoPath, "rev-parse", "--verify", "--quiet", primaryRef)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve primary ref %s: %w", primaryRef, err)
 	}
 	currentPrimarySHA := strings.TrimSpace(primaryOut)
-	anc, err := isGitAncestor(ctx, s.project.RepoPath, cand.IntegrationSHA, currentPrimarySHA)
+	anc, err := isGitAncestor(exactCtx, s.project.RepoPath, cand.IntegrationSHA, currentPrimarySHA)
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify ancestry: %w", err)
 	}
@@ -3083,12 +3141,12 @@ func ConfirmManualObjectiveIntegration(ctx context.Context, db *store.Store, hom
 		if err != nil {
 			return err
 		}
-		if fresh.obj.Status != model.ObjectiveDoneCandidate {
-			return fmt.Errorf("objective %s changed status to %s", fresh.obj.ID, fresh.obj.Status)
-		}
 		latest, ok := fresh.latestCompletionCandidate()
 		if !ok || latest.CandidateID != cand.CandidateID {
 			return fmt.Errorf("objective %s candidate changed during confirmation", fresh.obj.ID)
+		}
+		if err := verifyOrdinaryCandidateReady(tx, db, home, cfg, projCfg, fresh, latest, now); err != nil {
+			return err
 		}
 		fresh.obj.Status = model.ObjectiveDone
 		if err := db.UpdateObjective(tx, &fresh.obj); err != nil {
@@ -3120,7 +3178,8 @@ func acceptancePasses(ctx context.Context, repo, branch string, commands []strin
 	if repo == "" || branch == "" {
 		return false, nil
 	}
-	if _, err := acceptGit(ctx, repo, "rev-parse", "--verify", "--quiet", branch); err != nil {
+	gitCtx := proc.WithExactGitObjects(ctx)
+	if _, err := acceptGit(gitCtx, repo, "rev-parse", "--verify", "--quiet", branch); err != nil {
 		return false, nil
 	}
 	var parent string
@@ -3144,10 +3203,10 @@ func acceptancePasses(ctx context.Context, repo, branch string, commands []strin
 	}
 	defer cleanup()
 	dir := filepath.Join(parent, "wt")
-	if _, err := acceptGit(ctx, repo, "worktree", "add", "--detach", dir, branch); err != nil {
+	if _, err := acceptGit(gitCtx, repo, "worktree", "add", "--detach", dir, branch); err != nil {
 		return false, err
 	}
-	defer acceptGit(context.WithoutCancel(ctx), repo, "worktree", "remove", "--force", dir)
+	defer acceptGit(context.WithoutCancel(gitCtx), repo, "worktree", "remove", "--force", dir)
 	for _, command := range commands {
 		cmd := proc.Shell(ctx, command)
 		cmd.Dir = dir

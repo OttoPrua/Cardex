@@ -42,7 +42,7 @@ func TestPR7ChainCompletedWhitelist(t *testing.T) {
 	}{
 		{"merged", model.Card{ID: "p1", Status: model.CardMerged}, child, true},
 		{"waiting_exact_match", model.Card{ID: "p1", Status: model.CardWaiting, WaitReason: "repair rp-p1"}, child, true},
-		{"waiting_legacy_empty", model.Card{ID: "p1", Status: model.CardWaiting, WaitReason: ""}, child, true},
+		{"waiting_legacy_empty", model.Card{ID: "p1", Status: model.CardWaiting, WaitReason: ""}, child, false},
 		{"waiting_other_child", model.Card{ID: "p1", Status: model.CardWaiting, WaitReason: "repair rp-other"}, child, false},
 		{"waiting_backoff", model.Card{ID: "p1", Status: model.CardWaiting, WaitReason: "backoff:2026-12-24T00:00:00Z"}, child, false},
 		{"waiting_unrelated_empty", model.Card{ID: "p1", Status: model.CardWaiting, WaitReason: ""}, other, false},
@@ -217,6 +217,7 @@ func TestPR7MergeIntentReconcileExternalBranchAdvance(t *testing.T) {
 	if err := q.Enqueue(ctx, c.ID); err != nil {
 		t.Fatal(err)
 	}
+	var extSHA string
 	q.beforeUpdateRef = func(cardID, opID string) error {
 		// Simulate third-party advancing refs/heads/main before crash.
 		wt := filepath.Join(t.TempDir(), "ext")
@@ -233,7 +234,8 @@ func TestPR7MergeIntentReconcileExternalBranchAdvance(t *testing.T) {
 		if _, err := gitOut(ctx, wt, "-c", "user.name=ext", "-c", "user.email=ext@invalid", "commit", "-m", "ext"); err != nil {
 			return err
 		}
-		extSHA, err := gitOut(ctx, wt, "rev-parse", "HEAD")
+		var err error
+		extSHA, err = gitOut(ctx, wt, "rev-parse", "HEAD")
 		if err != nil {
 			return err
 		}
@@ -249,10 +251,30 @@ func TestPR7MergeIntentReconcileExternalBranchAdvance(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := db.GetCard(ctx, c.ID)
-	if err != nil || got.Status != model.CardMergeQueued {
-		t.Fatalf("expected card untouched, got %+v %v", got, err)
+	if err != nil || got.Status != model.CardNeedsInput {
+		t.Fatalf("expected card moved to needs_input after reconciliation_required, got %+v %v", got, err)
+	}
+	if !strings.Contains(got.WaitReason, "branch_advanced_externally") {
+		t.Fatalf("expected WaitReason to record branch_advanced_externally, got %q", got.WaitReason)
 	}
 	assertHasMergeReconciled(t, db, c.ID, "reconciliation_required")
+
+	// A subsequent Step must NOT re-select or re-merge the card.
+	q.beforeUpdateRef = nil
+	if err := q.Step(ctx, obj); err != nil {
+		t.Fatalf("subsequent Step failed: %v", err)
+	}
+	headAfter, err := gitRev(repo, "main")
+	if err != nil || headAfter != extSHA {
+		t.Fatalf("branch was re-merged after reconciliation_required: %s vs %s (%v)", headAfter, extSHA, err)
+	}
+	if n := len(mergeSuccesses(t, db, c.ID)); n != 0 {
+		t.Fatalf("expected 0 merge_success events, got %d", n)
+	}
+	gotAfter, err := db.GetCard(ctx, c.ID)
+	if err != nil || gotAfter.Status != model.CardNeedsInput {
+		t.Fatalf("expected card to remain needs_input, got %+v %v", gotAfter, err)
+	}
 }
 
 func TestPR7MergeDetectsHeadChangeDuringChecks(t *testing.T) {
@@ -278,6 +300,91 @@ func TestPR7MergeDetectsHeadChangeDuringChecks(t *testing.T) {
 	headAfter, err := gitRev(repo, "main")
 	if err != nil || headAfter != oldHead {
 		t.Fatalf("integration branch should not advance: %s vs %s (%v)", headAfter, oldHead, err)
+	}
+}
+
+func TestPR7ClosePredecessorsDoesNotResurrectCanceledParent(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	parent := model.Card{
+		ID:         "p1",
+		Objective:  obj,
+		Kind:       model.KindDev,
+		Title:      "parent",
+		Status:     model.CardWaiting,
+		WaitReason: "repair rp-p1",
+	}
+	if err := db.CreateCard(ctx, &parent); err != nil {
+		t.Fatal(err)
+	}
+	child := model.Card{
+		ID:        "rp-p1",
+		Objective: obj,
+		Kind:      model.KindRepair,
+		Title:     "repair",
+		Status:    model.CardMerged,
+		Deps:      []string{parent.ID},
+	}
+	if err := db.CreateCard(ctx, &child); err != nil {
+		t.Fatal(err)
+	}
+	q := New(db)
+	q.beforeClosePredecessor = func(parentID string) {
+		fresh, err := db.GetCard(ctx, parentID)
+		if err != nil {
+			t.Fatalf("read parent: %v", err)
+		}
+		fresh.Status = model.CardCanceled
+		fresh.WaitReason = ""
+		if err := db.UpdateCard(ctx, &fresh); err != nil {
+			t.Fatalf("cancel parent: %v", err)
+		}
+	}
+	if err := q.closePredecessors(ctx, &child); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetCard(ctx, parent.ID)
+	if err != nil || got.Status != model.CardCanceled {
+		t.Fatalf("canceled parent was resurrected: %+v %v", got, err)
+	}
+	if n := len(mergeSuccesses(t, db, parent.ID)); n != 0 {
+		t.Fatalf("expected 0 merge_success events for canceled parent, got %d", n)
+	}
+}
+
+func TestPR7HoldInvalidAcceptanceDoesNotResurrectCanceledCard(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	c := commitCard(t, db, repo, obj, "main", "c1", "a.txt", "one\n")
+	q := New(db)
+	if err := q.Enqueue(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.beforeHoldInvalidAcceptance = func(cardID string) {
+		fresh, err := db.GetCard(ctx, cardID)
+		if err != nil {
+			t.Fatalf("read card: %v", err)
+		}
+		fresh.Status = model.CardCanceled
+		fresh.WaitReason = ""
+		if err := db.UpdateCard(ctx, &fresh); err != nil {
+			t.Fatalf("cancel card: %v", err)
+		}
+	}
+	if err := q.holdInvalidAcceptance(ctx, &card, "invalid acceptance"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetCard(ctx, c.ID)
+	if err != nil || got.Status != model.CardCanceled {
+		t.Fatalf("canceled card was overwritten by holdInvalidAcceptance: %+v %v", got, err)
 	}
 }
 

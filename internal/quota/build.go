@@ -25,7 +25,11 @@ type BuildInput struct {
 	Channels []model.Channel
 	Attempts []model.Attempt
 	Blocks   []LimitObservation
-	Now      time.Time
+	// Unsent records attempt IDs with explicit proof that no request was sent
+	// (for example, a host_finish event with started: false). Launch failures
+	// without explicit unsent proof are counted as potentially consuming quota.
+	Unsent map[string]bool
+	Now    time.Time
 }
 
 // BuildLedger builds a unified quota Ledger from channels, local finished
@@ -59,8 +63,11 @@ func BuildLedger(ctx context.Context, in BuildInput) (*Ledger, error) {
 		if chID == "" || !known[chID] || !attemptFinishedForLedger(a) {
 			continue
 		}
-		// Explicitly unstarted launches do not consume provider requests or tokens.
-		if a.ErrorClass == model.ErrorLaunchFailed {
+		// Only exclude launch_failed when there is explicit unsent proof.
+		if a.Usage.Source == "strict_budget_no_send" {
+			continue
+		}
+		if (a.ErrorClass == model.ErrorLaunchFailed || a.Outcome == model.OutcomeLaunchFailed) && in.Unsent[a.ID] {
 			continue
 		}
 		ended := a.EndedAt

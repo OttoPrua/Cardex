@@ -95,8 +95,19 @@ func settleGraceOf(policy *route.SubscriptionPolicy) time.Duration {
 	return defaultSettleGrace
 }
 
-func reserveMaxAgeOf(grace time.Duration) time.Duration {
+func (r *Runner) reserveMaxAge(grace time.Duration) time.Duration {
+	configured := time.Duration(0)
+	if r != nil && r.Home != "" {
+		configured = loop.LoadConfig(r.Home).SubscriptionRouting.MaxAge
+	}
+	return reserveMaxAgeOf(grace, configured)
+}
+
+func reserveMaxAgeOf(grace, configured time.Duration) time.Duration {
 	base := defaultReserveMaxAge
+	if configured > 0 {
+		base = configured
+	}
 	if grace > base {
 		base = grace
 	}
@@ -157,15 +168,19 @@ func (r *Runner) projectBalanceOccupancyLive(ctx context.Context, db *store.Stor
 		return occ, nil
 	}
 	grace := settleGraceOf(policy)
-	maxAge := reserveMaxAgeOf(grace)
+	maxAge := r.reserveMaxAge(grace)
 	rows, err := db.ListBalanceAttempts(ctx, now.Add(-maxAge))
 	if err != nil {
 		return occ, err
 	}
-	return projectBalanceOccupancyRows(channels, rows, policy, now), nil
+	return projectBalanceOccupancyRowsWithStore(ctx, db, channels, rows, policy, maxAge, now), nil
 }
 
 func projectBalanceOccupancyRows(channels []model.Channel, rows []store.BalanceAttemptRow, policy *route.SubscriptionPolicy, now time.Time) BalanceOccupancy {
+	return projectBalanceOccupancyRowsWithStore(context.Background(), nil, channels, rows, policy, reserveMaxAgeOf(settleGraceOf(policy), 0), now)
+}
+
+func projectBalanceOccupancyRowsWithStore(ctx context.Context, db *store.Store, channels []model.Channel, rows []store.BalanceAttemptRow, policy *route.SubscriptionPolicy, maxAge time.Duration, now time.Time) BalanceOccupancy {
 	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
 	if !balanceAdmissionOn(policy) {
 		return occ
@@ -175,7 +190,6 @@ func projectBalanceOccupancyRows(channels []model.Channel, rows []store.BalanceA
 		byChannel[ch.ID] = ch
 	}
 	grace := settleGraceOf(policy)
-	maxAge := reserveMaxAgeOf(grace)
 	for _, row := range rows {
 		var exitPtr *int
 		if row.Exited {
@@ -192,7 +206,7 @@ func projectBalanceOccupancyRows(channels []model.Channel, rows []store.BalanceA
 			Exit:        exitPtr,
 			Usage:       model.Usage{Source: row.UsageSource},
 		}
-		if skipBalanceAttempt(attempt) {
+		if skipBalanceAttempt(attempt) || (attempt.Outcome == model.OutcomeLaunchFailed && attemptExplicitlyUnsent(ctx, db, attempt)) {
 			continue
 		}
 		if !row.CardFound {
@@ -251,9 +265,9 @@ func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, c
 	}
 	shots := map[string]model.SingleShot{}
 	grace := settleGraceOf(policy)
-	maxAge := reserveMaxAgeOf(grace)
+	maxAge := r.reserveMaxAge(grace)
 	for _, attempt := range attempts {
-		if skipBalanceAttempt(attempt) {
+		if skipBalanceAttempt(attempt) || (attempt.Outcome == model.OutcomeLaunchFailed && attemptExplicitlyUnsent(ctx, db, attempt)) {
 			continue
 		}
 		card := byCard[attempt.Card]
@@ -300,10 +314,37 @@ func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, c
 }
 
 func skipBalanceAttempt(attempt model.Attempt) bool {
-	if attempt.Outcome == model.OutcomeLaunchFailed {
+	return attempt.Usage.Source == "strict_budget_no_send"
+}
+
+// attemptExplicitlyUnsent reports whether attempt has durable proof that no
+// request was sent (host_finish event with started: false). When the store is
+// unavailable or the event is absent or ambiguous (including started: true),
+// it returns false so balance reserve is retained.
+func attemptExplicitlyUnsent(ctx context.Context, db *store.Store, attempt model.Attempt) bool {
+	if attempt.Usage.Source == "strict_budget_no_send" {
 		return true
 	}
-	return attempt.Usage.Source == "strict_budget_no_send"
+	if db == nil || attempt.ID == "" {
+		return false
+	}
+	events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+	if err != nil {
+		return false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type != "host_finish" {
+			continue
+		}
+		var payload struct {
+			Started *bool `json:"started"`
+		}
+		if err := json.Unmarshal(events[i].Data, &payload); err != nil {
+			return false
+		}
+		return payload.Started != nil && !*payload.Started
+	}
+	return false
 }
 
 func balanceAttemptHold(attempt model.Attempt, sig quota.SubscriptionSignal, grace, maxAge time.Duration, now time.Time) (open, reserve bool) {

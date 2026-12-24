@@ -111,22 +111,23 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 	}
 	est := Estimate{Unknown: true}
 	var (
-		have         bool
-		bestRemain   int64
-		bestLimit    int64
-		bestEnd      time.Time
-		bestConf     float64
-		bestUsed     int64
-		bestTokLimit int64
-		bestReqUsed  int64
-		bestReqLimit int64
+		have          bool
+		bestRemain    int64
+		bestLimit     int64
+		bestEnd       time.Time
+		bestConf      float64
+		bestUncertain bool
+		bestUsed      int64
+		bestTokLimit  int64
+		bestReqUsed   int64
+		bestReqLimit  int64
 	)
 	for _, w := range st.windows {
 		start, end, ok := w.bounds(now)
 		if !ok {
 			continue
 		}
-		used, reqs, conf := windowUsage(w, st.events, start, end, now)
+		used, reqs, conf, uncertain := windowUsage(w, st.events, start, end, now)
 		remain, limit, limited := tighterRemain(used, w.Limit, reqs, w.Requests)
 		if !limited {
 			continue
@@ -137,6 +138,7 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 			bestLimit = limit
 			bestEnd = end
 			bestConf = conf
+			bestUncertain = uncertain
 			bestUsed = used
 			bestTokLimit = w.Limit
 			bestReqUsed = reqs
@@ -145,6 +147,7 @@ func (l *Ledger) Remaining(ctx context.Context, channelID string) (Estimate, err
 	}
 	if have {
 		est.Unknown = false
+		est.Uncertain = bestUncertain
 		est.Ratio = float64(bestRemain) / float64(bestLimit)
 		est.Reset = bestEnd
 		est.Confidence = bestConf
@@ -275,19 +278,19 @@ func sameRatio(remainA, limitA, remainB, limitB int64) bool {
 	return remainA*limitB == remainB*limitA
 }
 
-func windowUsage(w windowSpec, events []usageEvent, start, end, now time.Time) (int64, int64, float64) {
+func windowUsage(w windowSpec, events []usageEvent, start, end, now time.Time) (int64, int64, float64, bool) {
 	snap := w.Snapshot
 	if snap.ObservedAt != nil && !snap.ObservedAt.IsZero() {
 		obs := snap.ObservedAt.UTC()
 		// Future observation is unreliable: ignore snapshot and lower confidence.
 		if obs.After(now) {
 			used, reqs, _, _ := sumEventsBounded(events, start, end, time.Time{}, now)
-			return used, reqs, estimatedConfidence
+			return used, reqs, estimatedConfidence, false
 		}
 		// Negative snapshot observations are rejected as untrusted.
 		if snap.UsedTokens < 0 || (snap.UsedRequests != nil && *snap.UsedRequests < 0) {
 			used, reqs, _, _ := sumEventsBounded(events, start, end, time.Time{}, now)
-			return used, reqs, estimatedConfidence
+			return used, reqs, estimatedConfidence, false
 		}
 		// Snapshot belongs to an earlier period or expired window.
 		if obs.Before(start) || (!w.Anchor.IsZero() && !now.Before(w.Anchor) && obs.Before(w.Anchor)) {
@@ -295,7 +298,7 @@ func windowUsage(w windowSpec, events []usageEvent, start, end, now time.Time) (
 			if !saw {
 				conf = 1
 			}
-			return used, reqs, conf
+			return used, reqs, conf, false
 		}
 		// Decision #4: add only local attempts strictly after ObservedAt (and <= now).
 		addTok, addReq, localConf, sawLocal := sumEventsBounded(events, start, end, obs, now)
@@ -319,7 +322,7 @@ func windowUsage(w windowSpec, events []usageEvent, start, end, now time.Time) (
 		if sawLocal && localConf < conf {
 			conf = localConf
 		}
-		return usedTok, usedReq, conf
+		return usedTok, usedReq, conf, false
 	}
 
 	// Legacy window without ObservedAt.
@@ -329,17 +332,17 @@ func windowUsage(w windowSpec, events []usageEvent, start, end, now time.Time) (
 	}
 	// Period ended at ResetAt: snapshot belonged to the previous window.
 	if !w.Anchor.IsZero() && !now.Before(w.Anchor) {
-		return localTok, localReq, localConf
+		return localTok, localReq, localConf, false
 	}
 	if snap.UsedTokens < 0 || (snap.UsedRequests != nil && *snap.UsedRequests < 0) {
-		return localTok, localReq, estimatedConfidence
+		return localTok, localReq, estimatedConfidence, false
 	}
 	hasSnapTok := snap.UsedTokens > 0
 	hasSnapReq := snap.UsedRequests != nil
 	if !hasSnapTok && !hasSnapReq {
-		return localTok, localReq, localConf
+		return localTok, localReq, localConf, false
 	}
-	// D-10: overlap with local attempts is unknown -> max(snap, local), confidence 0.5.
+	// D-10: overlap with local attempts is unknown -> max(snap, local), confidence 0.5, uncertain=true.
 	usedTok := localTok
 	if snap.UsedTokens > usedTok {
 		usedTok = snap.UsedTokens
@@ -348,7 +351,7 @@ func windowUsage(w windowSpec, events []usageEvent, start, end, now time.Time) (
 	if hasSnapReq && *snap.UsedRequests > usedReq {
 		usedReq = *snap.UsedRequests
 	}
-	return usedTok, usedReq, estimatedConfidence
+	return usedTok, usedReq, estimatedConfidence, true
 }
 
 func sumEventsBounded(events []usageEvent, start, end, after, notAfter time.Time) (int64, int64, float64, bool) {

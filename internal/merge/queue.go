@@ -27,11 +27,13 @@ import (
 
 // Service runs one objective's merge queue. New binds it to an open store.
 type Service struct {
-	DB               *store.Store
-	locks            sync.Map // repo + "\x00" + branch → *sync.Mutex
-	afterReviewCheck func(cardID, targetSHA string)
-	beforeUpdateRef  func(cardID, opID string) error
-	afterUpdateRef   func(cardID, opID string) error
+	DB                          *store.Store
+	locks                       sync.Map // repo + "\x00" + branch → *sync.Mutex
+	afterReviewCheck            func(cardID, targetSHA string)
+	beforeUpdateRef             func(cardID, opID string) error
+	afterUpdateRef              func(cardID, opID string) error
+	beforeClosePredecessor      func(parentID string)
+	beforeHoldInvalidAcceptance func(cardID string)
 }
 
 const (
@@ -222,7 +224,7 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 		} else if refSHA != intent.ProposedSHA {
 			reason = "branch_advanced_externally"
 		}
-		return q.appendMergeReconciled(ctx, fresh.ID, mergeReconciledPayload{
+		if err := q.appendMergeReconciled(ctx, fresh.ID, mergeReconciledPayload{
 			OperationID:    intent.OperationID,
 			Status:         status,
 			Reason:         reason,
@@ -232,7 +234,15 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 			CardStatus:     string(fresh.Status),
 			Ref:            intent.Ref,
 			Branch:         intent.Branch,
-		})
+		}); err != nil {
+			return err
+		}
+		if status == "reconciliation_required" && fresh.Status == model.CardMergeQueued {
+			fresh.Status = model.CardNeedsInput
+			fresh.WaitReason = "merge_reconciliation_required: " + reason
+			return q.DB.UpdateCard(ctx, &fresh)
+		}
+		return nil
 	})
 	if err != nil || !autoCompleted || finalized == nil {
 		return err
@@ -480,16 +490,29 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 				status = "aborted"
 			}
 			_ = q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
-				return q.appendMergeReconciled(ctx, card.ID, mergeReconciledPayload{
+				fresh, ferr := q.DB.GetCard(ctx, card.ID)
+				if ferr != nil {
+					return ferr
+				}
+				if aerr := q.appendMergeReconciled(ctx, fresh.ID, mergeReconciledPayload{
 					OperationID:    opID,
 					Status:         status,
 					Reason:         err.Error(),
 					ExpectedOldSHA: oldHead,
 					ProposedSHA:    newHead,
 					ObservedSHA:    observed,
+					CardStatus:     string(fresh.Status),
 					Ref:            ref,
 					Branch:         branch,
-				})
+				}); aerr != nil {
+					return aerr
+				}
+				if status == "reconciliation_required" && fresh.Status == model.CardMergeQueued {
+					fresh.Status = model.CardNeedsInput
+					fresh.WaitReason = "merge_reconciliation_required: " + err.Error()
+					return q.DB.UpdateCard(ctx, &fresh)
+				}
+				return nil
 			})
 			return err
 		}
@@ -759,17 +782,33 @@ func (q *Service) closePredecessors(ctx context.Context, card *model.Card) error
 			return nil
 		}
 		seen[id] = true
-		parent, err := q.DB.GetCard(ctx, id)
+		if q.beforeClosePredecessor != nil {
+			q.beforeClosePredecessor(id)
+		}
+		var parent model.Card
+		var shouldContinue bool
+		err := q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
+			fresh, err := q.DB.GetCard(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !chainCompletedForChild(fresh, cur) {
+				return nil
+			}
+			if fresh.Status != model.CardMerged {
+				if err := q.markMergedTx(ctx, &fresh, mergeSuccessPayload{}); err != nil {
+					return err
+				}
+			}
+			parent = fresh
+			shouldContinue = true
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		if !chainCompletedForChild(parent, cur) {
+		if !shouldContinue {
 			return nil
-		}
-		if parent.Status != model.CardMerged {
-			if err := q.markMerged(ctx, &parent); err != nil {
-				return err
-			}
 		}
 		if err := q.removeWorktrees(ctx, &parent); err != nil {
 			return err
@@ -863,13 +902,7 @@ func chainCompletedForChild(parent, child model.Card) bool {
 	case model.CardMerged:
 		return true
 	case model.CardWaiting:
-		reason := strings.TrimSpace(parent.WaitReason)
-		if reason == string(child.Kind)+" "+child.ID {
-			return true
-		}
-		// Legacy waiting parent without WaitReason is accepted only when the
-		// child follows the deterministic rp-/rb- naming for that parent.
-		return reason == "" && (child.ID == "rp-"+parent.ID || child.ID == "rb-"+parent.ID)
+		return strings.TrimSpace(parent.WaitReason) == string(child.Kind)+" "+child.ID
 	default:
 		return false
 	}
@@ -891,10 +924,16 @@ func mergeArgs(branch string) []string {
 
 func (q *Service) holdInvalidAcceptance(ctx context.Context, card *model.Card, detail string) error {
 	detail = strings.TrimSpace(detail)
+	if q.beforeHoldInvalidAcceptance != nil {
+		q.beforeHoldInvalidAcceptance(card.ID)
+	}
 	return q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
 		fresh, err := q.DB.GetCard(ctx, card.ID)
 		if err != nil {
 			return err
+		}
+		if fresh.Status != model.CardMergeQueued {
+			return nil
 		}
 		fresh.Status = model.CardNeedsInput
 		fresh.WaitReason = detail

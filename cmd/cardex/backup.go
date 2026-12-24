@@ -36,7 +36,7 @@ func cmdBackup(home string, asJSON bool, args []string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, "backup requires an initialized database")
 		return 1
 	}
-	db, err := store.Open(dbPath)
+	db, err := store.OpenForBackup(dbPath)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

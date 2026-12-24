@@ -58,13 +58,13 @@ func TestPR4SnapshotDecision4AndLegacyD10(t *testing.T) {
 		{ID: "a-post2", Route: model.Route{Channel: "ch-obs"}, Outcome: model.OutcomePassed, StartedAt: obs.Add(2 * time.Minute), EndedAt: obs.Add(20 * time.Minute), Usage: model.Usage{Tokens: 3, Source: "real"}},
 		// Duplicate ID -> counted only once.
 		{ID: "a-post2", Route: model.Route{Channel: "ch-obs"}, Outcome: model.OutcomePassed, StartedAt: obs.Add(2 * time.Minute), EndedAt: obs.Add(20 * time.Minute), Usage: model.Usage{Tokens: 3, Source: "real"}},
-		// LaunchFailed -> excluded.
+		// LaunchFailed with explicit unsent proof -> excluded.
 		{ID: "a-lf", Route: model.Route{Channel: "ch-obs"}, Outcome: model.OutcomeLaunchFailed, ErrorClass: model.ErrorLaunchFailed, StartedAt: obs.Add(time.Minute), EndedAt: obs.Add(2 * time.Minute), Usage: model.Usage{Tokens: 99, Source: "real"}},
 		// Legacy local attempt.
 		{ID: "a-leg", Route: model.Route{Channel: "ch-legacy"}, Outcome: model.OutcomePassed, StartedAt: obs.Add(-time.Minute), EndedAt: obs.Add(time.Minute), Usage: model.Usage{Tokens: 15, Source: "real"}},
 	}
 
-	led, err := BuildLedger(ctx, BuildInput{Channels: []model.Channel{chWithObs, chLegacy}, Attempts: attempts, Now: now})
+	led, err := BuildLedger(ctx, BuildInput{Channels: []model.Channel{chWithObs, chLegacy}, Attempts: attempts, Unsent: map[string]bool{"a-lf": true}, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}

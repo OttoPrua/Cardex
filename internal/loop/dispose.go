@@ -490,7 +490,7 @@ func designFailureOutcome(outcome model.Outcome) bool {
 	case model.OutcomeTestsFailed, model.OutcomeNoOutput, model.OutcomeQuotaHit, model.OutcomeSubscriptionExhausted,
 		model.OutcomeAuthFailed, model.OutcomeTransport, model.OutcomeTimeout,
 		model.OutcomePermissionDenied, model.OutcomeRefusal, model.OutcomeBudgetLimited,
-		model.OutcomeViolation, model.OutcomeUnavailable:
+		model.OutcomeViolation, model.OutcomeUnavailable, model.OutcomeLaunchFailed:
 		return true
 	default:
 		return false

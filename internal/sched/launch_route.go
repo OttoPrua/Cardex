@@ -169,6 +169,19 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if ch.Concurrency > 0 && inUse[saved.Channel] >= ch.Concurrency {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
+	manualModelPin := card.ManualModel != "" && card.Model == rt.Model && !card.StrictComparison()
+	if !manualModelPin {
+		if why := route.CandidateQuotaRefusal(ctx, req, ch, rt.Model); why != "" {
+			chosen, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: rt.Channel, Model: rt.Model, Reason: why})
+			if errors.Is(err, route.ErrNoCandidate) {
+				if blocked := subscriptionRefusal(reason, card, classified); blocked != nil {
+					err = blocked
+				}
+			}
+			return chosen, reason, rel, settled, err
+		}
+	}
 	_, pinModel := route.EffectivePin(req)
 	pinned := pinModel != "" && pinModel == rt.Model
 	tier := model.TierNone

@@ -52,3 +52,39 @@ func TestPR1BackupPreUpgradeCLI(t *testing.T) {
 		t.Fatalf("snapshot missing: %v", err)
 	}
 }
+
+func TestPR1BackupPreUpgradeRejectsCorruptConfigBeforeMutatingDB(t *testing.T) {
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "cardex.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateProject(context.Background(), &model.Project{ID: "p1", RepoPath: "repo"}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Write corrupt config.json; backup --pre-upgrade must fail before touching the DB.
+	cfgPath := filepath.Join(home, "config.json")
+	if err := os.WriteFile(cfgPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Main([]string{"--home", home, "backup", "--pre-upgrade"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected non-zero exit for corrupt config.json, stdout=%q", stdout.String())
+	}
+	after, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("database bytes changed despite corrupt config.json")
+	}
+}

@@ -19,6 +19,7 @@ type Estimate struct {
 	RetryAfter    time.Time // 无真实 reset 证据时的本地重查时间。
 	Confidence    float64   // 置信度，0 到 1。未知用量低于已知用量。
 	Unknown       bool      // 没有配置上限时为真。
+	Uncertain     bool      // 历史快照缺少 ObservedAt 且与本地用量可能重叠时为真（D-10）。
 	Blocked       bool      // 观测到撞线后，在 Reset 或 RetryAfter 之前为真。
 	UsedTokens    int64     // 决定该结果的窗口里已计入的 token。
 	LimitTokens   int64     // 该窗口的 token 上限。0 表示未配置。

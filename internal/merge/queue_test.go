@@ -406,7 +406,7 @@ func TestMergeSuccessOnNewPredecessorOnly(t *testing.T) {
 	addWorktree(t, repo, CardBranch(obj, "c"), rpWT)
 	rp := model.Card{
 		ID: "rp-c", Objective: obj, Kind: model.KindRepair, Title: "rp", Tier: model.TierT2,
-		Status: model.CardWaiting, Deps: []string{"c"},
+		Status: model.CardWaiting, WaitReason: "repair rp-rp-c", Deps: []string{"c"},
 	}
 	tail := model.Card{
 		ID: "rp-rp-c", Objective: obj, Kind: model.KindRepair, Title: "tail", Tier: model.TierT2,
@@ -471,6 +471,7 @@ func TestQueueRepairChainClosesCompletedCards(t *testing.T) {
 	}
 	c := commitCard(t, db, repo, obj, "main", "c", "a.txt", "shipped\n")
 	c.Card.Status = model.CardWaiting
+	c.Card.WaitReason = "repair rp-c"
 	c.Card.Deps = []string{"skel"}
 	if err := db.UpdateCard(ctx, &c.Card); err != nil {
 		t.Fatal(err)
@@ -483,7 +484,7 @@ func TestQueueRepairChainClosesCompletedCards(t *testing.T) {
 	addWorktree(t, repo, CardBranch(obj, "c"), rp2WT)
 	rp := model.Card{
 		ID: "rp-c", Objective: obj, Kind: model.KindRepair, Title: "rp", Tier: model.TierT2,
-		Status: model.CardWaiting, Deps: []string{"c"},
+		Status: model.CardWaiting, WaitReason: "repair rp-rp-c", Deps: []string{"c"},
 	}
 	rp2 := model.Card{
 		ID: "rp-rp-c", Objective: obj, Kind: model.KindRepair, Title: "rp2", Tier: model.TierT2,
@@ -551,6 +552,7 @@ func TestRepairOfRepairLinksImmediatePredecessor(t *testing.T) {
 	obj := seedObjective(t, db, repo, proj, "o", "main")
 	c := commitCard(t, db, repo, obj, "main", "c", "a.txt", "shipped\n")
 	c.Card.Status = model.CardWaiting
+	c.Card.WaitReason = "repair rp-c"
 	if err := db.UpdateCard(ctx, &c.Card); err != nil {
 		t.Fatal(err)
 	}
@@ -604,6 +606,9 @@ func TestInterruptedRepairChainStillCloses(t *testing.T) {
 			}
 			c := commitCard(t, db, repo, obj, "main", "c", "a.txt", "shipped\n")
 			c.Card.Status = tc.original
+			if tc.original == model.CardWaiting {
+				c.Card.WaitReason = "repair rp-c"
+			}
 			c.Card.Deps = []string{"skel"}
 			if err := db.UpdateCard(ctx, &c.Card); err != nil {
 				t.Fatal(err)

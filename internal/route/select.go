@@ -723,6 +723,21 @@ func dedupeCands(in []cand) []cand {
 	return out
 }
 
+// CandidateQuotaRefusal enforces the same quota, block, redline, cutoff,
+// unknown-quota, and subscription-redline checks as automatic routing for a
+// single candidate. It returns "" when admitted or the Reason* constant.
+func CandidateQuotaRefusal(ctx context.Context, req Request, ch model.Channel, modelName string) string {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
+	subRank := sub.evaluate(ch, now)
+	subRank.ruleAction = sub.evaluateRules(ch, modelName)
+	est, known := fetchEst(ctx, req.Quota, ch.ID)
+	return rejectReason(cand{ch: ch, modelName: modelName, est: est, known: known}, req, now, subRank.blocked || subRank.ruleAction == RuleExclude)
+}
+
 func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) string {
 	if req.AvoidChannels[c.ch.ID] {
 		return ReasonPriorFailure
@@ -740,16 +755,16 @@ func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) 
 	if err := model.ValidateRedline(c.ch.Redline); err != nil {
 		return ReasonInvalidRedline
 	}
-	if c.known && belowRedline(c.est, c.ch.Redline) {
+	if (c.known || c.est.Uncertain) && belowRedline(c.est, c.ch.Redline) {
 		return ReasonRedline
 	}
 	if c.est.Blocked && ((!c.est.Reset.IsZero() && now.Before(c.est.Reset)) || (!c.est.RetryAfter.IsZero() && now.Before(c.est.RetryAfter))) {
 		return ReasonBlocked
 	}
-	if c.known && overUsed(c.est, 98) {
+	if (c.known || c.est.Uncertain) && overUsed(c.est, 98) {
 		return ReasonCutoff
 	}
-	if !c.known && excludeUnknown(req, c.ch) {
+	if (!c.known || c.est.Uncertain) && excludeUnknown(req, c.ch) {
 		return ReasonUnknownQuota
 	}
 	if subscriptionBlocked {
@@ -766,16 +781,27 @@ func excludeUnknown(req Request, ch model.Channel) bool {
 		return false
 	default:
 		// "" / "auto" / unrecognized: classify by channel billing mode (decision #5, D-09).
+		// Only a validated mapping confirmation (key, provider, fingerprint) or a
+		// verified usable subscription signal matching ch proves subscription.
 		hasConf := false
 		if req.SubscriptionPolicy != nil {
 			key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
-			if req.SubscriptionPolicy.Confirmations != nil && req.SubscriptionPolicy.Confirmations[key] != nil {
-				hasConf = true
+			var conf *quota.MappingConfirmation
+			if req.SubscriptionPolicy.Confirmations != nil {
+				conf = req.SubscriptionPolicy.Confirmations[key]
 			}
-			if !hasConf && req.SubscriptionPolicy.Signals != nil {
-				if sig, ok := req.SubscriptionPolicy.Signals[ch.ID]; ok && sig.Provider != "" {
-					hasConf = true
+			sig, hasSig := quota.SubscriptionSignal{}, false
+			if req.SubscriptionPolicy.Signals != nil {
+				sig, hasSig = req.SubscriptionPolicy.Signals[ch.ID]
+			}
+			if conf != nil {
+				sigProvider := ""
+				if hasSig && sig.State == quota.SignalUsable {
+					sigProvider = sig.Provider
 				}
+				hasConf = quota.ValidMappingConfirmation(conf, ch, sigProvider)
+			} else if hasSig && sig.State == quota.SignalUsable && sig.Provider != "" && (sig.Key == "" || sig.Key == key) {
+				hasConf = true
 			}
 		}
 		mode := ClassifyChannelBilling(ch, req.ChannelBilling, hasConf)
@@ -862,10 +888,10 @@ func fetchEst(ctx context.Context, q Quotas, id string) (quota.Estimate, bool) {
 		return quota.Estimate{Unknown: true}, false
 	}
 	est, err := q.Remaining(ctx, id)
-	if err != nil || est.Unknown || (est.LimitTokens <= 0 && est.LimitRequests <= 0) {
-		if err != nil {
-			return quota.Estimate{Unknown: true}, false
-		}
+	if err != nil {
+		return quota.Estimate{Unknown: true}, false
+	}
+	if est.Unknown || est.Uncertain || (est.LimitTokens <= 0 && est.LimitRequests <= 0) {
 		return est, false
 	}
 	return est, true

@@ -74,6 +74,37 @@ func openWithSnapshot(path string, backupBeforeWrite bool, snapshot func(*Store,
 	return openStore(path, backupBeforeWrite, false, snapshot)
 }
 
+// OpenForBackup opens an existing initialized database strictly for backup.
+// It validates config.json via roots.LoadChecked before opening SQLite, and
+// performs no migrations, journal-mode changes, or index DDL.
+func OpenForBackup(path string) (*Store, error) {
+	if err := refuseCardexHome(path); err != nil {
+		return nil, err
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := roots.LoadChecked(filepath.Dir(abs)); err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, errors.New("backup requires an initialized database")
+	}
+	dsn := sqliteURI(abs) + "?_pragma=busy_timeout(30000)&mode=ro"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+	return &Store{db: db, path: abs}, nil
+}
+
 // OpenTierUpgrade is the explicit, backup-backed upgrade entry point for an
 // existing home. Ordinary Open never activates a new convention on old data.
 func OpenTierUpgrade(path string) (*Store, error) {

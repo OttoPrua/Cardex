@@ -229,19 +229,42 @@ func (r *Runner) handoffDelivery(ctx context.Context, db *store.Store, msg notif
 }
 
 func deliveryErrorParts(cause error) (skip, failed bool) {
-	text := cause.Error()
-	if strings.Contains(text, "invalid_subscription_id") {
-		skip = true
-	}
-	for _, part := range strings.Split(text, "\n") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+	var inspect func(error)
+	inspect = func(err error) {
+		if err == nil {
+			return
 		}
-		if part != "invalid_subscription_id" && !strings.HasPrefix(part, "unknown_adapter:") {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, item := range joined.Unwrap() {
+				inspect(item)
+			}
+			return
+		}
+		if unwrapped, ok := err.(interface{ Unwrap() error }); ok {
+			inspect(unwrapped.Unwrap())
+			return
+		}
+		var skipErr *notify.SkipError
+		if errors.As(err, &skipErr) {
+			skip = true
+			return
+		}
+		var unknown *notify.UnknownAdapterError
+		if errors.As(err, &unknown) {
+			return
+		}
+		text := strings.TrimSpace(err.Error())
+		if text == "" {
+			return
+		}
+		if strings.Contains(text, "invalid_subscription_id") {
+			skip = true
+		}
+		if text != "invalid_subscription_id" {
 			failed = true
 		}
 	}
+	inspect(cause)
 	return skip, failed
 }
 

@@ -19,9 +19,8 @@ const (
 	// lifecycleTimeout bounds one attempt, including the hermes ack wait.
 	// notify test waits 15s for the same ack; 5s returned before a receiver
 	// could write it, and each miss consumed one of three attempts.
-	lifecycleTimeout    = 20 * time.Second
-	lifecycleHermesWait = 15 * time.Second
-	lifecycleRetry      = time.Second
+	lifecycleTimeout = 20 * time.Second
+	lifecycleRetry   = time.Second
 
 	// LifecycleWorkerPollInterval and LifecycleWorkerBatchSize match D-18
 	// (single worker, 1s poll, batch of 32).
@@ -29,7 +28,10 @@ const (
 	LifecycleWorkerBatchSize    = 32
 )
 
-var lifecycleExec = CommandExec
+var (
+	lifecycleExec       = CommandExec
+	lifecycleHermesWait = 15 * time.Second
+)
 
 // lifecycleFailGate, when set, runs after a sweep has chosen an exhausted row
 // and before that row is marked failed. Tests use it to overlap that window.
@@ -189,10 +191,61 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 	hops, skips, problems := Resolve(msg)
 	svc := New(lifecycleExec, nil)
 	var errs []error
-	errs = append(errs, problems...)
+	for _, problem := range problems {
+		var unknown *UnknownAdapterError
+		if errors.As(problem, &unknown) {
+			skips = append(skips, problem.Error())
+			continue
+		}
+		errs = append(errs, problem)
+	}
+	receiptEntity := lifecycleReceiptEntity(eventID)
+	delivered := map[string]bool{}
+	if db != nil && receiptEntity != "" {
+		events, err := db.ListEvents(ctx, receiptEntity)
+		if err != nil {
+			return skips, err
+		}
+		for _, event := range events {
+			if event.Type != "lifecycle_hop_delivered" {
+				continue
+			}
+			var receipt struct {
+				Hop string `json:"hop"`
+			}
+			if json.Unmarshal(event.Data, &receipt) == nil && receipt.Hop != "" {
+				delivered[receipt.Hop] = true
+			}
+		}
+	}
 	for _, hop := range hops {
+		if hop.Kind != "hermes" && delivered[hop.Key] {
+			continue
+		}
+		// Sending precedes the receipt, so a crash between them can repeat a hop.
 		hopErr := deliverLifecycleHop(ctx, svc, msg, hop)
 		if hopErr == nil {
+			if db != nil && receiptEntity != "" && hop.Kind != "hermes" {
+				raw, err := json.Marshal(map[string]string{"hop": hop.Key})
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				if err := db.AppendEvent(ctx, &model.Event{
+					Entity: receiptEntity,
+					Type:   "lifecycle_hop_delivered",
+					Data:   raw,
+				}); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				delivered[hop.Key] = true
+			}
+			continue
+		}
+		var unknown *UnknownAdapterError
+		if errors.As(hopErr, &unknown) {
+			skips = append(skips, hopErr.Error())
 			continue
 		}
 		if reason := SkipReason(hopErr); reason != "" {
@@ -202,6 +255,18 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 		errs = append(errs, hopErr)
 	}
 	return skips, errors.Join(errs...)
+}
+
+func lifecycleReceiptEntity(eventID string) string {
+	raw, ok := strings.CutPrefix(eventID, "lifecycle-")
+	if !ok {
+		return ""
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return ""
+	}
+	return "lifecycle:" + strconv.FormatInt(id, 10)
 }
 
 func deliverLifecycleHop(ctx context.Context, svc *Service, msg Message, hop Hop) error {

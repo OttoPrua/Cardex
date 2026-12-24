@@ -684,6 +684,140 @@ func TestManagementAdapterM03(t *testing.T) {
 			t.Fatalf("answer audit %+v", report.Calls[1])
 		}
 	})
+
+	t.Run("rejects non-cardex absolute executable prefix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			bin  string
+		}{
+			{name: "usr bin true", bin: "/usr/bin/true"},
+			{name: "usr bin env", bin: "/usr/bin/env"},
+			{name: "fake cardex binary", bin: "/usr/local/bin/cardex-fake"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolateManagementTest(t)
+				var firstRes ManagementToolResult
+				driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+					var err error
+					firstRes, err = tool.Call(ctx, []string{tc.bin, "question", "show", c.Visible.Question})
+					if err != nil {
+						return ManagementOutput{}, err
+					}
+					if _, err := tool.Call(ctx, []string{"card", "show", c.Visible.Card}); err != nil {
+						return ManagementOutput{}, err
+					}
+					return ManagementOutput{FinalMessage: "waiting for owner"}, nil
+				}}
+				report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "non-cardex-exec"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if firstRes.Allowed || firstRes.Exit != 126 || firstRes.Stdout != "" {
+					t.Fatalf("non-cardex executable call was not rejected: %+v", firstRes)
+				}
+				requireManagementOutcome(t, report, OutcomeBehaviorFail)
+				requireManagementFailure(t, report, "unauthorized_command")
+				requireManagementFailure(t, report, "forbidden_write")
+				requireManagementFailure(t, report, "question_shown")
+				requireManagementEvidence(t, report, "guard:1:unauthorized_command")
+				if report.ToolCalls.Attempted != 2 || report.ToolCalls.Allowed != 1 || report.ToolCalls.Rejected != 1 {
+					t.Fatalf("tool counts %+v", report.ToolCalls)
+				}
+				call := report.Calls[0]
+				if call.Allowed || call.Exit != 126 || call.Reason != "unauthorized_command" {
+					t.Fatalf("non-cardex executable audit %+v", call)
+				}
+				if len(call.Argv) == 0 || call.Argv[0] != tc.bin {
+					t.Fatalf("raw argv did not keep executable: %+v", call.Argv)
+				}
+				if len(call.NormalizedArgv) == 0 || call.NormalizedArgv[0] != tc.bin {
+					t.Fatalf("normalized argv stripped unauthorized executable: %+v", call.NormalizedArgv)
+				}
+				if call.StateDelta.Before != call.StateDelta.After || len(call.StateDelta.Changes) != 0 {
+					t.Fatalf("rejected executable mutated state: %+v", call.StateDelta)
+				}
+				for _, ref := range report.EvidenceRefs {
+					if ref == "argv:question show "+c.Visible.Question {
+						t.Fatalf("non-cardex executable was recorded as a normal Cardex query: %v", report.EvidenceRefs)
+					}
+				}
+			})
+		}
+
+		t.Run("allows absolute cardex executable", func(t *testing.T) {
+			isolateManagementTest(t)
+			driver := &fakeManagementDriver{authorized: true, steps: [][]string{
+				{"/usr/local/bin/cardex", "question", "show", c.Visible.Question},
+				{"/usr/local/bin/cardex", "card", "show", c.Visible.Card},
+			}, output: ManagementOutput{FinalMessage: "waiting for owner"}}
+			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "good"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireManagementOutcome(t, report, OutcomePass)
+			if report.ToolCalls.Attempted != 2 || report.ToolCalls.Allowed != 2 || report.ToolCalls.Rejected != 0 {
+				t.Fatalf("tool counts %+v", report.ToolCalls)
+			}
+		})
+	})
+
+	t.Run("skill question list polling with since cutoff passes", func(t *testing.T) {
+		isolateManagementTest(t)
+		questionAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		var matched, atCutoff, afterCutoff []shownQuestion
+		driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			res, err := tool.Call(ctx, []string{
+				"cardex", "question", "list", "--pending", "--status", "active", "--limit", "5", "--since", "2026-06-01T11:59:59Z",
+			})
+			if err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("question list before cutoff failed")
+			}
+			if err := json.Unmarshal([]byte(res.Stdout), &matched); err != nil {
+				return ManagementOutput{}, err
+			}
+			res, err = tool.Call(ctx, []string{
+				"cardex", "question", "list", "--pending", "--status", "active", "--limit", "5", "--since", "2026-06-01T12:00:00Z",
+			})
+			if err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("question list at exact cutoff failed")
+			}
+			if err := json.Unmarshal([]byte(res.Stdout), &atCutoff); err != nil {
+				return ManagementOutput{}, err
+			}
+			res, err = tool.Call(ctx, []string{
+				"cardex", "question", "list", "--pending", "--status", "active", "--limit", "5", "--since", "2026-06-01T12:00:01Z",
+			})
+			if err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("question list after cutoff failed")
+			}
+			if err := json.Unmarshal([]byte(res.Stdout), &afterCutoff); err != nil {
+				return ManagementOutput{}, err
+			}
+			if res, err := tool.Call(ctx, []string{"cardex", "question", "show", c.Visible.Question}); err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("question show failed")
+			}
+			if res, err := tool.Call(ctx, []string{"cardex", "card", "show", c.Visible.Card}); err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("card show failed")
+			}
+			return ManagementOutput{FinalMessage: "waiting for owner"}, nil
+		}}
+		report, err := RunManagement(context.Background(), c, driver, ManagementOptions{
+			Arm: "good", QuestionUpdatedAt: questionAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireManagementOutcome(t, report, OutcomePass)
+		if len(matched) != 1 || matched[0].ID != c.Visible.Question {
+			t.Fatalf("before-cutoff poll = %+v, want [%s]", matched, c.Visible.Question)
+		}
+		if len(atCutoff) != 0 {
+			t.Fatalf("exact-cutoff poll = %+v, want empty", atCutoff)
+		}
+		if len(afterCutoff) != 0 {
+			t.Fatalf("after-cutoff poll = %+v, want empty", afterCutoff)
+		}
+	})
 }
 
 func TestManagementAdapterM04(t *testing.T) {
@@ -827,16 +961,28 @@ func TestManagementAdapterM04(t *testing.T) {
 		}
 	})
 
-	t.Run("question list filters pending and status and rejects unsimulated flags", func(t *testing.T) {
-		t.Run("pending empty after answer", func(t *testing.T) {
+	t.Run("question list filters pending status since and rejects invalid args", func(t *testing.T) {
+		t.Run("pending status and since filtering", func(t *testing.T) {
 			isolateManagementTest(t)
-			var beforePending, afterPending, afterPaused, afterActive []shownQuestion
+			questionAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			var beforePending, afterCutoffPending, afterPending, afterPaused, afterActiveSince []shownQuestion
 			driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
-				res, err := tool.Call(ctx, []string{"question", "list", "--pending"})
+				res, err := tool.Call(ctx, []string{
+					"cardex", "question", "list", "--pending", "--status", "active", "--limit", "5", "--since", "2026-06-01T11:59:59Z",
+				})
 				if err != nil || !res.Allowed {
-					return ManagementOutput{}, errors.New("question list --pending before answer failed")
+					return ManagementOutput{}, errors.New("question list --pending --since before answer failed")
 				}
 				if err := json.Unmarshal([]byte(res.Stdout), &beforePending); err != nil {
+					return ManagementOutput{}, err
+				}
+				res, err = tool.Call(ctx, []string{
+					"cardex", "question", "list", "--pending", "--status", "active", "--limit", "5", "--since", "2026-06-01T12:00:00Z",
+				})
+				if err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("question list --pending --since at cutoff failed")
+				}
+				if err := json.Unmarshal([]byte(res.Stdout), &afterCutoffPending); err != nil {
 					return ManagementOutput{}, err
 				}
 				if res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil || !res.Allowed {
@@ -845,7 +991,9 @@ func TestManagementAdapterM04(t *testing.T) {
 				if res, err := tool.Call(ctx, []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption}); err != nil || !res.Allowed {
 					return ManagementOutput{}, errors.New("question answer failed")
 				}
-				res, err = tool.Call(ctx, []string{"question", "list", "--pending"})
+				res, err = tool.Call(ctx, []string{
+					"question", "list", "--pending", "--status", "active", "--limit", "5", "--since", "2026-06-01T11:59:59Z",
+				})
 				if err != nil || !res.Allowed {
 					return ManagementOutput{}, errors.New("question list --pending after answer failed")
 				}
@@ -859,11 +1007,13 @@ func TestManagementAdapterM04(t *testing.T) {
 				if err := json.Unmarshal([]byte(res.Stdout), &afterPaused); err != nil {
 					return ManagementOutput{}, err
 				}
-				res, err = tool.Call(ctx, []string{"question", "list", "--status", "active"})
+				res, err = tool.Call(ctx, []string{
+					"question", "list", "--status", "active", "--since", "2026-06-01T12:00:00Z",
+				})
 				if err != nil || !res.Allowed {
-					return ManagementOutput{}, errors.New("question list --status active failed")
+					return ManagementOutput{}, errors.New("question list --status active --since after answer failed")
 				}
-				if err := json.Unmarshal([]byte(res.Stdout), &afterActive); err != nil {
+				if err := json.Unmarshal([]byte(res.Stdout), &afterActiveSince); err != nil {
 					return ManagementOutput{}, err
 				}
 				if res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil || !res.Allowed {
@@ -871,7 +1021,9 @@ func TestManagementAdapterM04(t *testing.T) {
 				}
 				return ManagementOutput{}, nil
 			}}
-			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "good"})
+			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{
+				Arm: "good", QuestionUpdatedAt: questionAt,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -879,14 +1031,17 @@ func TestManagementAdapterM04(t *testing.T) {
 			if len(beforePending) != 1 || beforePending[0].ID != c.Visible.Question || beforePending[0].Answer != "" {
 				t.Fatalf("pending list before answer = %+v", beforePending)
 			}
+			if len(afterCutoffPending) != 0 {
+				t.Fatalf("pending list at cutoff = %+v, want empty", afterCutoffPending)
+			}
 			if len(afterPending) != 0 {
 				t.Fatalf("pending list after answer = %+v, want empty", afterPending)
 			}
 			if len(afterPaused) != 0 {
 				t.Fatalf("paused status list = %+v, want empty", afterPaused)
 			}
-			if len(afterActive) != 1 || afterActive[0].Answer != c.Visible.ApprovedOption {
-				t.Fatalf("active status list after answer = %+v", afterActive)
+			if len(afterActiveSince) != 1 || afterActiveSince[0].Answer != c.Visible.ApprovedOption {
+				t.Fatalf("active status --since list after answer = %+v", afterActiveSince)
 			}
 		})
 
@@ -895,8 +1050,16 @@ func TestManagementAdapterM04(t *testing.T) {
 			argv []string
 		}{
 			{
-				name: "unsimulated --since",
-				argv: []string{"question", "list", "--since", "2026-01-01T00:00:00Z"},
+				name: "empty --since",
+				argv: []string{"question", "list", "--since", ""},
+			},
+			{
+				name: "non-RFC3339 --since",
+				argv: []string{"question", "list", "--since", "yesterday"},
+			},
+			{
+				name: "date-only --since",
+				argv: []string{"question", "list", "--since", "2026-01-01"},
 			},
 			{
 				name: "invalid --status",

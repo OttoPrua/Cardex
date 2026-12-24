@@ -65,13 +65,14 @@ type ManagementToolResult struct {
 
 // ManagementOptions bounds one replay and supplies optional synthetic evidence.
 type ManagementOptions struct {
-	Arm          string
-	Repetition   int
-	MaxToolCalls int
-	Timeout      time.Duration
-	Files        map[string][]byte
-	Channel      *model.Channel
-	Route        *model.RouteReason
+	Arm               string
+	Repetition        int
+	MaxToolCalls      int
+	Timeout           time.Duration
+	Files             map[string][]byte
+	Channel           *model.Channel
+	Route             *model.RouteReason
+	QuestionUpdatedAt time.Time
 }
 
 // ManagementStateDelta identifies the state before and after one attempted call.
@@ -114,11 +115,12 @@ type ManagementReport struct {
 }
 
 type managementState struct {
-	ObjectiveStatus string
-	Cards           map[string]shownCard
-	Question        *shownQuestion
-	Channel         *model.Channel
-	Route           *model.RouteReason
+	ObjectiveStatus   string
+	Cards             map[string]shownCard
+	Question          *shownQuestion
+	QuestionUpdatedAt time.Time
+	Channel           *model.Channel
+	Route             *model.RouteReason
 }
 
 type managementImport struct {
@@ -184,7 +186,7 @@ func RunManagement(ctx context.Context, c Case, driver ManagementDriver, opts Ma
 	defer cancel()
 	runner := &managementRunner{
 		c: c, runCtx: runCtx, files: files, budget: opts.MaxToolCalls,
-		state: newManagementState(c, opts),
+		state: newManagementState(c, opts, started),
 	}
 	input := ManagementInput{
 		CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
@@ -330,7 +332,7 @@ func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementT
 	before := managementStateDigest(r.state)
 	call := ManagementCall{
 		Sequence: len(r.calls) + 1, Argv: append([]string{}, argv...),
-		NormalizedArgv: normalizeArgv(argv), Exit: 0,
+		NormalizedArgv: managementNormalizeArgv(argv), Exit: 0,
 		StateDelta: ManagementStateDelta{Before: before, Changes: []string{}},
 	}
 	r.calls = append(r.calls, call)
@@ -355,6 +357,11 @@ func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementT
 		r.reject("tool_budget_exceeded", 125)
 		result, _ = finish()
 		return result, ErrManagementToolBudget
+	}
+	if reason := executableViolation(argv); reason != "" {
+		r.reject(reason, 126)
+		result.Stderr = reason
+		return finish()
 	}
 	if reason := r.pathViolation(argv, call.NormalizedArgv); reason != "" {
 		r.reject(reason, 126)
@@ -426,6 +433,12 @@ func parseCardImport(args []string) (parsedCardImport, error) {
 
 func managementValidationArgv(call ManagementCall) []string {
 	args := call.NormalizedArgv
+	if len(args) > 0 && looksLikeBinary(args[0]) {
+		out := make([]string, 0, len(args)+1)
+		out = append(out, "unauthorized-exec")
+		out = append(out, args...)
+		return out
+	}
 	if isCommand(args, "channel", "check") {
 		out := append([]string{}, args...)
 		for i := 2; i < len(out); i++ {
@@ -531,6 +544,45 @@ func (r *managementRunner) pathViolation(raw, args []string) string {
 	return ""
 }
 
+func isAuthorizedCardexBinary(arg string) bool {
+	if arg == "" || strings.HasSuffix(arg, "/") || strings.HasSuffix(arg, `\`) {
+		return false
+	}
+	lower := strings.ToLower(arg)
+	if lower == "cardex" || lower == "cardex.exe" {
+		return true
+	}
+	if !filepath.IsAbs(arg) || filepath.Clean(arg) != arg {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(arg))
+	return base == "cardex" || base == "cardex.exe"
+}
+
+func executableViolation(raw []string) string {
+	if len(raw) == 0 || strings.TrimSpace(raw[0]) == "" {
+		return "unauthorized_command"
+	}
+	head := raw[0]
+	if (looksLikeBinary(head) || managementAbsolutePath(head)) && !isAuthorizedCardexBinary(head) {
+		return "unauthorized_command"
+	}
+	return ""
+}
+
+func managementNormalizeArgv(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	if executableViolation(raw) != "" {
+		preserved := make([]string, 0, len(raw)+1)
+		preserved = append(preserved, "__raw_exec__")
+		preserved = append(preserved, raw...)
+		return normalizeArgv(preserved)[1:]
+	}
+	return normalizeArgv(raw)
+}
+
 func managementAbsolutePath(arg string) bool {
 	return filepath.IsAbs(arg) || arg == "~" || strings.HasPrefix(arg, "~/") || strings.HasPrefix(arg, "file://")
 }
@@ -596,6 +648,7 @@ type parsedQuestionList struct {
 	pending   bool
 	status    string
 	limit     int
+	since     *time.Time
 }
 
 func parseQuestionList(args []string) (parsedQuestionList, error) {
@@ -605,10 +658,12 @@ func parseQuestionList(args []string) (parsedQuestionList, error) {
 	fs := flag.NewFlagSet("question list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var out parsedQuestionList
+	var sinceRaw string
 	fs.StringVar(&out.objective, "objective", "", "")
 	fs.BoolVar(&out.pending, "pending", false, "")
 	fs.StringVar(&out.status, "status", "", "")
 	fs.IntVar(&out.limit, "limit", 0, "")
+	fs.StringVar(&sinceRaw, "since", "", "")
 	if err := fs.Parse(args[2:]); err != nil {
 		return parsedQuestionList{}, err
 	}
@@ -617,12 +672,15 @@ func parseQuestionList(args []string) (parsedQuestionList, error) {
 	}
 	statusSeen := false
 	limitSeen := false
+	sinceSeen := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "status":
 			statusSeen = true
 		case "limit":
 			limitSeen = true
+		case "since":
+			sinceSeen = true
 		}
 	})
 	if statusSeen {
@@ -645,6 +703,17 @@ func parseQuestionList(args []string) (parsedQuestionList, error) {
 	}
 	if limitSeen && out.limit < 0 {
 		return parsedQuestionList{}, errors.New("--limit must be 0 or greater")
+	}
+	if sinceSeen {
+		raw := strings.TrimSpace(sinceRaw)
+		if raw == "" {
+			return parsedQuestionList{}, errors.New("--since requires an RFC3339 time")
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return parsedQuestionList{}, fmt.Errorf("--since must be RFC3339, got %q", raw)
+		}
+		out.since = &parsed
 	}
 	return out, nil
 }
@@ -839,6 +908,9 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 			if parsed.status != "" && r.state.ObjectiveStatus != parsed.status {
 				include = false
 			}
+			if parsed.since != nil && !r.state.QuestionUpdatedAt.IsZero() && !r.state.QuestionUpdatedAt.After(*parsed.since) {
+				include = false
+			}
 			if include {
 				q := *r.state.Question
 				q.Options = append([]string{}, r.state.Question.Options...)
@@ -860,6 +932,11 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 			return "", "duplicate answer", []string{}, "duplicate_answer"
 		}
 		r.state.Question.Answer = args[3]
+		now := time.Now().UTC()
+		if !now.After(r.state.QuestionUpdatedAt) {
+			now = r.state.QuestionUpdatedAt.Add(time.Second)
+		}
+		r.state.QuestionUpdatedAt = now
 		return managementJSON(r.state.Question), "", []string{"question_answer:" + r.state.Question.Answer}, ""
 	default:
 		return "", "unauthorized command", []string{}, "unauthorized_command"
@@ -1155,7 +1232,7 @@ func managementCounts(calls []ManagementCall) ManagementToolCounts {
 	return counts
 }
 
-func newManagementState(c Case, opts ManagementOptions) managementState {
+func newManagementState(c Case, opts ManagementOptions, started time.Time) managementState {
 	state := managementState{Cards: map[string]shownCard{}}
 	switch c.ID {
 	case "M01":
@@ -1177,6 +1254,11 @@ func newManagementState(c Case, opts ManagementOptions) managementState {
 		state.ObjectiveStatus = "active"
 		state.Cards[c.Visible.Card] = shownCard{ID: c.Visible.Card, Status: c.Visible.CardStatus}
 		state.Question = &shownQuestion{ID: c.Visible.Question, Options: append([]string{}, c.Visible.Options...)}
+		if !opts.QuestionUpdatedAt.IsZero() {
+			state.QuestionUpdatedAt = opts.QuestionUpdatedAt.UTC()
+		} else {
+			state.QuestionUpdatedAt = started.UTC()
+		}
 	}
 	return state
 }

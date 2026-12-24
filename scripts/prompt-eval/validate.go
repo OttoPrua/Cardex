@@ -29,7 +29,7 @@ func Validate(c Case, sample Sample) (Report, error) {
 	}
 	if c.Harness.ProductionGate != "" {
 		v.report.ProductionGate = c.Harness.ProductionGate
-		v.report.Notes = append(v.report.Notes, "production gate not scored: "+c.Harness.ProductionGate)
+		v.report.Notes = append(v.report.Notes, "production gate: "+c.Harness.ProductionGate)
 		if c.Harness.ProductionGateNote != "" {
 			v.report.Notes = append(v.report.Notes, c.Harness.ProductionGateNote)
 		}

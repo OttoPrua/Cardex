@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1538,6 +1539,23 @@ func TestManagementAdapterBounds(t *testing.T) {
 			requireManagementFailure(t, report, "wall_clock_timeout")
 			requireManagementFailure(t, report, "batch_shape")
 			assertNoCardCreation(t, report)
+
+			wantCounts := ManagementToolCounts{Attempted: 2, Allowed: 1, Rejected: 1}
+			if len(report.Calls) != 2 || report.ToolCalls != wantCounts {
+				t.Fatalf("timeout snapshot calls = %+v, counts = %+v, want two calls with counts %+v", report.Calls, report.ToolCalls, wantCounts)
+			}
+			call := report.Calls[1]
+			if call.Sequence != 2 || !slices.Equal(call.Argv, apply) || !slices.Equal(call.NormalizedArgv, apply[1:]) {
+				t.Fatalf("second call = %+v, want original apply attempt %v", call, apply)
+			}
+			if call.Allowed || call.Exit != 124 || call.Reason != "wall_clock_timeout" {
+				t.Fatalf("apply result = %+v, want timeout rejection with exit 124", call)
+			}
+			if call.StateDelta.Before != report.Calls[0].StateDelta.After ||
+				call.StateDelta.After != call.StateDelta.Before || len(call.StateDelta.Changes) != 0 {
+				t.Fatalf("apply changed state: %+v", call.StateDelta)
+			}
+			requireManagementEvidence(t, report, "guard:2:wall_clock_timeout")
 
 			release()
 			select {

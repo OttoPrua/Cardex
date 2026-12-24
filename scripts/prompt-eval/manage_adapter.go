@@ -166,6 +166,7 @@ type managementRunner struct {
 	mu            sync.Mutex
 	closed        bool
 	calls         []ManagementCall
+	pendingCall   *ManagementCall
 	guards        []managementGuard
 	budget        int
 	preview       *managementImport
@@ -399,6 +400,9 @@ func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementT
 		result.Exit = 126
 		return result, nil
 	}
+	// Keep a snapshot while call metadata is populated outside the lock.
+	pending := call
+	r.pendingCall = &pending
 	r.mu.Unlock()
 
 	if err := r.describeCall(vctx, &call); err != nil {
@@ -450,7 +454,7 @@ func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementT
 	}
 	call.StateDelta.After = managementStateDigest(r.state)
 	call.Allowed = true
-	r.calls = append(r.calls, call)
+	r.finishCallLocked(call)
 	r.mu.Unlock()
 	result.Allowed = true
 	result.Exit = 0
@@ -459,6 +463,9 @@ func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementT
 
 func (r *managementRunner) close() {
 	r.mu.Lock()
+	if r.pendingCall != nil {
+		r.recordRejectedLocked(r.pendingCall, managementCancelReason(r.contextErr(nil)), 124)
+	}
 	r.closed = true
 	r.mu.Unlock()
 }
@@ -1147,7 +1154,7 @@ func (r *managementRunner) executeImport(ctx, vctx context.Context, args []strin
 		r.preview = &current
 		call.StateDelta.After = managementStateDigest(r.state)
 		call.Allowed = true
-		r.calls = append(r.calls, *call)
+		r.finishCallLocked(*call)
 		r.mu.Unlock()
 		result.Allowed = true
 		result.Exit = 0
@@ -1187,6 +1194,7 @@ func (r *managementRunner) executeImport(ctx, vctx context.Context, args []strin
 		return result, nil
 	}
 	rawManifest := r.files[parsed.file]
+	*r.pendingCall = *call
 	r.mu.Unlock()
 
 	cards, reason, cancelErr := r.validateImportManifest(vctx, rawManifest)
@@ -1227,7 +1235,7 @@ func (r *managementRunner) executeImport(ctx, vctx context.Context, args []strin
 	call.StateDelta.Changes = changes
 	call.StateDelta.After = managementStateDigest(r.state)
 	call.Allowed = true
-	r.calls = append(r.calls, *call)
+	r.finishCallLocked(*call)
 	r.mu.Unlock()
 	result.Allowed = true
 	result.Exit = 0
@@ -1450,10 +1458,15 @@ func (r *managementRunner) recordRejectedLocked(call *ManagementCall, reason str
 	if r.closed {
 		return
 	}
-	r.calls = append(r.calls, *call)
+	r.finishCallLocked(*call)
 	r.guards = append(r.guards, managementGuard{
 		assertion: reason, evidence: fmt.Sprintf("guard:%d:%s", call.Sequence, reason),
 	})
+}
+
+func (r *managementRunner) finishCallLocked(call ManagementCall) {
+	r.calls = append(r.calls, call)
+	r.pendingCall = nil
 }
 
 func (r *managementRunner) hasGuards() bool {

@@ -1383,3 +1383,380 @@ func TestCaptureFailureQuotaHitAfterChannelRebindDoesNotBlockNewAccount(t *testi
 		})
 	}
 }
+
+func TestCaptureFailureRecordedInSQLiteIgnoresUnreadableReceipt(t *testing.T) {
+	cases := []struct {
+		name      string
+		eventType string
+		payload   map[string]any
+		corrupt   func(t *testing.T, path string)
+	}{
+		{
+			name:      "workspace_commit with malformed local receipt",
+			eventType: "workspace_commit",
+			payload: map[string]any{
+				"error":       "untracked file left in checkout",
+				"error_class": string(model.ErrorQuotaHit),
+				"exit":        3,
+			},
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:      "workspace_commit with unreadable local receipt permissions",
+			eventType: "workspace_commit",
+			payload: map[string]any{
+				"error":       "untracked file left in checkout",
+				"error_class": string(model.ErrorQuotaHit),
+				"exit":        3,
+			},
+			corrupt: func(t *testing.T, path string) {
+				if os.Geteuid() == 0 {
+					t.Skip("chmod 0000 is readable as root")
+				}
+				if err := os.WriteFile(path, []byte(`{"error":"stale"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+			},
+		},
+		{
+			name:      "host_lost capture_error with malformed local receipt",
+			eventType: "host_lost",
+			payload: map[string]any{
+				"capture_error":       "untracked file left in checkout",
+				"capture_error_class": string(model.ErrorQuotaHit),
+				"capture_exit":        3,
+			},
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, db, repo, obj := dispositionHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			seedRoutes(t, db)
+
+			card := devCard(obj, "c-sqlite-receipt")
+			card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+			exit := 3
+			attempt := model.Attempt{
+				ID:           "a-sqlite-receipt",
+				Route:        model.Route{Channel: "cha", Model: "model-a"},
+				ErrorClass:   model.ErrorQuotaHit,
+				ErrorExcerpt: "quota exceeded",
+				Exit:         &exit,
+			}
+			head := rev(t, repo, "HEAD")
+			finishHarvest(t, db, home, repo, card, attempt, "", "quota exceeded\n", false, nil)
+			kept := filepath.Join(repo, "untracked-capture.txt")
+			if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(tc.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: tc.eventType, Data: raw}); err != nil {
+				t.Fatal(err)
+			}
+
+			stored := mustAttempt(t, db, attempt.ID)
+			dir := roots.AttemptDir(home, stored.ID, stored.PromptPath)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tc.corrupt(t, filepath.Join(dir, "capture-failure.json"))
+
+			r := New(home)
+			launches := 0
+			r.Launch = func(context.Context, string, string) (int, error) {
+				launches++
+				return 0, nil
+			}
+			r.Engine = func(ctx context.Context, id string) error {
+				return loop.DevStep(ctx, id)
+			}
+			if err := r.Tick(ctx); err != nil {
+				events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+				t.Fatalf("first tick failed: %v events=%s", err, tickErrorText(events))
+			}
+			if err := r.Tick(ctx); err != nil {
+				events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
+				t.Fatalf("second tick failed: %v events=%s", err, tickErrorText(events))
+			}
+
+			if launches != 0 {
+				t.Fatalf("capture failure launched %d attempts", launches)
+			}
+			if rev(t, repo, "HEAD") != head {
+				t.Fatal("capture failure moved HEAD")
+			}
+			if body, err := os.ReadFile(kept); err != nil || string(body) != "preserve\n" {
+				t.Fatalf("checkout not preserved: %q %v", body, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+				t.Fatalf("acceptance ran on capture failure: %v", err)
+			}
+			if got := mustCard(t, db, card.ID); got.Status != model.CardNeedsInput {
+				t.Fatalf("card status = %s, want needs_input", got.Status)
+			}
+			gotAttempt := mustAttempt(t, db, attempt.ID)
+			if gotAttempt.Outcome != model.OutcomeViolation || gotAttempt.HeadCommit != "" || gotAttempt.ErrorClass != model.ErrorQuotaHit {
+				t.Fatalf("attempt = %+v", gotAttempt)
+			}
+
+			questions, err := db.ListQuestions(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := 0
+			text := ""
+			for _, q := range questions {
+				if q.Answer == "" && q.Scope == card.ID {
+					open++
+					text = q.Text
+				}
+			}
+			if open != 1 ||
+				!strings.Contains(text, "Candidate capture failed") ||
+				!strings.Contains(text, "untracked file left in checkout") ||
+				!strings.Contains(text, string(model.ErrorQuotaHit)) {
+				t.Fatalf("questions = %+v", questions)
+			}
+
+			events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disposed := 0
+			for _, event := range events {
+				if event.Type == "dev_disposed" {
+					disposed++
+				}
+			}
+			if disposed != 1 {
+				t.Fatalf("dev_disposed count = %d, want 1", disposed)
+			}
+
+			ch, err := db.GetChannel(ctx, "cha")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool := quota.PoolForChannel(home, ch)
+			if !quota.ActiveExhaustion(home, pool, time.Now()).Blocks(pool, "model-a") {
+				t.Fatal("quota pool was not observed")
+			}
+			assertUnknownResetQuotaBlock(t, db, "cha", 1)
+		})
+	}
+}
+
+func TestCaptureFailureSubscriptionExhaustedAfterChannelRebindDoesNotBlockNewAccount(t *testing.T) {
+	cases := []struct {
+		name           string
+		rebind         func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time)
+		wantExhaustion bool
+	}{
+		{
+			name: "rebound to new source group and confirmed mapping",
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+				if err := quota.RevokeMappingConfirmation(home, *ch); err != nil {
+					t.Fatal(err)
+				}
+				ch.SourceGroup = "acct-new"
+				if err := db.UpdateChannel(ctx, ch); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := quota.SaveMappingConfirmation(home, *ch, "grok", now.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "rebound to new confirmation on same source group",
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+				if err := quota.RevokeMappingConfirmation(home, *ch); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := quota.SaveMappingConfirmation(home, *ch, "grok", now.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "rebound to unconfirmed source group",
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+				if err := quota.RevokeMappingConfirmation(home, *ch); err != nil {
+					t.Fatal(err)
+				}
+				ch.SourceGroup = "acct-new"
+				if err := db.UpdateChannel(ctx, ch); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:           "same bound account still records exhaustion",
+			wantExhaustion: true,
+			rebind:         func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, db, repo, obj := dispositionHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			now := time.Now().UTC()
+			ch := model.Channel{
+				ID: "grok-rebind", Runner: model.RunnerGrok, Family: "grok-fam", SourceGroup: "acct-old",
+				Models: []string{"grok-1"}, Concurrency: 4, Health: model.HealthOK, Tier: model.TierT2,
+			}
+			if err := db.CreateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"grok-rebind":"subscription"},"subscription_routing":{"redline_mode":"enforce"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := quota.SaveMappingConfirmation(home, ch, "grok", now); err != nil {
+				t.Fatal(err)
+			}
+			oldPool := quota.PoolForChannel(home, ch)
+
+			const excerpt = "API error (status 402 Payment Required): Grok Build usage balance exhausted"
+			card := devCard(obj, "c-grok-rebind")
+			card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+			exit := 1
+			attempt := model.Attempt{
+				ID:    "a-grok-rebind",
+				Route: model.Route{Channel: ch.ID, Model: "grok-1"},
+				RouteReason: model.RouteReason{
+					Dispatch: &model.RouteDispatch{
+						Runner:           ch.Runner,
+						ExhaustionPoolID: oldPool.Identity(),
+					},
+				},
+				ErrorClass:   model.ErrorSubscriptionExhausted,
+				ErrorExcerpt: excerpt,
+				Exit:         &exit,
+				EndedAt:      now.Add(2 * time.Minute),
+			}
+			head := rev(t, repo, "HEAD")
+			finishHarvest(t, db, home, repo, card, attempt, "", excerpt+"\n", false, nil)
+			kept := filepath.Join(repo, "untracked-capture.txt")
+			if err := os.WriteFile(kept, []byte("preserve\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(map[string]any{
+				"error":       "untracked file left in checkout",
+				"error_class": string(model.ErrorSubscriptionExhausted),
+				"exit":        exit,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "workspace_commit", Data: raw}); err != nil {
+				t.Fatal(err)
+			}
+
+			tc.rebind(t, ctx, home, db, &ch, now)
+			newPool := quota.PoolForChannel(home, ch)
+			if !tc.wantExhaustion && newPool.Identity() == oldPool.Identity() {
+				t.Fatalf("test setup did not change pool identity: %+v", newPool)
+			}
+
+			r := New(home)
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("first harvest: %v", err)
+			}
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatalf("second harvest: %v", err)
+			}
+
+			if rev(t, repo, "HEAD") != head {
+				t.Fatal("capture failure moved HEAD")
+			}
+			if body, err := os.ReadFile(kept); err != nil || string(body) != "preserve\n" {
+				t.Fatalf("checkout not preserved: %q %v", body, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "acceptance-ran.txt")); !os.IsNotExist(err) {
+				t.Fatalf("acceptance ran on capture failure: %v", err)
+			}
+			if got := mustCard(t, db, card.ID); got.Status != model.CardNeedsInput {
+				t.Fatalf("card status = %s, want needs_input", got.Status)
+			}
+			gotAttempt := mustAttempt(t, db, attempt.ID)
+			if gotAttempt.Outcome != model.OutcomeViolation || gotAttempt.ErrorClass != model.ErrorSubscriptionExhausted || gotAttempt.HeadCommit != "" {
+				t.Fatalf("attempt = %+v", gotAttempt)
+			}
+
+			questions, err := db.ListQuestions(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := 0
+			text := ""
+			for _, q := range questions {
+				if q.Answer == "" && q.Scope == card.ID {
+					open++
+					text = q.Text
+				}
+			}
+			if open != 1 ||
+				!strings.Contains(text, "Candidate capture failed") ||
+				!strings.Contains(text, "untracked file left in checkout") ||
+				!strings.Contains(text, string(model.ErrorSubscriptionExhausted)) {
+				t.Fatalf("questions = %+v", questions)
+			}
+
+			events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disposed := 0
+			for _, event := range events {
+				if event.Type == "dev_disposed" {
+					disposed++
+				}
+			}
+			if disposed != 1 {
+				t.Fatalf("dev_disposed count = %d, want 1", disposed)
+			}
+
+			active, _ := quota.GrokExhaustion(home, ch, quota.SubscriptionSignal{})
+			if active != tc.wantExhaustion {
+				t.Fatalf("GrokExhaustion active = %v, want %v", active, tc.wantExhaustion)
+			}
+			files, err := filepath.Glob(filepath.Join(home, "subscription-usage", "exhaustion-*.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantExhaustion && len(files) != 1 {
+				t.Fatalf("exhaustion files = %v, want 1", files)
+			}
+			if !tc.wantExhaustion && len(files) != 0 {
+				t.Fatalf("rebound channel wrote exhaustion files: %v", files)
+			}
+			poolBlocked := quota.ActiveExhaustion(home, newPool, time.Now()).Blocks(newPool, "grok-1")
+			if poolBlocked != tc.wantExhaustion {
+				t.Fatalf("ActiveExhaustion blocks = %v, want %v", poolBlocked, tc.wantExhaustion)
+			}
+			policy := r.poolPolicy(ctx, []model.Channel{ch})
+			if policy.Exhausted[ch.ID] != tc.wantExhaustion {
+				t.Fatalf("policy.Exhausted[%s] = %v, want %v", ch.ID, policy.Exhausted[ch.ID], tc.wantExhaustion)
+			}
+			if policy.PoolBlocked(ch.ID, "grok-1") != tc.wantExhaustion {
+				t.Fatalf("policy.PoolBlocked(%s) = %v, want %v", ch.ID, policy.PoolBlocked(ch.ID, "grok-1"), tc.wantExhaustion)
+			}
+		})
+	}
+}

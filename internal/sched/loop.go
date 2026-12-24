@@ -363,7 +363,7 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			continue
 		}
 		captureDetail, captureFailed, commitSucceeded := commitCaptureState(commitEvents)
-		if !commitSucceeded {
+		if !commitSucceeded && !captureFailed {
 			receipt, ok, receiptErr := host.ReadCaptureFailure(r.Home, attempt.ID, attempt.PromptPath)
 			if receiptErr != nil {
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, receiptErr, &first); err != nil {
@@ -372,10 +372,8 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 			if ok {
-				if !captureFailed {
-					captureDetail = receipt.Error
-					captureFailed = true
-				}
+				captureDetail = receipt.Error
+				captureFailed = true
 				if attempt.ErrorClass == "" && receipt.ErrorClass != "" {
 					attempt.ErrorClass = receipt.ErrorClass
 				}
@@ -385,11 +383,29 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 		}
 		if attempt.ErrorClass == model.ErrorSubscriptionExhausted {
-			ch, err := db.GetChannel(ctx, attempt.Route.Channel)
-			if err == nil && (d == nil || d.Runner == model.RunnerGrok) {
-				err = quota.SaveGrokExhaustion(r.Home, ch, attempt.EndedAt)
-			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			err := db.WithWriteTx(ctx, func(tx context.Context) error {
+				ch, err := db.GetChannel(tx, attempt.Route.Channel)
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if d != nil {
+					if d.Runner != "" && d.Runner != ch.Runner {
+						return nil
+					}
+					if d.ExhaustionPoolID != "" && d.ExhaustionPoolID != quota.PoolForChannel(r.Home, ch).Identity() {
+						// A running attempt cannot report against a newly selected account.
+						return nil
+					}
+				}
+				if d == nil || d.Runner == model.RunnerGrok {
+					return quota.SaveGrokExhaustion(r.Home, ch, attempt.EndedAt)
+				}
+				return nil
+			})
+			if err != nil {
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 					return err
 				}

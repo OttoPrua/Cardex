@@ -124,7 +124,7 @@ func (s *Store) BackupBeforeUpgrade(ctx context.Context, reason string) (string,
 		return "", err
 	}
 	defer unlock()
-	return s.createBackup(ctx, dir, upgradeBackupPrefix(reason), time.Now().UTC(), systemBackupPersistence())
+	return s.createBackupLocked(ctx, dir, upgradeBackupPrefix(reason), time.Now().UTC(), systemBackupPersistence())
 }
 
 func (s *Store) backupIfDue(ctx context.Context, dir string, now time.Time, io backupPersistence) (bool, error) {
@@ -154,7 +154,7 @@ func (s *Store) backupIfDue(ctx context.Context, dir string, now time.Time, io b
 		}
 		return false, nil
 	}
-	dest, err := s.createBackup(ctx, dir, autoBackupPrefix(dbKey), now, io)
+	dest, err := s.createBackupLocked(ctx, dir, autoBackupPrefix(dbKey), now, io)
 	if err != nil {
 		return false, err
 	}

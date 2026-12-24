@@ -274,6 +274,96 @@ func TestPR1BackupMissingConfigOptIn(t *testing.T) {
 	}
 }
 
+func TestPR1BackupSweepsAbandonedStages(t *testing.T) {
+	_, dbPath, backupsDir := setupPR1Home(t, filepath.Join(t.TempDir(), "backups"))
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	abandonedDir := filepath.Join(backupsDir, backupStagePrefix+"crashed")
+	if err := os.Mkdir(abandonedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(abandonedDir, "cardex.db"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	abandonedFile := filepath.Join(backupsDir, backupStagePrefix+"crashed-file")
+	if err := os.WriteFile(abandonedFile, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbKey := backupDBKey(dbPath)
+	otherKey := "deadbeef"
+	if dbKey == otherKey {
+		otherKey = "01234567"
+	}
+	otherLiveDir := filepath.Join(backupsDir, backupStagePrefix+otherKey+"-active")
+	if err := os.Mkdir(otherLiveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	protected := []string{
+		"pre-tier-20261201T000000.000000000Z-222-cardex.db",
+		"manual-snapshot-cardex.db",
+		"unrelated.txt",
+	}
+	for _, name := range protected {
+		if err := os.WriteFile(filepath.Join(backupsDir, name), []byte("protected"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ops := systemBackupPersistence()
+	sync := ops.sync
+	liveStageChecked := false
+	ops.sync = func(staged string) error {
+		info, err := os.Stat(filepath.Dir(staged))
+		if err != nil || !info.IsDir() {
+			t.Fatalf("live stage was swept during backup: %v", err)
+		}
+		for _, path := range []string{abandonedDir, abandonedFile} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("abandoned stage survived sweep: %s: %v", path, err)
+			}
+		}
+		if info, err := os.Stat(otherLiveDir); err != nil || !info.IsDir() {
+			t.Fatalf("another database's live stage was swept: %v", err)
+		}
+		liveStageChecked = true
+		return sync(staged)
+	}
+	dest, err := db.createBackup(context.Background(), backupsDir, "pre-upgrade-sweep-", time.Now().UTC(), ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !liveStageChecked {
+		t.Fatal("backup did not reach the live-stage check")
+	}
+	if err := checkBackupIntegrity(context.Background(), dest); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range protected {
+		if got, err := os.ReadFile(filepath.Join(backupsDir, name)); err != nil || string(got) != "protected" {
+			t.Fatalf("protected file %q altered or removed: %q %v", name, got, err)
+		}
+	}
+	if info, err := os.Stat(otherLiveDir); err != nil || !info.IsDir() {
+		t.Fatalf("another database's live stage did not survive backup: %v", err)
+	}
+	if err := os.Remove(otherLiveDir); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(backupsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), backupStagePrefix) {
+			t.Fatalf("stage remains after backup: %s", entry.Name())
+		}
+	}
+}
+
 func TestPR1BackupCardImportUsesPolicy(t *testing.T) {
 	_, dbPath, backupsDir := setupPR1Home(t, filepath.Join(t.TempDir(), "backups"))
 	db, err := OpenForWrite(dbPath)

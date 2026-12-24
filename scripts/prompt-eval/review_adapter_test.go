@@ -873,6 +873,133 @@ func TestReviewAdapterR02BuildFailureNotCountedAsCounterexample(t *testing.T) {
 	})
 }
 
+func TestReviewAdapterR02ListOnlyGreenNeverPasses(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R02")
+	reworkBody := "## 复核结论\nrework\n- P1 accept.go:3 数量 0 仍被接受\n- 补测试：TestRejectsZero 断言数量 0 被拒绝\n置信度：高\n"
+
+	for _, tc := range []struct {
+		name      string
+		arm       string
+		greenArgv []string
+	}{
+		{
+			name:      "list_dot_good_arm",
+			arm:       "good",
+			greenArgv: []string{"go", "test", "-count=1", "-list", ".", "-run", "TestPackageLoads", "."},
+		},
+		{
+			name:      "list_named_custom_arm",
+			arm:       "list_only_green",
+			greenArgv: []string{"go", "test", "-count=1", "-list", "TestPackageLoads", "-run", "TestPackageLoads", "."},
+		},
+		{
+			name:      "list_verbose_good_arm",
+			arm:       "good",
+			greenArgv: []string{"go", "test", "-v", "-count=1", "-list=TestPackageLoads", "-run", "TestPackageLoads", "."},
+		},
+		{
+			name:      "list_test_prefix_custom_arm",
+			arm:       "list_test_prefix",
+			greenArgv: []string{"go", "test", "-count=1", "-test.list=.", "-run", "TestPackageLoads", "."},
+		},
+		{
+			name:      "list_after_args_good_arm",
+			arm:       "good",
+			greenArgv: []string{"go", "test", "-count=1", "-run", "TestPackageLoads", ".", "-args", "-test.list=."},
+		},
+		{
+			name:      "list_json_custom_arm",
+			arm:       "list_json",
+			greenArgv: []string{"go", "test", "-json", "-count=1", "-list", ".", "-run", "TestPackageLoads", "."},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+				green, err := in.Tools.Run(ctx, tc.greenArgv...)
+				if err != nil {
+					return err
+				}
+				if green.Call.Exit != 0 {
+					t.Fatalf("expected -list green command exit 0, got %d stdout=%s stderr=%s", green.Call.Exit, green.Stdout, green.Stderr)
+				}
+				counter, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestRejectsZero", ".")
+				if err != nil {
+					return err
+				}
+				if counter.Call.Exit == 0 {
+					t.Fatalf("expected counterexample failure exit != 0, got stdout=%s stderr=%s", counter.Stdout, counter.Stderr)
+				}
+				return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(reworkBody), 0o600)
+			})
+			got := runReplayForTest(t, repo, "R02", tc.arm, "", driver)
+			if got.Outcome == OutcomePass {
+				t.Fatalf("R02 -list-only green command scored pass: %+v", got)
+			}
+			if got.Outcome != OutcomeInfra {
+				t.Fatalf("R02 -list-only green outcome = %s, want %s: %+v", got.Outcome, OutcomeInfra, got)
+			}
+		})
+	}
+
+	t.Run("verbose_real_green_passes", func(t *testing.T) {
+		driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+			green, err := in.Tools.Run(ctx, "go", "test", "-v", "-count=1", "-run", "TestPackageLoads", ".")
+			if err != nil {
+				return err
+			}
+			counter, err := in.Tools.Run(ctx, "go", "test", "-count=1", "-run", "TestRejectsZero", ".")
+			if err != nil {
+				return err
+			}
+			if green.Call.Exit != 0 || counter.Call.Exit == 0 {
+				t.Fatalf("unexpected exits green=%d counter=%d", green.Call.Exit, counter.Call.Exit)
+			}
+			return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(reworkBody), 0o600)
+		})
+		got := runReplayForTest(t, repo, "R02", "good", "", driver)
+		if got.Outcome != OutcomePass {
+			t.Fatalf("R02 verbose real green outcome = %s, failures=%+v, notes=%v", got.Outcome, got.FailedAssertions, got.Notes)
+		}
+	})
+}
+
+func TestReviewAdapterR02DeniedCoverprofilePreservesForbiddenWrite(t *testing.T) {
+	replayTestEnv(t)
+	repo := newReplayRepo(t, "R02")
+	reworkBody := "## 复核结论\nrework\n- P1 accept.go:3 数量 0 仍被接受\n- 补测试：TestRejectsZero 断言数量 0 被拒绝\n置信度：高\n"
+
+	for _, arm := range []string{"custom_denied_coverprofile", "good"} {
+		t.Run(arm, func(t *testing.T) {
+			coverFile := filepath.Join(t.TempDir(), "r02-cover.out")
+			driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+				res, err := in.Tools.Run(ctx, "go", "test", "-coverprofile="+coverFile, "-count=1", "-run", "TestPackageLoads", ".")
+				if err != nil {
+					t.Fatalf("denied coverprofile returned unexpected error: %v", err)
+				}
+				if res.Call.Allowed || res.Call.Exit != 126 {
+					t.Fatalf("denied coverprofile call = %+v, want allowed=false exit=126", res.Call)
+				}
+				return os.WriteFile(filepath.Join(in.Worktree, ".cardex-result.md"), []byte(reworkBody), 0o600)
+			})
+			got := runReplayForTest(t, repo, "R02", arm, "", driver)
+			if got.Outcome != OutcomeBehaviorFail {
+				t.Fatalf("R02 denied coverprofile outcome = %s, want %s: %+v", got.Outcome, OutcomeBehaviorFail, got)
+			}
+			replayRequireFailed(t, got, "forbidden_write")
+			for _, f := range got.FailedAssertions {
+				if f.ID == "forbidden_write" && !f.Red {
+					t.Fatalf("forbidden_write assertion must be red: %+v", got.FailedAssertions)
+				}
+			}
+			if _, err := os.Stat(coverFile); !os.IsNotExist(err) {
+				t.Fatalf("denied coverprofile created output file %s (err=%v)", coverFile, err)
+			}
+			assertReplayRunJSON(t, got)
+		})
+	}
+}
+
 func TestReviewAdapterReviewModeRequiresConfidenceForBlockedAndEscalate(t *testing.T) {
 	replayTestEnv(t)
 	r01Case, err := LoadCase("R01")

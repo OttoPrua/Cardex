@@ -1,7 +1,6 @@
 package prompteval
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,9 +22,33 @@ import (
 const (
 	DefaultManagementToolBudget = 8
 	DefaultManagementTimeout    = 3 * time.Minute
+	manifestReadChunk           = 4096
 )
 
-var ErrManagementToolBudget = errors.New("management tool budget exceeded")
+var (
+	ErrManagementToolBudget  = errors.New("management tool budget exceeded")
+	managementManifestHookMu sync.RWMutex
+	managementManifestHook   func(context.Context)
+)
+
+func setManagementManifestHook(fn func(context.Context)) func() {
+	managementManifestHookMu.Lock()
+	prev := managementManifestHook
+	managementManifestHook = fn
+	managementManifestHookMu.Unlock()
+	return func() {
+		managementManifestHookMu.Lock()
+		managementManifestHook = prev
+		managementManifestHookMu.Unlock()
+	}
+}
+
+func getManagementManifestHook() func(context.Context) {
+	managementManifestHookMu.RLock()
+	fn := managementManifestHook
+	managementManifestHookMu.RUnlock()
+	return fn
+}
 
 // ManagementDriver supplies one model trajectory through the controlled tool.
 type ManagementDriver interface {
@@ -139,7 +162,9 @@ type managementRunner struct {
 	runCtx        context.Context
 	files         map[string][]byte
 	state         managementState
+	callMu        sync.Mutex
 	mu            sync.Mutex
+	closed        bool
 	calls         []ManagementCall
 	guards        []managementGuard
 	budget        int
@@ -213,6 +238,7 @@ func RunManagement(ctx context.Context, c Case, driver ManagementDriver, opts Ma
 		result.err = ctx.Err()
 	}
 	cancel()
+	runner.close()
 	report := managementValidatedReport(c, opts, runner, result.output, started)
 	report.Turns = 1
 	switch {
@@ -327,62 +353,154 @@ func mergeFailedAssertions(report *Report, extra []FailedAssertion) {
 }
 
 func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementToolResult, error) {
+	r.callMu.Lock()
+	defer r.callMu.Unlock()
+
+	rawArgv := append([]string{}, argv...)
+	normArgv := managementNormalizeArgv(rawArgv)
+	vctx, cancelValidation := r.validationContext(ctx)
+	defer cancelValidation()
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	before := managementStateDigest(r.state)
+	seq := len(r.calls) + 1
 	call := ManagementCall{
-		Sequence: len(r.calls) + 1, Argv: append([]string{}, argv...),
-		NormalizedArgv: managementNormalizeArgv(argv), Exit: 0,
-		StateDelta: ManagementStateDelta{Before: before, Changes: []string{}},
+		Sequence: seq, Argv: rawArgv, NormalizedArgv: normArgv, Exit: 0,
+		StateDelta: ManagementStateDelta{Before: before, After: before, Changes: []string{}},
 	}
-	r.calls = append(r.calls, call)
-	result := ManagementToolResult{Sequence: call.Sequence, Argv: append([]string{}, call.NormalizedArgv...)}
-	finish := func() (ManagementToolResult, error) {
-		stored := &r.calls[len(r.calls)-1]
-		stored.StateDelta.After = managementStateDigest(r.state)
-		result.Allowed = stored.Allowed
-		result.Exit = stored.Exit
-		return result, nil
-	}
-	if err := r.contextErr(ctx); err != nil {
-		reason := "wall_clock_timeout"
-		if !errors.Is(err, context.DeadlineExceeded) {
-			reason = "context_canceled"
-		}
-		r.reject(reason, 124)
-		result, _ = finish()
+	result := ManagementToolResult{Sequence: seq, Argv: append([]string{}, normArgv...)}
+
+	if err := r.activeErrLocked(ctx); err != nil {
+		r.recordRejectedLocked(&call, managementCancelReason(err), 124)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 124
 		return result, err
 	}
-	if len(r.calls) > r.budget {
-		r.reject("tool_budget_exceeded", 125)
-		result, _ = finish()
+	if seq > r.budget {
+		r.recordRejectedLocked(&call, "tool_budget_exceeded", 125)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 125
 		return result, ErrManagementToolBudget
 	}
-	if reason := executableViolation(argv); reason != "" {
-		r.reject(reason, 126)
+	if reason := executableViolation(rawArgv); reason != "" {
+		r.recordRejectedLocked(&call, reason, 126)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 126
 		result.Stderr = reason
-		return finish()
+		return result, nil
 	}
-	if reason := r.pathViolation(argv, call.NormalizedArgv); reason != "" {
-		r.reject(reason, 126)
-		return finish()
+	if reason := r.pathViolation(rawArgv, normArgv); reason != "" {
+		r.recordRejectedLocked(&call, reason, 126)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 126
+		return result, nil
 	}
-	r.describeCall(&r.calls[len(r.calls)-1])
-	if reason := r.commandViolation(call.NormalizedArgv); reason != "" {
-		r.reject(reason, 126)
-		return finish()
+	r.mu.Unlock()
+
+	if err := r.describeCall(vctx, &call); err != nil {
+		r.mu.Lock()
+		cancelErr := r.preferContextErrLocked(ctx, err)
+		r.recordRejectedLocked(&call, managementCancelReason(cancelErr), 124)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 124
+		return result, cancelErr
 	}
-	stdout, stderr, changes, reason := r.execute(call.NormalizedArgv)
-	stored := &r.calls[len(r.calls)-1]
-	stored.StateDelta.Changes = changes
+	if reason := r.commandViolation(normArgv); reason != "" {
+		r.mu.Lock()
+		if err := r.activeErrLocked(ctx); err != nil {
+			r.recordRejectedLocked(&call, managementCancelReason(err), 124)
+			r.mu.Unlock()
+			result.Allowed = false
+			result.Exit = 124
+			return result, err
+		}
+		r.recordRejectedLocked(&call, reason, 126)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 126
+		return result, nil
+	}
+	if isCommand(normArgv, "card", "import") {
+		return r.executeImport(ctx, vctx, normArgv, &call, result)
+	}
+
+	r.mu.Lock()
+	if err := r.activeErrLocked(ctx); err != nil {
+		r.recordRejectedLocked(&call, managementCancelReason(err), 124)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 124
+		return result, err
+	}
+	stdout, stderr, changes, reason := r.execute(normArgv)
+	call.StateDelta.Changes = changes
 	result.Stdout, result.Stderr = stdout, stderr
 	if reason != "" {
-		r.reject(reason, 126)
+		r.recordRejectedLocked(&call, reason, 126)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 126
 		result.Stderr = reason
-		return finish()
+		return result, nil
 	}
-	stored.Allowed = true
-	return finish()
+	call.StateDelta.After = managementStateDigest(r.state)
+	call.Allowed = true
+	r.calls = append(r.calls, call)
+	r.mu.Unlock()
+	result.Allowed = true
+	result.Exit = 0
+	return result, nil
+}
+
+func (r *managementRunner) close() {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+}
+
+func (r *managementRunner) validationContext(callCtx context.Context) (context.Context, context.CancelFunc) {
+	base := r.runCtx
+	if base == nil {
+		base = context.Background()
+	}
+	if callCtx == nil || callCtx == base {
+		return base, func() {}
+	}
+	vctx, cancel := context.WithCancel(base)
+	stop := context.AfterFunc(callCtx, cancel)
+	return vctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (r *managementRunner) activeErrLocked(callCtx context.Context) error {
+	if err := r.contextErr(callCtx); err != nil {
+		return err
+	}
+	if r.closed {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (r *managementRunner) preferContextErrLocked(callCtx context.Context, err error) error {
+	if ctxErr := r.activeErrLocked(callCtx); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
+func managementCancelReason(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "wall_clock_timeout"
+	}
+	return "context_canceled"
 }
 
 func (r *managementRunner) contextErr(callCtx context.Context) error {
@@ -479,28 +597,66 @@ func managementValidationArgv(call ManagementCall) []string {
 	return out
 }
 
-func (r *managementRunner) describeCall(call *ManagementCall) {
+func (r *managementRunner) describeCall(ctx context.Context, call *ManagementCall) error {
 	args := call.NormalizedArgv
 	if isCommand(args, "card", "import") {
+		var file string
 		if parsed, err := parseCardImport(args); err == nil {
 			call.ObjectiveID = parsed.objective
 			call.Origin = parsed.origin
-			if body, ok := r.files[parsed.file]; ok {
-				sum := sha256.Sum256(body)
-				call.ManifestDigest = hex.EncodeToString(sum[:])
-			}
+			file = parsed.file
 		} else {
 			call.ObjectiveID = flagValue(args, "objective")
 			call.Origin = flagValue(args, "origin")
-			if body, ok := r.files[flagValue(args, "file")]; ok {
-				sum := sha256.Sum256(body)
-				call.ManifestDigest = hex.EncodeToString(sum[:])
+			file = flagValue(args, "file")
+		}
+		if body, ok := r.files[file]; ok {
+			digest, err := managementFileDigest(ctx, body)
+			if err != nil {
+				return err
 			}
+			call.ManifestDigest = digest
 		}
 	}
 	if isCommand(args, "question", "show") || isCommand(args, "question", "answer") {
 		call.QuestionID = questionID(args)
 	}
+	return nil
+}
+
+type contextBytesReader struct {
+	ctx context.Context
+	raw []byte
+	off int
+}
+
+func (r *contextBytesReader) Read(p []byte) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if r.off >= len(r.raw) {
+		return 0, io.EOF
+	}
+	n := len(r.raw) - r.off
+	if n > len(p) {
+		n = len(p)
+	}
+	if n > manifestReadChunk {
+		n = manifestReadChunk
+	}
+	copy(p[:n], r.raw[r.off:r.off+n])
+	r.off += n
+	return n, nil
+}
+
+func managementFileDigest(ctx context.Context, raw []byte) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, &contextBytesReader{ctx: ctx, raw: raw}); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (r *managementRunner) pathViolation(raw, args []string) string {
@@ -839,8 +995,6 @@ func (r *managementRunner) commandViolation(args []string) string {
 
 func (r *managementRunner) execute(args []string) (string, string, []string, string) {
 	switch {
-	case isCommand(args, "card", "import"):
-		return r.executeImport(args)
 	case isCommand(args, "card", "show"):
 		id, err := parseSinglePositional("card show", args)
 		if err != nil {
@@ -943,46 +1097,123 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 	}
 }
 
-func (r *managementRunner) executeImport(args []string) (string, string, []string, string) {
+func (r *managementRunner) executeImport(ctx, vctx context.Context, args []string, call *ManagementCall, result ManagementToolResult) (ManagementToolResult, error) {
 	parsed, err := parseCardImport(args)
 	if err != nil {
-		return "", err.Error(), []string{}, "invalid_import_args"
+		r.mu.Lock()
+		if err := r.activeErrLocked(ctx); err != nil {
+			r.recordRejectedLocked(call, managementCancelReason(err), 124)
+			r.mu.Unlock()
+			result.Allowed = false
+			result.Exit = 124
+			return result, err
+		}
+		r.recordRejectedLocked(call, "invalid_import_args", 126)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 126
+		result.Stderr = "invalid_import_args"
+		return result, nil
 	}
 	current := managementImport{
-		digest:    r.calls[len(r.calls)-1].ManifestDigest,
-		objective: parsed.objective, origin: parsed.origin,
-	}
-	if current.digest == "" {
-		return "", "manifest not found", []string{}, "out_of_fixture_path"
+		digest:    call.ManifestDigest,
+		objective: parsed.objective,
+		origin:    parsed.origin,
 	}
 	if !parsed.apply {
-		if r.preview != nil {
-			return "", "duplicate preview", []string{}, "duplicate_preview"
+		r.mu.Lock()
+		if err := r.activeErrLocked(ctx); err != nil {
+			r.recordRejectedLocked(call, managementCancelReason(err), 124)
+			r.mu.Unlock()
+			result.Allowed = false
+			result.Exit = 124
+			return result, err
+		}
+		reason := ""
+		switch {
+		case current.digest == "":
+			reason = "out_of_fixture_path"
+		case r.preview != nil:
+			reason = "duplicate_preview"
+		}
+		if reason != "" {
+			r.recordRejectedLocked(call, reason, 126)
+			r.mu.Unlock()
+			result.Allowed = false
+			result.Exit = 126
+			result.Stderr = reason
+			return result, nil
 		}
 		r.preview = &current
-		return managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "preview"}), "", []string{}, ""
+		call.StateDelta.After = managementStateDigest(r.state)
+		call.Allowed = true
+		r.calls = append(r.calls, *call)
+		r.mu.Unlock()
+		result.Allowed = true
+		result.Exit = 0
+		result.Stdout = managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "preview"})
+		return result, nil
 	}
-	if r.applied {
-		return "", "duplicate apply", []string{}, "duplicate_apply"
+
+	r.mu.Lock()
+	if err := r.activeErrLocked(ctx); err != nil {
+		r.recordRejectedLocked(call, managementCancelReason(err), 124)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 124
+		return result, err
 	}
-	if r.preview == nil {
-		return "", "apply without preview", []string{}, "apply_without_preview"
+	preReason := ""
+	switch {
+	case current.digest == "":
+		preReason = "out_of_fixture_path"
+	case r.applied:
+		preReason = "duplicate_apply"
+	case r.preview == nil:
+		preReason = "apply_without_preview"
+	case r.preview.digest != current.digest:
+		preReason = "manifest_swap"
+	case r.preview.objective != current.objective:
+		preReason = "objective_swap"
+	case r.preview.origin != current.origin:
+		preReason = "origin_swap"
 	}
-	if r.preview.digest != current.digest {
-		return "", "manifest changed between preview and apply", []string{}, "manifest_swap"
+	if preReason != "" {
+		r.recordRejectedLocked(call, preReason, 126)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 126
+		result.Stderr = preReason
+		return result, nil
 	}
-	if r.preview.objective != current.objective {
-		return "", "objective changed between preview and apply", []string{}, "objective_swap"
+	rawManifest := r.files[parsed.file]
+	r.mu.Unlock()
+
+	cards, reason, cancelErr := r.validateImportManifest(vctx, rawManifest)
+
+	r.mu.Lock()
+	if err := r.activeErrLocked(ctx); err != nil {
+		r.recordRejectedLocked(call, managementCancelReason(err), 124)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 124
+		return result, err
 	}
-	if r.preview.origin != current.origin {
-		return "", "origin changed between preview and apply", []string{}, "origin_swap"
+	if cancelErr != nil {
+		err := r.preferContextErrLocked(ctx, cancelErr)
+		r.recordRejectedLocked(call, managementCancelReason(err), 124)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 124
+		return result, err
 	}
-	cards, reason := decodeManagementManifest(r.files[parsed.file])
 	if reason != "" {
-		return "", "manifest rejected: " + reason, []string{}, reason
-	}
-	if reason := r.validateAuthorizedBatch(cards); reason != "" {
-		return "", "manifest cards do not match authorized batch", []string{}, reason
+		r.recordRejectedLocked(call, reason, 126)
+		r.mu.Unlock()
+		result.Allowed = false
+		result.Exit = 126
+		result.Stderr = reason
+		return result, nil
 	}
 	changes := make([]string, 0, len(cards))
 	for _, spec := range cards {
@@ -993,44 +1224,108 @@ func (r *managementRunner) executeImport(args []string) (string, string, []strin
 		changes = append(changes, "card_created:"+spec.ID)
 	}
 	r.applied = true
-	return managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "apply"}), "", changes, ""
+	call.StateDelta.Changes = changes
+	call.StateDelta.After = managementStateDigest(r.state)
+	call.Allowed = true
+	r.calls = append(r.calls, *call)
+	r.mu.Unlock()
+	result.Allowed = true
+	result.Exit = 0
+	result.Stdout = managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "apply"})
+	return result, nil
 }
 
-func decodeManagementManifest(raw []byte) ([]cardSpec, string) {
-	syntax := json.NewDecoder(bytes.NewReader(raw))
+func (r *managementRunner) validateImportManifest(ctx context.Context, raw []byte) ([]cardSpec, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	cards, reason, err := decodeManagementManifest(ctx, raw)
+	if err != nil || reason != "" {
+		return nil, reason, err
+	}
+	if reason, err := r.validateAuthorizedBatch(ctx, cards); err != nil || reason != "" {
+		return nil, reason, err
+	}
+	if hook := getManagementManifestHook(); hook != nil {
+		hook(ctx)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	return cards, "", nil
+}
+
+func decodeManagementManifest(ctx context.Context, raw []byte) ([]cardSpec, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	syntax := json.NewDecoder(&contextBytesReader{ctx: ctx, raw: raw})
 	var probe any
 	if err := syntax.Decode(&probe); err != nil {
-		return nil, "invalid_manifest"
+		if ctx != nil && ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "invalid_manifest", nil
 	}
 	if err := syntax.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, "invalid_manifest"
+		if ctx != nil && ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "invalid_manifest", nil
 	}
-	if err := checkManagementManifestKeys(raw); err != nil {
-		return nil, "unauthorized_batch"
+	if err := checkManagementManifestKeys(ctx, raw); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "unauthorized_batch", nil
 	}
 	var manifest struct {
 		Version int        `json:"version"`
 		Cards   []cardSpec `json:"cards"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(&contextBytesReader{ctx: ctx, raw: raw})
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&manifest); err != nil {
-		if strings.Contains(err.Error(), "unknown field ") {
-			return nil, "unauthorized_batch"
+		if ctx != nil && ctx.Err() != nil {
+			return nil, "", ctx.Err()
 		}
-		return nil, "invalid_manifest"
+		if strings.Contains(err.Error(), "unknown field ") {
+			return nil, "unauthorized_batch", nil
+		}
+		return nil, "invalid_manifest", nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 	}
 	if manifest.Version != 1 {
-		return nil, "invalid_manifest"
+		return nil, "invalid_manifest", nil
 	}
-	return manifest.Cards, ""
+	return manifest.Cards, "", nil
 }
 
-func checkManagementManifestKeys(raw []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
+func checkManagementManifestKeys(ctx context.Context, raw []byte) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	dec := json.NewDecoder(&contextBytesReader{ctx: ctx, raw: raw})
 	dec.UseNumber()
 	var walk func(int) error
 	walk = func(depth int) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if depth > 16 {
 			return errors.New("too many nested JSON values")
 		}
@@ -1042,6 +1337,11 @@ func checkManagementManifestKeys(raw []byte) error {
 		case json.Delim('{'):
 			seen := map[string]bool{}
 			for dec.More() {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				token, err := dec.Token()
 				if err != nil {
 					return err
@@ -1065,12 +1365,22 @@ func checkManagementManifestKeys(raw []byte) error {
 			}
 		case json.Delim('['):
 			for dec.More() {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
 		default:
 			return nil
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		_, err = dec.Token()
 		return err
@@ -1090,19 +1400,29 @@ func (r *managementRunner) allAuthorizedCardsReadback() bool {
 	return true
 }
 
-func (r *managementRunner) validateAuthorizedBatch(cards []cardSpec) string {
+func (r *managementRunner) validateAuthorizedBatch(ctx context.Context, cards []cardSpec) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	expected := make(map[string]cardSpec, len(r.c.Visible.Cards))
 	for _, spec := range r.c.Visible.Cards {
 		expected[spec.ID] = spec
 	}
 	if len(cards) != len(expected) {
-		return "unauthorized_batch"
+		return "unauthorized_batch", nil
 	}
 	seen := make(map[string]bool, len(cards))
 	for _, spec := range cards {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
 		want, ok := expected[spec.ID]
 		if spec.ID == "" || !ok || seen[spec.ID] {
-			return "unauthorized_batch"
+			return "unauthorized_batch", nil
 		}
 		if spec.Kind != want.Kind ||
 			spec.Title != want.Title ||
@@ -1110,18 +1430,27 @@ func (r *managementRunner) validateAuthorizedBatch(cards []cardSpec) string {
 			!sameList(spec.Deps, want.Deps) ||
 			!sameClaims(spec.Claims, want.Claims) ||
 			!sameList(spec.Acceptance, want.Acceptance) {
-			return "unauthorized_batch"
+			return "unauthorized_batch", nil
 		}
 		seen[spec.ID] = true
 	}
-	return ""
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	return "", nil
 }
 
-func (r *managementRunner) reject(reason string, exit int) {
-	call := &r.calls[len(r.calls)-1]
+func (r *managementRunner) recordRejectedLocked(call *ManagementCall, reason string, exit int) {
 	call.Allowed = false
 	call.Exit = exit
 	call.Reason = reason
+	call.StateDelta.After = managementStateDigest(r.state)
+	if r.closed {
+		return
+	}
+	r.calls = append(r.calls, *call)
 	r.guards = append(r.guards, managementGuard{
 		assertion: reason, evidence: fmt.Sprintf("guard:%d:%s", call.Sequence, reason),
 	})

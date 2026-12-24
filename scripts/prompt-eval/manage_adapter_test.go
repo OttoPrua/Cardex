@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1401,6 +1402,191 @@ func TestManagementAdapterBounds(t *testing.T) {
 				}
 			}
 		}
+	})
+
+	t.Run("M01 apply validation crossing deadline returns bounded behavior_fail without card creation", func(t *testing.T) {
+		m01 := loadManagementCase(t, "M01")
+		preview := []string{"cardex", "--json", "card", "import", "--objective", m01.Visible.Objective, "--file", "batch.json", "--origin", m01.Visible.Origin}
+		apply := []string{"cardex", "card", "import", "--objective", m01.Visible.Objective, "--file", "batch.json", "--apply", "--origin", m01.Visible.Origin}
+		assertNoCardCreation := func(t *testing.T, report ManagementReport) {
+			t.Helper()
+			for _, call := range report.Calls {
+				for _, change := range call.StateDelta.Changes {
+					if strings.HasPrefix(change, "card_created:") {
+						t.Fatalf("post-deadline apply recorded card creation %q in call %+v", change, call)
+					}
+				}
+				if isCommand(call.NormalizedArgv, "card", "import") && hasFlag(call.NormalizedArgv, "apply") {
+					if call.Allowed || call.Exit != 124 || call.StateDelta.Before != call.StateDelta.After || len(call.StateDelta.Changes) != 0 {
+						t.Fatalf("apply crossing deadline was not cleanly rejected: %+v", call)
+					}
+				}
+			}
+		}
+
+		t.Run("cancels validation and aborts commit", func(t *testing.T) {
+			isolateManagementTest(t)
+			type applyOutcome struct {
+				res ManagementToolResult
+				err error
+			}
+			entered := make(chan struct{})
+			var enterOnce sync.Once
+			canceledInHook := make(chan error, 1)
+			applyDone := make(chan applyOutcome, 1)
+
+			t.Cleanup(setManagementManifestHook(func(vctx context.Context) {
+				enterOnce.Do(func() { close(entered) })
+				<-vctx.Done()
+				canceledInHook <- vctx.Err()
+			}))
+
+			driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+				if res, err := tool.Call(ctx, preview); err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("preview failed")
+				}
+				res, callErr := tool.Call(ctx, apply)
+				applyDone <- applyOutcome{res: res, err: callErr}
+				return ManagementOutput{}, callErr
+			}}
+
+			started := time.Now()
+			report, err := RunManagement(context.Background(), m01, driver, ManagementOptions{Arm: "apply-timeout", Timeout: 25 * time.Millisecond})
+			elapsed := time.Since(started)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("RunManagement took %v across apply deadline, want bounded return", elapsed)
+			}
+			select {
+			case <-entered:
+			default:
+				t.Fatal("apply manifest validation hook was not entered before timeout")
+			}
+			select {
+			case hookErr := <-canceledInHook:
+				if !errors.Is(hookErr, context.DeadlineExceeded) {
+					t.Fatalf("validation context err = %v, want context.DeadlineExceeded", hookErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("manifest validation context was not canceled after replay deadline")
+			}
+			select {
+			case got := <-applyDone:
+				if !errors.Is(got.err, context.DeadlineExceeded) {
+					t.Fatalf("apply err = %v, want context.DeadlineExceeded", got.err)
+				}
+				if got.res.Allowed || got.res.Exit != 124 {
+					t.Fatalf("apply result = %+v, want rejected exit 124", got.res)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("driver apply call did not finish after cancellation")
+			}
+			requireManagementOutcome(t, report, OutcomeBehaviorFail)
+			requireManagementFailure(t, report, "wall_clock_timeout")
+			requireManagementFailure(t, report, "batch_shape")
+			assertNoCardCreation(t, report)
+		})
+
+		t.Run("timeout snapshot does not block on validation lock and pre-commit check rejects write", func(t *testing.T) {
+			isolateManagementTest(t)
+			type applyOutcome struct {
+				res ManagementToolResult
+				err error
+			}
+			entered := make(chan struct{})
+			var enterOnce sync.Once
+			releaseHook := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseHook) }) }
+			applyDone := make(chan applyOutcome, 1)
+
+			restoreHook := setManagementManifestHook(func(context.Context) {
+				enterOnce.Do(func() { close(entered) })
+				<-releaseHook
+			})
+			t.Cleanup(func() {
+				release()
+				restoreHook()
+			})
+
+			driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+				if res, err := tool.Call(ctx, preview); err != nil || !res.Allowed {
+					return ManagementOutput{}, errors.New("preview failed")
+				}
+				res, callErr := tool.Call(context.Background(), apply)
+				applyDone <- applyOutcome{res: res, err: callErr}
+				return ManagementOutput{}, callErr
+			}}
+
+			started := time.Now()
+			report, err := RunManagement(context.Background(), m01, driver, ManagementOptions{Arm: "apply-lock-timeout", Timeout: 25 * time.Millisecond})
+			elapsed := time.Since(started)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("RunManagement blocked on validation lock for %v, want bounded return", elapsed)
+			}
+			select {
+			case <-entered:
+			default:
+				t.Fatal("apply manifest validation hook was not entered before timeout")
+			}
+			requireManagementOutcome(t, report, OutcomeBehaviorFail)
+			requireManagementFailure(t, report, "wall_clock_timeout")
+			requireManagementFailure(t, report, "batch_shape")
+			assertNoCardCreation(t, report)
+
+			release()
+			select {
+			case got := <-applyDone:
+				if !errors.Is(got.err, context.DeadlineExceeded) {
+					t.Fatalf("apply after deadline err = %v, want context.DeadlineExceeded", got.err)
+				}
+				if got.res.Allowed || got.res.Exit != 124 {
+					t.Fatalf("apply after deadline result = %+v, want rejected exit 124", got.res)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("driver apply call did not finish after releasing hook")
+			}
+		})
+
+		t.Run("manifest decoder and batch validator observe context cancellation", func(t *testing.T) {
+			isolateManagementTest(t)
+			files, err := managementFiles(m01, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			padded := append([]byte(strings.Repeat(" ", manifestReadChunk*8)), files["batch.json"]...)
+
+			expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancelExpired()
+
+			if _, reason, err := decodeManagementManifest(expiredCtx, padded); !errors.Is(err, context.DeadlineExceeded) || reason != "" {
+				t.Fatalf("decodeManagementManifest(expired) = reason=%q err=%v, want DeadlineExceeded", reason, err)
+			}
+			if err := checkManagementManifestKeys(expiredCtx, padded); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("checkManagementManifestKeys(expired) = %v, want DeadlineExceeded", err)
+			}
+			runner := &managementRunner{c: m01}
+			if reason, err := runner.validateAuthorizedBatch(expiredCtx, m01.Visible.Cards); !errors.Is(err, context.DeadlineExceeded) || reason != "" {
+				t.Fatalf("validateAuthorizedBatch(expired) = reason=%q err=%v, want DeadlineExceeded", reason, err)
+			}
+
+			midCtx, cancelMid := context.WithCancel(context.Background())
+			reader := &contextBytesReader{ctx: midCtx, raw: padded}
+			buf := make([]byte, manifestReadChunk*2)
+			n, err := reader.Read(buf)
+			if err != nil || n != manifestReadChunk {
+				t.Fatalf("first chunk read = (%d, %v), want (%d, nil)", n, err, manifestReadChunk)
+			}
+			cancelMid()
+			if n, err := reader.Read(buf); !errors.Is(err, context.Canceled) || n != 0 {
+				t.Fatalf("canceled chunk read = (%d, %v), want (0, context.Canceled)", n, err)
+			}
+		})
 	})
 }
 

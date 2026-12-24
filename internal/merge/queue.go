@@ -468,9 +468,8 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 	for i := range cards {
 		byID[cards[i].ID] = cards[i]
 	}
-	// Held cards stay ahead of their dependents regardless of ID order or
-	// status. A later card merges only when it does not depend on any held
-	// card directly, transitively, or through a repair/rebase chain root.
+	// Check execution dependencies and outstanding repair/rebase chains
+	// before merging any queued card, regardless of its position in the queue.
 	held := q.heldMergeSet(ctx, cards, byID)
 	var blocked error
 	for i := range cards {
@@ -926,11 +925,9 @@ func (q *Service) rejectStaleMerge(ctx context.Context, card *model.Card, pass b
 
 func isMergeHeldCard(card model.Card) bool {
 	switch card.Status {
-	case model.CardMergeQueued, model.CardNeedsInput, model.CardReviewing, model.CardPaused, model.CardFailed:
+	case model.CardReady, model.CardWaiting, model.CardRunning, model.CardHarvesting,
+		model.CardMergeQueued, model.CardNeedsInput, model.CardReviewing, model.CardPaused, model.CardFailed:
 		return true
-	case model.CardWaiting:
-		reason := strings.TrimSpace(card.WaitReason)
-		return strings.HasPrefix(reason, "repair ") || strings.HasPrefix(reason, "rebase ")
 	default:
 		return false
 	}
@@ -972,11 +969,11 @@ func ownRepairChain(ctx context.Context, db *store.Store, card model.Card, byID 
 
 func (q *Service) heldMergeSet(ctx context.Context, cards []model.Card, byID map[string]model.Card) map[string]bool {
 	held := map[string]bool{}
-	for i := range cards {
-		if !isMergeHeldCard(cards[i]) {
+	for _, card := range cards {
+		if (card.Kind != model.KindRepair && card.Kind != model.KindRebase) || !isMergeHeldCard(card) {
 			continue
 		}
-		for id := range ownRepairChain(ctx, q.DB, cards[i], byID) {
+		for id := range ownRepairChain(ctx, q.DB, card, byID) {
 			held[id] = true
 		}
 	}
@@ -985,48 +982,37 @@ func (q *Service) heldMergeSet(ctx context.Context, cards []model.Card, byID map
 
 func cardDependsOnHeld(ctx context.Context, db *store.Store, card model.Card, byID map[string]model.Card, held map[string]bool) bool {
 	own := ownRepairChain(ctx, db, card, byID)
-	visited := make(map[string]bool, len(own))
+	pending := make([]model.Card, 0, len(own))
 	for id := range own {
-		visited[id] = true
+		if member, ok := lookupCard(ctx, db, byID, id); ok {
+			pending = append(pending, member)
+		}
 	}
-	var queue []string
-	enqueueDeps := func(owner model.Card) {
-		for _, dep := range owner.Deps {
-			dep = strings.TrimSpace(dep)
-			if dep == "" || visited[dep] {
+	visited := map[string]bool{}
+	for len(pending) > 0 {
+		owner := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, id := range owner.ExecutionDependencyIDs() {
+			if own[id] {
 				continue
 			}
-			// Legacy cards treat a canceled dependency as already satisfied
-			// (model.Card.DependencyBlocker), so stop traversing this path
-			// instead of inheriting blockers from the canceled card's upstream.
-			if depCard, ok := lookupCard(ctx, db, byID, dep); ok && depCard.Status == model.CardCanceled && !owner.StrictDeps {
+			dep, _ := lookupCard(ctx, db, byID, id)
+			// Check each edge: different owners can have different strictness.
+			if owner.DependencyBlocker(id, dep) != "" {
+				return true
+			}
+			// Legacy cancellation satisfies this path, including its upstream.
+			if dep.Status == model.CardCanceled {
 				continue
 			}
-			visited[dep] = true
-			queue = append(queue, dep)
+			if held[id] {
+				return true
+			}
+			if !visited[id] {
+				visited[id] = true
+				pending = append(pending, dep)
+			}
 		}
-	}
-	for id := range own {
-		member, ok := lookupCard(ctx, db, byID, id)
-		if !ok {
-			continue
-		}
-		enqueueDeps(member)
-	}
-	for len(queue) > 0 {
-		depID := queue[0]
-		queue = queue[1:]
-		if held[depID] {
-			return true
-		}
-		depCard, ok := lookupCard(ctx, db, byID, depID)
-		if !ok {
-			continue
-		}
-		if isMergeHeldCard(depCard) {
-			return true
-		}
-		enqueueDeps(depCard)
 	}
 	return false
 }
@@ -1044,7 +1030,7 @@ func (q *Service) isolateBackoff(streak int) time.Duration {
 }
 
 func (q *Service) latestIsolatePayload(ctx context.Context, cardID string) (mergeIsolatePayload, bool, error) {
-	events, err := q.DB.ListEvents(ctx, "card:"+cardID)
+	events, err := q.DB.EntityEventSequence(ctx, "card:"+cardID)
 	if err != nil {
 		return mergeIsolatePayload{}, false, err
 	}

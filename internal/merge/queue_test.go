@@ -507,6 +507,19 @@ func TestQueueRepairChainClosesCompletedCards(t *testing.T) {
 	if err := q.Step(ctx, obj); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := db.GetCard(ctx, rp2.ID); err != nil || got.Status != model.CardMergeQueued {
+		t.Fatalf("repair tail = %s (%v), want merge_queued while skeleton is ready", got.Status, err)
+	}
+	if head, err := gitRev(repo, "main"); err != nil || head != before {
+		t.Fatalf("main = %q (%v), want %q while skeleton is ready", head, err, before)
+	}
+	skel.Status = model.CardDone
+	if err := db.UpdateCard(ctx, &skel); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Step(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"c", "rp-c", "rp-rp-c"} {
 		got, err := db.GetCard(ctx, id)
 		if err != nil || got.Status != model.CardMerged {
@@ -514,7 +527,7 @@ func TestQueueRepairChainClosesCompletedCards(t *testing.T) {
 		}
 	}
 	left, err := db.GetCard(ctx, "skel")
-	if err != nil || left.Status != model.CardReady {
+	if err != nil || left.Status != model.CardDone {
 		t.Fatalf("ordinary dep %+v %v", left, err)
 	}
 	for _, path := range []string{c.Worktree, rpWT, rp2WT} {

@@ -53,7 +53,7 @@ func setDeps(t *testing.T, db *store.Store, id string, deps []string) {
 
 func isolateEvents(t *testing.T, db *store.Store, cardID string) []mergeIsolatePayload {
 	t.Helper()
-	events, err := db.ListEvents(context.Background(), "card:"+cardID)
+	events, err := db.EntityEventSequence(context.Background(), "card:"+cardID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1350,6 +1350,127 @@ func TestDependencyOrderingRespectsBlockedParent(t *testing.T) {
 				t.Fatal("down.txt landed on main")
 			}
 		})
+	}
+}
+
+func TestMergeQueueBlocksUnsatisfiedExecutionDependencies(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		status     model.CardStatus
+		kind       model.CardKind
+		waitReason string
+		strict     bool
+	}{
+		{name: "strict canceled", status: model.CardCanceled, strict: true},
+		{name: "ready", status: model.CardReady},
+		{name: "running", status: model.CardRunning},
+		{name: "harvesting", status: model.CardHarvesting},
+		{name: "waiting on backoff", status: model.CardWaiting, waitReason: "backoff:retry"},
+		{name: "missing"},
+		{name: "strict completed review", status: model.CardDone, kind: model.KindReview, strict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, repo := openFixture(t)
+			proj := seedProject(t, db, repo, "p", "true")
+			obj := seedObjective(t, db, repo, proj, "o", "main")
+			q := New(db)
+			parent := model.Card{
+				ID: "m-parent", Objective: obj, Kind: model.KindDev, Title: "parent",
+				Tier: model.TierT2, Status: tc.status, WaitReason: tc.waitReason,
+			}
+			if tc.kind != "" {
+				parent.Kind = tc.kind
+			}
+			if tc.status != "" {
+				if err := db.CreateCard(ctx, &parent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, id := range []string{"a-child", "z-child"} {
+				child := commitCard(t, db, repo, obj, "main", id, id+".txt", "child\n")
+				card, err := db.GetCard(ctx, child.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				card.Deps = []string{parent.ID}
+				card.StrictDeps = tc.strict
+				if err := db.UpdateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+				if err := q.Enqueue(ctx, child.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := gitCmd(repo, "rev-parse", "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Step(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"a-child", "z-child"} {
+				if got, err := db.GetCard(ctx, id); err != nil || got.Status != model.CardMergeQueued {
+					t.Errorf("%s = %s (%v), want merge_queued", id, got.Status, err)
+				}
+			}
+			if after, err := gitCmd(repo, "rev-parse", "main"); err != nil || after != before {
+				t.Fatalf("main = %q (%v), want %q", after, err, before)
+			}
+		})
+	}
+}
+
+func TestPersistentMergeApprovalUsesCausalEventOrder(t *testing.T) {
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	writeRetryBackoff(t, db, 0)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o", "main")
+	q := New(db)
+	card := model.Card{
+		ID: "c-recover", Objective: obj, Kind: model.KindDev, Title: "recover",
+		Tier: model.TierT2, Status: model.CardNeedsInput, WaitReason: persistentMergeWaitReason,
+	}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	qid, err := q.ensureCardQuestion(ctx, card, "Retry the merge?", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Date(2026, 1, 1, 0, 0, 1, 500000000, time.UTC)
+	for _, event := range []struct {
+		ts      time.Time
+		payload mergeIsolatePayload
+	}{
+		{first, mergeIsolatePayload{Fingerprint: "missing branch", Count: 1}},
+		{first.Add(23456 * time.Microsecond), mergeIsolatePayload{Fingerprint: "missing branch", Count: 3, QuestionID: qid}},
+	} {
+		data, err := json.Marshal(event.payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{
+			Entity: "card:" + card.ID, Type: eventMergeIsolate, TS: event.ts, Data: data,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	payload, ok, err := q.latestIsolatePayload(ctx, card.ID)
+	if err != nil || !ok || payload.Count != 3 || payload.QuestionID != qid {
+		t.Errorf("latest isolate payload = %+v, found %t (%v), want count 3 and question %s", payload, ok, err, qid)
+	}
+	if _, err := question.New(db, nil).Answer(ctx, qid, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	var isolated *isolatedMergeError
+	if err := q.Step(ctx, obj); !errors.As(err, &isolated) {
+		t.Errorf("step = %v, want isolated missing branch error after resuming", err)
+	}
+	if got, err := db.GetCard(ctx, card.ID); err != nil || got.Status != model.CardMergeQueued {
+		t.Fatalf("card after approval = %s (%v), want merge_queued", got.Status, err)
 	}
 }
 

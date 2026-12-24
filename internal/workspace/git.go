@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	slashpath "path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -662,21 +661,21 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		return false
 	}
 	var (
-		declaredSubmodules map[string]bool
-		declaredLoaded     bool
+		worktreeSubmodules map[string]bool
+		worktreeLoaded     bool
 		baseGitlinks       map[string]bool
 		baseGitlinksLoaded bool
 	)
-	isDeclaredSubmodule := func(rel string) (bool, error) {
-		if !declaredLoaded {
+	isWorktreeDeclaredSubmodule := func(rel string) (bool, error) {
+		if !worktreeLoaded {
 			var err error
-			declaredSubmodules, err = loadDeclaredSubmodules(ctx, path)
+			worktreeSubmodules, err = loadDeclaredSubmodules(ctx, path)
 			if err != nil {
 				return false, err
 			}
-			declaredLoaded = true
+			worktreeLoaded = true
 		}
-		return declaredSubmodules[normalizeSubmodulePath(rel)], nil
+		return worktreeSubmodules[normalizeSubmodulePath(rel)], nil
 	}
 	isBaseGitlink := func(rel string) (bool, error) {
 		if !baseGitlinksLoaded {
@@ -699,6 +698,19 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		return baseGitlinks[normalizeSubmodulePath(rel)], nil
 	}
 	checkIndex := func() error {
+		var indexSubmodules map[string]bool
+		indexSubmodulesLoaded := false
+		isIndexDeclaredSubmodule := func(rel string) (bool, error) {
+			if !indexSubmodulesLoaded {
+				var err error
+				indexSubmodules, err = loadIndexDeclaredSubmodules(ctx, path, git)
+				if err != nil {
+					return false, err
+				}
+				indexSubmodulesLoaded = true
+			}
+			return indexSubmodules[normalizeSubmodulePath(rel)], nil
+		}
 		// Candidate capture must not finish an outstanding Git operation or
 		// turn conflicts into staged product changes.
 		for _, state := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"} {
@@ -732,7 +744,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 			mode, _, _ := strings.Cut(header, " ")
 			if mode == "160000" {
 				rel := normalizeSubmodulePath(name)
-				declared, err := isDeclaredSubmodule(rel)
+				declared, err := isIndexDeclaredSubmodule(rel)
 				if err != nil {
 					return err
 				}
@@ -813,7 +825,7 @@ func (Git) CommitCandidate(ctx context.Context, repo, worktree, branch, base, me
 		stage.WriteByte(0)
 	}
 	if len(stageNames) > 0 {
-		if err := rejectUndeclaredNestedRepos(path, stageNames, isDeclaredSubmodule); err != nil {
+		if err := rejectUndeclaredNestedRepos(path, stageNames, isWorktreeDeclaredSubmodule); err != nil {
 			return "", err
 		}
 		if err := ensureCandidateCleanFilters(path, stageNames, gitWithStdin, command); err != nil {
@@ -934,48 +946,29 @@ func candidateGitFailure(ctx context.Context, path string, args []string, err er
 	return fmt.Errorf("%w (stderr=%q)", base, diag)
 }
 
-var (
-	reStderrURLCreds    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@`)
-	reStderrAuthHeader  = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s"',;]+`)
-	reStderrBearerToken = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	reStderrKeySecret   = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|extraheader)(\s*[:=]\s*)([^\s"',;]+)`)
-	reStderrKnownToken  = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`)
-)
-
 func redactBoundedStderr(raw []byte, truncated bool) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	var lines []string
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		cleaned := sanitizeSingleLine(line)
-		if cleaned == "" {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(cleaned), "usage:") {
-			break
-		}
-		lines = append(lines, cleaned)
+	lower := strings.ToLower(string(raw))
+	var diagnostic string
+	switch {
+	case strings.Contains(lower, "index.lock"):
+		diagnostic = "index.lock"
+	case strings.Contains(lower, "crlf would be replaced by lf"),
+		strings.Contains(lower, "lf would be replaced by crlf"):
+		diagnostic = "line-ending conversion refused (CRLF)"
+	case strings.Contains(lower, "external filter"):
+		diagnostic = "external filter failed"
+	case strings.Contains(lower, "pathspec") && strings.Contains(lower, "did not match"):
+		diagnostic = "pathspec did not match any files"
+	default:
+		diagnostic = "Git command failed"
 	}
-	if len(lines) == 0 {
-		return ""
+	if truncated {
+		diagnostic += "..."
 	}
-	joined := strings.Join(lines, "; ")
-	joined = reStderrURLCreds.ReplaceAllString(joined, `${1}<redacted>@`)
-	joined = reStderrAuthHeader.ReplaceAllString(joined, `${1}<redacted>`)
-	joined = reStderrBearerToken.ReplaceAllString(joined, `${1} <redacted>`)
-	joined = reStderrKeySecret.ReplaceAllString(joined, `${1}${2}<redacted>`)
-	joined = reStderrKnownToken.ReplaceAllString(joined, `<redacted>`)
-	if len(joined) > maxRenderedStderrBytes {
-		joined = truncateUTF8(joined, maxRenderedStderrBytes-3) + "..."
-	} else if truncated {
-		if len(joined)+3 > maxRenderedStderrBytes {
-			joined = truncateUTF8(joined, maxRenderedStderrBytes-3) + "..."
-		} else {
-			joined += "..."
-		}
-	}
-	return joined
+	return diagnostic
 }
 
 func sanitizeSingleLine(s string) string {
@@ -1025,6 +1018,8 @@ func normalizeSubmodulePath(p string) string {
 	return slashpath.Clean(p)
 }
 
+const maxGitmodulesBytes = 1 << 20
+
 func loadDeclaredSubmodules(ctx context.Context, worktree string) (map[string]bool, error) {
 	gmPath := filepath.Join(worktree, ".gitmodules")
 	info, err := os.Lstat(gmPath)
@@ -1041,12 +1036,37 @@ func loadDeclaredSubmodules(ctx context.Context, worktree string) (map[string]bo
 	if err != nil {
 		return nil, err
 	}
-	const maxGitmodulesBytes = 1 << 20
 	raw, readErr := io.ReadAll(io.LimitReader(f, maxGitmodulesBytes+1))
 	_ = f.Close()
 	if readErr != nil || len(raw) > maxGitmodulesBytes {
 		return nil, fmt.Errorf("workspace: .gitmodules could not be read safely")
 	}
+	return parseDeclaredSubmodules(ctx, worktree, raw)
+}
+
+func loadIndexDeclaredSubmodules(
+	ctx context.Context,
+	worktree string,
+	git func(args ...string) (string, error),
+) (map[string]bool, error) {
+	entry, err := git("ls-files", "--stage", "-z", "--", ".gitmodules")
+	if err != nil {
+		return nil, err
+	}
+	if entry == "" {
+		return nil, nil
+	}
+	raw, err := git("show", ":.gitmodules")
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxGitmodulesBytes {
+		return nil, fmt.Errorf("workspace: .gitmodules could not be read safely")
+	}
+	return parseDeclaredSubmodules(ctx, worktree, []byte(raw))
+}
+
+func parseDeclaredSubmodules(ctx context.Context, worktree string, raw []byte) (map[string]bool, error) {
 	neutral := filepath.VolumeName(worktree) + string(filepath.Separator)
 	cmd := optionalGit(ctx, neutral, "config", "--file", "-", "--no-includes", "--null", "--get-regexp", `^submodule\..*\.path$`)
 	cmd.Stdin = bytes.NewReader(raw)
@@ -1163,7 +1183,7 @@ func ensureCandidateCleanFilters(
 			continue
 		}
 		switch filterName {
-		case "", "unspecified", "unset", "set", "false":
+		case "", "unspecified", "unset", "set":
 			continue
 		}
 		if verified[filterName] {
@@ -1181,16 +1201,18 @@ func isolatedCleanFilterConfigured(command func(args ...string) *exec.Cmd, filte
 	if filterName == "" || strings.ContainsAny(filterName, "\x00\r\n") {
 		return false
 	}
-	cmd := command("config", "--get", "--", "filter."+filterName+".clean")
-	var stdout bytes.Buffer
-	var stderr limitedBuffer
-	stderr.limit = maxCandidateStderrBytes
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return false
+	for _, kind := range []string{"clean", "process"} {
+		cmd := command("config", "--get", "--", "filter."+filterName+"."+kind)
+		var stdout bytes.Buffer
+		var stderr limitedBuffer
+		stderr.limit = maxCandidateStderrBytes
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err == nil && strings.TrimSpace(stdout.String()) != "" {
+			return true
+		}
 	}
-	return strings.TrimSpace(stdout.String()) != ""
+	return false
 }
 
 func redactFilterName(name string) string {

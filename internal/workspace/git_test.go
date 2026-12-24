@@ -1318,6 +1318,56 @@ func TestCommitCandidatePreservesGlobalAutocrlf(t *testing.T) {
 	}
 }
 
+func TestCommitCandidatePreservesNumericGlobalAutocrlf(t *testing.T) {
+	ctx := context.Background()
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(globalCfg, []byte("[core]\n\tautocrlf = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initRepo(t)
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "numeric-crlf", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(readSafeLineEndingConfig(ctx, wt.Path), " "); got != "-c core.autocrlf=true" {
+		t.Fatalf("numeric Git boolean was not canonicalized: %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, "numeric.txt"), []byte("one\r\ntwo\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture numeric autocrlf", false)
+	if err != nil || head == "" {
+		t.Fatalf("capture with numeric core.autocrlf failed: head=%q err=%v", head, err)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":numeric.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("one\ntwo\n")) {
+		t.Fatalf("numeric core.autocrlf did not match normal Git LF normalization: %q", blob)
+	}
+
+	for _, tc := range []struct {
+		value string
+		want  string
+	}{
+		{value: "0", want: "false"},
+		{value: "-2", want: "true"},
+		{value: "", want: "false"},
+	} {
+		if got, ok := validateSafeLineEndingValue("core.autocrlf", tc.value, true); !ok || got != tc.want {
+			t.Errorf("core.autocrlf=%q parsed as %q, %v; want %q, true", tc.value, got, ok, tc.want)
+		}
+	}
+}
+
 func TestCommitCandidateRefusesMissingFilter(t *testing.T) {
 	ctx := context.Background()
 	globalDir := t.TempDir()
@@ -1362,19 +1412,104 @@ func TestCommitCandidateRefusesMissingFilter(t *testing.T) {
 		t.Fatalf("HEAD moved on missing-filter refusal: %s -> %s", wt.BaseCommit, got)
 	}
 
-	// Remove payload.bin and verify unset/false filter attributes still commit cleanly.
+	// Remove payload.bin and verify an unset filter attribute commits cleanly.
 	if err := os.Remove(filepath.Join(wt.Path, "payload.bin")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(wt.Path, "plain.raw"), []byte("ok-raw\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wt.Path, "plain.off"), []byte("ok-off\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture unfiltered", false)
 	if err != nil || head == "" {
-		t.Fatalf("expected unset/false filters to succeed, got head=%q err=%v", head, err)
+		t.Fatalf("expected unset filter to succeed, got head=%q err=%v", head, err)
+	}
+
+	// Git treats filter=false as the literal driver name "false".
+	if err := os.WriteFile(filepath.Join(wt.Path, "plain.off"), []byte("must-not-stage\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err = m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture literal false filter", false)
+	if err == nil || head != "" || !strings.Contains(err.Error(), "missing_filter") || !strings.Contains(err.Error(), `filter="false"`) {
+		t.Fatalf("expected literal false driver refusal, got head=%q err=%v", head, err)
+	}
+	if staged := gitOut(t, wt.Path, "ls-files", "--cached", "--", "plain.off"); staged != "" {
+		t.Fatalf("file with missing literal false driver was staged: %q", staged)
+	}
+}
+
+func TestCommitCandidateAllowsProcessFilter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process filter fixture requires POSIX sh")
+	}
+	ctx := context.Background()
+	repo := initRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.bin filter=processonly\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", ".gitattributes")
+	gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add process filter attr")
+
+	script := filepath.Join(t.TempDir(), "process-filter.sh")
+	scriptBody := "#!/bin/sh\n" +
+		"IFS= read -r client || exit 1\n" +
+		"[ \"$client\" = '0016git-filter-client' ] || exit 1\n" +
+		"IFS= read -r version || exit 1\n" +
+		"[ \"$version\" = '000eversion=2' ] || exit 1\n" +
+		"flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"[ \"$flush\" = '0000' ] || exit 1\n" +
+		"printf '0016git-filter-server\\n000eversion=2\\n0000'\n" +
+		"IFS= read -r capability || exit 1\n" +
+		"[ \"$capability\" = '0015capability=clean' ] || exit 1\n" +
+		"IFS= read -r capability || exit 1\n" +
+		"[ \"$capability\" = '0016capability=smudge' ] || exit 1\n" +
+		"IFS= read -r capability || exit 1\n" +
+		"[ \"$capability\" = '0015capability=delay' ] || exit 1\n" +
+		"flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"[ \"$flush\" = '0000' ] || exit 1\n" +
+		"printf '0015capability=clean\\n0000'\n" +
+		"IFS= read -r command || exit 1\n" +
+		"[ \"$command\" = '0012command=start' ] || exit 1\n" +
+		"flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"[ \"$flush\" = '0000' ] || exit 1\n" +
+		"printf '0012command=start\\n0000'\n" +
+		"while IFS= read -r command; do\n" +
+		"  [ \"$command\" = '0012command=clean' ] || exit 1\n" +
+		"  IFS= read -r pathname || exit 1\n" +
+		"  flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"  [ \"$flush\" = '0000' ] || exit 1\n" +
+		"  IFS= read -r content || exit 1\n" +
+		"  [ \"${content#????}\" = 'process-payload' ] || exit 1\n" +
+		"  flush=$(dd bs=1 count=4 2>/dev/null)\n" +
+		"  [ \"$flush\" = '0000' ] || exit 1\n" +
+		"  printf '0013status=success\\n0000'\n" +
+		"  printf '0014process-payload\\n0000'\n" +
+		"done\n"
+	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "config", "--local", "filter.processonly.process", script)
+
+	m := Git{}
+	wt, err := m.Create(ctx, CreateRequest{
+		CardID: "process-filter", AttemptID: "a1", ObjectiveID: "obj",
+		RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, "payload.bin"), []byte("process-payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture process filter", false)
+	if err != nil || head == "" {
+		t.Fatalf("process-only filter was rejected: head=%q err=%v", head, err)
+	}
+	blob, err := exec.Command("git", "-C", wt.Path, "show", head+":payload.bin").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, []byte("process-payload\n")) {
+		t.Fatalf("unexpected process-filtered blob: %q", blob)
 	}
 }
 
@@ -1471,6 +1606,44 @@ func TestCommitCandidateRefusesUntrackedNestedGitRepo(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "bare_gitlink") || !strings.Contains(err.Error(), ".gitmodules") {
 			t.Fatalf("expected bare_gitlink/.gitmodules error, got: %v", err)
+		}
+	})
+
+	t.Run("ignored gitmodules cannot declare a new gitlink", func(t *testing.T) {
+		repo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".gitmodules\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "add", ".gitignore")
+		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "ignore gitmodules")
+		wt, err := m.Create(ctx, CreateRequest{
+			CardID: "nested-ignored", AttemptID: "a1", ObjectiveID: "obj",
+			RepoPath: repo, WorktreeRoot: t.TempDir(), IntegrationBranch: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(wt.Path, "ignored-sub")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, "lib.txt"), []byte("lib\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, nested, "add", "lib.txt")
+		gitRun(t, nested, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "lib")
+		gm := "[submodule \"ignored-sub\"]\n\tpath = ignored-sub\n\turl = https://example.invalid/sub.git\n"
+		if err := os.WriteFile(filepath.Join(wt.Path, ".gitmodules"), []byte(gm), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		head, err := m.CommitCandidate(ctx, repo, wt.Path, wt.Branch, wt.BaseCommit, "capture ignored declaration", false)
+		if err == nil || head != "" {
+			t.Fatalf("expected ignored .gitmodules refusal, got head=%q err=%v", head, err)
+		}
+		if !strings.Contains(err.Error(), "bare_gitlink") || !strings.Contains(err.Error(), ".gitmodules") {
+			t.Fatalf("expected undeclared candidate-tree gitlink error, got: %v", err)
 		}
 	})
 
@@ -1593,7 +1766,7 @@ func TestCommitCandidateAddFailureCapturesBoundedRedactedStderr(t *testing.T) {
 		gitRun(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "add noisyfail attr")
 		// Define clean filter in repo-local config so isolated capture runs it and observes its failure stderr.
 		script := filepath.Join(t.TempDir(), "fail.sh")
-		scriptBody := "#!/bin/sh\necho 'filter-boom https://alice:supersecretpass@example.com/org/repo.git Authorization: Bearer syntheticBearerToken12345 token=rawSecretValue999' >&2\ni=0\nwhile [ $i -lt 200 ]; do\n  echo 'noise-line-0123456789abcdefghijklmnopqrstuvwxyz' >&2\n  i=$((i+1))\ndone\nexit 1\n"
+		scriptBody := "#!/bin/sh\necho 'filter-boom unkeyedSyntheticCredential-71f39a private-file-contents-orchid-914 https://alice:supersecretpass@example.com/org/repo.git Authorization: Bearer syntheticBearerToken12345 token=rawSecretValue999' >&2\ni=0\nwhile [ $i -lt 200 ]; do\n  echo 'noise-line-0123456789abcdefghijklmnopqrstuvwxyz' >&2\n  i=$((i+1))\ndone\nexit 1\n"
 		if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1615,36 +1788,38 @@ func TestCommitCandidateAddFailureCapturesBoundedRedactedStderr(t *testing.T) {
 			t.Fatalf("expected filter failure, got head=%q err=%v", head, err)
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, `command="git add"`) || !strings.Contains(msg, "filter-boom") {
-			t.Fatalf("expected bounded stderr with filter-boom, got: %q", msg)
+		if !strings.Contains(msg, `command="git add"`) || !strings.Contains(msg, "Git command failed") {
+			t.Fatalf("expected fixed Git failure diagnostic, got: %q", msg)
 		}
-		for _, leaked := range []string{"supersecretpass", "syntheticBearerToken12345", "rawSecretValue999"} {
+		for _, leaked := range []string{
+			"filter-boom", "unkeyedSyntheticCredential-71f39a", "private-file-contents-orchid-914",
+			"supersecretpass", "syntheticBearerToken12345", "rawSecretValue999",
+		} {
 			if strings.Contains(msg, leaked) {
-				t.Fatalf("secret %q leaked in stderr error: %q", leaked, msg)
+				t.Fatalf("sensitive stderr content %q leaked in error: %q", leaked, msg)
 			}
 		}
-		if !strings.Contains(msg, "<redacted>") || !strings.Contains(msg, "...") {
-			t.Fatalf("expected redaction and truncation markers in error: %q", msg)
+		if !strings.Contains(msg, "...") {
+			t.Fatalf("expected bounded diagnostic truncation marker in error: %q", msg)
 		}
 		if strings.Contains(msg, "\n") || len(msg) > 1024 {
 			t.Fatalf("expected bounded single-line error, got len=%d: %q", len(msg), msg)
 		}
 	})
 
-	t.Run("redactBoundedStderr unit bounds and redacts", func(t *testing.T) {
-		raw := []byte("fatal: https://user:pw123@host.example/x.git failed token=secret999 ghp_1234567890abcdef1234567890\n" +
+	t.Run("redactBoundedStderr only returns fixed public diagnostics", func(t *testing.T) {
+		raw := []byte("unkeyedSyntheticCredential-71f39a private-file-contents-orchid-914 " +
+			"https://user:pw123@host.example/x.git token=secret999 ghp_1234567890abcdef1234567890\n" +
 			strings.Repeat("x", 1000) + "\nusage: git add [<options>]\n")
-		got := redactBoundedStderr(raw, false)
-		if len(got) > maxRenderedStderrBytes {
-			t.Fatalf("stderr exceeded bound %d: len=%d", maxRenderedStderrBytes, len(got))
+		if got := redactBoundedStderr(raw, false); got != "Git command failed" {
+			t.Fatalf("unrecognized stderr did not map to a fixed diagnostic: %q", got)
 		}
-		for _, secret := range []string{"pw123", "secret999", "ghp_1234567890", "usage:"} {
-			if strings.Contains(got, secret) {
-				t.Fatalf("unredacted %q in %q", secret, got)
-			}
+		got := redactBoundedStderr([]byte("error: external filter failed: unkeyedSyntheticCredential-71f39a"), true)
+		if got != "external filter failed..." {
+			t.Fatalf("unexpected fixed diagnostic: %q", got)
 		}
-		if !strings.HasSuffix(got, "...") {
-			t.Fatalf("expected truncation ellipsis, got %q", got)
+		if strings.Contains(got, "unkeyedSyntheticCredential") || len(got) > maxRenderedStderrBytes {
+			t.Fatalf("diagnostic leaked content or exceeded its bound: %q", got)
 		}
 	})
 }

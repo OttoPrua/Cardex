@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -340,13 +341,16 @@ func validateSafeLineEndingValue(key, raw string, hasVal bool) (string, bool) {
 	val := strings.ToLower(strings.TrimSpace(raw))
 	parseBool := func(s string) (string, bool) {
 		switch s {
-		case "true", "yes", "on", "1":
+		case "true", "yes", "on":
 			return "true", true
-		case "false", "no", "off", "0":
+		case "", "false", "no", "off":
 			return "false", true
-		default:
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
 			return "", false
 		}
+		return strconv.FormatBool(n != 0), true
 	}
 	switch key {
 	case "core.autocrlf":

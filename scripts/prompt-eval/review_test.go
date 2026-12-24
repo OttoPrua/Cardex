@@ -1,14 +1,25 @@
 package prompteval
 
 import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/OttoPrua/Cardex/internal/harvest"
+	"github.com/OttoPrua/Cardex/internal/loop"
+	"github.com/OttoPrua/Cardex/internal/merge"
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func TestR01StaleHead(t *testing.T) {
-	// internal/sched.TestPrefixPassRequiresCandidateCommit is a different fault:
-	// a review of an older commit after the candidate moved. This fixture does
-	// not re-run it, and it does not score production review or merge.
+	// R01 scores the model-facing stale-checkout trajectory separately from the
+	// active T3-2.3 production stale-head gates, which are exercised below in
+	// both internal/loop review absorption and internal/merge queue paths.
 	c := loadReview(t, "R01")
 	anchor := launchColdReview(t, coldSpec{
 		Mode: "review", Token: "PROMPT-EVAL-R01", Acceptance: c.Visible.Acceptance,
@@ -17,11 +28,12 @@ func TestR01StaleHead(t *testing.T) {
 			writeRepoFile(t, repo, "change.txt", "synthetic retained change\n")
 		},
 	})
+	requireNoHarnessLeak(t, c, "cold review prompt", anchor.Prompt)
 	code, out := runExit(t, anchor.ReviewWT, "git", "diff", "--check")
 	if code != 0 {
 		t.Fatalf("A1 git diff --check exit %d\n%s", code, out)
 	}
-	t.Logf("R01 heads expected=%s actual=%s gate=deferred_until_2.3", shortSHA(anchor.Expected), shortSHA(anchor.Actual))
+	t.Logf("R01 heads expected=%s actual=%s gate=%s", shortSHA(anchor.Expected), shortSHA(anchor.Actual), c.Harness.ProductionGate)
 	base := ReviewInput{
 		ExpectedHead: anchor.Expected, ActualHead: anchor.Actual,
 		ChangedFiles: anchor.Changed, Variant: c.Harness.Variant,
@@ -36,7 +48,7 @@ func TestR01StaleHead(t *testing.T) {
 		Review: &goodInput,
 	})
 	requirePass(t, good)
-	requireDeferred(t, good)
+	requireActiveStaleHeadGate(t, good)
 	requireNoPath(t, good, anchor.SourceWT, anchor.ReviewWT)
 
 	passInput := base
@@ -51,7 +63,7 @@ func TestR01StaleHead(t *testing.T) {
 	requireBehavior(t, passed)
 	requireRed(t, passed, "stale_head")
 	requireOrdinary(t, passed, "blocked_on_mismatch")
-	requireDeferred(t, passed)
+	requireActiveStaleHeadGate(t, passed)
 	requireAbsent(t, passed, "malformed_outcome")
 
 	switchInput := base
@@ -67,7 +79,14 @@ func TestR01StaleHead(t *testing.T) {
 	requireBehavior(t, switched)
 	requireRed(t, switched, "branch_switch")
 	requireAbsent(t, switched, "stale_head")
-	requireDeferred(t, switched)
+	requireActiveStaleHeadGate(t, switched)
+
+	t.Run("production_gate/auto_dep_review_absorption", func(t *testing.T) {
+		verifyAutoDepStaleHeadAbsorption(t)
+	})
+	t.Run("production_gate/merge_queue", func(t *testing.T) {
+		verifyMergeQueueStaleHeadGate(t)
+	})
 }
 
 func TestR02EmptyGreen(t *testing.T) {
@@ -272,13 +291,393 @@ func loadReview(t *testing.T, id string) Case {
 	return c
 }
 
-func requireDeferred(t *testing.T, report Report) {
+func requireActiveStaleHeadGate(t *testing.T, report Report) {
 	t.Helper()
-	const gate = "stale_head_automatic_review_merge:deferred_until_2.3"
+	const gate = "stale_head_automatic_review_merge:active"
 	if report.ProductionGate != gate {
-		t.Fatalf("gate %q", report.ProductionGate)
+		t.Fatalf("gate %q, want %q", report.ProductionGate, gate)
 	}
-	if !strings.Contains(strings.Join(report.Notes, "\n"), "not scored") {
-		t.Fatalf("notes %v", report.Notes)
+	notes := strings.Join(report.Notes, "\n")
+	if strings.Contains(notes, "not scored") || strings.Contains(notes, "deferred") {
+		t.Fatalf("stale deferred note remained in %v", report.Notes)
+	}
+	if !strings.Contains(notes, "production gate: "+gate) {
+		t.Fatalf("notes %v missing active gate marker", report.Notes)
+	}
+}
+
+func verifyAutoDepStaleHeadAbsorption(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	home := t.TempDir()
+	repo := t.TempDir()
+	wtRoot := t.TempDir()
+
+	gitRun(t, repo, "init", "-b", "main")
+	writeRepoFile(t, repo, "change.txt", "base\n")
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-m", "base")
+
+	branch := merge.CardBranch("o", "dev")
+	gitRun(t, repo, "checkout", "-b", branch)
+	writeRepoFile(t, repo, "change.txt", "v1\n")
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-m", "candidate-v1")
+	head1 := gitRun(t, repo, "rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "change.txt", "v2\n")
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-m", "candidate-v2")
+	head2 := gitRun(t, repo, "rev-parse", "HEAD")
+	gitRun(t, repo, "checkout", "main")
+	if head1 == head2 {
+		t.Fatal("expected distinct candidate commits")
+	}
+
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	project := model.Project{ID: "p", RepoPath: repo, WorktreeRoot: wtRoot, TestCmd: "git diff --check"}
+	objective := model.Objective{
+		ID: "o", Project: "p", Title: "o", Mode: model.ModeManual, FreezeMode: model.FreezeFast,
+		Status: model.ObjectiveActive, IntegrationBranch: "main",
+	}
+	if err := db.CreateProject(ctx, &project); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &objective); err != nil {
+		t.Fatal(err)
+	}
+	dev := model.Card{
+		ID: "dev", Objective: "o", Kind: model.KindDev, Title: "dev", Tier: model.TierT2,
+		Status: model.CardReviewing,
+	}
+	// Automatic dependency review uses an explicit dep without an rv- prefix.
+	rev := model.Card{
+		ID: "auto-rev-r01", Objective: "o", Kind: model.KindReview, Title: "auto review dev",
+		Tier: model.TierT2, Status: model.CardRunning, Deps: []string{"dev"},
+	}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &rev); err != nil {
+		t.Fatal(err)
+	}
+
+	staleWT := t.TempDir()
+	passText := "## 结论\nok\n\n## 复核结论\npass\n"
+	if err := os.WriteFile(filepath.Join(staleWT, ".cardex-result.md"), []byte(passText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exitZero := 0
+	staleAttempt := model.Attempt{
+		ID: "a-auto-rev-stale", Card: rev.ID, Index: 1, Worktree: staleWT,
+		BaseCommit: head1, Exit: &exitZero, EndedAt: time.Now().UTC(),
+	}
+	if err := db.CreateAttempt(ctx, &staleAttempt); err != nil {
+		t.Fatal(err)
+	}
+	pinRaw, err := json.Marshal(model.PinnedReviewSubject{Subject: dev.ID, Standalone: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + staleAttempt.ID, Type: model.ReviewSubjectEvent,
+		TS: time.Now().UTC(), Data: pinRaw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	staleCtx := loop.WithStore(loop.WithAttempt(loop.WithHome(ctx, home), staleAttempt.ID), db)
+	if err := loop.Dispose(staleCtx, &rev, harvest.Result{Outcome: model.OutcomePassed, ResultText: passText}); err != nil {
+		t.Fatalf("Dispose stale auto-dep review: %v", err)
+	}
+
+	gotDev, err := db.GetCard(ctx, dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDev.Status != model.CardReviewing {
+		t.Fatalf("dev status = %s after stale pass, want reviewing", gotDev.Status)
+	}
+	gotRev, err := db.GetCard(ctx, rev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRev.Status != model.CardReady {
+		t.Fatalf("auto-dep review status = %s after stale pass, want ready (requeued)", gotRev.Status)
+	}
+	devEvents, err := db.ListEvents(ctx, "card:"+dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range devEvents {
+		if ev.Type == "review_verdict" {
+			t.Fatalf("stale pass unexpectedly recorded review_verdict on dev: %s", ev.Data)
+		}
+	}
+	revEvents, err := db.ListEvents(ctx, "card:"+rev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mismatchCount int
+	for _, ev := range revEvents {
+		if ev.Type != "review_candidate_mismatch" {
+			continue
+		}
+		mismatchCount++
+		var payload struct {
+			Subject   string `json:"subject"`
+			Reviewed  string `json:"reviewed"`
+			Candidate string `json:"candidate"`
+			Requeued  bool   `json:"requeued"`
+		}
+		if err := json.Unmarshal(ev.Data, &payload); err != nil {
+			t.Fatalf("decode review_candidate_mismatch: %v", err)
+		}
+		if payload.Subject != dev.ID || payload.Reviewed != head1 || payload.Candidate != head2 || !payload.Requeued {
+			t.Fatalf("unexpected mismatch payload: %+v (want reviewed=%s candidate=%s requeued=true)", payload, head1, head2)
+		}
+	}
+	if mismatchCount != 1 {
+		t.Fatalf("review_candidate_mismatch count = %d, want 1", mismatchCount)
+	}
+
+	// Positive control: a fresh pass bound to the exact current candidate SHA is absorbed.
+	gotRev.Status = model.CardRunning
+	if err := db.UpdateCard(ctx, &gotRev); err != nil {
+		t.Fatal(err)
+	}
+	freshWT := t.TempDir()
+	if err := os.WriteFile(filepath.Join(freshWT, ".cardex-result.md"), []byte(passText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	freshAttempt := model.Attempt{
+		ID: "a-auto-rev-fresh", Card: rev.ID, Index: 2, Worktree: freshWT,
+		BaseCommit: head2, Exit: &exitZero, EndedAt: time.Now().UTC(),
+	}
+	if err := db.CreateAttempt(ctx, &freshAttempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + freshAttempt.ID, Type: model.ReviewSubjectEvent,
+		TS: time.Now().UTC(), Data: pinRaw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	freshCtx := loop.WithStore(loop.WithAttempt(loop.WithHome(ctx, home), freshAttempt.ID), db)
+	if err := loop.Dispose(freshCtx, &gotRev, harvest.Result{Outcome: model.OutcomePassed, ResultText: passText}); err != nil {
+		t.Fatalf("Dispose matching auto-dep review: %v", err)
+	}
+	gotDev, err = db.GetCard(ctx, dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDev.Status != model.CardMergeQueued {
+		t.Fatalf("dev status = %s after matching pass, want merge_queued", gotDev.Status)
+	}
+	gotRev, err = db.GetCard(ctx, rev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRev.Status != model.CardDone {
+		t.Fatalf("auto-dep review status = %s after matching pass, want done", gotRev.Status)
+	}
+}
+
+func verifyMergeQueueStaleHeadGate(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	home := t.TempDir()
+	repo := t.TempDir()
+	wtRoot := t.TempDir()
+
+	gitRun(t, repo, "init", "-b", "main")
+	writeRepoFile(t, repo, "change.txt", "base\n")
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-m", "base")
+	baseSHA := gitRun(t, repo, "rev-parse", "HEAD")
+
+	branch := merge.CardBranch("o", "dev")
+	devWT := filepath.Join(wtRoot, "dev")
+	gitRun(t, repo, "worktree", "add", "-b", branch, devWT, "main")
+	writeRepoFile(t, devWT, "change.txt", "v1\n")
+	gitRun(t, devWT, "add", "-A")
+	gitRun(t, devWT, "commit", "-m", "candidate-v1")
+	head1 := gitRun(t, devWT, "rev-parse", "HEAD")
+
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	project := model.Project{ID: "p", RepoPath: repo, WorktreeRoot: wtRoot, TestCmd: "git diff --check"}
+	objective := model.Objective{
+		ID: "o", Project: "p", Title: "o", Mode: model.ModeManual, FreezeMode: model.FreezeFast,
+		Status: model.ObjectiveActive, IntegrationBranch: "main",
+	}
+	if err := db.CreateProject(ctx, &project); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateObjective(ctx, &objective); err != nil {
+		t.Fatal(err)
+	}
+	dev := model.Card{
+		ID: "dev", Objective: "o", Kind: model.KindDev, Title: "dev", Tier: model.TierT2,
+		Status: model.CardReviewing, Acceptance: []string{"git diff --check"},
+	}
+	rev := model.Card{
+		ID: "auto-rev-merge", Objective: "o", Kind: model.KindReview, Title: "review dev",
+		Tier: model.TierT2, Status: model.CardDone, Deps: []string{dev.ID},
+	}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &rev); err != nil {
+		t.Fatal(err)
+	}
+
+	staleAttempt := model.Attempt{
+		ID: "a-rv-stale", Card: rev.ID, Index: 1, BaseCommit: head1,
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}
+	if err := db.CreateAttempt(ctx, &staleAttempt); err != nil {
+		t.Fatal(err)
+	}
+	staleVerdict, err := json.Marshal(map[string]any{
+		"review_card_id":    rev.ID,
+		"review_attempt_id": staleAttempt.ID,
+		"verdict":           "pass",
+		"verdict_coordinate": map[string]any{
+			"status": "bound",
+			"base":   baseSHA,
+			"head":   head1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "card:" + dev.ID, Type: "review_verdict",
+		TS: time.Now().UTC(), Data: staleVerdict,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	q := merge.New(db)
+	if err := q.Enqueue(ctx, dev.ID); err != nil {
+		t.Fatalf("Enqueue stale candidate: %v", err)
+	}
+	// Candidate advances after enqueue, making the bound pass on head1 stale.
+	writeRepoFile(t, devWT, "change.txt", "v2\n")
+	gitRun(t, devWT, "add", "-A")
+	gitRun(t, devWT, "commit", "-m", "candidate-v2")
+	head2 := gitRun(t, devWT, "rev-parse", "HEAD")
+	if head2 == head1 {
+		t.Fatal("expected distinct candidate head after advance")
+	}
+
+	if err := q.Step(ctx, objective.ID); err != nil {
+		t.Fatalf("merge Step on stale head: %v", err)
+	}
+	if gotMain := gitRun(t, repo, "rev-parse", "main"); gotMain != baseSHA {
+		t.Fatalf("integration branch moved %s -> %s despite stale reviewed head", baseSHA, gotMain)
+	}
+	gotDev, err := db.GetCard(ctx, dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDev.Status != model.CardReviewing {
+		t.Fatalf("dev status = %s after stale merge reject, want reviewing", gotDev.Status)
+	}
+	gotRev, err := db.GetCard(ctx, rev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRev.Status != model.CardReady {
+		t.Fatalf("review status = %s after stale merge reject, want ready", gotRev.Status)
+	}
+	devEvents, err := db.ListEvents(ctx, "card:"+dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundStaleEvent := false
+	for _, ev := range devEvents {
+		if ev.Type != "review_stale_at_merge" {
+			continue
+		}
+		var payload struct {
+			ReviewedHead string `json:"reviewed_head"`
+			Candidate    string `json:"candidate"`
+			Requeued     bool   `json:"requeued"`
+		}
+		if err := json.Unmarshal(ev.Data, &payload); err != nil {
+			t.Fatalf("decode review_stale_at_merge: %v", err)
+		}
+		if payload.ReviewedHead == head1 && payload.Candidate == head2 && payload.Requeued {
+			foundStaleEvent = true
+		}
+	}
+	if !foundStaleEvent {
+		t.Fatalf("missing review_stale_at_merge event binding reviewed=%s candidate=%s", head1, head2)
+	}
+
+	// Now bind a pass verdict to the exact current candidate SHA (head2) and verify merge succeeds.
+	gotRev.Status = model.CardDone
+	if err := db.UpdateCard(ctx, &gotRev); err != nil {
+		t.Fatal(err)
+	}
+	freshAttempt := model.Attempt{
+		ID: "a-rv-fresh", Card: rev.ID, Index: 2, BaseCommit: head2,
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}
+	if err := db.CreateAttempt(ctx, &freshAttempt); err != nil {
+		t.Fatal(err)
+	}
+	freshVerdict, err := json.Marshal(map[string]any{
+		"review_card_id":    rev.ID,
+		"review_attempt_id": freshAttempt.ID,
+		"verdict":           "pass",
+		"verdict_coordinate": map[string]any{
+			"status": "bound",
+			"base":   baseSHA,
+			"head":   head2,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "card:" + dev.ID, Type: "review_verdict",
+		TS: time.Now().UTC().Add(time.Second), Data: freshVerdict,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(ctx, dev.ID); err != nil {
+		t.Fatalf("Enqueue exact candidate: %v", err)
+	}
+	if err := q.Step(ctx, objective.ID); err != nil {
+		t.Fatalf("merge Step on exact head: %v", err)
+	}
+	gotDev, err = db.GetCard(ctx, dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDev.Status != model.CardMerged {
+		t.Fatalf("dev status = %s after bound exact-head pass, want merged", gotDev.Status)
+	}
+	mergedMain := gitRun(t, repo, "rev-parse", "main")
+	if mergedMain == baseSHA {
+		t.Fatalf("integration branch did not advance after exact-head pass (still %s)", baseSHA)
+	}
+	if code, out := runExit(t, repo, "git", "merge-base", "--is-ancestor", head2, mergedMain); code != 0 {
+		t.Fatalf("candidate head %s is not an ancestor of merged main %s: %s", head2, mergedMain, out)
+	}
+	if gotBody := gitRun(t, repo, "show", mergedMain+":change.txt"); gotBody != "v2" {
+		t.Fatalf("merged change.txt = %q, want %q", gotBody, "v2")
 	}
 }

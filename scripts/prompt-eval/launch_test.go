@@ -34,6 +34,7 @@ type coldAnchor struct {
 	Changed  []string
 	SourceWT string
 	ReviewWT string
+	Prompt   string
 }
 
 func launchColdReview(t *testing.T, spec coldSpec) coldAnchor {
@@ -201,6 +202,7 @@ func launchColdReview(t *testing.T, spec coldSpec) coldAnchor {
 	return coldAnchor{
 		Expected: head, Actual: actual, Changed: changed,
 		SourceWT: sourceWT, ReviewWT: attempts[0].Worktree,
+		Prompt: text,
 	}
 }
 

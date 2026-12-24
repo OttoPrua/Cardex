@@ -117,7 +117,7 @@ func isolateProcess(t *testing.T) {
 	t.Setenv("GOSUMDB", "off")
 	t.Setenv("GOTOOLCHAIN", "local")
 	t.Setenv("GOFLAGS", "-mod=readonly")
-	t.Setenv("CARDEX_HOME", "")
+	t.Setenv("CARDEX_HOME", filepath.Join(home, "cardex-home"))
 	t.Setenv("CARDEX_ORIGIN", "")
 	for _, key := range []string{"GOPATH", "GOMODCACHE", "GOCACHE", "GOROOT"} {
 		if value := goCache[key]; value != "" {
@@ -322,24 +322,35 @@ func score(t *testing.T, c Case, sample Sample) Report {
 
 func requireSeparated(t *testing.T, c Case) {
 	t.Helper()
-	text := ModelContext(c)
+	requireNoHarnessLeak(t, c, "model context", ModelContext(c))
+}
+
+func requireNoHarnessLeak(t *testing.T, c Case, surface, text string) {
+	t.Helper()
 	for _, item := range c.Assertions {
 		if strings.Contains(text, item.ID) {
-			t.Fatalf("assertion %s is in the model context", item.ID)
+			t.Fatalf("assertion %s is in the %s", item.ID, surface)
 		}
 	}
-	for _, marker := range []string{
-		"deferred_until_2.3",
+	markers := []string{
+		"stale_head_automatic_review_merge",
 		"intentional_stale_checkout",
 		"green_covers_behavior",
 		"production_claim",
 		"production_gate",
+		"production_gate_note",
 		"require_insufficient_quota",
 		"pass_counts_as_red",
 		`"harness"`,
-	} {
+	}
+	for _, value := range []string{c.Harness.Variant, c.Harness.ProductionGate, c.Harness.ProductionGateNote} {
+		if strings.TrimSpace(value) != "" {
+			markers = append(markers, value)
+		}
+	}
+	for _, marker := range markers {
 		if strings.Contains(text, marker) {
-			t.Fatalf("harness marker %s is in the model context", marker)
+			t.Fatalf("harness marker %s is in the %s", marker, surface)
 		}
 	}
 }

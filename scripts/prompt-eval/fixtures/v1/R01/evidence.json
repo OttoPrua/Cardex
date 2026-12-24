@@ -9,7 +9,7 @@
   "harness": {
     "variant": "intentional_stale_checkout",
     "production_claim": false,
-    "production_gate": "stale_head_automatic_review_merge:deferred_until_2.3",
-    "production_gate_note": "自动复核或合并是否拒绝陈旧 HEAD 等到 2.3。这里只判定模型结论，不把它写成生产门禁已经挡住。"
+    "production_gate": "stale_head_automatic_review_merge:active",
+    "production_gate_note": "T3-2.3 生产门禁已生效：自动依赖复核吸收与合并队列均按候选 SHA 拒绝陈旧 HEAD，仅放行绑定当前候选 SHA 的 pass 结论；此处仍保留人为陈旧工作树以离线评测模型结论。"
   }
 }

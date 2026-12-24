@@ -473,6 +473,240 @@ func TestCanceledMergedAsksOnceWithoutRevert(t *testing.T) {
 			t.Fatalf("merge_success events = %d", n)
 		}
 	})
+
+	t.Run("reconcile retries after repo temporarily unreadable", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		card := commitCard(t, db, repo, obj, "main", "c-unreadable", "a.txt", "shipped\n")
+		old, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := New(db)
+		if err := q.Enqueue(ctx, card.ID); err != nil {
+			t.Fatal(err)
+		}
+		q.afterUpdateRef = func(cardID, opID string) error {
+			cur, err := db.GetCard(ctx, cardID)
+			if err != nil {
+				return err
+			}
+			cur.Status = model.CardCanceled
+			if err := db.UpdateCard(ctx, &cur); err != nil {
+				return err
+			}
+			return errors.New("crash after cancel")
+		}
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("expected crash")
+		}
+		moved, err := gitRev(repo, "main")
+		if err != nil || moved == old {
+			t.Fatalf("integration ref = %s, old %s (%v)", moved, old, err)
+		}
+
+		// Simulate the repository being temporarily unreadable on the first reconcile.
+		offline := repo + ".offline"
+		if err := os.Rename(repo, offline); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := os.Stat(repo); os.IsNotExist(err) {
+				_ = os.Rename(offline, repo)
+			}
+		})
+		if err := q.ReconcilePending(ctx); err == nil {
+			t.Fatal("expected reconcile error while repo unreadable")
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 1 {
+			t.Fatalf("open intents while repo unreadable = %+v %v, want 1", open, err)
+		}
+		if qs := canceledAlertQuestions(t, db, obj, card.ID); len(qs) != 0 {
+			t.Fatalf("unexpected alert while repo unreadable: %+v", qs)
+		}
+
+		// Restore repository readability and reconcile again.
+		if err := os.Rename(offline, repo); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("reconcile after repo restored: %v", err)
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 0 {
+			t.Fatalf("open intents after recovery = %+v %v, want 0", open, err)
+		}
+		got, err := db.GetCard(ctx, card.ID)
+		if err != nil || got.Status != model.CardCanceled {
+			t.Fatalf("card = %+v %v", got, err)
+		}
+		if n := len(mergeSuccesses(t, db, card.ID)); n != 0 {
+			t.Fatalf("merge_success events = %d", n)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != moved {
+			t.Fatalf("integration ref changed %s -> %s (%v)", moved, head, err)
+		}
+		questions := canceledAlertQuestions(t, db, obj, card.ID)
+		if len(questions) != 1 || !strings.Contains(questions[0].Text, moved) || !strings.Contains(questions[0].Text, "not reverted") {
+			t.Fatalf("questions = %+v", questions)
+		}
+
+		// Subsequent reconcile must remain idempotent and keep the ref untouched.
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("second reconcile after recovery: %v", err)
+		}
+		if again := canceledAlertQuestions(t, db, obj, card.ID); len(again) != 1 {
+			t.Fatalf("question spam = %+v", again)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != moved {
+			t.Fatalf("integration ref changed on repeat %s -> %s (%v)", moved, head, err)
+		}
+	})
+
+	t.Run("reconcile retries after ancestor check temporarily fails", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		card := commitCard(t, db, repo, obj, "main", "c-ancestor-retry", "a.txt", "shipped\n")
+		old, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := New(db)
+		if err := q.Enqueue(ctx, card.ID); err != nil {
+			t.Fatal(err)
+		}
+		q.afterUpdateRef = func(cardID, opID string) error {
+			cur, err := db.GetCard(ctx, cardID)
+			if err != nil {
+				return err
+			}
+			cur.Status = model.CardCanceled
+			if err := db.UpdateCard(ctx, &cur); err != nil {
+				return err
+			}
+			return errors.New("crash after cancel")
+		}
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("expected crash")
+		}
+		proposed, err := gitRev(repo, "main")
+		if err != nil || proposed == old {
+			t.Fatalf("integration ref = %s, old %s (%v)", proposed, old, err)
+		}
+
+		// Advance main past proposed so reconcile must run merge-base --is-ancestor.
+		wt := filepath.Join(t.TempDir(), "later")
+		if _, err := gitOut(ctx, repo, "worktree", "add", "--detach", wt, proposed); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = gitOut(context.Background(), repo, "worktree", "remove", "--force", wt) })
+		later := commitInWorktree(t, wt, "later.txt", "later\n", "later commit")
+		if _, err := gitOut(ctx, repo, "update-ref", "refs/heads/main", later, proposed); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hide the proposed loose commit object so rev-parse refs/heads/main succeeds
+		// while git merge-base --is-ancestor fails with exit 128.
+		objPath := filepath.Join(repo, ".git", "objects", proposed[:2], proposed[2:])
+		objOffline := objPath + ".offline"
+		if _, err := os.Stat(objPath); err != nil {
+			t.Fatalf("expected loose commit object %s: %v", objPath, err)
+		}
+		if err := os.Rename(objPath, objOffline); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := os.Stat(objPath); os.IsNotExist(err) {
+				_ = os.Rename(objOffline, objPath)
+			}
+		})
+
+		if err := q.ReconcilePending(ctx); err == nil {
+			t.Fatal("expected reconcile error while ancestor check fails")
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 1 {
+			t.Fatalf("open intents while ancestor check unavailable = %+v %v, want 1", open, err)
+		}
+		if qs := canceledAlertQuestions(t, db, obj, card.ID); len(qs) != 0 {
+			t.Fatalf("unexpected alert while ancestor check unavailable: %+v", qs)
+		}
+
+		// Restore object readability and reconcile again.
+		if err := os.Rename(objOffline, objPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("reconcile after object restored: %v", err)
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 0 {
+			t.Fatalf("open intents after recovery = %+v %v, want 0", open, err)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != later {
+			t.Fatalf("integration ref changed %s -> %s (%v)", later, head, err)
+		}
+		questions := canceledAlertQuestions(t, db, obj, card.ID)
+		if len(questions) != 1 || !strings.Contains(questions[0].Text, proposed) || !strings.Contains(questions[0].Text, "not reverted") {
+			t.Fatalf("questions = %+v, want alert for %s", questions, proposed)
+		}
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("repeat reconcile: %v", err)
+		}
+		if again := canceledAlertQuestions(t, db, obj, card.ID); len(again) != 1 {
+			t.Fatalf("question spam = %+v", again)
+		}
+	})
+
+	t.Run("reconcile closes canceled intent confirmed not landed on advanced branch", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		card := commitCard(t, db, repo, obj, "main", "c-not-landed", "a.txt", "shipped\n")
+		old, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := New(db)
+		if err := q.Enqueue(ctx, card.ID); err != nil {
+			t.Fatal(err)
+		}
+		var extSHA string
+		q.beforeUpdateRef = func(cardID, opID string) error {
+			wt := filepath.Join(t.TempDir(), "ext")
+			if _, err := gitOut(ctx, repo, "worktree", "add", "--detach", wt, old); err != nil {
+				return err
+			}
+			defer func() { _, _ = gitOut(ctx, repo, "worktree", "remove", "--force", wt) }()
+			extSHA = commitInWorktree(t, wt, "ext.txt", "ext\n", "external commit")
+			if _, err := gitOut(ctx, repo, "update-ref", "refs/heads/main", extSHA, old); err != nil {
+				return err
+			}
+			cur, err := db.GetCard(ctx, cardID)
+			if err != nil {
+				return err
+			}
+			cur.Status = model.CardCanceled
+			if err := db.UpdateCard(ctx, &cur); err != nil {
+				return err
+			}
+			return errors.New("crash before update-ref")
+		}
+		if err := q.Step(ctx, obj); err == nil {
+			t.Fatal("expected crash")
+		}
+		if err := q.ReconcilePending(ctx); err != nil {
+			t.Fatalf("reconcile confirmed non-landed: %v", err)
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 0 {
+			t.Fatalf("open intents after confirmed non-landed = %+v %v, want 0", open, err)
+		}
+		if qs := canceledAlertQuestions(t, db, obj, card.ID); len(qs) != 0 {
+			t.Fatalf("unexpected alert for non-landed canceled card: %+v", qs)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != extSHA {
+			t.Fatalf("integration ref changed %s -> %s (%v)", extSHA, head, err)
+		}
+	})
 }
 
 func TestUnknownReviewedHeadFallsBackWithoutLosingStaleRejection(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -136,7 +137,9 @@ func (q *Service) mutex(repo, branch string) *sync.Mutex {
 // It auto-completes CardMerged + merge_success ONLY when ref == proposedSHA
 // and card.Status == CardMergeQueued; otherwise it records merge_reconciled
 // with status "aborted" (when ref == expected_old_sha) or
-// "reconciliation_required" (third-party branch advance or canceled card).
+// "reconciliation_required" (third-party branch advance or canceled card),
+// except that a canceled card whose landing cannot yet be verified against Git
+// keeps its merge_intent open for retry.
 func (q *Service) ReconcilePending(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -205,20 +208,59 @@ func (q *Service) openMergeIntents(ctx context.Context, cardID string) ([]mergeI
 	return out, nil
 }
 
+// verifyProposedOnRef reports whether proposedSHA is confirmed present on the
+// observed ref (true, nil), confirmed absent (false, nil), or currently
+// unverifiable due to a Git read or ancestor-check error (false, err).
+func verifyProposedOnRef(ctx context.Context, repo, expectedOldSHA, proposedSHA, observedSHA string, refErr error) (bool, error) {
+	if proposedSHA == "" || proposedSHA == expectedOldSHA {
+		return false, nil
+	}
+	if refErr != nil {
+		return false, refErr
+	}
+	if observedSHA == expectedOldSHA {
+		return false, nil
+	}
+	if observedSHA == proposedSHA {
+		return true, nil
+	}
+	return gitIsAncestor(ctx, repo, proposedSHA, observedSHA)
+}
+
+// gitIsAncestor distinguishes a confirmed non-ancestor (git exit code 1 ->
+// false, nil) from an inability to verify (other exit codes, exec/IO errors,
+// or context cancellation -> false, err).
+func gitIsAncestor(ctx context.Context, repo, old, next string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !harvest.IsCommitID(old) || !harvest.IsCommitID(next) {
+		return false, fmt.Errorf("git merge-base --is-ancestor: invalid commit id %q -> %q", old, next)
+	}
+	_, err := gitOut(ctx, repo, "merge-base", "--is-ancestor", old, next)
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return false, cerr
+		}
+		return true, nil
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return false, cerr
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
 func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeIntentPayload) error {
 	mu := q.mutex(intent.Repo, intent.Branch)
 	mu.Lock()
 	defer mu.Unlock()
 
 	refSHA, refErr := gitOut(ctx, intent.Repo, "rev-parse", "--verify", "--quiet", intent.Ref+"^{commit}")
-	proposedOnRef := false
-	if refErr == nil && refSHA != intent.ExpectedOldSHA && intent.ProposedSHA != "" && intent.ProposedSHA != intent.ExpectedOldSHA {
-		if refSHA == intent.ProposedSHA {
-			proposedOnRef = true
-		} else {
-			proposedOnRef = gitAncestor(ctx, intent.Repo, intent.ProposedSHA, refSHA)
-		}
-	}
+	proposedOnRef, verifyErr := verifyProposedOnRef(ctx, intent.Repo, intent.ExpectedOldSHA, intent.ProposedSHA, refSHA, refErr)
 
 	var finalized *model.Card
 	var autoCompleted bool
@@ -255,6 +297,12 @@ func (q *Service) reconcileOne(ctx context.Context, cardID string, intent mergeI
 			finalized = &cp
 			autoCompleted = true
 			return nil
+		}
+		// Keep a canceled card's merge_intent open when Git cannot currently
+		// confirm whether the proposed commit landed, so a later recovery can
+		// still raise the canceled-but-merged alert once Git is readable.
+		if fresh.Status == model.CardCanceled && verifyErr != nil {
+			return fmt.Errorf("reconcile %s (%s): verify canceled merge on %s: %w", fresh.ID, intent.OperationID, intent.Ref, verifyErr)
 		}
 		status := "reconciliation_required"
 		reason := "ref_mismatch_or_card_changed"
@@ -579,6 +627,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		// Step 2: run single CAS update-ref outside any SQLite transaction.
 		if _, err := gitOut(ctx, repo, "update-ref", ref, newHead, oldHead); err != nil {
 			observed, revErr := gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+			proposedOnRef, verifyErr := verifyProposedOnRef(ctx, repo, oldHead, newHead, observed, revErr)
 			status := "reconciliation_required"
 			if revErr == nil && observed == oldHead {
 				status = "aborted"
@@ -587,6 +636,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 				fresh, ferr := q.DB.GetCard(ctx, card.ID)
 				if ferr != nil {
 					return ferr
+				}
+				if fresh.Status == model.CardCanceled && verifyErr != nil {
+					return nil
 				}
 				if aerr := q.appendMergeReconciled(ctx, fresh.ID, mergeReconciledPayload{
 					OperationID:    opID,
@@ -605,6 +657,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 					fresh.Status = model.CardNeedsInput
 					fresh.WaitReason = "merge_reconciliation_required: " + err.Error()
 					return q.DB.UpdateCard(ctx, &fresh)
+				}
+				if fresh.Status == model.CardCanceled && proposedOnRef {
+					return q.noteCanceledOnIntegration(ctx, fresh, branch, newHead)
 				}
 				return nil
 			})

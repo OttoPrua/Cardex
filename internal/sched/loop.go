@@ -372,6 +372,25 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
+		if isTerminalCardStatus(card.Status) && !hasGitCheckout(attempt.Worktree) {
+			settled, settleErr := r.settleTerminalUnavailableAttempt(ctx, db, card, attempt, "worktree unavailable on terminal card")
+			if settleErr != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, settleErr, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if settled {
+				continue
+			}
+			card, err = db.GetCard(ctx, attempt.Card)
+			if err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if info, statErr := os.Stat(attempt.Worktree); statErr != nil || !info.IsDir() {
 			excerpt := attempt.ErrorExcerpt
 			if excerpt == "" {
@@ -441,6 +460,21 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		if !usedCache {
 			res, err = harvest.Harvest(ctx, input)
 			if err != nil {
+				if workspace.IsNotRepository(err) {
+					freshCard, freshErr := db.GetCard(ctx, attempt.Card)
+					if freshErr == nil && isTerminalCardStatus(freshCard.Status) {
+						settled, settleErr := r.settleTerminalUnavailableAttempt(ctx, db, freshCard, attempt, "worktree is not a git repository on terminal card")
+						if settleErr != nil {
+							if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, settleErr, &first); err != nil {
+								return err
+							}
+							continue
+						}
+						if settled {
+							continue
+						}
+					}
+				}
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 					return err
 				}
@@ -495,6 +529,93 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 		}
 	}
 	return first
+}
+
+func isTerminalCardStatus(status model.CardStatus) bool {
+	switch status {
+	case model.CardDone, model.CardMerged, model.CardCanceled, model.CardFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasGitCheckout(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+func terminalUnavailableOutcome(errClass model.ErrorClass) model.Outcome {
+	switch errClass {
+	case model.ErrorSubscriptionExhausted:
+		return model.OutcomeSubscriptionExhausted
+	case model.ErrorLaunchFailed:
+		return model.OutcomeLaunchFailed
+	default:
+		return model.OutcomeNoOutput
+	}
+}
+
+// settleTerminalUnavailableAttempt closes out an ended attempt whose worktree
+// is missing or non-Git residue on an already-terminal card without mutating
+// the card status or emitting a recurring tick_error.
+func (r *Runner) settleTerminalUnavailableAttempt(ctx context.Context, db *store.Store, card model.Card, attempt model.Attempt, defaultExcerpt string) (bool, error) {
+	settled := false
+	updated := false
+	var persisted model.Attempt
+	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		currentCard, err := db.GetCard(tx, attempt.Card)
+		if errors.Is(err, sql.ErrNoRows) {
+			settled = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !isTerminalCardStatus(currentCard.Status) {
+			return nil
+		}
+		currentAttempt, err := db.GetAttempt(tx, attempt.ID)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && currentAttempt.Outcome != "") {
+			settled = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		currentAttempt.Outcome = terminalUnavailableOutcome(currentAttempt.ErrorClass)
+		if strings.TrimSpace(currentAttempt.ErrorExcerpt) == "" {
+			currentAttempt.ErrorExcerpt = defaultExcerpt
+		}
+		if err := db.UpdateAttempt(tx, &currentAttempt); err != nil {
+			return err
+		}
+		persisted = currentAttempt
+		settled = true
+		updated = true
+		return nil
+	})
+	if err != nil || !settled {
+		return settled, err
+	}
+	if updated {
+		exitCode := 1
+		if persisted.Exit != nil {
+			exitCode = *persisted.Exit
+		}
+		if werr := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, card, persisted, exitCode, nil)); werr != nil {
+			_ = noteEvidenceWriteFailed(ctx, db, r.Home, persisted, werr)
+		}
+		reportServeEvent(ctx, "transition state=attempt_harvested")
+	}
+	return true, nil
 }
 
 func projectScratch(ctx context.Context, db *store.Store, objectiveID string) string {

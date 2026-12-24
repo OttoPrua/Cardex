@@ -61,6 +61,13 @@ func (e *gitError) Error() string {
 
 func (e *gitError) Unwrap() error { return e.err }
 
+// IsNotRepository reports whether err is a structured GitFailure whose kind is
+// not_repository.
+func IsNotRepository(err error) bool {
+	var ge *gitError
+	return errors.As(err, &ge) && ge.kind == "not_repository"
+}
+
 // GitFailure renders a failed Git invocation. Only allowlisted command names
 // and fixed reasons are printed: argv and command output may contain secrets
 // (including Git URLs, config values, and content printed by hooks).

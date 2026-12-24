@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/positioning"
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/roots"
 )
 
 // setupModel is one recommended model for a runner and the tiers it covers.
@@ -72,6 +75,12 @@ func cmdSetup(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	}
 	open := openStore
 	if *yes {
+		if layout := roots.Load(resolved); layout.BackupsDir == "" {
+			if err := os.MkdirAll(filepath.Join(resolved, "backups"), 0o700); err != nil {
+				fmt.Fprintln(stderr, "provision default backup directory:", err)
+				return 1
+			}
+		}
 		open = openStoreForWrite
 	}
 	db, err := open(resolved)

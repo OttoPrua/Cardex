@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"modernc.org/sqlite"
 )
+
+const backupStagePrefix = ".cardex-backup-"
 
 type backupPersistence struct {
 	prepare func(string) error
@@ -35,15 +38,28 @@ func (s *Store) backupWith(ctx context.Context, dir string, io backupPersistence
 }
 
 func (s *Store) createBackup(ctx context.Context, dir, prefix string, now time.Time, io backupPersistence) (string, error) {
+	unlock, err := lockExclusive(backupLockPath(s.path))
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return s.createBackupLocked(ctx, dir, prefix, now, io)
+}
+
+func (s *Store) createBackupLocked(ctx context.Context, dir, prefix string, now time.Time, io backupPersistence) (string, error) {
 	if err := io.prepare(dir); err != nil {
 		return "", fmt.Errorf("prepare durable backup directory: %w", err)
 	}
-	const stagePrefix = ".cardex-backup-"
+	dbKey := backupDBKey(s.path)
+	stagePrefix := backupStagePrefix + dbKey + "-"
 	stage, err := os.MkdirTemp(dir, stagePrefix)
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(stage)
+	if err := sweepAbandonedBackupStages(dir, dbKey, filepath.Base(stage)); err != nil {
+		return "", fmt.Errorf("sweep abandoned backup stages: %w", err)
+	}
 	path := filepath.Join(stage, filepath.Base(s.path))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -67,6 +83,42 @@ func (s *Store) createBackup(ctx context.Context, dir, prefix string, now time.T
 		return "", err
 	}
 	return dest, nil
+}
+
+func sweepAbandonedBackupStages(dir, dbKey, liveStage string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		owner := backupStageDBKey(name)
+		if name == liveStage || len(name) <= len(backupStagePrefix) ||
+			!strings.HasPrefix(name, backupStagePrefix) || strings.HasSuffix(name, ".db") ||
+			(owner != "" && owner != dbKey) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func backupStageDBKey(name string) string {
+	if !strings.HasPrefix(name, backupStagePrefix) {
+		return ""
+	}
+	rest := name[len(backupStagePrefix):]
+	if len(rest) < 9 || rest[8] != '-' {
+		return ""
+	}
+	for i := 0; i < 8; i++ {
+		if (rest[i] < '0' || rest[i] > '9') && (rest[i] < 'a' || rest[i] > 'f') {
+			return ""
+		}
+	}
+	return rest[:8]
 }
 
 func (s *Store) copyBackup(ctx context.Context, path string) error {

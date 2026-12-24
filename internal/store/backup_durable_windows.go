@@ -15,7 +15,10 @@ func prepareBackupDestination(path string) error {
 	// pre-existing configured backup path rather than accepting mkdir races.
 	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("pre-create the configured backup directory on Windows: %w", err)
+		if os.IsNotExist(err) {
+			return fmt.Errorf("backup directory %q does not exist; pre-create it on Windows with mkdir %q or configure backups_dir in config.json to an existing directory: %w", path, path, err)
+		}
+		return fmt.Errorf("inspect the configured backup directory on Windows: %w", err)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("backup destination is not a directory: %s", path)

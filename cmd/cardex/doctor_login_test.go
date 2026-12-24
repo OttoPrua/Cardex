@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,78 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 )
+
+func TestDoctorNonDarwinSandboxNotice(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			got := sandboxFindingsForOS(goos)
+			if len(got) != 1 || got[0].problem != "no OS sandbox; execution allowed" {
+				t.Fatalf("findings %+v", got)
+			}
+		})
+	}
+}
+
+func TestDoctorGitAbsolutePathCapability(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	git := filepath.Join(bin, "git")
+	writeGit := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(git, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	findingsText := func() string {
+		var text string
+		for _, item := range toolFindings() {
+			text += item.problem + "\n"
+		}
+		return text
+	}
+
+	writeGit("echo /tmp/cardex-doctor-index")
+	if got := findingsText(); strings.Contains(got, "path-format=absolute") {
+		t.Fatalf("capable Git reported unsupported: %s", got)
+	}
+	writeGit("exit 1")
+	if got := findingsText(); !strings.Contains(got, "git does not support rev-parse --path-format=absolute") {
+		t.Fatalf("unsupported Git not reported: %s", got)
+	}
+}
+
+func TestDoctorBackupHardLinkDiagnostic(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix diagnostic")
+	}
+	home := t.TempDir()
+	lines, _ := storageReport(home, nil)
+	if len(lines) == 0 || !strings.Contains(lines[0], "name=backups") || !strings.Contains(lines[0], "hardlinks=ok") {
+		t.Fatalf("hard-link success diagnostic %v", lines)
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("hard-link probe left files: %v, %v", entries, err)
+	}
+
+	saved := backupHardLinkProbe
+	t.Cleanup(func() { backupHardLinkProbe = saved })
+	backupHardLinkProbe = func(string) error { return errors.New("links unsupported") }
+	lines, warnings := storageReport(home, nil)
+	if len(lines) == 0 || !strings.Contains(lines[0], "hardlinks=unavailable") {
+		t.Fatalf("hard-link failure diagnostic %v", lines)
+	}
+	found := false
+	for _, item := range warnings {
+		found = found || strings.Contains(item.problem, "hard-link capability check failed: links unsupported")
+	}
+	if !found {
+		t.Fatalf("hard-link failure finding %+v", warnings)
+	}
+}
 
 func TestCLIFindingsLogin(t *testing.T) {
 	bin, _ := sentinelBin(t, "codex", "claude")

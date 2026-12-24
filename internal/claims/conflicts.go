@@ -2,7 +2,9 @@ package claims
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -60,8 +62,12 @@ func reason(card, path, symbol string) string {
 }
 
 func overlap(a, b model.Claim, exists func(string) bool) (path, symbol string, ok bool) {
-	ap, ad := normClaimPath(a.Path)
-	bp, bd := normClaimPath(b.Path)
+	return overlapForOS(a, b, exists, runtime.GOOS)
+}
+
+func overlapForOS(a, b model.Claim, exists func(string) bool, goos string) (path, symbol string, ok bool) {
+	ap, ad := normClaimPathForOS(a.Path, goos)
+	bp, bd := normClaimPathForOS(b.Path, goos)
 	if ap == "" || bp == "" {
 		return "", "", false
 	}
@@ -116,9 +122,20 @@ func directoryOverlap(a, b model.Claim, ap, bp string, ad, bd bool, exists func(
 }
 
 func normClaimPath(p string) (string, bool) {
+	return normClaimPathForOS(p, runtime.GOOS)
+}
+
+func normClaimPathForOS(p, goos string) (string, bool) {
 	p = strings.TrimSpace(filepath.ToSlash(p))
 	dir := strings.HasSuffix(p, "/")
 	p = strings.Trim(p, "/")
+	if p == "" {
+		return "", dir
+	}
+	p = path.Clean(p)
+	if goos == "darwin" || goos == "windows" {
+		p = strings.ToLower(p)
+	}
 	return p, dir
 }
 

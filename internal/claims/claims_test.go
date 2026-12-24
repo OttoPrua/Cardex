@@ -147,6 +147,55 @@ func TestConflictsFourCases(t *testing.T) {
 	})
 }
 
+func TestConflictsLexicalNormalization(t *testing.T) {
+	for _, claim := range []string{"./a/b.go", "a//b.go", "a/x/../b.go"} {
+		t.Run(claim, func(t *testing.T) {
+			got, err := Conflicts([]model.Card{
+				{ID: "X", Kind: model.KindDev, Claims: []model.Claim{{Path: "a/b.go"}}},
+				{ID: "Y", Kind: model.KindDev, Claims: []model.Claim{{Path: claim}}},
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].Path != "a/b.go" {
+				t.Fatalf("conflicts %#v", got)
+			}
+		})
+	}
+
+	got, err := Conflicts([]model.Card{
+		{ID: "dir", Kind: model.KindDev, Claims: []model.Claim{{Path: "a/"}}},
+		{ID: "file", Kind: model.KindDev, Claims: []model.Claim{{Path: "a/x/../b/new.go"}}},
+		{ID: "outside", Kind: model.KindDev, Claims: []model.Claim{{Path: "ab/new.go"}}},
+	}, func(string) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Card != "file" || got[0].Path != "a/b/new.go" {
+		t.Fatalf("directory prefix conflicts %#v", got)
+	}
+}
+
+func TestConflictsCaseFoldingByOS(t *testing.T) {
+	a := model.Claim{Path: "Foo.go"}
+	b := model.Claim{Path: "foo.go"}
+	for _, tc := range []struct {
+		goos string
+		want bool
+	}{
+		{goos: "darwin", want: true},
+		{goos: "windows", want: true},
+		{goos: "linux", want: false},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			_, _, got := overlapForOS(a, b, nil, tc.goos)
+			if got != tc.want {
+				t.Fatalf("conflict = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestConflictsDirectoryReviewAndEmpty(t *testing.T) {
 	dev := model.KindDev
 	exists := func(path string) bool { return path == "pkg/exist.go" }

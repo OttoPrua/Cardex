@@ -1,6 +1,8 @@
 package notify
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -43,6 +45,32 @@ func TestResolveDedupesScopeFallbackAndInbox(t *testing.T) {
 	fallback := hops[len(hops)-2]
 	if fallback.Kind != "file" || fallback.ID != "box" {
 		t.Fatalf("file fallback %+v", fallback)
+	}
+}
+
+func TestScopeMatchesSymlinkAliases(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "project")
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		dir    string
+		prefix string
+	}{
+		{name: "message alias", dir: filepath.Join(alias, "sub"), prefix: root},
+		{name: "prefix alias", dir: filepath.Join(root, "sub"), prefix: alias},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := Receiver{Enabled: true, Scope: Scope{DirPrefixes: []string{tc.prefix}}}
+			if !scopeMatches(rec, Message{Dir: tc.dir}) {
+				t.Fatalf("symlink aliases did not match: dir=%q prefix=%q", tc.dir, tc.prefix)
+			}
+		})
 	}
 }
 

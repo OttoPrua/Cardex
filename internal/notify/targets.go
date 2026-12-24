@@ -295,17 +295,26 @@ func scopeMatches(rec Receiver, msg Message) bool {
 	if strings.TrimSpace(msg.Dir) == "" {
 		return false
 	}
-	dir := filepath.Clean(msg.Dir)
+	dir := resolvedScopePath(msg.Dir)
 	for _, prefix := range rec.Scope.DirPrefixes {
 		if prefix == "" {
 			continue
 		}
-		cleaned := filepath.Clean(prefix)
+		cleaned := resolvedScopePath(prefix)
 		if dir == cleaned || strings.HasPrefix(dir, cleaned+string(os.PathSeparator)) {
 			return true
 		}
 	}
 	return false
+}
+
+func resolvedScopePath(path string) string {
+	cleaned := filepath.Clean(path)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return cleaned
+	}
+	return filepath.Clean(resolved)
 }
 
 // projectMatches keeps a stored v1 project name equal to that name, and also

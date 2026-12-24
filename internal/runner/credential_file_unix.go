@@ -71,7 +71,7 @@ func openCredentialPath(path string, protected []os.FileInfo) (*os.File, error) 
 		fd, err := unix.Openat(int(dir.Fd()), part, flags, 0)
 		_ = dir.Close()
 		if err != nil {
-			return nil, errors.New("credential file is unavailable or a symlink")
+			return nil, credentialPathOpenError(last, err)
 		}
 		if last {
 			return os.NewFile(uintptr(fd), "credential file"), nil
@@ -80,4 +80,11 @@ func openCredentialPath(path string, protected []os.FileInfo) (*os.File, error) 
 	}
 	_ = dir.Close()
 	return nil, errors.New("credential file is unavailable")
+}
+
+func credentialPathOpenError(last bool, err error) error {
+	if !last && errors.Is(err, unix.EACCES) {
+		return errors.New("credential ancestor directory is not readable (execute-only mode 0711 cannot be verified); grant read permission on ancestor directories")
+	}
+	return errors.New("credential file is unavailable or a symlink")
 }

@@ -2,7 +2,9 @@ package claims
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -60,15 +62,20 @@ func reason(card, path, symbol string) string {
 }
 
 func overlap(a, b model.Claim, exists func(string) bool) (path, symbol string, ok bool) {
+	return overlapForOS(a, b, exists, runtime.GOOS)
+}
+
+func overlapForOS(a, b model.Claim, exists func(string) bool, goos string) (path, symbol string, ok bool) {
 	ap, ad := normClaimPath(a.Path)
 	bp, bd := normClaimPath(b.Path)
 	if ap == "" || bp == "" {
 		return "", "", false
 	}
+	foldCase := goos == "darwin" || goos == "windows"
 	if ad || bd {
-		return directoryOverlap(a, b, ap, bp, ad, bd, exists)
+		return directoryOverlap(a, b, ap, bp, ad, bd, exists, foldCase)
 	}
-	if ap != bp {
+	if !sameClaimPath(ap, bp, foldCase) {
 		return "", "", false
 	}
 	as := strings.TrimSpace(a.Symbol)
@@ -83,14 +90,13 @@ func overlap(a, b model.Claim, exists func(string) bool) (path, symbol string, o
 	return ap, sym, true
 }
 
-func directoryOverlap(a, b model.Claim, ap, bp string, ad, bd bool, exists func(string) bool) (string, string, bool) {
+func directoryOverlap(a, b model.Claim, ap, bp string, ad, bd bool, exists func(string) bool, foldCase bool) (string, string, bool) {
 	if ad && bd {
-		if underDir(ap, bp) || underDir(bp, ap) {
-			dir := ap
-			if len(bp) < len(dir) {
-				dir = bp
-			}
-			return dir + "/", "", true
+		if sameClaimPath(ap, bp, foldCase) || underDir(ap, bp, foldCase) {
+			return ap + "/", "", true
+		}
+		if underDir(bp, ap, foldCase) {
+			return bp + "/", "", true
 		}
 		return "", "", false
 	}
@@ -100,7 +106,7 @@ func directoryOverlap(a, b model.Claim, ap, bp string, ad, bd bool, exists func(
 		dir, file = bp, ap
 		fileClaim = a
 	}
-	if !underDir(dir, file) || file == dir {
+	if !underDir(dir, file, foldCase) {
 		return "", "", false
 	}
 	// New versus existing comes from exists, not from an empty symbol.
@@ -119,12 +125,29 @@ func normClaimPath(p string) (string, bool) {
 	p = strings.TrimSpace(filepath.ToSlash(p))
 	dir := strings.HasSuffix(p, "/")
 	p = strings.Trim(p, "/")
-	return p, dir
+	if p == "" {
+		return "", dir
+	}
+	return path.Clean(p), dir
 }
 
-func underDir(dir, path string) bool {
-	if dir == "" {
-		return path != ""
+func sameClaimPath(a, b string, foldCase bool) bool {
+	if foldCase {
+		return strings.EqualFold(a, b)
 	}
-	return path == dir || strings.HasPrefix(path, dir+"/")
+	return a == b
+}
+
+func underDir(dir, path string, foldCase bool) bool {
+	if !foldCase {
+		return strings.HasPrefix(path, dir+"/")
+	}
+	// Try each separator because case-equivalent characters can differ in byte length.
+	for i := strings.LastIndexByte(path, '/'); i >= 0; i = strings.LastIndexByte(path, '/') {
+		if strings.EqualFold(path[:i], dir) {
+			return true
+		}
+		path = path[:i]
+	}
+	return false
 }

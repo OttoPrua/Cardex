@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -10,6 +12,110 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 )
+
+func TestDoctorNonDarwinSandboxNotice(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			got := sandboxFindingsForOS(goos)
+			if len(got) != 1 || got[0].problem != "no OS sandbox; execution allowed" {
+				t.Fatalf("findings %+v", got)
+			}
+		})
+	}
+}
+
+func TestDoctorGitAbsolutePathCapability(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	git := filepath.Join(bin, "git")
+	writeGit := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(git, []byte("#!/bin/sh\n[ \"$1\" != init ] || exit 0\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	findingsText := func() string {
+		var text string
+		for _, item := range toolFindings() {
+			text += item.problem + "\n"
+		}
+		return text
+	}
+
+	writeGit("echo /tmp/cardex-doctor-index")
+	if got := findingsText(); strings.Contains(got, "path-format=absolute") {
+		t.Fatalf("capable Git reported unsupported: %s", got)
+	}
+	writeGit("echo index")
+	if got := findingsText(); !strings.Contains(got, "git does not support rev-parse --path-format=absolute") {
+		t.Fatalf("unsupported Git not reported: %s", got)
+	}
+}
+
+func TestDoctorGitAbsolutePathCapabilityOutsideRepository(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("Git unavailable: %v", err)
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GIT_DIR", filepath.Join(dir, "nonexistent"))
+	t.Setenv("GIT_INDEX_FILE", "unrelated-index")
+	if got := gitFindings(); len(got) != 0 {
+		t.Fatalf("Git capability findings outside a repository: %+v", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("Git capability check changed the current directory: %v, %v", entries, err)
+	}
+}
+
+func TestDoctorBackupHardLinkDiagnostic(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix diagnostic")
+	}
+	home := t.TempDir()
+	lines, _ := storageReport(home, nil)
+	if len(lines) == 0 || !strings.Contains(lines[0], "name=backups") || !strings.Contains(lines[0], "hardlinks=ok") {
+		t.Fatalf("hard-link success diagnostic %v", lines)
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("hard-link probe left files: %v, %v", entries, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"backups_dir":"missing/backups"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, _ = storageReport(home, nil)
+	if len(lines) == 0 || !strings.Contains(lines[0], "name=backups") || !strings.Contains(lines[0], "hardlinks=ok") {
+		t.Fatalf("missing backup directory hard-link diagnostic %v", lines)
+	}
+	if _, err := os.Stat(filepath.Join(home, "missing")); !os.IsNotExist(err) {
+		t.Fatalf("hard-link probe created an ancestor of the backup directory: %v", err)
+	}
+	entries, err = os.ReadDir(home)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "config.json" {
+		t.Fatalf("hard-link probe left files: %v, %v", entries, err)
+	}
+
+	saved := backupHardLinkProbe
+	t.Cleanup(func() { backupHardLinkProbe = saved })
+	backupHardLinkProbe = func(string) error { return errors.New("links unsupported") }
+	lines, warnings := storageReport(home, nil)
+	if len(lines) == 0 || !strings.Contains(lines[0], "hardlinks=unavailable") {
+		t.Fatalf("hard-link failure diagnostic %v", lines)
+	}
+	found := false
+	for _, item := range warnings {
+		found = found || strings.Contains(item.problem, "hard-link capability check failed: links unsupported")
+	}
+	if !found {
+		t.Fatalf("hard-link failure finding %+v", warnings)
+	}
+}
 
 func TestCLIFindingsLogin(t *testing.T) {
 	bin, _ := sentinelBin(t, "codex", "claude")

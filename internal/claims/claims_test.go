@@ -147,6 +147,77 @@ func TestConflictsFourCases(t *testing.T) {
 	})
 }
 
+func TestConflictsLexicalNormalization(t *testing.T) {
+	for _, claim := range []string{"./a/b.go", "a//b.go", "a/x/../b.go"} {
+		t.Run(claim, func(t *testing.T) {
+			got, err := Conflicts([]model.Card{
+				{ID: "X", Kind: model.KindDev, Claims: []model.Claim{{Path: "a/b.go"}}},
+				{ID: "Y", Kind: model.KindDev, Claims: []model.Claim{{Path: claim}}},
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].Path != "a/b.go" {
+				t.Fatalf("conflicts %#v", got)
+			}
+		})
+	}
+
+	got, err := Conflicts([]model.Card{
+		{ID: "dir", Kind: model.KindDev, Claims: []model.Claim{{Path: "a/"}}},
+		{ID: "file", Kind: model.KindDev, Claims: []model.Claim{{Path: "a/x/../b/new.go"}}},
+		{ID: "outside", Kind: model.KindDev, Claims: []model.Claim{{Path: "ab/new.go"}}},
+	}, func(string) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Card != "file" || got[0].Path != "a/b/new.go" {
+		t.Fatalf("directory prefix conflicts %#v", got)
+	}
+}
+
+func TestConflictsCaseFoldingByOS(t *testing.T) {
+	a := model.Claim{Path: "./Foo.go"}
+	b := model.Claim{Path: "foo.go"}
+	for _, tc := range []struct {
+		goos string
+		want bool
+	}{
+		{goos: "darwin", want: true},
+		{goos: "windows", want: true},
+		{goos: "linux", want: false},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			gotPath, symbol, got := overlapForOS(a, b, nil, tc.goos)
+			if got != tc.want || (got && (gotPath != "Foo.go" || reason("X", gotPath, symbol) != "被卡 X 占用 Foo.go")) {
+				t.Fatalf("overlap = (%q, %q, %v), want conflict=%v with original spelling", gotPath, symbol, got, tc.want)
+			}
+
+			dir := model.Claim{Path: "SRC/Pkg/"}
+			file := model.Claim{Path: "./src/pkg/Sub/../Foo.go"}
+			var queried []string
+			exists := func(path string) bool {
+				queried = append(queried, path)
+				return path == "src/pkg/Foo.go"
+			}
+			if _, _, got := overlapForOS(dir, file, exists, tc.goos); got {
+				t.Fatal("existing file conflicted with directory claim")
+			}
+			if tc.want {
+				if len(queried) != 1 || queried[0] != "src/pkg/Foo.go" {
+					t.Fatalf("tree lookup paths = %q, want [src/pkg/Foo.go]", queried)
+				}
+			} else if len(queried) != 0 {
+				t.Fatalf("case-sensitive directory unexpectedly matched, tree lookup paths = %q", queried)
+			}
+			gotPath, _, got = overlapForOS(dir, file, func(string) bool { return false }, tc.goos)
+			if got != tc.want || (got && gotPath != "src/pkg/Foo.go") {
+				t.Fatalf("new file overlap = (%q, %v), want conflict=%v with original spelling", gotPath, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestConflictsDirectoryReviewAndEmpty(t *testing.T) {
 	dev := model.KindDev
 	exists := func(path string) bool { return path == "pkg/exist.go" }

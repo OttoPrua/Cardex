@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -134,6 +137,17 @@ func storageReport(home string, projects []model.Project) ([]string, []finding) 
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("storage: name=%s path=%s volume=%s free=%d", loc.Name, loc.Path, info.Mount, info.Free))
+		if loc.Name == "backups" && runtime.GOOS != "windows" {
+			if linkErr := backupHardLinkProbe(loc.Path); linkErr != nil {
+				lines[len(lines)-1] += " hardlinks=unavailable"
+				warnings = append(warnings, finding{
+					fmt.Sprintf("backups directory %s hard-link capability check failed: %v", loc.Path, linkErr),
+					"create the backup directory on a volume that supports hard links",
+				})
+			} else {
+				lines[len(lines)-1] += " hardlinks=ok"
+			}
+		}
 		if roots.BelowFreeFloor(info.Free, roots.FreeWarnBytes) {
 			warnings = append(warnings, finding{
 				fmt.Sprintf("%s directory %s on volume %s has %d bytes free, below %d", loc.Name, loc.Path, info.Mount, info.Free, roots.FreeWarnBytes),
@@ -144,15 +158,74 @@ func storageReport(home string, projects []model.Project) ([]string, []finding) 
 	return lines, warnings
 }
 
+var backupHardLinkProbe = func(dir string) error {
+	for {
+		_, err := os.Stat(dir)
+		if err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if !os.IsNotExist(err) || parent == dir {
+			return err
+		}
+		dir = parent
+	}
+	file, err := os.CreateTemp(dir, ".cardex-doctor-hardlink-")
+	if err != nil {
+		return err
+	}
+	source := file.Name()
+	defer os.Remove(source)
+	if err := file.Close(); err != nil {
+		return err
+	}
+	target := source + ".link"
+	if err := os.Link(source, target); err != nil {
+		return err
+	}
+	defer os.Remove(target)
+	return nil
+}
+
 func absDB(home string) string {
 	return filepath.Join(home, "cardex.db")
 }
 
 func toolFindings() []finding {
 	var out []finding
-	out = append(out, lookupFinding("git", "install git and put it on PATH")...)
+	out = append(out, gitFindings()...)
 	out = append(out, sandboxFindings()...)
 	return out
+}
+
+func gitFindings() []finding {
+	if missing := lookupFinding("git", "install git and put it on PATH"); len(missing) != 0 {
+		return missing
+	}
+	dir, err := os.MkdirTemp("", "cardex-doctor-git-")
+	if err != nil {
+		return []finding{{"git capability check could not create a temporary directory: " + err.Error(), "check the system temporary directory and rerun doctor"}}
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	env := proc.GitObjectScopeEnv(os.Environ())
+	init := exec.CommandContext(ctx, "git", "init", "--bare", "--template=", ".")
+	init.Dir, init.Env = dir, env
+	if err := init.Run(); err != nil {
+		return []finding{{"git capability check could not initialize a temporary repository: " + err.Error(), "check the Git installation and temporary directory, then rerun doctor"}}
+	}
+	probe := exec.CommandContext(ctx, "git", "--git-dir=.", "rev-parse", "--path-format=absolute", "--git-path", "index")
+	probe.Dir, probe.Env = dir, env
+	output, err := probe.Output()
+	if err != nil || !filepath.IsAbs(strings.TrimSpace(string(output))) {
+		return []finding{{
+			"git does not support rev-parse --path-format=absolute required for candidate capture",
+			"upgrade Git to 2.31 or later and rerun doctor",
+		}}
+	}
+	return nil
 }
 
 func lookupFinding(name, suggestion string) []finding {

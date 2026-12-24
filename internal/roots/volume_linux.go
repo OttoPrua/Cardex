@@ -15,15 +15,27 @@ func statVolume(path string) (VolumeInfo, error) {
 	if err := unix.Statfs(path, &st); err != nil {
 		return VolumeInfo{}, err
 	}
-	if st.Bsize < 0 {
-		return VolumeInfo{}, os.ErrInvalid
+	free, total, err := linuxVolumeSizes(st)
+	if err != nil {
+		return VolumeInfo{}, err
 	}
-	bsize := uint64(st.Bsize)
 	return VolumeInfo{
 		Mount: linuxMount(path),
-		Free:  st.Bavail * bsize,
-		Total: st.Blocks * bsize,
+		Free:  free,
+		Total: total,
 	}, nil
+}
+
+func linuxVolumeSizes(st unix.Statfs_t) (free, total uint64, err error) {
+	bsize := st.Bsize
+	if st.Frsize > 0 {
+		bsize = st.Frsize
+	}
+	if bsize < 0 {
+		return 0, 0, os.ErrInvalid
+	}
+	size := uint64(bsize)
+	return st.Bavail * size, st.Blocks * size, nil
 }
 
 func linuxMount(path string) string {

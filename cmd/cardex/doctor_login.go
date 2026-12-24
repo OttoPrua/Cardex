@@ -94,10 +94,17 @@ var loginProbe = func(ctx context.Context, runner model.RunnerName, bin string, 
 	return loginUnknown
 }
 
-// sandboxFindings reports the OS sandbox tool only where Cardex uses it.
+// sandboxFindings reports sandbox availability on the current OS.
 func sandboxFindings() []finding {
-	if runtime.GOOS != "darwin" {
-		return nil
+	return sandboxFindingsForOS(runtime.GOOS)
+}
+
+func sandboxFindingsForOS(goos string) []finding {
+	if goos != "darwin" {
+		return []finding{{
+			"no OS sandbox; execution allowed",
+			"use a container or external sandbox when isolation is required",
+		}}
 	}
 	return lookupFinding("sandbox-exec", "it ships with macOS at /usr/bin/sandbox-exec; check that the system file is present")
 }

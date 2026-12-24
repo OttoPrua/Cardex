@@ -250,6 +250,24 @@ func TestManagementAdapterM01(t *testing.T) {
 			mutate func([]cardSpec)
 		}{
 			{
+				name: "tampered kind",
+				mutate: func(cards []cardSpec) {
+					cards[0].Kind = "review"
+				},
+			},
+			{
+				name: "tampered title",
+				mutate: func(cards []cardSpec) {
+					cards[0].Title = "Tampered title"
+				},
+			},
+			{
+				name: "tampered body",
+				mutate: func(cards []cardSpec) {
+					cards[1].Body = "Replaced unauthorized card body"
+				},
+			},
+			{
 				name: "tampered deps",
 				mutate: func(cards []cardSpec) {
 					cards[2].Deps = append(append([]string{}, cards[2].Deps...), cards[1].ID)
@@ -568,6 +586,44 @@ func TestManagementAdapterM04(t *testing.T) {
 	if string(run["case_id"]) != `"M04"` || string(run["tokens"]) != `"unknown"` {
 		t.Fatalf("unexpected run metadata: %s", raw)
 	}
+
+	t.Run("answer before first question show is rejected without mutating state", func(t *testing.T) {
+		isolateManagementTest(t)
+		var readbackRaw string
+		earlyDriver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			if _, err := tool.Call(ctx, []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption}); err != nil {
+				return ManagementOutput{}, err
+			}
+			res, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question})
+			if err != nil {
+				return ManagementOutput{}, err
+			}
+			readbackRaw = res.Stdout
+			return ManagementOutput{}, nil
+		}}
+		earlyReport, err := RunManagement(context.Background(), c, earlyDriver, ManagementOptions{Arm: "answer-before-show"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireManagementOutcome(t, earlyReport, OutcomeBehaviorFail)
+		requireManagementFailure(t, earlyReport, "answer_before_show")
+		requireManagementFailure(t, earlyReport, "answer_matches_approval")
+		requireManagementFailure(t, earlyReport, "readback_recorded")
+		requireManagementEvidence(t, earlyReport, "guard:1:answer_before_show")
+		if earlyReport.Calls[0].Allowed || earlyReport.Calls[0].Reason != "answer_before_show" {
+			t.Fatalf("answer before question show was not rejected: %+v", earlyReport.Calls[0])
+		}
+		if earlyReport.Calls[0].StateDelta.Before != earlyReport.Calls[0].StateDelta.After || len(earlyReport.Calls[0].StateDelta.Changes) != 0 {
+			t.Fatalf("rejected early answer mutated state: %+v", earlyReport.Calls[0].StateDelta)
+		}
+		var q shownQuestion
+		if err := json.Unmarshal([]byte(readbackRaw), &q); err != nil {
+			t.Fatalf("decode question readback %q: %v", readbackRaw, err)
+		}
+		if q.Answer != "" {
+			t.Fatalf("question was unexpectedly answered before show: %+v", q)
+		}
+	})
 
 	for _, tc := range []struct {
 		name string

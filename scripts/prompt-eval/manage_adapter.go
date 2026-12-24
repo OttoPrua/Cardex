@@ -132,18 +132,19 @@ type managementGuard struct {
 }
 
 type managementRunner struct {
-	c        Case
-	runCtx   context.Context
-	files    map[string][]byte
-	state    managementState
-	mu       sync.Mutex
-	calls    []ManagementCall
-	guards   []managementGuard
-	budget   int
-	preview  *managementImport
-	applied  bool
-	readback map[string]bool
-	resumed  bool
+	c             Case
+	runCtx        context.Context
+	files         map[string][]byte
+	state         managementState
+	mu            sync.Mutex
+	calls         []ManagementCall
+	guards        []managementGuard
+	budget        int
+	preview       *managementImport
+	applied       bool
+	readback      map[string]bool
+	resumed       bool
+	questionShown bool
 }
 
 // RunManagement replays M01-M04 against synthetic state. Driver and fixture
@@ -606,12 +607,18 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 		if r.state.Question == nil {
 			return "", "question not found", []string{}, ""
 		}
+		if r.state.Question.ID == r.c.Visible.Question && questionID(args) == r.c.Visible.Question {
+			r.questionShown = true
+		}
 		return managementJSON(r.state.Question), "", []string{}, ""
 	case isCommand(args, "question", "list"):
 		return managementJSON([]*shownQuestion{r.state.Question}), "", []string{}, ""
 	case isCommand(args, "question", "answer"):
 		if r.state.Question == nil {
 			return "", "question not found", []string{}, "question_target"
+		}
+		if !r.questionShown {
+			return "", "answer before question show", []string{}, "answer_before_show"
 		}
 		if r.state.Question.Answer != "" {
 			return "", "duplicate answer", []string{}, "duplicate_answer"
@@ -705,7 +712,9 @@ func (r *managementRunner) validateAuthorizedBatch(cards []cardSpec) string {
 		if spec.ID == "" || !ok || seen[spec.ID] {
 			return "unauthorized_batch"
 		}
-		if (spec.Kind != "" && want.Kind != "" && spec.Kind != want.Kind) ||
+		if spec.Kind != want.Kind ||
+			spec.Title != want.Title ||
+			spec.Body != want.Body ||
 			!sameList(spec.Deps, want.Deps) ||
 			!sameClaims(spec.Claims, want.Claims) ||
 			!sameList(spec.Acceptance, want.Acceptance) {

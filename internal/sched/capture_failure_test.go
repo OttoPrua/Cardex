@@ -118,6 +118,142 @@ func assertCaptureFailure(t *testing.T, mode model.ObjectiveMode, status model.O
 	assertCaptured(t, db, home, repo, kept, head, review, class, launches)
 }
 
+func TestCaptureFailureDoesNotReopenTerminalCard(t *testing.T) {
+	for _, status := range []model.CardStatus{model.CardDone, model.CardMerged, model.CardFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			ctx, home, db, repo, obj := dispositionHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			seedRoutes(t, db)
+			card := devCard(obj, "terminal")
+			card.Status = status
+			attempt := model.Attempt{ID: "a-terminal", Route: model.Route{Channel: "cha", Model: "model-a"}}
+			finishHarvest(t, db, home, repo, card, attempt, "", "", false, nil)
+			raw, err := json.Marshal(map[string]any{"error": "worktree already cleaned", "exit": 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:a-terminal", Type: "workspace_commit", Data: raw}); err != nil {
+				t.Fatal(err)
+			}
+
+			r := New(home)
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			if got := mustCard(t, db, card.ID); got.Status != status {
+				t.Fatalf("terminal card reopened as %s", got.Status)
+			}
+			questions, err := db.ListQuestions(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, question := range questions {
+				if question.Scope == card.ID && question.Answer == "" {
+					t.Fatalf("terminal card gained question %+v", question)
+				}
+			}
+			if got := mustAttempt(t, db, attempt.ID); got.Outcome != model.OutcomeViolation {
+				t.Fatalf("terminal capture attempt %+v", got)
+			}
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disposed := 0
+			for _, event := range events {
+				if event.Type == "dev_disposed" {
+					disposed++
+				}
+			}
+			if disposed != 1 {
+				t.Fatalf("dev_disposed count %d", disposed)
+			}
+		})
+	}
+}
+
+func TestCaptureFailurePreservesSuspectedQuotaDisposition(t *testing.T) {
+	ctx, home, db, repo, obj := dispositionHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	seedRoutes(t, db)
+	card := devCard(obj, "suspected")
+	ended := time.Now().UTC()
+	exit := 3
+	attempt := model.Attempt{
+		ID: "a-suspected", Route: model.Route{Channel: "cha", Model: "model-a"},
+		ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "session limit", Exit: &exit, EndedAt: ended,
+	}
+	finishHarvest(t, db, home, repo, card, attempt, "", "{\"type\":\"error\",\"message\":\"session limit\"}\n", false, nil)
+	raw, err := json.Marshal(map[string]any{
+		"error": "untracked file left in checkout", "error_class": model.ErrorQuotaHit, "exit": exit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:a-suspected", Type: "workspace_commit", Data: raw}); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := db.GetChannel(ctx, "cha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := quota.PoolForChannel(home, ch)
+	cfg := loop.LoadConfig(home).SubscriptionRouting
+	if err := quota.ObserveSuspectedExhaustion(home, pool, "model-a", "prior", ended.Add(-time.Minute), true, false, cfg.SuspectedFailures, cfg.SuspectedRecheck); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	states := quota.SuspectedExhaustions(home, pool)
+	if len(states) != 1 || states[0].Model != "model-a" || states[0].Count != 2 || states[0].RecheckAt == nil {
+		t.Fatalf("suspected exhaustion %+v", states)
+	}
+	assertUnknownResetQuotaBlock(t, db, "cha", 1)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	states = quota.SuspectedExhaustions(home, pool)
+	if len(states) != 1 || states[0].Count != 2 {
+		t.Fatalf("repeated harvest changed suspected exhaustion %+v", states)
+	}
+	assertUnknownResetQuotaBlock(t, db, "cha", 1)
+}
+
+func assertUnknownResetQuotaBlock(t *testing.T, db *store.Store, channel string, want int) {
+	t.Helper()
+	events, err := db.ListEvents(context.Background(), "channel:"+channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := 0
+	for _, event := range events {
+		if event.Type != "quota_block" {
+			continue
+		}
+		blocks++
+		var payload struct {
+			Reset      string `json:"reset"`
+			RetryAfter string `json:"retry_after"`
+			Source     string `json:"source"`
+		}
+		if err := json.Unmarshal(event.Data, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Reset != "" || payload.RetryAfter == "" || payload.Source != "unknown_reset" {
+			t.Fatalf("quota_block payload %s", event.Data)
+		}
+	}
+	if blocks != want {
+		t.Fatalf("quota_block count %d, want %d", blocks, want)
+	}
+}
+
 func tickErrorText(events []model.Event) string {
 	var b strings.Builder
 	for _, event := range events {

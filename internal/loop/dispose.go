@@ -582,7 +582,11 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 	// A capture failure must reach the void question even when the host already
 	// stored a quota diagnostic. Other violations keep that host excerpt.
 	if res.Outcome == model.OutcomeViolation && strings.Contains(captureNote, "Candidate capture failed") {
+		hostExcerpt := strings.TrimSpace(attempt.ErrorExcerpt)
 		attempt.ErrorExcerpt = captureNote
+		if hostExcerpt != "" && hostExcerpt != captureNote {
+			attempt.ErrorExcerpt += "\nExecutor error: " + hostExcerpt
+		}
 	} else if captureNote != "" &&
 		!(attempt.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") != "") {
 		hostEx := strings.TrimSpace(attempt.ErrorExcerpt)

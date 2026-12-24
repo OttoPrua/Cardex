@@ -149,9 +149,9 @@ func (st *step) designIssueResult(attempt model.Attempt) string {
 }
 
 func (st *step) apply(card model.Card, attempt model.Attempt) error {
-	// A canceled card stays canceled: dispose the attempt and stop here, so a
+	// A terminal card stays terminal: dispose the attempt and stop here, so a
 	// late harvest never reroutes, retries, reworks, or opens a review for it.
-	if card.Status == model.CardCanceled {
+	if terminalCard(card.Status) {
 		if card.Kind == model.KindNormalize {
 			d := Deps{Store: st.db, WS: workspace.Git{}, Notify: notify.Stub{}}
 			if err := d.applyNormalize(st.ctx, st.snap.obj, card, attempt.ID, "", attempt.Outcome); err != nil {
@@ -204,6 +204,17 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 			}
 		}
 		if dec.Action == ActionVoid {
+			if attempt.ErrorClass == model.ErrorQuotaHit {
+				ch, ok := st.snap.channel(attempt.Route.Channel)
+				if !ok {
+					return fmt.Errorf("quota_hit channel %s missing", attempt.Route.Channel)
+				}
+				if ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "" {
+					if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
+						return err
+					}
+				}
+			}
 			if err := st.event("attempt:"+attempt.ID, "attempt_voided", map[string]string{
 				"branch": attempt.Branch,
 				"card":   card.ID,

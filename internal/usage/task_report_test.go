@@ -260,6 +260,72 @@ func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T
 		requireSeconds(t, "known completed zero-tool tests", got.Total.KnownTestSeconds, 0)
 		requireCoverage(t, "completed zero-tool tests", got.Total.TestCoverage, 1, 1, 100)
 	})
+	t.Run("truncated stream after completed test call stays unknown", func(t *testing.T) {
+		nonTerminal := &Receipt{
+			Version: UsageReceiptVersion, Coverage: CoveragePartial, Terminal: false, Input: n(10),
+		}
+		for _, tc := range []struct {
+			name    string
+			stream  string
+			receipt *Receipt
+		}{
+			{
+				name:    "codex item without end event or receipt",
+				stream:  `{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":2000}}`,
+				receipt: nil,
+			},
+			{
+				name:    "codex item with non-terminal receipt and no end event",
+				stream:  `{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":2000}}`,
+				receipt: nonTerminal,
+			},
+			{
+				name: "open thread with completed test call stays unknown even with terminal receipt",
+				stream: `{"type":"thread.started","thread_id":"th"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":2000}}`,
+				receipt: terminal(10, 1),
+			},
+			{
+				name: "activity after turn.completed stays unknown even with terminal receipt",
+				stream: `{"type":"thread.started","thread_id":"th"}` + "\n" +
+					`{"type":"turn.started"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./a","aggregated_output":"ok","duration_ms":1000}}` + "\n" +
+					`{"type":"turn.completed"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"t2","type":"command_execution","command":"go test ./b","aggregated_output":"ok","duration_ms":2000}}`,
+				receipt: terminal(10, 1),
+			},
+			{
+				name: "cursor completed test call without result event or terminal receipt",
+				stream: `{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."}}}}` + "\n" +
+					`{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."},"result":{"success":{"stdout":"ok\n","stderr":"","exitCode":0}}}},"duration_ms":1500}`,
+				receipt: nonTerminal,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SummarizeTasks(Graph{
+					Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+					Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: tc.receipt, ToolStream: tc.stream}},
+				})
+				if got.Total.TestSeconds != nil || got.Total.KnownTestSeconds != nil {
+					t.Fatalf("truncated stream reported test seconds: %+v", got.Total)
+				}
+				requireCoverage(t, tc.name, got.Total.TestCoverage, 0, 1, 0)
+			})
+		}
+	})
+	t.Run("completed stream with test call reports duration without terminal receipt", func(t *testing.T) {
+		stream := `{"type":"thread.started","thread_id":"th"}` + "\n" +
+			`{"type":"turn.started"}` + "\n" +
+			`{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":2500}}` + "\n" +
+			`{"type":"turn.completed"}`
+		got := SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{ID: "a", CardID: "dev", ToolStream: stream}},
+		})
+		requireSeconds(t, "completed stream test seconds", got.Total.TestSeconds, 2.5)
+		requireSeconds(t, "completed stream known test seconds", got.Total.KnownTestSeconds, 2.5)
+		requireCoverage(t, "completed stream test coverage", got.Total.TestCoverage, 1, 1, 100)
+	})
 }
 
 func TestTaskReportPerAttemptReviewPinAndLegacyCompatibility(t *testing.T) {

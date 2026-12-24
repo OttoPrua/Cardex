@@ -304,6 +304,7 @@ type toolParser struct {
 	inTurn           bool
 	openThread       bool
 	sawEnd           bool
+	afterEnd         bool
 	byID             map[string]*callState
 	order            []*callState
 	pending          map[string][]*callState
@@ -324,23 +325,35 @@ func (p *toolParser) once(raw []byte) bool {
 	return true
 }
 
+func (p *toolParser) markProtocol() {
+	p.protocol = true
+	if p.sawTurn || p.sawEnd {
+		p.afterEnd = true
+	}
+}
+
 func (p *toolParser) event(doc map[string]json.RawMessage, raw []byte) {
 	kind := jsonString(doc["type"])
 	switch kind {
 	case "thread.started":
-		p.protocol = true
+		p.markProtocol()
 		p.openThread = true
 	case "turn.started":
-		p.protocol = true
+		p.markProtocol()
 		p.inTurn = true
 	case "turn.completed":
 		p.protocol = true
 		p.inTurn = false
 		p.openThread = false
+		p.afterEnd = false
 		if p.turnCount < math.MaxInt64 {
 			p.turnCount++
 		}
 		p.sawTurn = true
+	case "turn.failed":
+		if p.sawTurn || p.sawEnd {
+			p.afterEnd = true
+		}
 	case "item.started", "item.completed":
 		if !p.once(raw) {
 			return
@@ -360,6 +373,7 @@ func (p *toolParser) event(doc map[string]json.RawMessage, raw []byte) {
 		p.sawEnd = true
 		p.inTurn = false
 		p.openThread = false
+		p.afterEnd = false
 		if n, ok := jsonInt(doc["num_turns"]); ok {
 			if !p.numTurnsSet {
 				p.numTurns = cloneInt(n)
@@ -383,11 +397,11 @@ func (p *toolParser) codexItem(kind string, raw json.RawMessage) {
 	switch itemType {
 	case "", "agent_message", "reasoning", "error", "plan", "message":
 		if itemType != "" {
-			p.protocol = true
+			p.markProtocol()
 		}
 		return
 	}
-	p.protocol = true
+	p.markProtocol()
 	cat, cmd := itemCategory(itemType, item)
 	if cat == catShell {
 		if cmd == "" {
@@ -431,7 +445,7 @@ func (p *toolParser) cursorTool(doc map[string]json.RawMessage) {
 	if json.Unmarshal(raw, &tool) != nil || len(tool) != 1 {
 		return
 	}
-	p.protocol = true
+	p.markProtocol()
 	var name string
 	var bodyRaw json.RawMessage
 	for key, value := range tool {
@@ -497,7 +511,7 @@ func (p *toolParser) contentMessage(raw json.RawMessage) {
 	if json.Unmarshal(content, &blocks) != nil {
 		return
 	}
-	p.protocol = true
+	p.markProtocol()
 	for _, block := range blocks {
 		if len(block) == 0 || block[0] != '{' {
 			continue
@@ -771,7 +785,8 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 		}
 		out.UnclassifiedBPS = cloneInt(other * 10000 / calls)
 	}
-	out.streamCompleted = (p.sawTurn || p.sawEnd) && !p.inTurn && !p.openThread
+	out.streamCompleted = (p.sawTurn || p.sawEnd) && !p.inTurn && !p.openThread && !p.afterEnd
+	out.streamUnclosed = p.inTurn || p.openThread || p.afterEnd
 	out.interrupted = p.inTurn || (calls == 0 && (p.openThread || (!p.sawTurn && !p.sawEnd)))
 	if all.missing || out.Overflow || out.interrupted {
 		out.Coverage = CoveragePartial

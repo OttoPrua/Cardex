@@ -374,6 +374,7 @@ type ToolReport struct {
 	Manager                ManagerAttribution `json:"manager"`
 
 	streamCompleted bool
+	streamUnclosed  bool
 	interrupted     bool
 }
 

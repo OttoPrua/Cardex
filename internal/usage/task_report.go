@@ -104,11 +104,14 @@ func nonCacheOf(a AttemptView) *int64 {
 }
 
 func testDuration(a AttemptView) *int64 {
-	if a.Tools == nil || a.Tools.Coverage == CoverageUnknown || a.Tools.interrupted {
+	if a.Tools == nil || a.Tools.Coverage == CoverageUnknown || a.Tools.interrupted || a.Tools.streamUnclosed {
+		return nil
+	}
+	if !a.Terminal && !a.Tools.streamCompleted {
 		return nil
 	}
 	if a.Tools.Categories == nil || a.Tools.Categories.Test == nil || a.Tools.Categories.Test.Calls == 0 {
-		if a.Tools.Coverage != CoverageComplete || (!a.Terminal && !a.Tools.streamCompleted) {
+		if a.Tools.Coverage != CoverageComplete {
 			return nil
 		}
 		return cloneInt(0)

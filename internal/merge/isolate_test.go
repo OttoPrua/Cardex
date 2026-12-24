@@ -304,6 +304,48 @@ func TestCanceledMergedAsksOnceWithoutRevert(t *testing.T) {
 		}
 	})
 
+	t.Run("finalize after branch moved away from proposed", func(t *testing.T) {
+		db, repo := openFixture(t)
+		proj := seedProject(t, db, repo, "p", "true")
+		obj := seedObjective(t, db, repo, proj, "o", "main")
+		card := commitCard(t, db, repo, obj, "main", "c-moved", "a.txt", "shipped\n")
+		old, err := gitRev(repo, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := gitOut(ctx, repo, "commit-tree", old+"^{tree}", "-p", old, "-m", "external commit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := New(db)
+		if err := q.Enqueue(ctx, card.ID); err != nil {
+			t.Fatal(err)
+		}
+		q.afterUpdateRef = func(cardID, opID string) error {
+			if _, err := gitOut(ctx, repo, "update-ref", "refs/heads/main", other); err != nil {
+				return err
+			}
+			cur, err := db.GetCard(ctx, cardID)
+			if err != nil {
+				return err
+			}
+			cur.Status = model.CardCanceled
+			return db.UpdateCard(ctx, &cur)
+		}
+		if err := q.Step(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+		if questions := canceledAlertQuestions(t, db, obj, card.ID); len(questions) != 0 {
+			t.Fatalf("unexpected alert for commit absent from main: %+v", questions)
+		}
+		if head, err := gitRev(repo, "main"); err != nil || head != other {
+			t.Fatalf("finalize changed ref %s -> %s (%v)", other, head, err)
+		}
+		if open, err := q.openMergeIntents(ctx, card.ID); err != nil || len(open) != 0 {
+			t.Fatalf("open intents = %+v %v, want 0 after confirming absence", open, err)
+		}
+	})
+
 	t.Run("reconcile", func(t *testing.T) {
 		db, repo := openFixture(t)
 		proj := seedProject(t, db, repo, "p", "true")
@@ -474,7 +516,7 @@ func TestCanceledMergedAsksOnceWithoutRevert(t *testing.T) {
 		}
 	})
 
-	t.Run("reconcile retries after repo temporarily unreadable", func(t *testing.T) {
+	t.Run("finalize leaves intent for reconcile after repo temporarily unreadable", func(t *testing.T) {
 		db, repo := openFixture(t)
 		proj := seedProject(t, db, repo, "p", "true")
 		obj := seedObjective(t, db, repo, proj, "o", "main")
@@ -487,7 +529,19 @@ func TestCanceledMergedAsksOnceWithoutRevert(t *testing.T) {
 		if err := q.Enqueue(ctx, card.ID); err != nil {
 			t.Fatal(err)
 		}
+		offline := repo + ".offline"
+		t.Cleanup(func() {
+			if _, err := os.Stat(repo); os.IsNotExist(err) {
+				_ = os.Rename(offline, repo)
+			}
+		})
+		var moved string
 		q.afterUpdateRef = func(cardID, opID string) error {
+			var err error
+			moved, err = gitRev(repo, "main")
+			if err != nil {
+				return err
+			}
 			cur, err := db.GetCard(ctx, cardID)
 			if err != nil {
 				return err
@@ -496,26 +550,14 @@ func TestCanceledMergedAsksOnceWithoutRevert(t *testing.T) {
 			if err := db.UpdateCard(ctx, &cur); err != nil {
 				return err
 			}
-			return errors.New("crash after cancel")
+			return os.Rename(repo, offline)
 		}
-		if err := q.Step(ctx, obj); err == nil {
-			t.Fatal("expected crash")
+		if err := q.Step(ctx, obj); err == nil || !strings.Contains(err.Error(), "verify canceled merge") {
+			t.Fatalf("finalize error = %v, want verification error", err)
 		}
-		moved, err := gitRev(repo, "main")
-		if err != nil || moved == old {
-			t.Fatalf("integration ref = %s, old %s (%v)", moved, old, err)
+		if moved == "" || moved == old {
+			t.Fatalf("integration ref = %s, old %s", moved, old)
 		}
-
-		// Simulate the repository being temporarily unreadable on the first reconcile.
-		offline := repo + ".offline"
-		if err := os.Rename(repo, offline); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if _, err := os.Stat(repo); os.IsNotExist(err) {
-				_ = os.Rename(offline, repo)
-			}
-		})
 		if err := q.ReconcilePending(ctx); err == nil {
 			t.Fatal("expected reconcile error while repo unreadable")
 		}

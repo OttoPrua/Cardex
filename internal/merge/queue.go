@@ -747,11 +747,19 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		if newHead == oldHead {
 			return nil
 		}
-		// Finalize sees the ref already at the prepared commit. A cancel after
-		// that point stays canceled; the branch is not reverted.
+		observedSHA := newHead
 		if fresh.Status == model.CardCanceled {
-			if err := q.noteCanceledOnIntegration(ctx, fresh, branch, newHead); err != nil {
-				return err
+			// The ref may have moved externally since update-ref succeeded.
+			var refErr error
+			observedSHA, refErr = gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+			proposedOnRef, verifyErr := verifyProposedOnRef(ctx, repo, ref, oldHead, newHead, observedSHA, refErr)
+			if verifyErr != nil {
+				return fmt.Errorf("finalize %s (%s): verify canceled merge on %s: %w", fresh.ID, opID, ref, verifyErr)
+			}
+			if proposedOnRef {
+				if err := q.noteCanceledOnIntegration(ctx, fresh, branch, newHead); err != nil {
+					return err
+				}
 			}
 		}
 		return q.appendMergeReconciled(ctx, fresh.ID, mergeReconciledPayload{
@@ -760,7 +768,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 			Reason:         "card_status_changed_during_merge",
 			ExpectedOldSHA: oldHead,
 			ProposedSHA:    newHead,
-			ObservedSHA:    newHead,
+			ObservedSHA:    observedSHA,
 			CardStatus:     string(fresh.Status),
 			Ref:            ref,
 			Branch:         branch,

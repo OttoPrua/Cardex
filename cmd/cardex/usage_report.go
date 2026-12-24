@@ -17,6 +17,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/homeguard"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 	usagepkg "github.com/OttoPrua/Cardex/internal/usage"
@@ -119,8 +120,14 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		return graph, err
 	}
 	cardIDs := map[string]bool{}
+	cardsByID := map[string]model.Card{}
+	reviewCards := map[string]model.Card{}
 	for _, card := range cards {
 		cardIDs[card.ID] = true
+		cardsByID[card.ID] = card
+		if card.Kind == model.KindReview {
+			reviewCards[card.ID] = card
+		}
 		graph.Cards = append(graph.Cards, usagepkg.Card{
 			ID: card.ID, ObjectiveID: card.Objective, Kind: string(card.Kind),
 			Deps: append([]string(nil), card.Deps...), Status: string(card.Status),
@@ -135,49 +142,90 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 	if err != nil {
 		return graph, err
 	}
+	pins := map[string]*usageReviewPin{}
 	for _, attempt := range attempts {
-		if !usageAttemptInRange(attempt.StartedAt, since, until) {
+		_, isReview := reviewCards[attempt.Card]
+		inRange := usageAttemptInRange(attempt.StartedAt, since, until)
+		if !inRange && !isReview {
+			continue
+		}
+		events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+		if err != nil {
+			return graph, err
+		}
+		if isReview {
+			observeUsageReviewPins(pins, attempt.Card, events)
+		}
+		if !inRange {
 			continue
 		}
 		item := usagepkg.Attempt{
 			ID: attempt.ID, CardID: attempt.Card, Index: attempt.Index, Outcome: string(attempt.Outcome),
 			Legacy:               &usagepkg.LegacyUsage{Tokens: attempt.Usage.Tokens, Source: attempt.Usage.Source, Confidence: attempt.Usage.Confidence},
-			AcceptanceDurationMS: recordedAcceptanceDuration(home, attempt),
+			AcceptanceDurationMS: recordedAcceptanceDuration(home, attempt, cardsByID[attempt.Card]),
+			ToolStream:           string(readUsageAttemptFile(home, attempt, "output.log")),
 		}
 		if attempt.StrictComparison() {
 			item.Evidence = usagepkg.EvidenceStrict
 		}
-		receipt, ok, err := usageAttemptReceipt(ctx, db, attempt.ID)
-		if err != nil {
-			return graph, err
-		}
+		receipt, ok := usageReceiptFromEvents(events)
 		if ok {
 			converted := runner.ReceiptFromUsage(receipt)
 			item.Receipt = &converted
 		}
 		graph.Attempts = append(graph.Attempts, item)
 	}
-	binds, err := db.ListEventsByTypes(ctx, "loop.review_bind")
+	binds, err := db.ListEventsByTypes(ctx, "loop.review_bind", "review_planned", "review_reused", "review_escalated")
 	if err != nil {
 		return graph, err
 	}
 	for _, event := range binds {
-		reviewID := strings.TrimPrefix(event.Entity, "card:")
-		if reviewID == event.Entity || !cardIDs[reviewID] {
+		if event.Type == "loop.review_bind" {
+			reviewID := strings.TrimPrefix(event.Entity, "card:")
+			if reviewID == event.Entity || !cardIDs[reviewID] {
+				continue
+			}
+			var note struct {
+				Design        string `json:"design"`
+				SubjectCardID string `json:"subject_card_id"`
+			}
+			if json.Unmarshal(event.Data, &note) != nil {
+				continue
+			}
+			subject := strings.TrimSpace(note.Design)
+			if subject == "" {
+				subject = strings.TrimSpace(note.SubjectCardID)
+			}
+			if subject != "" && cardIDs[subject] {
+				graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
+			}
 			continue
 		}
 		var note struct {
-			Design        string `json:"design"`
-			SubjectCardID string `json:"subject_card_id"`
+			Card   string `json:"card"`
+			Review string `json:"review"`
 		}
-		if json.Unmarshal(event.Data, &note) != nil {
+		subject := strings.TrimPrefix(event.Entity, "card:")
+		if subject == event.Entity || json.Unmarshal(event.Data, &note) != nil {
 			continue
 		}
-		subject := strings.TrimSpace(note.Design)
-		if subject == "" {
-			subject = strings.TrimSpace(note.SubjectCardID)
+		if note.Card != "" {
+			subject = strings.TrimSpace(note.Card)
 		}
-		if subject != "" && cardIDs[subject] {
+		reviewID := strings.TrimSpace(note.Review)
+		if _, ok := reviewCards[reviewID]; ok && event.Entity == "card:"+subject && cardIDs[subject] {
+			graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
+		}
+	}
+	for reviewID, card := range reviewCards {
+		if pin := pins[reviewID]; pin != nil && pin.seen {
+			if pin.valid && pin.have && !pin.standalone && cardIDs[pin.subject] {
+				graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: pin.subject})
+			}
+			continue
+		}
+		subject, _ := model.ReviewSubject(card)
+		if subject != "" && subject != reviewID && cardIDs[subject] {
 			graph.ReviewBinds = append(graph.ReviewBinds, usagepkg.ReviewBind{ReviewCardID: reviewID, SubjectCardID: subject})
 		}
 	}
@@ -197,11 +245,42 @@ func usageAttemptInRange(at time.Time, since, until *time.Time) bool {
 	return until == nil || at.Before(*until)
 }
 
-func usageAttemptReceipt(ctx context.Context, db *store.Store, attemptID string) (runner.UsageReceipt, bool, error) {
-	events, err := db.ListEvents(ctx, "attempt:"+attemptID)
-	if err != nil {
-		return runner.UsageReceipt{}, false, err
+type usageReviewPin struct {
+	seen       bool
+	have       bool
+	valid      bool
+	standalone bool
+	subject    string
+}
+
+func observeUsageReviewPins(pins map[string]*usageReviewPin, cardID string, events []model.Event) {
+	state := pins[cardID]
+	if state == nil {
+		state = &usageReviewPin{valid: true}
+		pins[cardID] = state
 	}
+	for _, event := range events {
+		if event.Type != model.ReviewSubjectEvent {
+			continue
+		}
+		state.seen = true
+		var pin model.PinnedReviewSubject
+		if json.Unmarshal(event.Data, &pin) != nil || strings.TrimSpace(pin.Subject) == "" {
+			state.valid = false
+			continue
+		}
+		pin.Subject = strings.TrimSpace(pin.Subject)
+		if state.have && (state.subject != pin.Subject || state.standalone != pin.Standalone) {
+			state.valid = false
+			continue
+		}
+		state.have = true
+		state.subject = pin.Subject
+		state.standalone = pin.Standalone
+	}
+}
+
+func usageReceiptFromEvents(events []model.Event) (runner.UsageReceipt, bool) {
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Type != "host_finish" && events[i].Type != "host_lost" {
 			continue
@@ -212,12 +291,27 @@ func usageAttemptReceipt(ctx context.Context, db *store.Store, attemptID string)
 		if json.Unmarshal(events[i].Data, &payload) != nil || payload.Receipt.Version == 0 && payload.Receipt.Source == "" && payload.Receipt.Total == nil {
 			continue
 		}
-		return payload.Receipt, true, nil
+		return payload.Receipt, true
 	}
-	return runner.UsageReceipt{}, false, nil
+	return runner.UsageReceipt{}, false
 }
 
-func recordedAcceptanceDuration(home string, attempt model.Attempt) *int64 {
+func readUsageAttemptFile(home string, attempt model.Attempt, name string) []byte {
+	if !cardSafeID(attempt.ID) {
+		return nil
+	}
+	path := filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), name)
+	body, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		body, err = os.ReadFile(filepath.Join(home, "attempts", attempt.ID, name))
+	}
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
+func recordedAcceptanceDuration(home string, attempt model.Attempt, card model.Card) *int64 {
 	if !cardSafeID(attempt.ID) {
 		return nil
 	}
@@ -230,15 +324,25 @@ func recordedAcceptanceDuration(home string, attempt model.Attempt) *int64 {
 		return nil
 	}
 	var summary struct {
-		Acceptance []struct {
+		Acceptance *[]struct {
 			DurationMS *int64 `json:"duration_ms"`
 		} `json:"acceptance"`
 	}
-	if json.Unmarshal(body, &summary) != nil || len(summary.Acceptance) == 0 {
+	if json.Unmarshal(body, &summary) != nil || summary.Acceptance == nil {
+		return nil
+	}
+	results := *summary.Acceptance
+	if len(results) == 0 {
+		if len(card.Acceptance) == 0 {
+			return new(int64)
+		}
+		return nil
+	}
+	if len(card.Acceptance) > 0 && len(results) != len(card.Acceptance) {
 		return nil
 	}
 	var total int64
-	for _, result := range summary.Acceptance {
+	for _, result := range results {
 		if result.DurationMS == nil || *result.DurationMS < 0 || *result.DurationMS > math.MaxInt64-total {
 			return nil
 		}

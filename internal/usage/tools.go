@@ -163,6 +163,7 @@ type catMerge struct {
 	bytes           fieldAcc
 	dur             int64
 	durSet          bool
+	durMissing      bool
 	durOverflow     bool
 	repeated        fieldAcc
 	repeatedMissing bool
@@ -212,6 +213,9 @@ func mergeStat(m *catMerge, st *ToolCategoryStat, source bool) {
 	if st.Calls > 0 && st.ResultBytes == nil {
 		m.bytes.missing = true
 	}
+	if st.Calls > 0 && st.DurationMS == nil {
+		m.durMissing = true
+	}
 	if st.DurationMS != nil && !m.durOverflow {
 		if *st.DurationMS > math.MaxInt64-m.dur {
 			m.durOverflow = true
@@ -240,7 +244,7 @@ func catsToStruct(m map[string]*catMerge, overflow bool) *ToolCategories {
 			st.KnownResultBytes = cloneIntPtr(cat.bytes.known)
 			st.ResultBytes = cat.bytes.full()
 		}
-		if cat.durSet && !cat.durOverflow && !overflow {
+		if cat.durSet && !cat.durMissing && !cat.durOverflow && !overflow {
 			st.DurationMS = cloneInt(cat.dur)
 		}
 		if name == catSource && !cat.repeatedMissing && !cat.repeated.overflow && !overflow {
@@ -694,7 +698,9 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 			b.bytes.missing = true
 			all.missing = true
 		}
-		if c.duration != nil && !c.durationConflict && !b.durOverflow {
+		if c.duration == nil || c.durationConflict {
+			b.durMissing = true
+		} else if !b.durOverflow {
 			if *c.duration > math.MaxInt64-b.dur {
 				b.durOverflow = true
 			} else {
@@ -720,7 +726,7 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 				st.KnownResultBytes = cloneIntPtr(b.bytes.known)
 				st.ResultBytes = b.bytes.full()
 			}
-			if b.durSet && !b.durOverflow && !out.Overflow {
+			if b.durSet && !b.durMissing && !b.durOverflow && !out.Overflow {
 				st.DurationMS = cloneInt(b.dur)
 			}
 			if name == catSource {
@@ -766,6 +772,7 @@ type categoryBuild struct {
 	bytes       fieldAcc
 	dur         int64
 	durSet      bool
+	durMissing  bool
 	durOverflow bool
 }
 

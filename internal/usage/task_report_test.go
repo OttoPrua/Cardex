@@ -123,6 +123,109 @@ func TestTaskReportCountsLegacyTotalOnce(t *testing.T) {
 	}
 }
 
+func TestTaskReportCumulativeSnapshotKeepsLegacyTotalUnknown(t *testing.T) {
+	receipt := terminal(140, 15)
+	receipt.Scope = ScopeCumulativeThreadLast
+	receipt.Total = n(265)
+	got := SummarizeTasks(Graph{
+		Cards: []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+		Attempts: []Attempt{{
+			ID: "cumulative", CardID: "dev", Receipt: receipt,
+			Legacy: &LegacyUsage{Tokens: 265, Source: "fixture", Confidence: 1},
+		}},
+	})
+	task := got.Total
+	if task.TotalTokens != nil || task.KnownTotalTokens != nil {
+		t.Fatalf("cumulative legacy total was counted: total=%v known=%v", task.TotalTokens, task.KnownTotalTokens)
+	}
+	requireCoverage(t, "cumulative tokens", task.TokenCoverage, 0, 1, 0)
+	requireInt(t, "snapshot input", task.Tokens.Input, 140)
+	requireInt(t, "snapshot non-cache", task.NonCacheTokens, 155)
+}
+
+func TestTaskReportNonCacheRequiresVerifiedTerminalReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Receipt)
+	}{
+		{name: "cache write", mutate: func(r *Receipt) { r.CacheWrite = n(0) }},
+		{name: "reasoning", mutate: func(r *Receipt) { r.Reasoning = n(0) }},
+		{name: "non-terminal", mutate: func(r *Receipt) { r.Terminal = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receipt := terminal(10, 1)
+			tc.mutate(receipt)
+			got := SummarizeTasks(Graph{
+				Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+				Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: receipt}},
+			})
+			if got.Total.NonCacheTokens != nil || got.Total.KnownNonCacheTokens != nil {
+				t.Fatalf("unverified non-cache total was reported: %+v", got.Total)
+			}
+			requireCoverage(t, "non-cache", got.Total.NonCacheCoverage, 0, 1, 0)
+		})
+	}
+}
+
+func TestTaskReportExcludesStrictAndSyntheticEvidence(t *testing.T) {
+	ordinary := taskAttempt("ordinary", "dev", 0, "passed", 10, 1, 1000, 1100)
+	strict := taskAttempt("strict", "dev", 1, "passed", 100, 10, 2000, 2200)
+	strict.Evidence = EvidenceStrict
+	synthetic := taskAttempt("synthetic", "dev", 2, "passed", 1000, 100, 4000, 4400)
+	synthetic.Evidence = EvidenceSynthetic
+	got := SummarizeTasks(Graph{
+		Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+		Attempts: []Attempt{ordinary, strict, synthetic},
+	})
+	task := got.Total
+	if task.AttemptCount != 1 {
+		t.Fatalf("ordinary attempt count=%d", task.AttemptCount)
+	}
+	requireInt(t, "ordinary total", task.TotalTokens, 11)
+	requireInt(t, "ordinary input", task.Tokens.Input, 10)
+	requireSeconds(t, "ordinary acceptance", task.AcceptanceSeconds, 1.1)
+	requireSeconds(t, "ordinary test", task.TestSeconds, 1)
+	requireCoverage(t, "ordinary tokens", task.TokenCoverage, 1, 1, 100)
+	requireCoverage(t, "ordinary tests", task.TestCoverage, 1, 1, 100)
+}
+
+func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T) {
+	t.Run("no test calls", func(t *testing.T) {
+		stream := `{"type":"item.completed","item":{"id":"status","type":"command_execution","command":"git status","aggregated_output":"clean","duration_ms":20}}`
+		got := SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: stream}},
+		})
+		requireSeconds(t, "zero tests", got.Total.TestSeconds, 0)
+		requireSeconds(t, "known zero tests", got.Total.KnownTestSeconds, 0)
+		requireCoverage(t, "zero tests", got.Total.TestCoverage, 1, 1, 100)
+	})
+	t.Run("one duration missing", func(t *testing.T) {
+		stream := `{"type":"item.completed","item":{"id":"one","type":"command_execution","command":"go test ./one","aggregated_output":"ok","duration_ms":20}}` + "\n" +
+			`{"type":"item.completed","item":{"id":"two","type":"command_execution","command":"go test ./two","aggregated_output":"ok"}}`
+		got := SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{{ID: "a", CardID: "dev", Receipt: terminal(10, 1), ToolStream: stream}},
+		})
+		if got.Total.TestSeconds != nil || got.Total.KnownTestSeconds != nil {
+			t.Fatalf("partial test durations were summed: %+v", got.Total)
+		}
+		requireCoverage(t, "partial tests", got.Total.TestCoverage, 0, 1, 0)
+	})
+}
+
+func TestTaskReportBlankAttemptIDsKeepAcceptanceSeparate(t *testing.T) {
+	got := SummarizeTasks(Graph{
+		Cards: []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+		Attempts: []Attempt{
+			{ID: "", CardID: "dev", Receipt: terminal(10, 1), AcceptanceDurationMS: n(100)},
+			{ID: "", CardID: "dev", Index: 1, Receipt: terminal(20, 2), AcceptanceDurationMS: n(200)},
+		},
+	})
+	requireSeconds(t, "blank-ID acceptance", got.Total.AcceptanceSeconds, 0.3)
+	requireCoverage(t, "blank-ID acceptance", got.Total.AcceptanceCoverage, 2, 2, 100)
+}
+
 func taskAttempt(id, card string, index int, outcome string, input, output int64, testMS, acceptanceMS int64) Attempt {
 	receipt := terminal(input, output)
 	stream := `{"type":"item.completed","item":{"id":"` + id + `","type":"command_execution","command":"go test ./...","aggregated_output":"ok","duration_ms":` + strconv.FormatInt(testMS, 10) + `}}`

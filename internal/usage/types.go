@@ -224,6 +224,8 @@ type AttemptView struct {
 	ReceiptTotal  *int64      `json:"receipt_total,omitempty"`
 	LegacyMatch   *bool       `json:"legacy_match,omitempty"`
 	Tools         *ToolReport `json:"tools,omitempty"`
+
+	acceptanceDurationMS *int64
 }
 
 // Root is one original task. Repair, review, and rebase cards in the chain

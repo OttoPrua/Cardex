@@ -282,14 +282,17 @@ type resolved struct {
 	Comparable   bool
 	Overflow     bool
 	Tools        *ToolReport
+
+	acceptanceDurationMS *int64
 }
 
 func resolveAttempt(a Attempt) resolved {
 	item := resolved{
-		ID:       strings.TrimSpace(a.ID),
-		Evidence: evidenceOf(a.Evidence),
-		Index:    a.Index,
-		Quality:  QualityUnknown,
+		ID:                   strings.TrimSpace(a.ID),
+		Evidence:             evidenceOf(a.Evidence),
+		Index:                a.Index,
+		Quality:              QualityUnknown,
+		acceptanceDurationMS: cloneIntPtr(a.AcceptanceDurationMS),
 	}
 	receipt, quality, cumulative, overflow := combineReadings(readingsOf(a))
 	item.Quality = quality
@@ -391,6 +394,7 @@ func clearTrusted(item *resolved) {
 	item.Comparable = false
 	item.Overflow = false
 	item.Tools = nil
+	item.acceptanceDurationMS = nil
 }
 
 func attemptEqual(a, b Attempt) bool {
@@ -1096,6 +1100,8 @@ func views(items []resolved) []AttemptView {
 			ReceiptTotal:  cloneIntPtr(item.ReceiptTotal),
 			LegacyMatch:   item.LegacyMatch,
 			Tools:         item.Tools,
+
+			acceptanceDurationMS: cloneIntPtr(item.acceptanceDurationMS),
 		}
 		out = append(out, view)
 	}

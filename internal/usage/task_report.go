@@ -1,9 +1,6 @@
 package usage
 
-import (
-	"math"
-	"strings"
-)
+import "math"
 
 // Coverage reports the attempts with usable evidence beside the total. Percent
 // is nil when there are no attempts.
@@ -55,22 +52,27 @@ type TaskReport struct {
 func SummarizeTasks(g Graph) TaskReport {
 	base := Summarize(g)
 	out := TaskReport{Tasks: []TaskUsage{}}
-	acceptance := acceptanceDurations(g.Attempts)
 	for _, root := range base.Roots {
-		if !root.Merged || root.AttemptCount == 0 {
+		if !root.Merged {
 			continue
 		}
 		task := TaskUsage{
-			ObjectiveID:  root.ObjectiveID,
-			RootCardID:   root.RootCardID,
-			AttemptCount: root.AttemptCount,
-			Tokens:       root.Tokens,
+			ObjectiveID: root.ObjectiveID,
+			RootCardID:  root.RootCardID,
+			Tokens:      root.Tokens,
 		}
 		for _, attempt := range root.Attempts {
+			if attempt.Evidence != EvidenceNormal {
+				continue
+			}
+			task.AttemptCount++
 			task.totalTokens.observe(totalTokenOf(attempt))
 			task.nonCache.observe(nonCacheOf(attempt))
-			task.acceptance.observe(acceptance.value(attempt.ID))
+			task.acceptance.observe(attempt.acceptanceDurationMS)
 			task.test.observe(testDuration(attempt))
+		}
+		if task.AttemptCount == 0 {
+			continue
 		}
 		task.setTotalTokens()
 		task.setNonCache()
@@ -92,7 +94,7 @@ func coverage(known, total int) Coverage {
 }
 
 func totalTokenOf(a AttemptView) *int64 {
-	if a.Quality != QualityPartial && a.Quality != QualityTerminal {
+	if a.Cumulative || a.Quality != QualityPartial && a.Quality != QualityTerminal {
 		return nil
 	}
 	if a.ReceiptTotal != nil {
@@ -102,7 +104,9 @@ func totalTokenOf(a AttemptView) *int64 {
 }
 
 func nonCacheOf(a AttemptView) *int64 {
-	if a.UncachedInput == nil || a.Output == nil || *a.Output > math.MaxInt64-*a.UncachedInput {
+	if (a.Quality != QualityPartial && a.Quality != QualityTerminal) || !a.Terminal ||
+		a.UncachedInput == nil || a.Output == nil || a.CacheWrite != nil || a.Reasoning != nil ||
+		*a.Output > math.MaxInt64-*a.UncachedInput {
 		return nil
 	}
 	n := *a.UncachedInput + *a.Output
@@ -110,10 +114,13 @@ func nonCacheOf(a AttemptView) *int64 {
 }
 
 func testDuration(a AttemptView) *int64 {
-	if a.Tools == nil || a.Tools.Categories == nil || a.Tools.Categories.Test == nil {
+	if a.Tools == nil || a.Tools.Coverage == CoverageUnknown {
 		return nil
 	}
-	return a.Tools.Categories.Test.DurationMS
+	if a.Tools.Categories == nil || a.Tools.Categories.Test == nil || a.Tools.Categories.Test.Calls == 0 {
+		return cloneInt(0)
+	}
+	return cloneIntPtr(a.Tools.Categories.Test.DurationMS)
 }
 
 type tokenSum struct {
@@ -284,28 +291,4 @@ func addTokenField(full, known **int64, otherFull, otherKnown *int64, overflow *
 		*full = nil
 		*known = nil
 	}
-}
-
-type durationLookup struct {
-	values    map[string]*int64
-	conflicts map[string]bool
-}
-
-func acceptanceDurations(attempts []Attempt) durationLookup {
-	out := durationLookup{values: map[string]*int64{}, conflicts: map[string]bool{}}
-	for _, attempt := range attempts {
-		id := strings.TrimSpace(attempt.ID)
-		if previous, ok := out.values[id]; ok && !intEqual(previous, attempt.AcceptanceDurationMS) {
-			out.conflicts[id] = true
-		}
-		out.values[id] = cloneIntPtr(attempt.AcceptanceDurationMS)
-	}
-	return out
-}
-
-func (l durationLookup) value(id string) *int64 {
-	if l.conflicts[id] {
-		return nil
-	}
-	return cloneIntPtr(l.values[id])
 }

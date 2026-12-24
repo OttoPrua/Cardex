@@ -761,7 +761,7 @@ func TestScenarioSwitchShapes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if blocked.Health != model.HealthOK || len(blocked.QuotaWindows) != 1 || blocked.QuotaWindows[0].Remaining != 0 || !blocked.QuotaWindows[0].ResetAt.Equal(reset) {
+		if blocked.Health != model.HealthOK || len(blocked.QuotaWindows) != 1 || !strings.Contains(blocked.LastError, reset.Format(time.RFC3339)) {
 			t.Fatalf("channel %+v", blocked)
 		}
 		led := quota.New()

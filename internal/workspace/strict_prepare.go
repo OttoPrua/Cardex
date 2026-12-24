@@ -167,9 +167,16 @@ func strictCheckedOutPath(ctx context.Context, repo, branch string, closed []str
 	if found == "" {
 		return "", nil
 	}
+	foundReal, foundErr := filepath.EvalSymlinks(found)
+	foundClean := filepath.Clean(found)
 	for _, allowed := range closed {
-		if filepath.Clean(allowed) == filepath.Clean(found) {
+		if filepath.Clean(allowed) == foundClean {
 			return found, nil
+		}
+		if foundErr == nil {
+			if allowedReal, err := filepath.EvalSymlinks(allowed); err == nil && filepath.Clean(allowedReal) == filepath.Clean(foundReal) {
+				return found, nil
+			}
 		}
 	}
 	return "", ErrStrictCheckoutOwned

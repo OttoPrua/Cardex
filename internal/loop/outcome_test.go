@@ -440,7 +440,7 @@ func TestDevStepOutcomeRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if blocked.Health != model.HealthOK || len(blocked.QuotaWindows) == 0 || blocked.QuotaWindows[0].Remaining != 0 || !blocked.QuotaWindows[0].ResetAt.Equal(reset) {
+		if blocked.Health != model.HealthOK || len(blocked.QuotaWindows) != len(a.QuotaWindows) || !strings.Contains(blocked.LastError, reset.Format(time.RFC3339Nano)) {
 			t.Fatalf("channel %+v", blocked)
 		}
 		led := quota.New()
@@ -482,7 +482,7 @@ func TestDevStepOutcomeRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if again.QuotaWindows[0].Remaining != 0 || f.mustCard("dev").Channel != b.ID || latestAuto(f, "dev") != routed || len(f.events("quota_block")) != 1 {
+		if again.Health != model.HealthOK || !strings.Contains(again.LastError, reset.Format(time.RFC3339Nano)) || f.mustCard("dev").Channel != b.ID || latestAuto(f, "dev") != routed || len(f.events("quota_block")) != 1 {
 			t.Fatal("second step changed the quota block")
 		}
 	})

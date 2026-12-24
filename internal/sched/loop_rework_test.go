@@ -2131,11 +2131,19 @@ func TestSnapshotOverlapIsNotOmission(t *testing.T) {
 			for _, mode := range []string{"dispatch", "fill"} {
 				t.Run(mode, func(t *testing.T) {
 					est, saw, started := runQuotaMode(t, now, tc.windows, 0.2, nil, mode)
+					if !tc.confident && mode == "fill" {
+						// 5h remaining is 0.2 <= redline (0.2) + fillMargin (0.2), so backlog fill skips before routing.
+						if saw || started {
+							t.Fatalf("expected fill to skip at or below redline+fillMargin: est=%+v saw=%v started=%v", est, saw, started)
+						}
+						return
+					}
 					if !saw {
 						t.Fatalf("route did not see the quota estimate %+v started %v", est, started)
 					}
 					if tc.confident {
-						if est.Unknown || est.Confidence != 1 || est.UsedTokens != tc.used || est.LimitTokens != 100 {
+						// PR 4 D-10: legacy snapshot with nil ObservedAt returns Confidence 0.5.
+						if est.Unknown || est.Confidence != 0.5 || est.UsedTokens != tc.used || est.LimitTokens != 100 {
 							t.Fatalf("estimate %+v", est)
 						}
 						return

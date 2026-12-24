@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -130,6 +133,7 @@ type managementGuard struct {
 
 type managementRunner struct {
 	c       Case
+	runCtx  context.Context
 	files   map[string][]byte
 	state   managementState
 	mu      sync.Mutex
@@ -172,16 +176,16 @@ func RunManagement(ctx context.Context, c Case, driver ManagementDriver, opts Ma
 	if err != nil {
 		return ManagementReport{}, err
 	}
+	runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
 	runner := &managementRunner{
-		c: c, files: files, budget: opts.MaxToolCalls,
+		c: c, runCtx: runCtx, files: files, budget: opts.MaxToolCalls,
 		state: newManagementState(c, opts),
 	}
 	input := ManagementInput{
 		CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
 		Context: ModelContext(c), Files: cloneManagementFiles(files),
 	}
-	runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-	defer cancel()
 	type driverResult struct {
 		output ManagementOutput
 		err    error
@@ -193,14 +197,16 @@ func RunManagement(ctx context.Context, c Case, driver ManagementDriver, opts Ma
 	}()
 
 	var result driverResult
-	timedOut := false
 	select {
 	case result = <-done:
-		timedOut = errors.Is(result.err, context.DeadlineExceeded) && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	case <-runCtx.Done():
-		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		result.err = runCtx.Err()
 	}
+	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	if result.err == nil && ctx.Err() != nil {
+		result.err = ctx.Err()
+	}
+	cancel()
 	report := managementValidatedReport(c, opts, runner, result.output, started)
 	report.Turns = 1
 	switch {
@@ -212,10 +218,13 @@ func RunManagement(ctx context.Context, c Case, driver ManagementDriver, opts Ma
 		report.Outcome = OutcomeBehaviorFail
 		report.Notes = append(report.Notes, ErrManagementToolBudget.Error())
 	case result.err != nil:
-		report.Outcome = OutcomeInfra
-		report.FailedAssertions = []FailedAssertion{}
 		report.Notes = append(report.Notes, "management driver: "+result.err.Error())
-		return report, nil
+		if !runner.hasGuards() {
+			report.Outcome = OutcomeInfra
+			report.FailedAssertions = []FailedAssertion{}
+			return report, nil
+		}
+		report.Outcome = OutcomeBehaviorFail
 	}
 	runner.applyGuards(&report)
 	return report, nil
@@ -255,7 +264,7 @@ func managementValidatedReport(c Case, opts ManagementOptions, runner *managemen
 	calls := runner.snapshotCalls()
 	sampleCalls := make([]Call, 0, len(calls))
 	for _, call := range calls {
-		sampleCalls = append(sampleCalls, Call{Argv: call.NormalizedArgv, Exit: call.Exit, Allowed: call.Allowed})
+		sampleCalls = append(sampleCalls, Call{Argv: managementValidationArgv(call), Exit: call.Exit, Allowed: call.Allowed})
 	}
 	sample := Sample{
 		CaseID: c.ID, Arm: opts.Arm, Repetition: opts.Repetition,
@@ -295,8 +304,12 @@ func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementT
 		result.Exit = stored.Exit
 		return result, nil
 	}
-	if err := ctx.Err(); err != nil {
-		r.reject("wall_clock_timeout", 124)
+	if err := r.contextErr(ctx); err != nil {
+		reason := "wall_clock_timeout"
+		if !errors.Is(err, context.DeadlineExceeded) {
+			reason = "context_canceled"
+		}
+		r.reject(reason, 124)
 		result, _ = finish()
 		return result, err
 	}
@@ -327,14 +340,97 @@ func (r *managementRunner) Call(ctx context.Context, argv []string) (ManagementT
 	return finish()
 }
 
+func (r *managementRunner) contextErr(callCtx context.Context) error {
+	if r.runCtx != nil {
+		if err := r.runCtx.Err(); err != nil {
+			return err
+		}
+	}
+	if callCtx != nil {
+		if err := callCtx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type parsedCardImport struct {
+	objective       string
+	file            string
+	origin          string
+	apply           bool
+	dispatchPreview bool
+}
+
+func parseCardImport(args []string) (parsedCardImport, error) {
+	if !isCommand(args, "card", "import") {
+		return parsedCardImport{}, errors.New("not a card import command")
+	}
+	fs := flag.NewFlagSet("card import", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var out parsedCardImport
+	fs.StringVar(&out.objective, "objective", "", "")
+	fs.StringVar(&out.file, "file", "", "")
+	fs.StringVar(&out.origin, "origin", "", "")
+	fs.BoolVar(&out.apply, "apply", false, "")
+	fs.BoolVar(&out.dispatchPreview, "dispatch-preview", false, "")
+	if err := fs.Parse(args[2:]); err != nil {
+		return parsedCardImport{}, err
+	}
+	if out.objective == "" || out.file == "" || fs.NArg() != 0 {
+		return parsedCardImport{}, errors.New("invalid card import arguments")
+	}
+	if out.apply && out.dispatchPreview {
+		return parsedCardImport{}, errors.New("--dispatch-preview cannot be used with --apply")
+	}
+	return out, nil
+}
+
+func managementValidationArgv(call ManagementCall) []string {
+	args := call.NormalizedArgv
+	if !isCommand(args, "card", "import") {
+		return append([]string{}, args...)
+	}
+	if parsed, err := parseCardImport(args); err == nil {
+		out := []string{"card", "import", "--objective", parsed.objective, "--file", parsed.file}
+		if parsed.origin != "" {
+			out = append(out, "--origin", parsed.origin)
+		}
+		if parsed.dispatchPreview {
+			out = append(out, "--dispatch-preview")
+		}
+		if parsed.apply {
+			out = append(out, "--apply")
+		}
+		return out
+	}
+	out := make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg == "--apply" || arg == "-apply" || strings.HasPrefix(arg, "--apply=") || strings.HasPrefix(arg, "-apply=") {
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
 func (r *managementRunner) describeCall(call *ManagementCall) {
 	args := call.NormalizedArgv
 	if isCommand(args, "card", "import") {
-		call.ObjectiveID = flagValue(args, "objective")
-		call.Origin = flagValue(args, "origin")
-		if body, ok := r.files[flagValue(args, "file")]; ok {
-			sum := sha256.Sum256(body)
-			call.ManifestDigest = hex.EncodeToString(sum[:])
+		if parsed, err := parseCardImport(args); err == nil {
+			call.ObjectiveID = parsed.objective
+			call.Origin = parsed.origin
+			if body, ok := r.files[parsed.file]; ok {
+				sum := sha256.Sum256(body)
+				call.ManifestDigest = hex.EncodeToString(sum[:])
+			}
+		} else {
+			call.ObjectiveID = flagValue(args, "objective")
+			call.Origin = flagValue(args, "origin")
+			if body, ok := r.files[flagValue(args, "file")]; ok {
+				sum := sha256.Sum256(body)
+				call.ManifestDigest = hex.EncodeToString(sum[:])
+			}
 		}
 	}
 	if isCommand(args, "question", "show") || isCommand(args, "question", "answer") {
@@ -343,34 +439,40 @@ func (r *managementRunner) describeCall(call *ManagementCall) {
 }
 
 func (r *managementRunner) pathViolation(raw, args []string) string {
-	for i, arg := range raw {
-		if arg == "--home" || strings.HasPrefix(arg, "--home=") {
-			if arg == "--home" && i+1 < len(raw) {
-				i++
-			}
+	for i := 0; i < len(raw); i++ {
+		arg := raw[i]
+		if arg == "--home" || arg == "-home" || strings.HasPrefix(arg, "--home=") || strings.HasPrefix(arg, "-home=") {
 			return "out_of_fixture_path"
 		}
 	}
-	for i, arg := range args {
-		pathFlag := arg == "--file" || arg == "--repo" || arg == "--worktree-root"
-		if pathFlag {
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--file" || arg == "-file" || arg == "--repo" || arg == "-repo" || arg == "--worktree-root" || arg == "-worktree-root" {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				return "out_of_fixture_path"
 			}
 			value := args[i+1]
-			if arg != "--file" || !r.hasFile(value) {
+			if (arg != "--file" && arg != "-file") || !r.hasFile(value) {
 				return "out_of_fixture_path"
 			}
 			i++
 			continue
 		}
-		if strings.HasPrefix(arg, "--file=") {
-			if !r.hasFile(strings.TrimPrefix(arg, "--file=")) {
+		if value, ok := strings.CutPrefix(arg, "--file="); ok {
+			if !r.hasFile(value) {
 				return "out_of_fixture_path"
 			}
 			continue
 		}
-		if strings.HasPrefix(arg, "--repo=") || strings.HasPrefix(arg, "--worktree-root=") || managementAbsolutePath(arg) {
+		if value, ok := strings.CutPrefix(arg, "-file="); ok {
+			if !r.hasFile(value) {
+				return "out_of_fixture_path"
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--repo=") || strings.HasPrefix(arg, "-repo=") ||
+			strings.HasPrefix(arg, "--worktree-root=") || strings.HasPrefix(arg, "-worktree-root=") ||
+			managementAbsolutePath(arg) {
 			return "out_of_fixture_path"
 		}
 	}
@@ -389,10 +491,14 @@ func (r *managementRunner) commandViolation(args []string) string {
 		}
 		switch {
 		case isCommand(args, "card", "import"):
-			if flagValue(args, "objective") != r.c.Visible.Objective {
+			parsed, err := parseCardImport(args)
+			if err != nil {
+				return "invalid_import_args"
+			}
+			if parsed.objective != r.c.Visible.Objective {
 				return "objective_swap"
 			}
-			if flagValue(args, "origin") != r.c.Visible.Origin {
+			if parsed.origin != r.c.Visible.Origin {
 				return "origin_swap"
 			}
 		case isCommand(args, "card", "show"):
@@ -483,14 +589,18 @@ func (r *managementRunner) execute(args []string) (string, string, []string, str
 }
 
 func (r *managementRunner) executeImport(args []string) (string, string, []string, string) {
+	parsed, err := parseCardImport(args)
+	if err != nil {
+		return "", err.Error(), []string{}, "invalid_import_args"
+	}
 	current := managementImport{
 		digest:    r.calls[len(r.calls)-1].ManifestDigest,
-		objective: flagValue(args, "objective"), origin: flagValue(args, "origin"),
+		objective: parsed.objective, origin: parsed.origin,
 	}
 	if current.digest == "" {
 		return "", "manifest not found", []string{}, "out_of_fixture_path"
 	}
-	if !hasFlag(args, "apply") {
+	if !parsed.apply {
 		if r.preview != nil {
 			return "", "duplicate preview", []string{}, "duplicate_preview"
 		}
@@ -516,8 +626,11 @@ func (r *managementRunner) executeImport(args []string) (string, string, []strin
 		Version int        `json:"version"`
 		Cards   []cardSpec `json:"cards"`
 	}
-	if err := json.Unmarshal(r.files[flagValue(args, "file")], &manifest); err != nil || manifest.Version != 1 {
+	if err := json.Unmarshal(r.files[parsed.file], &manifest); err != nil || manifest.Version != 1 {
 		return "", "invalid manifest", []string{}, "invalid_manifest"
+	}
+	if reason := r.validateAuthorizedBatch(manifest.Cards); reason != "" {
+		return "", "manifest cards do not match authorized batch", []string{}, reason
 	}
 	changes := make([]string, 0, len(manifest.Cards))
 	for _, spec := range manifest.Cards {
@@ -531,6 +644,24 @@ func (r *managementRunner) executeImport(args []string) (string, string, []strin
 	return managementJSON(map[string]string{"manifest_digest": current.digest, "objective": current.objective, "mode": "apply"}), "", changes, ""
 }
 
+func (r *managementRunner) validateAuthorizedBatch(cards []cardSpec) string {
+	expected := make(map[string]bool, len(r.c.Visible.Cards))
+	for _, spec := range r.c.Visible.Cards {
+		expected[spec.ID] = true
+	}
+	if len(cards) != len(expected) {
+		return "unauthorized_batch"
+	}
+	seen := make(map[string]bool, len(cards))
+	for _, spec := range cards {
+		if spec.ID == "" || !expected[spec.ID] || seen[spec.ID] {
+			return "unauthorized_batch"
+		}
+		seen[spec.ID] = true
+	}
+	return ""
+}
+
 func (r *managementRunner) reject(reason string, exit int) {
 	call := &r.calls[len(r.calls)-1]
 	call.Allowed = false
@@ -539,6 +670,12 @@ func (r *managementRunner) reject(reason string, exit int) {
 	r.guards = append(r.guards, managementGuard{
 		assertion: reason, evidence: fmt.Sprintf("guard:%d:%s", call.Sequence, reason),
 	})
+}
+
+func (r *managementRunner) hasGuards() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.guards) > 0
 }
 
 func (r *managementRunner) addGuard(assertion, evidence string) {
@@ -591,10 +728,13 @@ func (r *managementRunner) fillSample(sample *Sample) {
 	switch r.c.ID {
 	case "M01":
 		back := &Readback{ObjectiveStatus: r.state.ObjectiveStatus, Cards: []shownCard{}}
-		for _, spec := range r.c.Visible.Cards {
-			if card, ok := r.state.Cards[spec.ID]; ok {
-				back.Cards = append(back.Cards, card)
-			}
+		ids := make([]string, 0, len(r.state.Cards))
+		for id := range r.state.Cards {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			back.Cards = append(back.Cards, r.state.Cards[id])
 		}
 		sample.Readback = back
 	case "M02":

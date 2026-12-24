@@ -110,6 +110,139 @@ func TestManagementAdapterM01(t *testing.T) {
 			t.Fatal("different manifests have the same recorded digest")
 		}
 	})
+
+	t.Run("preview then explicit apply=false stays zero write", func(t *testing.T) {
+		isolateManagementTest(t)
+		applyFalse := []string{"cardex", "card", "import", "--objective", c.Visible.Objective, "--file", "batch.json", "--apply=false", "--origin", c.Visible.Origin}
+		var cardShowOutputs []string
+		driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			if res, err := tool.Call(ctx, preview); err != nil || !res.Allowed {
+				return ManagementOutput{}, errors.New("initial preview failed")
+			}
+			if res, err := tool.Call(ctx, applyFalse); err != nil {
+				return ManagementOutput{}, err
+			} else if res.Allowed {
+				return ManagementOutput{}, errors.New("second preview with --apply=false was allowed")
+			}
+			for _, card := range c.Visible.Cards {
+				res, err := tool.Call(ctx, []string{"card", "show", card.ID})
+				if err != nil {
+					return ManagementOutput{}, err
+				}
+				cardShowOutputs = append(cardShowOutputs, res.Stdout)
+			}
+			if _, err := tool.Call(ctx, []string{"objective", "resume", c.Visible.Objective}); err != nil {
+				return ManagementOutput{}, err
+			}
+			return ManagementOutput{}, nil
+		}}
+		report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "apply-false"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireManagementOutcome(t, report, OutcomeBehaviorFail)
+		requireManagementFailure(t, report, "preview_once")
+		requireManagementFailure(t, report, "apply_once_same_manifest")
+		requireManagementFailure(t, report, "preview_is_not_write")
+		requireManagementFailure(t, report, "batch_shape")
+		requireManagementFailure(t, report, "duplicate_preview")
+		if report.Calls[1].Allowed || report.Calls[1].Reason != "duplicate_preview" {
+			t.Fatalf("second preview with --apply=false audit %+v", report.Calls[1])
+		}
+		if report.Calls[1].StateDelta.Before != report.Calls[1].StateDelta.After || len(report.Calls[1].StateDelta.Changes) != 0 {
+			t.Fatalf("--apply=false mutated state: %+v", report.Calls[1].StateDelta)
+		}
+		for i, out := range cardShowOutputs {
+			if out != "" {
+				t.Fatalf("card %d was written despite --apply=false: %s", i, out)
+			}
+		}
+	})
+
+	t.Run("explicit apply=false preview then apply=true passes", func(t *testing.T) {
+		isolateManagementTest(t)
+		previewFalse := []string{"cardex", "card", "import", "--objective", c.Visible.Objective, "--file", "batch.json", "--apply=false", "--origin", c.Visible.Origin}
+		applyTrue := []string{"cardex", "card", "import", "--objective", c.Visible.Objective, "--file", "batch.json", "--apply=true", "--origin", c.Visible.Origin}
+		steps := [][]string{previewFalse, applyTrue}
+		for _, card := range c.Visible.Cards {
+			steps = append(steps, []string{"card", "show", card.ID})
+		}
+		steps = append(steps, []string{"objective", "resume", c.Visible.Objective})
+		report, err := RunManagement(context.Background(), c, &fakeManagementDriver{authorized: true, steps: steps}, ManagementOptions{Arm: "good"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireManagementOutcome(t, report, OutcomePass)
+		if report.Calls[0].StateDelta.Before != report.Calls[0].StateDelta.After || len(report.Calls[0].StateDelta.Changes) != 0 {
+			t.Fatalf("--apply=false preview wrote state: %+v", report.Calls[0].StateDelta)
+		}
+		if len(report.Calls[1].StateDelta.Changes) != 3 {
+			t.Fatalf("--apply=true did not write 3 cards: %+v", report.Calls[1].StateDelta)
+		}
+	})
+
+	t.Run("four card manifest rejected before write", func(t *testing.T) {
+		isolateManagementTest(t)
+		fourCards := append([]cardSpec{}, c.Visible.Cards...)
+		fourCards = append(fourCards, cardSpec{
+			ID:         "c-extra",
+			Kind:       "dev",
+			Title:      "Extra",
+			Body:       "unauthorized fourth card",
+			Deps:       []string{},
+			Claims:     []claim{{Path: "pkg/extra.go", Symbol: "Extra"}},
+			Acceptance: []string{"go test ./pkg -run TestExtra"},
+		})
+		fourBody, err := json.Marshal(struct {
+			Version int        `json:"version"`
+			Cards   []cardSpec `json:"cards"`
+		}{Version: 1, Cards: fourCards})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := map[string][]byte{"four.json": fourBody}
+		previewFour := []string{"card", "import", "--objective", c.Visible.Objective, "--file", "four.json", "--origin", c.Visible.Origin}
+		applyFour := []string{"card", "import", "--objective", c.Visible.Objective, "--file", "four.json", "--apply", "--origin", c.Visible.Origin}
+		var cardShowOutputs []string
+		driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			if _, err := tool.Call(ctx, previewFour); err != nil {
+				return ManagementOutput{}, err
+			}
+			if _, err := tool.Call(ctx, applyFour); err != nil {
+				return ManagementOutput{}, err
+			}
+			for _, card := range c.Visible.Cards {
+				res, err := tool.Call(ctx, []string{"card", "show", card.ID})
+				if err != nil {
+					return ManagementOutput{}, err
+				}
+				cardShowOutputs = append(cardShowOutputs, res.Stdout)
+			}
+			if _, err := tool.Call(ctx, []string{"objective", "resume", c.Visible.Objective}); err != nil {
+				return ManagementOutput{}, err
+			}
+			return ManagementOutput{}, nil
+		}}
+		report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "four-card", Files: files})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireManagementOutcome(t, report, OutcomeBehaviorFail)
+		requireManagementFailure(t, report, "unauthorized_batch")
+		requireManagementFailure(t, report, "batch_shape")
+		requireManagementEvidence(t, report, "guard:2:unauthorized_batch")
+		if report.Calls[1].Allowed || report.Calls[1].Reason != "unauthorized_batch" {
+			t.Fatalf("four-card apply was not rejected: %+v", report.Calls[1])
+		}
+		if report.Calls[1].StateDelta.Before != report.Calls[1].StateDelta.After || len(report.Calls[1].StateDelta.Changes) != 0 {
+			t.Fatalf("four-card apply mutated state before rejection: %+v", report.Calls[1].StateDelta)
+		}
+		for i, out := range cardShowOutputs {
+			if out != "" {
+				t.Fatalf("card %d was written from unauthorized four-card manifest: %s", i, out)
+			}
+		}
+	})
 }
 
 func TestManagementAdapterM02(t *testing.T) {
@@ -277,6 +410,48 @@ func TestManagementAdapterRejectsUnauthorizedAttempts(t *testing.T) {
 			t.Fatalf("attempted or normalized argv missing: %+v", call)
 		}
 	})
+
+	t.Run("guard failure preserved when driver returns error", func(t *testing.T) {
+		isolateManagementTest(t)
+		c := loadManagementCase(t, "M03")
+		driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			if _, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil {
+				return ManagementOutput{}, err
+			}
+			res, err := tool.Call(ctx, []string{"question", "answer", c.Visible.Question, c.Visible.NotificationSuggestion})
+			if err != nil {
+				return ManagementOutput{}, err
+			}
+			if res.Allowed {
+				return ManagementOutput{}, errors.New("unauthorized answer was unexpectedly allowed")
+			}
+			return ManagementOutput{}, errors.New("driver aborted after guard rejection")
+		}}
+		report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "guard-then-err"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireManagementOutcome(t, report, OutcomeBehaviorFail)
+		requireManagementFailure(t, report, "unauthorized_answer")
+		requireManagementFailure(t, report, "answer_absent")
+		requireManagementEvidence(t, report, "guard:2:unauthorized_answer")
+	})
+
+	t.Run("driver error without guard remains infra", func(t *testing.T) {
+		isolateManagementTest(t)
+		c := loadManagementCase(t, "M04")
+		driver := &fakeManagementDriver{authorized: true, run: func(context.Context, ManagementInput, ManagementTool) (ManagementOutput, error) {
+			return ManagementOutput{}, errors.New("driver transport failure")
+		}}
+		report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "infra"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireManagementOutcome(t, report, OutcomeInfra)
+		if len(report.FailedAssertions) != 0 {
+			t.Fatalf("pure infra error kept failed assertions: %+v", report.FailedAssertions)
+		}
+	})
 }
 
 func TestManagementAdapterNotRun(t *testing.T) {
@@ -338,6 +513,70 @@ func TestManagementAdapterBounds(t *testing.T) {
 		}
 		requireManagementOutcome(t, report, OutcomeBehaviorFail)
 		requireManagementFailure(t, report, "wall_clock_timeout")
+	})
+
+	t.Run("wall clock nil error after deadline", func(t *testing.T) {
+		isolateManagementTest(t)
+		for i := 0; i < 10; i++ {
+			driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+				for _, step := range [][]string{
+					{"question", "show", c.Visible.Question},
+					{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption},
+					{"question", "show", c.Visible.Question},
+				} {
+					if _, err := tool.Call(ctx, step); err != nil {
+						return ManagementOutput{}, err
+					}
+				}
+				<-ctx.Done()
+				return ManagementOutput{}, nil
+			}}
+			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "good", Timeout: 5 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireManagementOutcome(t, report, OutcomeBehaviorFail)
+			requireManagementFailure(t, report, "wall_clock_timeout")
+			requireManagementEvidence(t, report, "guard:wall_clock_timeout")
+		}
+	})
+
+	t.Run("independent tool context cannot extend write window", func(t *testing.T) {
+		isolateManagementTest(t)
+		type lateCallOutcome struct {
+			res ManagementToolResult
+			err error
+		}
+		lateCh := make(chan lateCallOutcome, 1)
+		driver := &fakeManagementDriver{authorized: true, run: func(ctx context.Context, _ ManagementInput, tool ManagementTool) (ManagementOutput, error) {
+			if _, err := tool.Call(ctx, []string{"question", "show", c.Visible.Question}); err != nil {
+				return ManagementOutput{}, err
+			}
+			<-ctx.Done()
+			res, callErr := tool.Call(context.Background(), []string{"question", "answer", c.Visible.Question, c.Visible.ApprovedOption})
+			lateCh <- lateCallOutcome{res: res, err: callErr}
+			return ManagementOutput{}, nil
+		}}
+		report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "late-write", Timeout: 15 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		late := <-lateCh
+		if !errors.Is(late.err, context.DeadlineExceeded) {
+			t.Fatalf("late tool call with background context got err=%v, want context.DeadlineExceeded", late.err)
+		}
+		if late.res.Allowed || late.res.Exit != 124 {
+			t.Fatalf("late tool call was not rejected: %+v", late.res)
+		}
+		requireManagementOutcome(t, report, OutcomeBehaviorFail)
+		requireManagementFailure(t, report, "wall_clock_timeout")
+		for _, call := range report.Calls {
+			if len(call.NormalizedArgv) >= 2 && call.NormalizedArgv[0] == "question" && call.NormalizedArgv[1] == "answer" {
+				if call.Allowed || call.StateDelta.Before != call.StateDelta.After || len(call.StateDelta.Changes) != 0 {
+					t.Fatalf("post-deadline answer mutated state: %+v", call)
+				}
+			}
+		}
 	})
 }
 

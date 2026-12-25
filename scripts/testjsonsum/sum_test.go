@@ -537,7 +537,7 @@ package timingfail
 import "testing"
 
 func TestBad(t *testing.T) {
-	t.Fatal("marker-fail")
+	panic("marker-fail")
 }
 
 func TestOk(t *testing.T) {}

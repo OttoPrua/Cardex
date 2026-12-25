@@ -337,8 +337,18 @@ func failoverBalanceTier(row store.BalanceAttemptRow) model.Tier {
 	if row.RouteReason.ActualTier.Valid() && row.RouteReason.ActualTier != model.TierNone {
 		return row.RouteReason.ActualTier
 	}
-	if row.RouteReason.Dispatch != nil && row.RouteReason.Dispatch.ActualTier.Valid() && row.RouteReason.Dispatch.ActualTier != model.TierNone {
-		return row.RouteReason.Dispatch.ActualTier
+	if dispatch := row.RouteReason.Dispatch; dispatch != nil {
+		if dispatch.ActualTier.Rank() > 0 {
+			return dispatch.ActualTier
+		}
+		reason := row.RouteReason
+		reason.Dispatch = nil
+		if selected := reason.SelectedTier(rt); selected.Rank() > 0 {
+			return selected
+		}
+		if dispatch.Tier.Rank() > 0 {
+			return dispatch.Tier
+		}
 	}
 	tier := row.Tier
 	if !tier.Valid() || tier == model.TierNone {

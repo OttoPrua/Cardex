@@ -456,8 +456,19 @@ func effectiveBalanceTier(card model.Card, rt model.Route, reason model.RouteRea
 	if reason.ActualTier.Valid() && reason.ActualTier != model.TierNone {
 		return reason.ActualTier
 	}
-	if reason.Dispatch != nil && reason.Dispatch.ActualTier.Valid() && reason.Dispatch.ActualTier != model.TierNone {
-		return reason.Dispatch.ActualTier
+	if dispatch := reason.Dispatch; dispatch != nil {
+		if dispatch.ActualTier.Rank() > 0 {
+			return dispatch.ActualTier
+		}
+		// The review floor can be unverified even when selection recorded
+		// the model's tier. Prefer that tier over the requested dispatch tier.
+		reason.Dispatch = nil
+		if selected := reason.SelectedTier(rt); selected.Rank() > 0 {
+			return selected
+		}
+		if dispatch.Tier.Rank() > 0 {
+			return dispatch.Tier
+		}
 	}
 	return effectiveRequestTier(card, model.TierNone)
 }

@@ -426,6 +426,7 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 		poolBlock  bool
 		single     bool
 		fullFirst  bool
+		autoRoute  bool
 		wantModel  string
 	}{
 		{name: "card channel switches at reserve", wantModel: "model-b"},
@@ -445,6 +446,12 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 		{name: "objective channel with pool block switches at reserve", pin: "objective", poolBlock: true, wantModel: "model-b"},
 		{name: "objective channel with pool block keeps first model", pin: "objective", poolBlock: true, wantModel: "model-a"},
 		{name: "objective channel with pool block refuses at reserve", pin: "objective", poolBlock: true, single: true},
+		{name: "automatic model on legacy channel switches at reserve", autoRoute: true, wantModel: "model-b"},
+		{name: "automatic model on legacy channel refuses at max inflight", autoRoute: true, single: true, fullFirst: true},
+		{name: "automatic model on manual channel switches at max inflight", pin: "manual", autoRoute: true, fullFirst: true, wantModel: "model-b"},
+		{name: "automatic model on manual channel refuses at reserve", pin: "manual", autoRoute: true, single: true},
+		{name: "automatic model on objective channel switches at reserve", pin: "objective", autoRoute: true, wantModel: "model-b"},
+		{name: "automatic model on objective channel refuses at max inflight", pin: "objective", autoRoute: true, single: true, fullFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, db, objID, nowPtr := subscriptionDispatch(t)
@@ -558,8 +565,26 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 					t.Fatal("fixture did not block the first model")
 				}
 			}
+			if tc.autoRoute {
+				card.Channel, card.Model = shared.ID, "model-a"
+			}
 			if err := db.CreateCard(ctx, &card); err != nil {
 				t.Fatal(err)
+			}
+			if tc.autoRoute {
+				userPin := shared.ID
+				if tc.pin == "objective" {
+					userPin = ""
+				}
+				data, err := json.Marshal(map[string]string{"channel": shared.ID, "model": card.Model, "pin": userPin})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.AppendEvent(ctx, &model.Event{
+					TS: now.Add(-time.Second), Entity: "card:" + card.ID, Type: "auto_route", Data: data,
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.pin == "internal" {
 				if err := db.AppendEvent(ctx, &model.Event{
@@ -589,6 +614,9 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.single {
+				if err := r.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
 				attempts, err := db.ListAttempts(ctx, card.ID)
 				if err != nil {
 					t.Fatal(err)
@@ -1509,6 +1537,92 @@ func TestLaunchRoutePinnedAndRetainedT1Admission(t *testing.T) {
 			}
 			assertBlocked(route.ReasonPoolConcurrency)
 		})
+	}
+}
+
+func TestBalancePinnedReviewWithoutActualDispatchTier(t *testing.T) {
+	r, db, objID, now := occupancyFixture(t)
+	isolateCX07Env(t, r.Home)
+	isolateT1Pool(t, r.Home)
+	ctx := t.Context()
+
+	alpha, err := db.GetChannel(ctx, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha.Tier = model.TierT1
+	if err := db.UpdateChannel(ctx, &alpha); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetPositioning(ctx, "pos-alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row.Kinds = []model.CardKind{model.KindDev}
+	if err := db.UpdatePositioning(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "channel-review", Objective: objID, Kind: model.KindReview, Tier: model.TierT3,
+		Channel: alpha.ID, ManualChannel: alpha.ID, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	channels, pos := []model.Channel{alpha}, []model.Positioning{row}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, reason, _, settled, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, pos, nil, nil, "")
+	if err != nil || settled || rt != (model.Route{Channel: alpha.ID, Model: "workhorse"}) ||
+		reason.SelectedTier(rt) != model.TierT1 || loop.ReviewFloorMet(channels, pos, rt.Channel, rt.Model, model.TierT1) {
+		t.Fatalf("expected T1 selection without a verified review floor: route=%+v reason=%+v settled=%v err=%v", rt, reason, settled, err)
+	}
+	d := dispatchExpectation(card, obj, "", channels, pos)
+	reason.Dispatch = &d
+	writeBalanceWindow(t, r.Home, db, alpha.ID, "alpha-week", now, 0.26)
+	policy, maxAge := r.liveBalanceAdmissionConfig(channels)
+	for _, tc := range []struct {
+		name   string
+		reason model.RouteReason
+	}{
+		{name: "candidate tier beats requested tier", reason: reason},
+		{name: "dispatch tier without candidate", reason: model.RouteReason{Dispatch: &model.RouteDispatch{Tier: model.TierT1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := db.WithWriteTx(ctx, func(tx context.Context) error {
+				return r.verifyPoolAdmissionTx(tx, db, channels, policy, maxAge, card, rt, tc.reason, now)
+			})
+			if !errors.Is(err, errPoolReservationChanged) {
+				t.Errorf("transaction with T1 cost at reserve = %v, want errPoolReservationChanged", err)
+			}
+		})
+	}
+	for range 2 {
+		if err := r.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts, err := db.ListAttempts(ctx, card.ID)
+	if err != nil || len(attempts) != 0 {
+		t.Fatalf("blocked review attempts = %d, err=%v", len(attempts), err)
+	}
+	if conflicts := countEventsByType(t, db, "card:"+card.ID, "route_balance_admission_conflict"); conflicts != 0 {
+		t.Fatalf("blocked review produced %d admission conflicts", conflicts)
+	}
+
+	writeBalanceWindow(t, r.Home, db, alpha.ID, "alpha-week", now, 0.80)
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempt := subscriptionAttempt(t, db, card.ID)
+	if attempt.Route != rt || attempt.RouteReason.Dispatch == nil || attempt.RouteReason.Dispatch.Tier != model.TierT3 ||
+		attempt.RouteReason.Dispatch.ActualTier != model.TierNone {
+		t.Fatalf("unexpected review dispatch: route=%+v dispatch=%+v", attempt.Route, attempt.RouteReason.Dispatch)
+	}
+	policy, maxAge = r.liveBalanceAdmissionConfig(channels)
+	occ, err := r.projectBalanceOccupancyLiveWithMaxAge(ctx, db, channels, policy, maxAge, now)
+	if err != nil || occ.PoolReserved["alpha"]["alpha-week"] != 0.10 {
+		t.Fatalf("review occupancy = %+v err=%v, want T1 reservation of 0.10", occ, err)
 	}
 }
 

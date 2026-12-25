@@ -56,18 +56,18 @@ func TestFailoverBalanceOccupancySkipsReservedAndFullPool(t *testing.T) {
 			}
 		}
 
-		// alpha has remaining 0.25, reserve 0.20, cost 0.05:
-		// without occupancy available = 0.05 >= 0.05 (would be chosen!),
-		// with one open/settling attempt reserving 0.05, available = 0.00 < 0.05 (at reserve floor -> skipped!).
+		// Alpha can fit a new attempt at 0.27 with the default 0.01
+		// occupancy cost, but cannot fit it after the holder reserves 0.05.
 		writeLoopBalanceWindow(t, f.home, first, "first-week", now, 0.80)
-		writeLoopBalanceWindow(t, f.home, alpha, "alpha-week", now, 0.25)
+		writeLoopBalanceWindow(t, f.home, alpha, "alpha-week", now, 0.27)
 		writeLoopBalanceWindow(t, f.home, beta, "beta-week", now, 0.80)
 
 		cfg := map[string]any{
 			"schedules": []any{},
 			"subscription_routing": map[string]any{
 				"balance": map[string]any{
-					"mode": "balanced",
+					"mode":           "balanced",
+					"eligible_tiers": []string{"T1", "T2"},
 					"pools": []any{
 						map[string]any{
 							"id": "first", "weight": 1, "max_inflight": 2,
@@ -76,8 +76,9 @@ func TestFailoverBalanceOccupancySkipsReservedAndFullPool(t *testing.T) {
 						},
 						map[string]any{
 							"id": "alpha", "weight": 4, "max_inflight": 2,
-							"match":   map[string]any{"channels": []string{"alpha"}, "models": []string{"workhorse"}},
-							"windows": []any{map[string]any{"id": "alpha-week", "period": "weekly", "reserve": 0.20, "estimated_cost": 0.05}},
+							"match": map[string]any{"channels": []string{"alpha"}, "models": []string{"workhorse"}},
+							"windows": []any{map[string]any{"id": "alpha-week", "period": "weekly", "reserve": 0.20,
+								"estimated_cost": 0.01, "cost_by_tier": map[string]float64{"T1": 0.05, "T2": 0.05}}},
 						},
 						map[string]any{
 							"id": "beta", "weight": 1, "max_inflight": 2,
@@ -97,11 +98,14 @@ func TestFailoverBalanceOccupancySkipsReservedAndFullPool(t *testing.T) {
 		}
 
 		// Holder card has a live open attempt on alpha reserving 0.05.
-		holder := f.card(model.Card{ID: "holder", Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning})
+		holder := f.card(model.Card{ID: "holder", Kind: model.KindReview, Tier: model.TierT3, Status: model.CardRunning, Channel: alpha.ID})
 		if err := f.db.CreateAttempt(f.ctx, &model.Attempt{
 			ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
-			RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
-			StartedAt:   now.Add(-time.Minute),
+			RouteReason: model.RouteReason{
+				Dispatch:   &model.RouteDispatch{Tier: model.TierT3, Channel: alpha.ID},
+				Candidates: []model.RouteCandidate{{Channel: alpha.ID, Model: "workhorse", Tier: model.TierT1}},
+			},
+			StartedAt: now.Add(-time.Minute),
 		}); err != nil {
 			t.Fatal(err)
 		}

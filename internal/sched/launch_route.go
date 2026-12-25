@@ -787,17 +787,13 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 				}
 			}
 			internal := req.Card.Channel != "" && internalPoolPin(card, events)
+			scope := route.ChannelScope(card, obj, events)
+			if hasManualCardPin(req.Card) && req.Card.ManualChannel != "" {
+				scope = req.Card.ManualChannel
+			}
 			pinBlocked := false
-			if pinModel == "" && len(ch.Models) > 0 {
-				admissible, refused := filterChannelBalanceModels(req, ch, internal, r.now())
-				poolFiltered = append(poolFiltered, refused...)
-				if len(refused) > 0 {
-					pinBlocked = len(admissible) == 0
-					if !pinBlocked {
-						req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
-					}
-				}
-			} else if internal || pinModel == "" {
+			target := model.Route{Channel: pinCh, Model: pinModel}
+			if (pinModel != "" || len(ch.Models) == 0) && !balanceManualPin(ctx, db, card, target) {
 				tier := pinnedCandidateTier(req, ch, pinModel)
 				if balanceCardEligible(req.SubscriptionPolicy, probe, tier) {
 					if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, pinModel, tier, r.now()); why != "" {
@@ -806,8 +802,29 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 					}
 				}
 			}
+			// An automatic model stored on the scoped channel can be replaced
+			// by a sibling model while the channel limit stays in force.
+			reselectModel := pinBlocked && pinModel != "" && scope == pinCh &&
+				(route.CardUserChannel(card, events) == pinCh || req.Card.ManualChannel == pinCh || obj.Model == "")
+			if reselectModel {
+				req.Card.Channel, req.Card.Model = pinCh, ""
+			}
+			if (reselectModel || pinModel == "") && len(ch.Models) > 0 {
+				admissible, refused := filterChannelBalanceModels(req, ch, internal, r.now())
+				for _, candidate := range refused {
+					if !slices.Contains(poolFiltered, candidate) {
+						poolFiltered = append(poolFiltered, candidate)
+					}
+				}
+				if reselectModel || len(refused) > 0 {
+					pinBlocked = len(admissible) == 0
+					if !pinBlocked {
+						req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
+					}
+				}
+			}
 			if pinBlocked {
-				if !internal || route.ChannelScope(card, obj, events) == pinCh {
+				if !internal || scope == pinCh {
 					reason := model.RouteReason{Filtered: poolFiltered}
 					return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
 				}

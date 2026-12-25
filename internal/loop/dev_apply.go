@@ -933,8 +933,13 @@ func (st *step) blockQuota(ch model.Channel, attempt model.Attempt) error {
 	if strings.TrimSpace(home) == "" {
 		home = HomeFrom(st.ctx)
 	}
-	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), "output.log"))
-	prompt, _ := os.ReadFile(roots.ResolveStored(home, attempt.PromptPath))
+	var output, prompt []byte
+	if home != "" || attempt.PromptPath != "" {
+		output, _ = os.ReadFile(filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), "output.log"))
+	}
+	if attempt.PromptPath != "" {
+		prompt, _ = os.ReadFile(roots.ResolveStored(home, attempt.PromptPath))
+	}
 	scope := QuotaAttemptScopeWithEvidence(ch, attempt, output, string(prompt))
 	if scope != "*" {
 		return nil

@@ -3658,11 +3658,16 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 }
 
 func (r *Runner) quotaAttemptScope(ch model.Channel, a model.Attempt) string {
-	if len(ch.Models) < 2 || strings.TrimSpace(a.Route.Model) == "" {
-		return loop.QuotaAttemptScope(ch, a)
+	if a.ErrorClass != model.ErrorQuotaHit || strings.TrimSpace(a.Route.Model) == "" {
+		return "*"
 	}
-	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
-	prompt, _ := os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+	var output, prompt []byte
+	if r.Home != "" || a.PromptPath != "" {
+		output, _ = os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
+	}
+	if a.PromptPath != "" {
+		prompt, _ = os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+	}
 	return loop.QuotaAttemptScopeWithEvidence(ch, a, output, string(prompt))
 }
 

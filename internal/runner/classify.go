@@ -23,7 +23,30 @@ func ModelSubscriptionExhaustion(class model.ErrorClass, excerpt string, output 
 	if class != model.ErrorQuotaHit {
 		return false
 	}
-	return CursorUsageExhaustion([]byte(excerpt), "") != "" || CursorUsageExhaustion(output, prompt) != ""
+	if len(output) > 0 {
+		return CursorUsageExhaustion(output, prompt) != ""
+	}
+	diag := CursorUsageExhaustion([]byte(excerpt), prompt)
+	if diag == "" {
+		return false
+	}
+	if prompt != "" && promptContainsLine(prompt, diag) {
+		return false
+	}
+	return true
+}
+
+func promptContainsLine(prompt, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func SuspectedSubscriptionExhaustion(output []byte, prompt string) bool {

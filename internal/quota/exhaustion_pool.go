@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,11 +78,15 @@ func modelExhaustionScope(_ ExhaustionPool, name string) string {
 	return modelScope(name)
 }
 
-func windowExhaustionScope(_ ExhaustionPool, id string) (string, bool) {
-	if strings.TrimSpace(id) == "" {
+func windowExhaustionScope(pool ExhaustionPool, w SubscriptionWindow) (string, bool) {
+	if strings.TrimSpace(w.ID) == "" {
 		return "", false
 	}
-	return "window:" + id, true
+	tokens := windowModelTokens(pool.Provider, w)
+	if len(tokens) == 0 {
+		return "*", true
+	}
+	return "group:" + strings.Join(tokens, ","), true
 }
 
 func modelFamily(name string) string {
@@ -100,31 +105,124 @@ func genericWindow(id string) bool {
 	return false
 }
 
-func windowMatchesModel(w SubscriptionWindow, name string) bool {
-	if genericWindow(w.ID) {
+func genericLabelToken(tok string) bool {
+	switch tok {
+	case "quota", "usage", "limit", "limits", "window", "session", "rate", "plan", "subscription",
+		"weekly", "week", "weeks", "daily", "day", "days", "monthly", "month", "months",
+		"hourly", "hour", "hours", "hr", "hrs", "minute", "minutes", "min", "mins",
+		"second", "seconds", "sec", "secs", "h", "d", "m", "s", "w",
+		"primary", "secondary", "tertiary", "extra", "summary", "credits", "credit", "balance",
+		"model", "models", "all", "total", "and", "or", "for", "of", "the", "per",
+		"five", "seven", "one", "two", "three", "four", "six", "eight", "nine", "ten":
 		return true
-	}
-	family := modelFamily(name)
-	if family == "" {
-		return false
-	}
-	for _, value := range []string{w.ID, w.Name} {
-		for _, token := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
-			return r < 'a' || r > 'z'
-		}) {
-			if token == family {
-				return true
-			}
-		}
 	}
 	return false
 }
 
-func runtimeMatchesWindow(scope string, w SubscriptionWindow) bool {
-	if scope == "window:"+w.ID || scope == "*" && genericWindow(w.ID) {
+func numericCadenceToken(tok string) bool {
+	if tok == "" || tok[0] < '0' || tok[0] > '9' {
+		return false
+	}
+	i := 0
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		i++
+	}
+	switch tok[i:] {
+	case "", "h", "hr", "hrs", "d", "m", "min", "mins", "s", "sec", "secs", "w", "wk", "wks":
 		return true
 	}
-	return strings.HasPrefix(scope, "model:") && windowMatchesModel(w, strings.TrimPrefix(scope, "model:"))
+	return false
+}
+
+func windowModelTokens(provider string, w SubscriptionWindow) []string {
+	var sources []string
+	if strings.TrimSpace(w.Name) != "" {
+		sources = append(sources, w.Name)
+	}
+	if !genericWindow(w.ID) && strings.TrimSpace(w.ID) != "" {
+		sources = append(sources, w.ID)
+	}
+	var tokens []string
+	for _, value := range sources {
+		for _, token := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+		}) {
+			if token == "" || genericLabelToken(token) || numericCadenceToken(token) {
+				continue
+			}
+			if !slices.Contains(tokens, token) {
+				tokens = append(tokens, token)
+			}
+		}
+	}
+	if prov := strings.ToLower(strings.TrimSpace(provider)); prov != "" && len(tokens) > 1 {
+		filtered := slices.DeleteFunc(slices.Clone(tokens), func(t string) bool { return t == prov })
+		if len(filtered) > 0 {
+			tokens = filtered
+		}
+	}
+	slices.Sort(tokens)
+	return tokens
+}
+
+func isWholePoolWindow(provider string, w SubscriptionWindow) bool {
+	return len(windowModelTokens(provider, w)) == 0
+}
+
+func windowMatchesModel(provider string, w SubscriptionWindow, name string) bool {
+	tokens := windowModelTokens(provider, w)
+	if len(tokens) == 0 {
+		return true
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	family := modelFamily(name)
+	if family == "" && trimmed == "" {
+		return false
+	}
+	return (family != "" && slices.Contains(tokens, family)) || (trimmed != "" && slices.Contains(tokens, trimmed))
+}
+
+func tokensSubset(sub, sup []string) bool {
+	if len(sub) == 0 {
+		return false
+	}
+	for _, tok := range sub {
+		if tok == "" {
+			continue
+		}
+		if !slices.Contains(sup, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func runtimeMatchesWindow(provider, scope string, w SubscriptionWindow) bool {
+	if scope == "*" || scope == "window:"+w.ID {
+		return true
+	}
+	if strings.HasPrefix(scope, "model:") {
+		return windowMatchesModel(provider, w, strings.TrimPrefix(scope, "model:"))
+	}
+	if strings.HasPrefix(scope, "group:") {
+		wTokens := windowModelTokens(provider, w)
+		if len(wTokens) == 0 {
+			return true
+		}
+		return tokensSubset(strings.Split(strings.TrimPrefix(scope, "group:"), ","), wTokens)
+	}
+	if strings.HasPrefix(scope, "window:") {
+		oldTokens := windowModelTokens(provider, SubscriptionWindow{ID: strings.TrimPrefix(scope, "window:")})
+		wTokens := windowModelTokens(provider, w)
+		if len(oldTokens) == 0 {
+			return len(wTokens) == 0
+		}
+		if len(wTokens) == 0 {
+			return true
+		}
+		return tokensSubset(oldTokens, wTokens)
+	}
+	return false
 }
 
 func putPoolObservation(records map[string]exhaustionObservation, id string, observation exhaustionObservation) bool {
@@ -210,14 +308,16 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 	changed := false
 	healthyRuntime := map[string]bool{}
 	datedEmptyRuntime := map[string]bool{}
+	updatedWindows := map[string]bool{}
+	var appliedWindows []SubscriptionWindow
 	for _, w := range snapshot.Windows {
-		scope, ok := windowExhaustionScope(pool, w.ID)
+		scope, ok := windowExhaustionScope(pool, w)
 		if !ok || !knownWindow(w, now) {
 			continue
 		}
 		stale := false
 		for id, observation := range records {
-			if !strings.HasPrefix(id, "runtime:") || !runtimeMatchesWindow(observation.Scope, w) {
+			if !strings.HasPrefix(id, "runtime:") || !runtimeMatchesWindow(pool.Provider, observation.Scope, w) {
 				continue
 			}
 			if !snapshot.CapturedAt.After(observation.At) {
@@ -228,16 +328,19 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		if stale {
 			continue
 		}
+		appliedWindows = append(appliedWindows, w)
+		winKey := "window:" + w.ID
+		updatedWindows[winKey] = true
 		empty := *w.Remaining == 0
 		observation := exhaustionObservation{Scope: scope, At: snapshot.CapturedAt, Reset: w.ResetAt, Empty: empty}
 		if empty && w.ResetAt.IsZero() {
 			observation.RetryAfter = snapshot.CapturedAt.Add(ExhaustionRecheckCooldown)
 		}
-		if putPoolObservation(records, "window:"+w.ID, observation) {
+		if putPoolObservation(records, winKey, observation) {
 			changed = true
 		}
 		for id, runtime := range records {
-			if !strings.HasPrefix(id, "runtime:") || !runtimeMatchesWindow(runtime.Scope, w) ||
+			if !strings.HasPrefix(id, "runtime:") || !runtimeMatchesWindow(pool.Provider, runtime.Scope, w) ||
 				!snapshot.CapturedAt.After(runtime.At) {
 				continue
 			}
@@ -256,13 +359,34 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		}
 	}
 	for id, observation := range records {
+		if !strings.HasPrefix(id, "window:") || updatedWindows[id] || !observation.Empty || !snapshot.CapturedAt.After(observation.At) {
+			continue
+		}
+		matched, healthy, datedEmpty := false, true, false
+		for _, w := range appliedWindows {
+			if !runtimeMatchesWindow(pool.Provider, observation.Scope, w) {
+				continue
+			}
+			matched = true
+			if *w.Remaining == 0 {
+				healthy = false
+				if !w.ResetAt.IsZero() {
+					datedEmpty = true
+				}
+			}
+		}
+		if matched && (healthy || (datedEmpty && observation.Reset.IsZero())) {
+			changed = putPoolObservation(records, id, exhaustionObservation{Scope: observation.Scope, At: snapshot.CapturedAt}) || changed
+		}
+	}
+	for id, observation := range records {
 		s := observation.Suspect
 		if s == nil || s.Confirmed || !snapshot.CapturedAt.After(observation.At) {
 			continue
 		}
 		matched, healthy := false, true
 		for _, w := range snapshot.Windows {
-			if !knownWindow(w, now) || !runtimeMatchesWindow(modelScope(s.Model), w) {
+			if !knownWindow(w, now) || !runtimeMatchesWindow(pool.Provider, modelScope(s.Model), w) {
 				continue
 			}
 			matched = true
@@ -324,15 +448,28 @@ func (s ExhaustionScopes) Blocks(pool ExhaustionPool, modelName string) bool {
 	if s["*"] || s[modelExhaustionScope(pool, modelName)] {
 		return true
 	}
-	if s[modelFamily(modelName)] {
+	trimmed := strings.ToLower(strings.TrimSpace(modelName))
+	family := modelFamily(modelName)
+	if family != "" && s[family] {
 		return true
 	}
 	for scope := range s {
+		if strings.HasPrefix(scope, "group:") {
+			if family == "" && trimmed == "" {
+				continue
+			}
+			for _, token := range strings.Split(strings.TrimPrefix(scope, "group:"), ",") {
+				if token != "" && (token == family || token == trimmed) {
+					return true
+				}
+			}
+			continue
+		}
 		if !strings.HasPrefix(scope, "window:") {
 			continue
 		}
-		id := strings.TrimPrefix(scope, "window:")
-		if genericWindow(id) || strings.TrimSpace(modelName) != "" && windowMatchesModel(SubscriptionWindow{ID: id}, modelName) {
+		w := SubscriptionWindow{ID: strings.TrimPrefix(scope, "window:")}
+		if isWholePoolWindow(pool.Provider, w) || (trimmed != "" && windowMatchesModel(pool.Provider, w, modelName)) {
 			return true
 		}
 	}

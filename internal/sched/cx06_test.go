@@ -4,12 +4,14 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/roots"
 )
 
 func TestPR4ExhaustionScopeIsolation(t *testing.T) {
@@ -68,6 +70,131 @@ func TestPR4ExhaustionScopeIsolation(t *testing.T) {
 	}
 }
 
+func TestPR4MultiModelNonConfirmedPromptEchoAndProviderNeutralObservation(t *testing.T) {
+	const modelDiag = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto for more requests."
+
+	t.Run("non-confirmed quota hit stays in channel ledger", func(t *testing.T) {
+		r, db, _, now := subscriptionDispatch(t)
+		t.Setenv("CARDEX_HOME", r.Home)
+		t.Setenv("GOCACHE", filepath.Join(r.Home, "go-build"))
+		ctx := t.Context()
+		ch := model.Channel{ID: "multi", Runner: model.RunnerFake, Models: []string{"pool-a", "pool-b"}, Health: model.HealthOK}
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		attempt := model.Attempt{
+			ID: "plain-quota-hit", Route: model.Route{Channel: ch.ID, Model: "pool-a"}, EndedAt: *now,
+			Outcome: model.OutcomeQuotaHit, ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "quota hit; Resets in 2h",
+		}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.observePoolFailure(ctx, db, attempt); err != nil {
+			t.Fatal(err)
+		}
+		ledger, err := r.quotaView(ctx, db, []model.Channel{ch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		estimate, err := ledger.Remaining(ctx, ch.ID)
+		if err != nil || !estimate.Blocked || !estimate.Reset.Equal(now.Add(2*time.Hour)) {
+			t.Fatalf("non-confirmed ErrorQuotaHit dropped from channel ledger: %+v, %v", estimate, err)
+		}
+	})
+
+	t.Run("prompt echo does not exhaust pool and preserves channel ledger block", func(t *testing.T) {
+		r, db, _, now := subscriptionDispatch(t)
+		t.Setenv("CARDEX_HOME", r.Home)
+		t.Setenv("GOCACHE", filepath.Join(r.Home, "go-build"))
+		ctx := t.Context()
+		ch := model.Channel{ID: "echo-multi", Runner: model.RunnerFake, Models: []string{"pool-a", "pool-b"}, Health: model.HealthOK}
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		dir := roots.AttemptDirFor(r.Home, "echo-att")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		promptPath := filepath.Join(dir, "prompt.txt")
+		if err := os.WriteFile(promptPath, []byte("Task:\n"+modelDiag), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "output.log"), []byte("/goal Task:\n"+modelDiag+"\nquota hit; Resets in 2h"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		attempt := model.Attempt{
+			ID: "echo-att", Route: model.Route{Channel: ch.ID, Model: "pool-a"}, PromptPath: promptPath,
+			EndedAt: *now, Outcome: model.OutcomeQuotaHit, ErrorClass: model.ErrorQuotaHit,
+			ErrorExcerpt: modelDiag + "\nquota hit; Resets in 2h",
+		}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.observePoolFailure(ctx, db, attempt); err != nil {
+			t.Fatal(err)
+		}
+		pool := quota.PoolForChannel(r.Home, ch)
+		if active := quota.ActiveExhaustion(r.Home, pool, *now); len(active) != 0 {
+			t.Fatalf("prompt echo created active pool exhaustion: %v", active)
+		}
+		if states := quota.SuspectedExhaustions(r.Home, pool); len(states) != 0 {
+			t.Fatalf("prompt echo created suspected pool exhaustion: %+v", states)
+		}
+		ledger, err := r.quotaView(ctx, db, []model.Channel{ch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		estimate, err := ledger.Remaining(ctx, ch.ID)
+		if err != nil || !estimate.Blocked || !estimate.Reset.Equal(now.Add(2*time.Hour)) {
+			t.Fatalf("prompt echo suppressed channel ledger block: %+v, %v", estimate, err)
+		}
+	})
+
+	t.Run("model subscription exhaustion works without RunnerCursor hardcoding", func(t *testing.T) {
+		r, db, _, now := subscriptionDispatch(t)
+		t.Setenv("CARDEX_HOME", r.Home)
+		t.Setenv("GOCACHE", filepath.Join(r.Home, "go-build"))
+		ctx := t.Context()
+		ch := model.Channel{ID: "neutral-multi", Runner: model.RunnerFake, Models: []string{"auto", "pool-b"}, Health: model.HealthOK}
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		dir := roots.AttemptDirFor(r.Home, "neutral-model-out")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		promptPath := filepath.Join(dir, "prompt.txt")
+		if err := os.WriteFile(promptPath, []byte("normal task"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "output.log"), []byte(modelDiag), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		attempt := model.Attempt{
+			ID: "neutral-model-out", Route: model.Route{Channel: ch.ID, Model: "auto"}, PromptPath: promptPath,
+			EndedAt: *now, Outcome: model.OutcomeQuotaHit, ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: modelDiag,
+		}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.observePoolFailure(ctx, db, attempt); err != nil {
+			t.Fatal(err)
+		}
+		policy := r.poolPolicy(ctx, []model.Channel{ch})
+		if !policy.PoolBlocked(ch.ID, "auto") || policy.PoolBlocked(ch.ID, "pool-b") {
+			t.Fatal("provider-neutral model exhaustion did not isolate only the exhausted model")
+		}
+		ledger, err := r.quotaView(ctx, db, []model.Channel{ch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		estimate, err := ledger.Remaining(ctx, ch.ID)
+		if err != nil || estimate.Blocked {
+			t.Fatalf("model exhaustion leaked into whole-channel ledger: %+v, %v", estimate, err)
+		}
+	})
+}
+
 func TestPR4ObservePoolFailureLoadsConfigBeforeWriteTx(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CARDEX_HOME", home)
@@ -77,39 +204,42 @@ func TestPR4ObservePoolFailureLoadsConfigBeforeWriteTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body *ast.BlockStmt
+	checked := map[string]bool{}
 	for _, declaration := range file.Decls {
-		if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == "observePoolFailure" {
-			body = fn.Body
-			break
+		fn, ok := declaration.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
 		}
-	}
-	if body == nil {
-		t.Fatal("observePoolFailure not found")
-	}
-	var loadConfig, writeTx token.Pos
-	ast.Inspect(body, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		selector, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		switch selector.Sel.Name {
-		case "LoadConfig":
-			if loadConfig == token.NoPos {
-				loadConfig = call.Pos()
+		checked[fn.Name.Name] = true
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
 			}
-		case "WithWriteTx":
-			if writeTx == token.NoPos {
-				writeTx = call.Pos()
+			selector, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || selector.Sel.Name != "WithWriteTx" {
+				return true
 			}
+			for _, arg := range call.Args {
+				ast.Inspect(arg, func(inner ast.Node) bool {
+					innerCall, ok := inner.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					innerSel, ok := innerCall.Fun.(*ast.SelectorExpr)
+					if ok && innerSel.Sel.Name == "LoadConfig" {
+						pos := fset.Position(innerCall.Pos())
+						t.Errorf("%s calls LoadConfig inside WithWriteTx at %s", fn.Name.Name, pos)
+					}
+					return true
+				})
+			}
+			return true
+		})
+	}
+	for _, required := range []string{"observePoolFailure", "observeSuspectedPoolResult", "reservePoolRecheck"} {
+		if !checked[required] {
+			t.Fatalf("%s not found in exhaustion_pool.go", required)
 		}
-		return true
-	})
-	if loadConfig == token.NoPos || writeTx == token.NoPos || loadConfig > writeTx {
-		t.Fatalf("LoadConfig position %v, WithWriteTx position %v", loadConfig, writeTx)
 	}
 }

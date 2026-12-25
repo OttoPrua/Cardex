@@ -24,9 +24,18 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 		return nil
 	}
 	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
-	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
-	prompt, _ := os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+	var output, prompt []byte
+	if r.Home != "" || a.PromptPath != "" {
+		output, _ = os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
+	}
+	if a.PromptPath != "" {
+		prompt, _ = os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+	}
 	modelExhausted := runner.ModelSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output, string(prompt))
+	confirmed := runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output)
+	if !modelExhausted && !confirmed {
+		return nil
+	}
 	reset, ok := quotaReset(r.Home, a)
 	if !ok || !reset.After(a.EndedAt) {
 		reset = time.Time{}
@@ -221,10 +230,15 @@ func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store
 		name := route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
 		suspect := false
 		if (a.Outcome == model.OutcomeQuotaHit || a.Outcome == model.OutcomeViolation) && a.ErrorClass == model.ErrorQuotaHit {
-			dir := roots.AttemptDir(r.Home, a.ID, a.PromptPath)
-			output, _ := os.ReadFile(filepath.Join(dir, "output.log"))
-			prompt, _ := os.ReadFile(a.PromptPath)
-			suspect = !(ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion(output, string(prompt)) != "") &&
+			var output, prompt []byte
+			if r.Home != "" || a.PromptPath != "" {
+				dir := roots.AttemptDir(r.Home, a.ID, a.PromptPath)
+				output, _ = os.ReadFile(filepath.Join(dir, "output.log"))
+			}
+			if a.PromptPath != "" {
+				prompt, _ = os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+			}
+			suspect = !runner.ModelSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output, string(prompt)) &&
 				!runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output) &&
 				runner.SuspectedSubscriptionExhaustion(output, string(prompt))
 		}
@@ -265,7 +279,7 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 			return err
 		}
 		native := false
-		if ch.Runner != model.RunnerCursor && cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
+		if cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
 			channels, err := db.ListChannels(tx)
 			if err != nil {
 				return err

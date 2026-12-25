@@ -10,4 +10,3 @@ func joinGroupWithIdentity(processIdentity) (string, func(), error) { return "",
 
 func osQueryOwnedJob(string) (ownedJobState, error)     { return ownedJobNotApplicable, nil }
 func osTerminateOwnedJob(string) (ownedJobState, error) { return ownedJobNotApplicable, nil }
-func osQueryLegacyBareJob(int) (ownedJobState, error)   { return ownedJobNotApplicable, nil }

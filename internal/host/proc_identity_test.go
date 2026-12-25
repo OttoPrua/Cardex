@@ -46,13 +46,13 @@ func (s testSleeper) kill() {
 		default:
 		}
 		if s.proc != nil {
-			_ = s.proc.Kill()
+			_ = stopDirectProcess(s.proc)
 		}
 		<-s.done
 	})
 }
 
-func startProcIdentitySleeper(t *testing.T) testSleeper {
+func startProcIdentitySleeperCommand(t *testing.T) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestProcIdentitySleepHelper$")
 	cmd.Env = append(os.Environ(), procIdentitySleepEnv+"=1")
@@ -60,6 +60,12 @@ func startProcIdentitySleeper(t *testing.T) testSleeper {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleeper helper: %v", err)
 	}
+	return cmd
+}
+
+func startProcIdentitySleeper(t *testing.T) testSleeper {
+	t.Helper()
+	cmd := startProcIdentitySleeperCommand(t)
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
@@ -115,10 +121,10 @@ func seedProcIdentityAttempt(t *testing.T, id string, pid int, started time.Time
 }
 
 type attemptResourceMarkers struct {
-	browserPGID    string
-	browserMarker  string
-	scratchRecord  string
-	scratchMarker  string
+	browserPGID   string
+	browserMarker string
+	scratchRecord string
+	scratchMarker string
 }
 
 func seedAttemptResources(t *testing.T, home, attemptID, attemptDir string) attemptResourceMarkers {
@@ -393,6 +399,7 @@ func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 		t.Fatalf("persistExecutorGroup: %v", err)
 	}
 	t.Cleanup(func() {
+		child.kill()
 		_, rec := lookupTrackedExecutor(child.pid)
 		forgetTrackedExecutor(child.pid, rec)
 	})
@@ -1077,16 +1084,14 @@ func TestReconcileMatchingIdentityKeepsLiveAndReapsExpiredExecutor(t *testing.T)
 		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("2h\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := persistGroupFile(filepath.Join(dir, executorGroupName), execProc.pid); err != nil {
+		if err := persistExecutorGroup(dir, execProc.pid); err != nil {
 			t.Fatal(err)
 		}
-		execID, err := captureProcessIdentity(execProc.pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), execID); err != nil {
-			t.Fatal(err)
-		}
+		_, execID := lookupTrackedExecutor(execProc.pid)
+		defer func() {
+			execProc.kill()
+			forgetTrackedExecutor(execProc.pid, execID)
+		}()
 
 		// Before deadline: matching executor must remain alive and attempt open.
 		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
@@ -1100,14 +1105,35 @@ func TestReconcileMatchingIdentityKeepsLiveAndReapsExpiredExecutor(t *testing.T)
 			t.Fatalf("matching executor killed before deadline: attempt=%+v alive=%v", got, processGroupAlive(execProc.pid))
 		}
 
-		// After deadline: matching executor must be killed and attempt reconciled.
+		// Recovery can terminate the executor when an instance-bound signal is available.
 		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
 			t.Fatalf("ReconcileWithStore after deadline: %v", err)
 		}
-		<-execProc.done
+		if execID.JobName == "" {
+			// Darwin and Linux without pidfd have no instance-bound
+			// group signal in the recovery process.
+			handle, state, _, err := bindVerifiedProcess(*execID)
+			if handle != nil {
+				handle.Close()
+			} else if state == identityMatch && err == nil {
+				got, err := db.GetAttempt(context.Background(), "att-exec-match")
+				if err != nil || !LiveHost(got) || !processAlive(execProc.pid) {
+					t.Fatalf("recovery without an OS handle released custody: attempt=%+v err=%v", got, err)
+				}
+				execProc.kill()
+				if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		select {
+		case <-execProc.done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("matching executor still alive after deadline")
+		}
 		if processGroupAlive(execProc.pid) {
 			t.Fatal("matching executor still alive after deadline reap")
 		}
@@ -1119,6 +1145,43 @@ func TestReconcileMatchingIdentityKeepsLiveAndReapsExpiredExecutor(t *testing.T)
 			t.Fatalf("attempt not reconciled after reaping matching executor: %+v", got)
 		}
 	})
+}
+
+func TestReconcileExecutorIdentityBeforePGIDPublication(t *testing.T) {
+	target := startProcIdentitySleeper(t)
+	const attemptID = "att-unpublished-executor-pgid"
+	home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC())
+	if err := persistExecutorGroup(dir, target.pid); err != nil {
+		t.Fatal(err)
+	}
+	_, identity := lookupTrackedExecutor(target.pid)
+	defer func() {
+		target.kill()
+		forgetTrackedExecutor(target.pid, identity)
+	}()
+	if err := os.Remove(filepath.Join(dir, executorGroupName)); err != nil {
+		t.Fatal(err)
+	}
+	markers := seedAttemptResources(t, home, attemptID, dir)
+
+	if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := db.GetAttempt(context.Background(), attemptID)
+	if err != nil || !LiveHost(attempt) || !processAlive(target.pid) {
+		t.Fatalf("executor with unpublished pgid lost custody: attempt=%+v err=%v", attempt, err)
+	}
+	assertResourcesPreserved(t, markers)
+
+	target.kill()
+	if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err = db.GetAttempt(context.Background(), attemptID)
+	if err != nil || attempt.EndedAt.IsZero() {
+		t.Fatalf("exited executor was not settled: attempt=%+v err=%v", attempt, err)
+	}
+	assertResourcesCleaned(t, markers)
 }
 
 func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
@@ -1176,8 +1239,19 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 	})
 
 	t.Run("matching PID killed on deadline", func(t *testing.T) {
-		target := startProcIdentitySleeper(t)
-		pid := target.pid
+		target := startProcIdentitySleeperCommand(t)
+		pid := target.Process.Pid
+		defer func() {
+			if target.ProcessState == nil {
+				_ = stopDirectProcess(target.Process)
+				_ = target.Wait()
+			}
+			_, rec := lookupTrackedExecutor(pid)
+			forgetTrackedExecutor(pid, rec)
+		}()
+		if err := persistExecutorGroup(t.TempDir(), pid); err != nil {
+			t.Fatal(err)
+		}
 
 		stop, killed, fired := armGroup(context.Background(), pid, 20*time.Millisecond, nil)
 		defer stop()
@@ -1190,12 +1264,12 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		if !fired.Load() {
 			t.Fatal("deadline fired flag not set")
 		}
-		<-target.done
+		if err := target.Wait(); err == nil {
+			t.Fatal("executor exited without deadline termination")
+		}
 		if !waitGroupGone(pid, 3*time.Second) {
 			t.Fatal("matching executor group still alive after deadline")
 		}
-		_, rec := lookupTrackedExecutor(pid)
-		forgetTrackedExecutor(pid, rec)
 	})
 
 	t.Run("armGroup with capture failure refuses bare PID kill", func(t *testing.T) {
@@ -1312,72 +1386,45 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		}
 	})
 
-	t.Run("verified leader recycled after group signal is not hit by follow-up kill", func(t *testing.T) {
-		for _, groupErr := range []error{nil, syscall.ESRCH} {
-			name := "group_ok"
-			if groupErr != nil {
-				name = "group_esrch"
+	t.Run("recovered group can recycle after final identity read", func(t *testing.T) {
+		target := startProcIdentitySleeper(t)
+		pid := target.pid
+		checks := 0
+		recycled := false
+		prevRead := readProcessStartID
+		readProcessStartID = func(int) (string, error) {
+			checks++
+			if recycled {
+				return "recycled-new-owner:2", nil
 			}
-			t.Run(name, func(t *testing.T) {
-				// Use a real live sleeper to prove the newly assigned process
-				// holding the recycled PID survives completely untouched.
-				newOwner := startProcIdentitySleeper(t)
-				pid := newOwner.pid
-				var recycled atomic.Bool
+			if checks == 2 {
+				// The last snapshot returned the old identity. Model reuse
+				// before the caller could deliver a numeric signal.
+				recycled = true
+			}
+			return "original-leader:1", nil
+		}
+		t.Cleanup(func() { readProcessStartID = prevRead })
 
-				prevRead := readProcessStartID
-				readProcessStartID = func(q int) (string, error) {
-					if q != pid {
-						return "", errProcessNotFound
-					}
-					if recycled.Load() {
-						return "recycled-new-owner:2", nil
-					}
-					return "original-leader:1", nil
-				}
-				t.Cleanup(func() { readProcessStartID = prevRead })
+		var signals []int
+		prevKill := signalKill
+		signalKill = func(target int, sig syscall.Signal) error {
+			if sig != 0 {
+				signals = append(signals, target)
+			}
+			return nil
+		}
+		t.Cleanup(func() { signalKill = prevKill })
 
-				var mu sync.Mutex
-				var groupSignals, procSignals []int
-				prevKill := signalKill
-				signalKill = func(target int, sig syscall.Signal) error {
-					if sig == 0 {
-						return prevKill(target, sig)
-					}
-					mu.Lock()
-					if target < 0 {
-						groupSignals = append(groupSignals, target)
-						// Simulate original group leader exiting right as the
-						// group signal runs and its numeric PID immediately
-						// being recycled to newOwner.
-						recycled.Store(true)
-						mu.Unlock()
-						return groupErr
-					}
-					procSignals = append(procSignals, target)
-					mu.Unlock()
-					return prevKill(target, sig)
-				}
-				t.Cleanup(func() { signalKill = prevKill })
-
-				res := killGroupVerified(pid, &processIdentity{PID: pid, StartID: "original-leader:1"}, false)
-				if res.outcome != killCompleted {
-					t.Fatalf("want killCompleted after group signal, got %+v", res)
-				}
-				mu.Lock()
-				gotGroup := append([]int(nil), groupSignals...)
-				gotProc := append([]int(nil), procSignals...)
-				mu.Unlock()
-				if len(gotGroup) != 1 || gotGroup[0] != -pid {
-					t.Fatalf("want single group signal to -%d, got %v", pid, gotGroup)
-				}
-				if len(gotProc) != 0 {
-					t.Fatalf("follow-up single-PID kill hit recycled pid %d: %v", pid, gotProc)
-				}
-				if !processAlive(pid) {
-					t.Fatal("new process holding recycled PID was killed")
-				}
-			})
+		res := killGroupVerified(pid, &processIdentity{PID: pid, StartID: "original-leader:1"}, false)
+		if !recycled || res.outcome != killRefusedUnverifiable || res.reason != "group_ownership_unverified" {
+			t.Fatalf("want unbound recovery to refuse, checks=%d recycled=%v result=%+v", checks, recycled, res)
+		}
+		if len(signals) != 0 {
+			t.Fatalf("recycled group received signals: %v", signals)
+		}
+		if !processAlive(pid) {
+			t.Fatal("recycled group owner did not survive")
 		}
 	})
 }
@@ -1816,15 +1863,6 @@ func TestReconcileWindowsRecycledLeaderWithActiveJobPreservesResources(t *testin
 			return "", errProcessNotFound
 		}
 		t.Cleanup(func() { readProcessStartID = prevRead })
-
-		prevLegacyJob := queryLegacyBareJobHook
-		queryLegacyBareJobHook = func(q int) (ownedJobState, error) {
-			if q == pid {
-				return ownedJobAlive, nil
-			}
-			return ownedJobGone, nil
-		}
-		t.Cleanup(func() { queryLegacyBareJobHook = prevLegacyJob })
 
 		var killCalls atomic.Int32
 		prevKill := signalKill

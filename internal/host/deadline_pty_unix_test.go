@@ -99,8 +99,9 @@ func TestPTYDeadlineReturnsWithDetachedSlaveHolder(t *testing.T) {
 	}
 	done := make(chan waitResult, 1)
 	go func() {
-		waitErr := session.Wait()
-		result := waitCopy(copied, stop, killed, pid)
+		waitErr, result := osWaitExecutor(session.Wait, pid, func() waitCopyResult {
+			return waitCopy(copied, stop, killed, pid)
+		})
 		done <- waitResult{err: waitErr, copy: result}
 	}()
 	select {

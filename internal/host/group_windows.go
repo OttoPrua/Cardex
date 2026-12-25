@@ -190,13 +190,6 @@ func osTerminateOwnedJob(name string) (ownedJobState, error) {
 	return ownedJobGone, nil
 }
 
-func osQueryLegacyBareJob(pid int) (ownedJobState, error) {
-	if pid <= 1 {
-		return ownedJobGone, nil
-	}
-	return osQueryOwnedJob(`Local\cardex-exec-` + strconv.Itoa(pid))
-}
-
 func releaseJob(pid int, job windows.Handle) {
 	jobsMu.Lock()
 	defer jobsMu.Unlock()

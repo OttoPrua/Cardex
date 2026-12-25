@@ -88,56 +88,54 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 			return err
 		}
 		if !single.Enabled() {
-			if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); pgid > 1 {
-				execState, execReason, execDiag, execID, allowLegacy := executorGroupAlive(dir, pgid)
-				switch execState {
-				case executorGone:
-					// Confirmed exited; safe to reap browser/scratch and settle attempt.
-				case executorRecycled:
-					// Original executor and its process group are gone; PID is held
-					// by an unrelated process. Record refusal without signaling it.
+			pgid, execState, execReason, execDiag, execID, allowLegacy := executorGroupAlive(dir)
+			switch execState {
+			case executorGone:
+				// Confirmed exited; safe to reap browser/scratch and settle attempt.
+			case executorRecycled:
+				// Original executor and its process group are gone; PID is held
+				// by an unrelated process. Record refusal without signaling it.
+				appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
+					"pgid":       pgid,
+					"reason":     execReason,
+					"diagnostic": execDiag,
+				})
+			case executorUnverifiable:
+				// Cannot confirm executor exited (corrupt/unreadable/missing
+				// identity on a non-legacy attempt, or OS query error such as
+				// EPERM). Refuse raw kill and preserve running record, browser,
+				// and scratch.
+				if deadlineReached(dir, a.StartedAt, now) {
 					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
 						"pgid":       pgid,
 						"reason":     execReason,
 						"diagnostic": execDiag,
 					})
-				case executorUnverifiable:
-					// Cannot confirm executor exited (corrupt/unreadable/missing
-					// identity on a non-legacy attempt, or OS query error such as
-					// EPERM). Refuse raw kill and preserve running record, browser,
-					// and scratch.
-					if deadlineReached(dir, a.StartedAt, now) {
-						appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
-							"pgid":       pgid,
-							"reason":     execReason,
-							"diagnostic": execDiag,
-						})
-					}
+				}
+				continue
+			case executorAlive:
+				if !deadlineReached(dir, a.StartedAt, now) {
 					continue
-				case executorAlive:
-					if !deadlineReached(dir, a.StartedAt, now) {
+				}
+				res := killGroupVerified(pgid, execID, allowLegacy)
+				switch res.outcome {
+				case killCompleted:
+					if !waitGroupGoneVerified(pgid, execID, 3*time.Second) {
 						continue
 					}
-					res := killGroupVerified(pgid, execID, allowLegacy)
-					switch res.outcome {
-					case killCompleted:
-						if !waitGroupGoneVerified(pgid, execID, 3*time.Second) {
-							continue
-						}
-					case killRefusedRecycled:
-						appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
-							"pgid":       pgid,
-							"reason":     res.reason,
-							"diagnostic": res.diagnostic,
-						})
-					case killRefusedUnverifiable:
-						appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
-							"pgid":       pgid,
-							"reason":     res.reason,
-							"diagnostic": res.diagnostic,
-						})
-						continue
-					}
+				case killRefusedRecycled:
+					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
+						"pgid":       pgid,
+						"reason":     res.reason,
+						"diagnostic": res.diagnostic,
+					})
+				case killRefusedUnverifiable:
+					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
+						"pgid":       pgid,
+						"reason":     res.reason,
+						"diagnostic": res.diagnostic,
+					})
+					continue
 				}
 			}
 			// The executor group is gone, so its browser is an orphan.
@@ -417,25 +415,36 @@ const (
 // Backward compatibility: only genuinely pre-CX-16 attempts where both
 // executor.identity and host.identity are absent (ENOENT) use the documented
 // legacy raw processGroupAlive fallback with allowLegacy == true.
-func executorGroupAlive(attemptDir string, pgid int) (state executorGroupState, reason string, detail string, recorded *processIdentity, allowLegacy bool) {
-	if pgid <= 1 {
-		return executorGone, "", "", nil, false
-	}
+func executorGroupAlive(attemptDir string) (int, executorGroupState, string, string, *processIdentity, bool) {
+	pgid := readGroupFile(filepath.Join(attemptDir, executorGroupName))
 	rec, loadState, loadDiag := loadRecordedIdentity(filepath.Join(attemptDir, executorIdentityName), pgid)
+	// The atomic identity file is written first. Use its PID even when
+	// the host died before publishing executor.pgid.
+	if rec != nil {
+		pgid = rec.PID
+	}
+	state, reason, detail, legacy := executorGroupLiveness(attemptDir, pgid, rec, loadState, loadDiag)
+	return pgid, state, reason, detail, rec, legacy
+}
+
+func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, loadState identityLoadState, loadDiag string) (executorGroupState, string, string, bool) {
 	switch loadState {
 	case identityFileMissing:
+		if pgid <= 1 {
+			return executorGone, "", "", false
+		}
 		if attemptHasHostIdentity(attemptDir) {
-			// host.identity exists, proving this is a CX-16+ attempt rather
-			// than a legacy pre-upgrade attempt; never fall back to bare PID kill.
-			return executorUnverifiable, "identity_missing", fmt.Sprintf("executor pgid %d missing %s on identity-tracked attempt", pgid, executorIdentityName), nil, false
+			return executorUnverifiable, "identity_missing", fmt.Sprintf("executor pgid %d missing %s on identity-tracked attempt", pgid, executorIdentityName), false
 		}
-		// Documented legacy fallback: no recorded executor or host identity.
 		if processGroupAlive(pgid) {
-			return executorAlive, "", "", nil, true
+			return executorAlive, "", "", true
 		}
-		return executorGone, "", "", nil, true
+		return executorGone, "", "", true
 	case identityFileInvalid:
-		return executorUnverifiable, "identity_invalid", loadDiag, nil, false
+		return executorUnverifiable, "identity_invalid", loadDiag, false
+	}
+	if err := executorJobIdentityError(*rec); err != nil {
+		return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor %d: %v", pgid, err), false
 	}
 	// Independently verify an identity-scoped Windows Job Object before
 	// trusting leader PID recycling: on Windows, the leader PID may be recycled
@@ -444,11 +453,11 @@ func executorGroupAlive(attemptDir string, pgid int) (state executorGroupState, 
 		jState, jErr := queryOwnedJob(rec.JobName)
 		switch jState {
 		case ownedJobAlive:
-			return executorAlive, "", "", rec, false
+			return executorAlive, "", "", false
 		case ownedJobUnverifiable:
-			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d owned job %q unverifiable: %v", pgid, rec.JobName, jErr), rec, false
+			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d owned job %q unverifiable: %v", pgid, rec.JobName, jErr), false
 		case ownedJobNotApplicable:
-			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d has windows job %q on non-windows host", pgid, rec.JobName), rec, false
+			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d has windows job %q on non-windows host", pgid, rec.JobName), false
 		case ownedJobGone:
 			// Owned job has no active processes; fall through to verify leader.
 		}
@@ -458,63 +467,40 @@ func executorGroupAlive(attemptDir string, pgid int) (state executorGroupState, 
 	case identityMatch:
 		if rec.JobName != "" {
 			if processAlive(pgid) {
-				return executorAlive, "", "", rec, false
+				return executorAlive, "", "", false
 			}
-			return executorGone, "", "", rec, false
+			return executorGone, "", "", false
 		}
 		if processGroupAlive(pgid) || processAlive(pgid) {
-			return executorAlive, "", "", rec, false
+			return executorAlive, "", "", false
 		}
-		return executorGone, "", "", rec, false
+		return executorGone, "", "", false
 	case identityMismatch:
-		if rec.JobName == "" {
-			// On Windows without an identity-scoped JobName, a bare-PID job
-			// object may still hold active descendants from the old executor.
-			// Do not settle or clean up resources if its state is active or
-			// unverifiable.
-			jState, jErr := queryLegacyBareJob(pgid)
-			switch jState {
-			case ownedJobAlive:
-				return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor pgid %d recycled (%q != %q) while unverified windows job object is still active", pgid, rec.StartID, currentID), rec, false
-			case ownedJobUnverifiable:
-				return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d recycled (%q != %q) and windows job object state unverifiable: %v", pgid, rec.StartID, currentID, jErr), rec, false
-			}
-		}
-		return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, currentID), rec, false
+		return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, currentID), false
 	case identityExited:
 		if rec.JobName != "" {
 			// Owned job was already confirmed gone above, and leader exited.
-			return executorGone, "", "", rec, false
-		}
-		if jState, jErr := queryLegacyBareJob(pgid); jState != ownedJobNotApplicable {
-			switch jState {
-			case ownedJobAlive:
-				return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor pgid %d leader exited while unverified windows job object is still active", pgid), rec, false
-			case ownedJobUnverifiable:
-				return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d leader exited and windows job object state unverifiable: %v", pgid, jErr), rec, false
-			case ownedJobGone:
-				return executorGone, "", "", rec, false
-			}
+			return executorGone, "", "", false
 		}
 		// Unix: leader exited. If no processes remain in PGID, the group is gone.
 		if !processGroupAlive(pgid) {
-			return executorGone, "", "", rec, false
+			return executorGone, "", "", false
 		}
 		// Re-verify in case PID was recycled between identityExited and processGroupAlive.
 		reStatus, reCurID, reErr := verifyProcessIdentity(*rec)
 		switch reStatus {
 		case identityMismatch:
-			return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, reCurID), rec, false
+			return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, reCurID), false
 		case identityUnverifiable:
-			return executorUnverifiable, "identity_unverifiable", fmt.Sprintf("executor pgid %d identity unverifiable: %v", pgid, reErr), rec, false
+			return executorUnverifiable, "identity_unverifiable", fmt.Sprintf("executor pgid %d identity unverifiable: %v", pgid, reErr), false
 		}
 		// Processes remain in bare PGID without a live verified leader or OS
 		// group handle; preserve resources and refuse bare PGID kill.
-		return executorUnverifiable, "group_ownership_unverified", fmt.Sprintf("executor pgid %d leader exited while processes remain in unverified bare pgid", pgid), rec, false
+		return executorUnverifiable, "group_ownership_unverified", fmt.Sprintf("executor pgid %d leader exited while processes remain in unverified bare pgid", pgid), false
 	default:
 		// OS identity query failed (including EPERM / permission denied):
 		// cannot confirm executor exited, so preserve running state and resources.
-		return executorUnverifiable, "identity_unverifiable", fmt.Sprintf("executor pgid %d identity unverifiable: %v", pgid, err), rec, false
+		return executorUnverifiable, "identity_unverifiable", fmt.Sprintf("executor pgid %d identity unverifiable: %v", pgid, err), false
 	}
 }
 

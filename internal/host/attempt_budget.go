@@ -150,8 +150,11 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 	}
 	pid := cmd.Process.Pid
 	if err := persistExecutorGroup(attemptDir, pid); err != nil {
-		killGroup(pid)
+		groupUnconfirmed := abortExecutorStart(attemptDir, cmd.Process, err)
 		_ = cmd.Wait()
+		if groupUnconfirmed {
+			return err
+		}
 		return stop("strict synthetic executor group could not be recorded", true)
 	}
 	execCtx, cancelExec := context.WithCancel(ctx)
@@ -210,14 +213,20 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 			break
 		}
 	}
+	_, executorID := lookupTrackedExecutor(pid)
+	terminate := func() {
+		if res := killGroupWithIdentity(pid, executorID, false, true); res.outcome != killCompleted {
+			recordDeadlineKillRefusal(attemptDir, pid, res.diagnostic)
+		}
+	}
 	if reason != "" {
-		killGroup(pid)
+		terminate()
 	}
 	_ = stdin.Close()
 	if reason == "" && (receipts.Scan() || receipts.Err() != nil) {
 		reason = "strict synthetic stream had unexpected trailing data"
 		known = false
-		killGroup(pid)
+		terminate()
 	}
 	waitErr, _ := osWaitExecutor(cmd.Wait, pid, func() waitCopyResult {
 		return waitCopy(nil, disarm, killed, pid)

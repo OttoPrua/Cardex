@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -622,7 +623,7 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	home, id, _ := seedAttempt(t, 1, func(string) any {
 		return map[string]any{
 			"attempts": map[string]any{
-				"0": map[string]any{"sleep": "30s", "output": "should-not-finish\n"},
+				"0": map[string]any{"sleep": "7s", "output": "executor finished\n"},
 			},
 		}
 	})
@@ -697,7 +698,7 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
 	live := model.Attempt{
 		ID: "live", Card: "c1", Route: model.Route{Channel: "ch1", Model: "fake"},
@@ -754,6 +755,27 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	}
 	if err := host.Reconcile(ctx, home); err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" {
+		held, err := db.GetAttempt(ctx, id)
+		if err != nil || !host.LiveHost(held) || !groupAlive(pgid) {
+			t.Fatalf("reconcile did not preserve a live, unbound orphan: attempt=%+v err=%v", held, err)
+		}
+		events, err := db.ListEvents(ctx, "attempt:"+id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused, ok := eventType(events, "deadline_kill_refused")
+		if !ok || !strings.Contains(string(refused.Data), "group_ownership_unverified") {
+			t.Fatalf("missing unbound group diagnostic: %+v", refused)
+		}
+		until := time.Now().Add(6 * time.Second)
+		for groupAlive(pgid) && time.Now().Before(until) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := host.Reconcile(ctx, home); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if groupAlive(pgid) {
 		t.Fatal("reconcile left the orphan group alive")

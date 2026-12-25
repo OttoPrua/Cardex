@@ -44,13 +44,6 @@ type windowsVerifiedHandle struct {
 	h windows.Handle
 }
 
-func (w *windowsVerifiedHandle) SignalVerified(sig syscall.Signal) (bool, error) {
-	if w == nil || w.h == 0 {
-		return false, nil
-	}
-	return true, windows.TerminateProcess(w.h, 1)
-}
-
 func (w *windowsVerifiedHandle) SignalGroupVerified(sig syscall.Signal) (groupKillStatus, string, error) {
 	return groupKillUnsupported, "", nil
 }

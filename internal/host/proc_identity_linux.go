@@ -99,17 +99,6 @@ type linuxVerifiedHandle struct {
 	recorded processIdentity
 }
 
-func (h *linuxVerifiedHandle) SignalVerified(sig syscall.Signal) (bool, error) {
-	if h == nil || h.fd < 0 {
-		return false, nil
-	}
-	err := unix.PidfdSendSignal(h.fd, sig, nil, 0)
-	if errors.Is(err, unix.ENOSYS) {
-		return false, err
-	}
-	return true, err
-}
-
 func (h *linuxVerifiedHandle) SignalGroupVerified(sig syscall.Signal) (groupKillStatus, string, error) {
 	if h == nil || h.fd < 0 {
 		return groupKillUnsupported, "", nil
@@ -323,10 +312,7 @@ func osWaitExecutor(waitFn func() error, pid int, runWaitCopy func() waitCopyRes
 		waitErr := waitFn()
 		return waitErr, runWaitCopy()
 	}
-	if err := linuxWaitExitWithoutReap(pid); err != nil {
-		waitErr := waitFn()
-		return waitErr, runWaitCopy()
-	}
+	_ = linuxWaitExitWithoutReap(pid)
 	copyResult := runWaitCopy()
 	waitErr := waitFn()
 	return waitErr, copyResult

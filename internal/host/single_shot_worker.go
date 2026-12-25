@@ -124,7 +124,7 @@ func superviseSingleShot(ctx context.Context, db *store.Store, home string, a mo
 		}
 		// It may already have joined the host group after observing exit.
 		// The direct process handle still names only this unreaped worker.
-		_ = stopDirectSpikeWorker(worker.Process)
+		_ = stopDirectProcess(worker.Process)
 		return worker.Wait()
 	}
 	allowed, err := db.AdmitSingleShotSupervisor(ctx, a, pid, time.Now())

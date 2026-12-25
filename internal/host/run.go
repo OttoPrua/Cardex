@@ -486,6 +486,7 @@ func run(ctx context.Context, home, attemptID string) error {
 			return err
 		}
 	}
+	groupUnconfirmed := false
 	if requiresBrowser(card) {
 		b, err := launchBrowser(ctx, cfg, attemptDir)
 		if err != nil {
@@ -493,6 +494,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			return failStart(ctx, db, &attempt, err)
 		}
 		defer func() {
+			if groupUnconfirmed {
+				return
+			}
 			b.Stop()
 			appendEvent(context.Background(), db, attempt.ID, "browser_stop", map[string]any{"pgid": b.pgid})
 		}()
@@ -503,7 +507,11 @@ func run(ctx context.Context, home, attemptID string) error {
 	if serr != nil {
 		return failStart(ctx, db, &attempt, serr)
 	}
-	defer cleanupScratch()
+	defer func() {
+		if !groupUnconfirmed {
+			cleanupScratch()
+		}
+	}()
 	if apiIsolated {
 		if err := runner.ProveAPIIsolation(spec, argv, env); err != nil {
 			return handoffReview(ctx, db, &attempt, &card, err.Error())
@@ -691,9 +699,12 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		pid = session.Cmd.Process.Pid
 		if err := persistExecutorGroup(attemptDir, pid); err != nil {
-			killGroup(pid)
-			_ = session.Wait()
+			groupUnconfirmed = abortExecutorStart(attemptDir, session.Cmd.Process, err)
 			_ = session.Master.Close()
+			_ = session.Wait()
+			if groupUnconfirmed {
+				return err
+			}
 			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
@@ -768,9 +779,12 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		pid = wrapped.Process.Pid
 		if err := persistExecutorGroup(attemptDir, pid); err != nil {
-			killGroup(pid)
+			groupUnconfirmed = abortExecutorStart(attemptDir, wrapped.Process, err)
 			_ = wrapped.Wait()
 			closePipe(logWrite, logRead)
+			if groupUnconfirmed {
+				return err
+			}
 			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})

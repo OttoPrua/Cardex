@@ -51,26 +51,24 @@ func windowsExecutorJobName(id processIdentity) string {
 	if id.PID <= 1 {
 		return ""
 	}
-	raw := strings.TrimSpace(id.StartID)
-	if raw == "" {
+	ticks, ok := strings.CutPrefix(id.StartID, "windows:")
+	value, err := strconv.ParseUint(ticks, 10, 64)
+	if !ok || err != nil || value == 0 || strconv.FormatUint(value, 10) != ticks {
 		return ""
 	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		switch {
-		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-':
-			b.WriteByte(c)
-		default:
-			b.WriteByte('-')
+	return fmt.Sprintf(`Local\cardex-exec-id-%d-windows-%s`, id.PID, ticks)
+}
+
+// executorJobIdentityError is checked before opening a job by its persisted name.
+func executorJobIdentityError(id processIdentity) error {
+	if id.JobName != "" {
+		if id.JobName != windowsExecutorJobName(id) {
+			return fmt.Errorf("job %q does not match recorded process identity", id.JobName)
 		}
+	} else if strings.HasPrefix(id.StartID, "windows:") {
+		return errors.New("executor has no identity-scoped Windows job; descendants may still be running")
 	}
-	token := strings.Trim(b.String(), "-")
-	if token == "" {
-		return ""
-	}
-	return fmt.Sprintf(`Local\cardex-exec-id-%d-%s`, id.PID, token)
+	return nil
 }
 
 type ownedJobState int
@@ -88,9 +86,8 @@ const (
 )
 
 var (
-	queryOwnedJobHook      func(jobName string) (ownedJobState, error)
-	terminateOwnedJobHook  func(jobName string) (ownedJobState, error)
-	queryLegacyBareJobHook func(pid int) (ownedJobState, error)
+	queryOwnedJobHook     func(jobName string) (ownedJobState, error)
+	terminateOwnedJobHook func(jobName string) (ownedJobState, error)
 )
 
 func queryOwnedJob(jobName string) (ownedJobState, error) {
@@ -111,16 +108,6 @@ func terminateOwnedJob(jobName string) (ownedJobState, error) {
 		return terminateOwnedJobHook(jobName)
 	}
 	return osTerminateOwnedJob(jobName)
-}
-
-func queryLegacyBareJob(pid int) (ownedJobState, error) {
-	if pid <= 1 {
-		return ownedJobGone, nil
-	}
-	if queryLegacyBareJobHook != nil {
-		return queryLegacyBareJobHook(pid)
-	}
-	return osQueryLegacyBareJob(pid)
 }
 
 type groupConfirmState int
@@ -183,7 +170,6 @@ const (
 // verifiedProcessHandle binds a verified OS process instance so termination
 // cannot hit a newly recycled PID or process group.
 type verifiedProcessHandle interface {
-	SignalVerified(sig syscall.Signal) (handled bool, err error)
 	SignalGroupVerified(sig syscall.Signal) (status groupKillStatus, currentID string, err error)
 	Close()
 }
@@ -351,9 +337,10 @@ func persistProcessIdentityFile(path string, id processIdentity) error {
 
 // loadRecordedIdentity reads an attempt's recorded process identity file for
 // expectedPID, distinguishing a genuinely missing file (legacy attempt) from
-// unreadable, corrupt, or PID-mismatched files.
+// unreadable, corrupt, or PID-mismatched files. An expectedPID of zero
+// loads the identity before executor.pgid has been published.
 func loadRecordedIdentity(path string, expectedPID int) (*processIdentity, identityLoadState, string) {
-	if expectedPID <= 1 {
+	if expectedPID < 0 || expectedPID == 1 {
 		return nil, identityFileInvalid, fmt.Sprintf("invalid expected pid %d", expectedPID)
 	}
 	raw, err := os.ReadFile(path)
@@ -370,7 +357,10 @@ func loadRecordedIdentity(path string, expectedPID int) (*processIdentity, ident
 	if strings.TrimSpace(id.StartID) == "" {
 		return nil, identityFileInvalid, fmt.Sprintf("empty start_id in %s", filepath.Base(path))
 	}
-	if id.PID != expectedPID {
+	if id.PID <= 1 {
+		return nil, identityFileInvalid, fmt.Sprintf("invalid pid %d in %s", id.PID, filepath.Base(path))
+	}
+	if expectedPID != 0 && id.PID != expectedPID {
 		return nil, identityFileInvalid, fmt.Sprintf("pid mismatch in %s: recorded pid %d != expected pid %d", filepath.Base(path), id.PID, expectedPID)
 	}
 	return &id, identityFileValid, ""

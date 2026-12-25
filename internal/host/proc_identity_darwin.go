@@ -112,10 +112,7 @@ func osWaitExecutor(waitFn func() error, pid int, runWaitCopy func() waitCopyRes
 		waitErr := waitFn()
 		return waitErr, runWaitCopy()
 	}
-	if err := darwinWaitExitWithoutReap(pid); err != nil {
-		waitErr := waitFn()
-		return waitErr, runWaitCopy()
-	}
+	_ = darwinWaitExitWithoutReap(pid)
 	copyResult := runWaitCopy()
 	waitErr := waitFn()
 	return waitErr, copyResult

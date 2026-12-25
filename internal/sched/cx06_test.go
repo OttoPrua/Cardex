@@ -90,6 +90,8 @@ func TestPR4ExhaustionScopeIsolation(t *testing.T) {
 
 func TestPR4LegacyPoolIdentitySurvivesUpgrade(t *testing.T) {
 	r, db, _, now := subscriptionDispatch(t)
+	t.Setenv("CARDEX_HOME", r.Home)
+	t.Setenv("GOCACHE", filepath.Join(r.Home, "go-build"))
 	ctx := t.Context()
 	ch := model.Channel{ID: "legacy-usage", Runner: model.RunnerAGY, SourceGroup: "unconfirmed", Models: []string{"gemini-3", "pool-b"}, Health: model.HealthOK}
 	if err := db.CreateChannel(ctx, &ch); err != nil {

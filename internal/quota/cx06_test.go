@@ -303,3 +303,106 @@ func TestPR4SubPoolIsolationAndWholePoolScope(t *testing.T) {
 		t.Fatalf("whole-pool scopes = %v", active)
 	}
 }
+
+func TestPR4ProviderCadenceWindowPreservesAccountBlock(t *testing.T) {
+	home := cx06QuotaHome(t)
+	now := time.Now().UTC()
+	pool := ExhaustionPool{Provider: "kimi", Key: "channel:shared"}
+	if err := ObserveRuntimeExhaustion(home, pool, "", now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	records, err := readPool(home, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, positive := 0.0, 0.5
+	captured := now.Add(time.Second)
+	snapshot := Subscription{CapturedAt: captured, Windows: []SubscriptionWindow{
+		{ID: "primary", Name: "Weekly", Remaining: &positive},
+		{ID: "kimi-monthly", Name: "Total usage", Remaining: &zero},
+	}}
+	applyPoolSnapshot(records, pool, snapshot, captured)
+	monthly := records["window:kimi-monthly"]
+	if !monthly.Empty || monthly.Scope != "*" || !activePoolScopes(map[string]exhaustionObservation{"monthly": monthly}, captured).Blocks(pool, "k2.5") {
+		t.Fatalf("monthly usage did not independently block the whole pool: %+v", monthly)
+	}
+	if !records["runtime:*"].Empty {
+		t.Fatal("healthy weekly window cleared runtime:* while monthly usage was empty")
+	}
+}
+
+func TestPR4WindowClausesIsolateModelVariants(t *testing.T) {
+	for _, tc := range []struct {
+		provider, id, title string
+		matches, siblings   []string
+	}{
+		{"antigravity", "antigravity-quota-summary-gemini-argon-wtu-weekly", "Gemini 4 Argon weekly", []string{"gemini-4-argon-high"}, []string{"gemini-4-neon", "gemini-3-argon", "other-4-argon"}},
+		{"claude", "claude-opus-weekly", "Claude Opus Weekly", []string{"claude-opus-4-6"}, []string{"claude-sonnet-4-6", "other-opus"}},
+		{"neutral", "neutral-claude-opus-weekly", "Claude Opus Weekly", []string{"claude-opus-4-6"}, []string{"claude-sonnet-4-6", "other-opus"}},
+		{"neutral", "neutral-alpha-beta-weekly", "Alpha and Beta weekly", []string{"alpha-1", "beta-2"}, []string{"gamma-3"}},
+		{"claude", "claude-3p-weekly", "Claude/GPT", []string{"claude-opus", "gpt-5"}, []string{"gemini-3"}},
+		{"neutral", "neutral-shared-weekly", "Alpha Pro or Beta Lite weekly", []string{"alpha-pro-1", "beta-lite-2"}, []string{"alpha-lite", "beta-pro"}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			cx06QuotaHome(t)
+			pool := ExhaustionPool{Provider: tc.provider}
+			now := time.Now().UTC()
+			zero, positive := 0.0, 0.5
+			snapshot := Subscription{CapturedAt: now, Windows: []SubscriptionWindow{{ID: tc.id, Name: tc.title, Remaining: &zero}}}
+			records := map[string]exhaustionObservation{}
+			applyPoolSnapshot(records, pool, snapshot, now)
+			active := activePoolScopes(records, now)
+			for _, name := range tc.matches {
+				if !active.Blocks(pool, name) {
+					t.Errorf("scope %v did not block %q", active, name)
+				}
+			}
+			for _, name := range tc.siblings {
+				if active.Blocks(pool, name) {
+					t.Errorf("scope %v blocked sibling %q", active, name)
+				}
+			}
+			for _, names := range [][]string{tc.matches, tc.siblings} {
+				for _, name := range names {
+					scope := modelScope(name)
+					records["runtime:"+scope] = exhaustionObservation{Scope: scope, At: now, Empty: true}
+				}
+			}
+			snapshot.CapturedAt = now.Add(time.Second)
+			snapshot.Windows[0].Remaining = &positive
+			applyPoolSnapshot(records, pool, snapshot, snapshot.CapturedAt)
+			active = activePoolScopes(records, snapshot.CapturedAt)
+			for _, name := range tc.matches {
+				if active.Blocks(pool, name) {
+					t.Errorf("positive snapshot left matching model %q blocked: %v", name, active)
+				}
+			}
+			for _, name := range tc.siblings {
+				if !active.Blocks(pool, name) {
+					t.Errorf("positive snapshot cleared sibling runtime %q: %v", name, active)
+				}
+			}
+		})
+	}
+}
+
+func TestPR4LegacyRuntimeFamilyRejectsStaleSnapshotAndRecovers(t *testing.T) {
+	cx06QuotaHome(t)
+	now := time.Now().UTC()
+	pool := ExhaustionPool{Provider: "antigravity"}
+	records := map[string]exhaustionObservation{
+		"runtime:gemini": {Scope: "gemini", At: now, Reset: now.Add(time.Hour), Empty: true},
+	}
+	positive := 0.5
+	snapshot := Subscription{CapturedAt: now.Add(-time.Second), Windows: []SubscriptionWindow{
+		{ID: "primary", Name: "Gemini Models Weekly", Remaining: &positive},
+	}}
+	if applyPoolSnapshot(records, pool, snapshot, now) {
+		t.Fatalf("accepted snapshot predating legacy family block: %v", records)
+	}
+	snapshot.CapturedAt = now.Add(time.Second)
+	applyPoolSnapshot(records, pool, snapshot, snapshot.CapturedAt)
+	if records["runtime:gemini"].Empty || activePoolScopes(records, snapshot.CapturedAt).Blocks(pool, "gemini-3") {
+		t.Fatalf("fresh positive snapshot did not recover legacy family block: %v", records)
+	}
+}

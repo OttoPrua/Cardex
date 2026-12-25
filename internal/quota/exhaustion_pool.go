@@ -82,11 +82,11 @@ func windowExhaustionScope(pool ExhaustionPool, w SubscriptionWindow) (string, b
 	if strings.TrimSpace(w.ID) == "" {
 		return "", false
 	}
-	tokens := windowModelTokens(pool.Provider, w)
-	if len(tokens) == 0 {
+	clauses := windowModelClauses(pool.Provider, w)
+	if len(clauses) == 0 {
 		return "*", true
 	}
-	return "group:" + strings.Join(tokens, ","), true
+	return "group:" + strings.Join(clauses, ","), true
 }
 
 func modelFamily(name string) string {
@@ -119,113 +119,136 @@ func genericLabelToken(tok string) bool {
 	return false
 }
 
-func numericCadenceToken(tok string) bool {
-	if tok == "" || tok[0] < '0' || tok[0] > '9' {
-		return false
-	}
+func numericCadenceToken(tok, next string) bool {
 	i := 0
 	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
 		i++
 	}
-	switch tok[i:] {
-	case "", "h", "hr", "hrs", "d", "m", "min", "mins", "s", "sec", "secs", "w", "wk", "wks":
+	if i == 0 {
+		return false
+	}
+	unit := tok[i:]
+	if unit == "" {
+		unit = next
+	}
+	switch unit {
+	case "h", "hr", "hrs", "hour", "hours", "d", "day", "days",
+		"m", "min", "mins", "minute", "minutes", "s", "sec", "secs", "second", "seconds",
+		"w", "wk", "wks", "week", "weeks", "month", "months":
 		return true
 	}
 	return false
 }
 
-func windowModelTokens(provider string, w SubscriptionWindow) []string {
-	var sources []string
-	if strings.TrimSpace(w.Name) != "" {
-		sources = append(sources, w.Name)
+func modelTokenSeparator(r rune) bool {
+	return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+}
+
+func modelTokens(value string) []string {
+	return strings.FieldsFunc(strings.ToLower(value), modelTokenSeparator)
+}
+
+// Commas separate alternatives in stored group scopes, as in older records.
+// A plus joins terms that must all be present in a single model name.
+func labelModelClauses(label string) []string {
+	var clauses []string
+	var terms []string
+	emit := func() {
+		if len(terms) == 0 {
+			return
+		}
+		slices.Sort(terms)
+		clauses = append(clauses, strings.Join(slices.Compact(terms), "+"))
+		terms = terms[:0]
 	}
-	if !genericWindow(w.ID) && strings.TrimSpace(w.ID) != "" {
-		sources = append(sources, w.ID)
-	}
-	var tokens []string
-	for _, value := range sources {
-		for _, token := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
-			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
-		}) {
-			if token == "" || genericLabelToken(token) || numericCadenceToken(token) {
+	for _, part := range strings.FieldsFunc(label, func(r rune) bool {
+		return strings.ContainsRune("/,&|", r)
+	}) {
+		tokens := modelTokens(part)
+		for i, tok := range tokens {
+			if tok == "and" || tok == "or" {
+				emit()
 				continue
 			}
-			if !slices.Contains(tokens, token) {
-				tokens = append(tokens, token)
+			var next string
+			if i+1 < len(tokens) {
+				next = tokens[i+1]
+			}
+			if !genericLabelToken(tok) && !numericCadenceToken(tok, next) {
+				terms = append(terms, tok)
 			}
 		}
+		emit()
 	}
-	if prov := strings.ToLower(strings.TrimSpace(provider)); prov != "" && len(tokens) > 1 {
-		filtered := slices.DeleteFunc(slices.Clone(tokens), func(t string) bool { return t == prov })
-		if len(filtered) > 0 {
-			tokens = filtered
-		}
-	}
-	slices.Sort(tokens)
-	return tokens
+	slices.Sort(clauses)
+	return slices.Compact(clauses)
 }
 
-func isWholePoolWindow(provider string, w SubscriptionWindow) bool {
-	return len(windowModelTokens(provider, w)) == 0
+func windowModelClauses(provider string, w SubscriptionWindow) []string {
+	// Titles describe the model group. A provider-prefixed ID can also carry
+	// collector-specific identifiers that are not part of the model name.
+	if clauses := labelModelClauses(w.Name); len(clauses) > 0 {
+		return clauses
+	}
+	id := strings.ToLower(strings.TrimSpace(w.ID))
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if rest, ok := strings.CutPrefix(id, provider); ok && (rest == "" || strings.IndexFunc(rest, modelTokenSeparator) == 0) {
+		id = rest
+	}
+	return labelModelClauses(id)
 }
 
-func windowMatchesModel(provider string, w SubscriptionWindow, name string) bool {
-	tokens := windowModelTokens(provider, w)
-	if len(tokens) == 0 {
-		return true
-	}
-	trimmed := strings.ToLower(strings.TrimSpace(name))
-	family := modelFamily(name)
-	if family == "" && trimmed == "" {
-		return false
-	}
-	return (family != "" && slices.Contains(tokens, family)) || (trimmed != "" && slices.Contains(tokens, trimmed))
-}
-
-func tokensSubset(sub, sup []string) bool {
-	if len(sub) == 0 {
-		return false
-	}
-	for _, tok := range sub {
-		if tok == "" {
+func groupMatchesTokens(clauses, tokens []string) bool {
+	for _, clause := range clauses {
+		if clause == "" {
 			continue
 		}
-		if !slices.Contains(sup, tok) {
-			return false
+		matches := true
+		for _, term := range strings.Split(clause, "+") {
+			if !slices.Contains(tokens, term) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func runtimeMatchesWindow(provider, scope string, w SubscriptionWindow) bool {
+	window := windowModelClauses(provider, w)
 	if scope == "*" {
-		return isWholePoolWindow(provider, w)
+		return len(window) == 0
 	}
 	if scope == "window:"+w.ID {
 		return true
 	}
-	if strings.HasPrefix(scope, "model:") {
-		return windowMatchesModel(provider, w, strings.TrimPrefix(scope, "model:"))
+	if name, ok := strings.CutPrefix(scope, "model:"); ok {
+		return len(window) == 0 || groupMatchesTokens(window, modelTokens(name))
 	}
-	if strings.HasPrefix(scope, "group:") {
-		wTokens := windowModelTokens(provider, w)
-		if len(wTokens) == 0 {
-			return true
+	var requested []string
+	if group, ok := strings.CutPrefix(scope, "group:"); ok {
+		requested = strings.Split(group, ",")
+	} else if id, ok := strings.CutPrefix(scope, "window:"); ok {
+		requested = windowModelClauses(provider, SubscriptionWindow{ID: id})
+		if len(requested) == 0 {
+			return len(window) == 0
 		}
-		return tokensSubset(strings.Split(strings.TrimPrefix(scope, "group:"), ","), wTokens)
+	} else {
+		// Older runtime records stored the family directly.
+		requested = []string{scope}
 	}
-	if strings.HasPrefix(scope, "window:") {
-		oldTokens := windowModelTokens(provider, SubscriptionWindow{ID: strings.TrimPrefix(scope, "window:")})
-		wTokens := windowModelTokens(provider, w)
-		if len(oldTokens) == 0 {
-			return len(wTokens) == 0
-		}
-		if len(wTokens) == 0 {
-			return true
-		}
-		return tokensSubset(oldTokens, wTokens)
+	if len(window) == 0 {
+		return scope != ""
 	}
-	return false
+	for _, clause := range requested {
+		if !groupMatchesTokens(window, strings.Split(clause, "+")) {
+			return false
+		}
+	}
+	return true
 }
 
 func putPoolObservation(records map[string]exhaustionObservation, id string, observation exhaustionObservation) bool {
@@ -451,29 +474,21 @@ func (s ExhaustionScopes) Blocks(pool ExhaustionPool, modelName string) bool {
 	if s["*"] || s[modelExhaustionScope(pool, modelName)] {
 		return true
 	}
-	trimmed := strings.ToLower(strings.TrimSpace(modelName))
 	family := modelFamily(modelName)
 	if family != "" && s[family] {
 		return true
 	}
+	tokens := modelTokens(modelName)
 	for scope := range s {
-		if strings.HasPrefix(scope, "group:") {
-			if family == "" && trimmed == "" {
-				continue
+		if group, ok := strings.CutPrefix(scope, "group:"); ok {
+			if groupMatchesTokens(strings.Split(group, ","), tokens) {
+				return true
 			}
-			for _, token := range strings.Split(strings.TrimPrefix(scope, "group:"), ",") {
-				if token != "" && (token == family || token == trimmed) {
-					return true
-				}
+		} else if id, ok := strings.CutPrefix(scope, "window:"); ok {
+			clauses := windowModelClauses(pool.Provider, SubscriptionWindow{ID: id})
+			if len(clauses) == 0 || groupMatchesTokens(clauses, tokens) {
+				return true
 			}
-			continue
-		}
-		if !strings.HasPrefix(scope, "window:") {
-			continue
-		}
-		w := SubscriptionWindow{ID: strings.TrimPrefix(scope, "window:")}
-		if isWholePoolWindow(pool.Provider, w) || (trimmed != "" && windowMatchesModel(pool.Provider, w, modelName)) {
-			return true
 		}
 	}
 	return false

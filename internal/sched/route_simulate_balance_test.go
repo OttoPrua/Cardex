@@ -376,6 +376,45 @@ func TestShadowRouteSimulationSurvivesOccupancyQueryError(t *testing.T) {
 	}
 }
 
+func TestShadowRouteSimulationPreservesCurrentOnComparisonCancellation(t *testing.T) {
+	for _, policy := range []string{"soft", "full"} {
+		t.Run(policy, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			writeBalanceFixture(t, r, db, obj, *now)
+			writeOccupancyConfigForMode(t, r.Home, false, "shadow")
+			want, err := r.SimulateRoute(t.Context(), db, "work", "current")
+			if err != nil || want.Current == nil || want.Current.Reason.Balance == nil {
+				t.Fatalf("current simulation %+v: %v", want, err)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			orig := listBalanceAttempts
+			t.Cleanup(func() { listBalanceAttempts = orig })
+			queries := 0
+			listBalanceAttempts = func(ctx context.Context, db *store.Store, since time.Time) ([]store.BalanceAttemptRow, error) {
+				queries++
+				if queries == 2 {
+					cancel()
+				}
+				return orig(ctx, db, since)
+			}
+
+			got, err := r.SimulateRoute(ctx, db, "work", policy)
+			if queries != 2 || !errors.Is(err, context.Canceled) {
+				t.Fatalf("comparison occupancy queries=%d err=%v, want two queries and context.Canceled", queries, err)
+			}
+			if got.Current == nil || got.Current.Route != want.Current.Route || got.Current.Error != "" ||
+				got.Current.Reason.Balance == nil || got.Current.Reason.Balance.Chosen != want.Current.Reason.Balance.Chosen {
+				t.Fatalf("current result lost: got %+v, want %+v", got.Current, want.Current)
+			}
+			if got.Soft != nil || got.Full != nil || got.Diverged {
+				t.Fatalf("unexpected comparison result: %+v", got)
+			}
+		})
+	}
+}
+
 func TestRouteSimulationPinBypassesDoNotReportPoolRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

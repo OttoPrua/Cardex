@@ -43,6 +43,71 @@ func TestComputeBalanceUnknownStaysNilAndOffIsBaseline(t *testing.T) {
 	}
 }
 
+func TestComputeBalanceSkipsUnavailableShadowObservations(t *testing.T) {
+	db := openMetricsDB(t)
+	ctx := t.Context()
+	seedObjective(t, db, "o1")
+	mustNode(t, db, model.DesignNode{ID: "n-frozen", Objective: "o1", Layer: model.LayerDirection, Status: model.NodeFrozen})
+	mustCard(t, db, model.Card{ID: "c-shadow", Objective: "o1", Node: "n-frozen", Kind: model.KindDev, Status: model.CardDone, Tier: model.TierT2})
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{"a-first", "a-last"} {
+		at := start.Add(time.Duration(i) * 8 * 24 * time.Hour)
+		mustAttempt(t, db, model.Attempt{
+			ID: id, Card: "c-shadow", Route: model.Route{Channel: "alpha", Model: "workhorse"},
+			StartedAt: at, EndedAt: at.Add(time.Minute), Outcome: model.OutcomePassed,
+			Usage: model.Usage{Tokens: 12, Source: "event", Confidence: 1},
+			RouteReason: model.RouteReason{
+				RequestedTier: model.TierT2, ActualTier: model.TierT2,
+				Balance: &model.BalanceRecord{
+					Mode: modeShadow, Baseline: "alpha/workhorse", FallbackReason: "occupancy_unavailable", Confidence: "unknown",
+				},
+			},
+		})
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "node:n-frozen", Type: "loop.design_round", TS: start,
+		Data: []byte(`{"card":"c-shadow","progress":true}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := ComputeBalance(ctx, db, Filter{Objective: "o1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.QualityGate.Objectives) != 1 {
+		t.Fatalf("missing objective quality metrics: %+v", report.QualityGate)
+	}
+	quality := report.QualityGate.Objectives[0]
+	if quality.TokensPerFrozenNode == nil || quality.NoProgressAttempts.Value == nil || quality.TierBorrow.Value == nil {
+		t.Fatalf("incomplete quality metrics: %+v", quality)
+	}
+	if report.RolloutReady != nil || report.Shadow.ObservedDays != nil || report.Shadow.ObservedFrom != nil || report.Shadow.ObservedTo != nil ||
+		len(report.Shadow.BaselineDistribution) != 0 || len(report.Shadow.BalancedDistribution) != 0 {
+		t.Fatalf("unavailable trials contributed rollout evidence: ready=%v shadow=%+v", report.RolloutReady, report.Shadow)
+	}
+	if report.ByMode[modeShadow] != 2 || report.UnknownOrFallback != 2 {
+		t.Fatalf("unavailable trials missing from attempt diagnostics: modes=%v unknown or fallback=%d", report.ByMode, report.UnknownOrFallback)
+	}
+
+	mid := start.Add(4 * 24 * time.Hour)
+	mustAttempt(t, db, model.Attempt{
+		ID: "a-no-choice", Card: "c-shadow", Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: mid, EndedAt: mid.Add(time.Minute), Outcome: model.OutcomePassed,
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode: modeShadow, Baseline: "alpha/workhorse",
+			Pools: []model.BalancePoolCandidate{{PoolID: "alpha", State: "excluded", TopCandidate: "alpha/workhorse"}},
+		}},
+	})
+	report, err = ComputeBalance(ctx, db, Filter{Objective: "o1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.RolloutReady != nil || report.Shadow.ObservedDays == nil || *report.Shadow.ObservedDays != 0 ||
+		report.Shadow.BaselineDistribution["alpha"] != 1 || len(report.Shadow.BalancedDistribution) != 0 {
+		t.Fatalf("valid trial without a choice: ready=%v shadow=%+v", report.RolloutReady, report.Shadow)
+	}
+}
+
 func TestComputeBalanceCountsShadowManagedBoostAndGuards(t *testing.T) {
 	db := openMetricsDB(t)
 	ctx := context.Background()

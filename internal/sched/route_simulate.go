@@ -234,6 +234,9 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	}
 	if policy == "soft" {
 		out.Soft, err = run(cfg)
+		if err != nil {
+			return out, err
+		}
 		out.Diverged = out.Current.Route != out.Soft.Route
 	} else {
 		cfg.RedlineMode, cfg.ResetBoostMode = "enforce", "on"
@@ -244,9 +247,12 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			}
 		}
 		out.Full, err = run(cfg)
+		if err != nil {
+			return out, err
+		}
 		out.Diverged = out.Current.Route != out.Full.Route
 	}
-	return out, err
+	return out, nil
 }
 
 func (r *Runner) simulationSubscriptionPolicy(ctx context.Context, db *store.Store, channels []model.Channel, now time.Time, cfg loop.SubscriptionRoutingConfig) (*route.SubscriptionPolicy, error) {

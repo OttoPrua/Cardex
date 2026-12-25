@@ -11,16 +11,17 @@ import (
 )
 
 const (
-	balanceShadowEvent     = "route_balance_shadow_diverged"
-	reasonManualOnly       = "manual_only"
-	reasonBalanceReserve   = "balance_reserve"
-	poolUnmanaged          = "unmanaged"
-	modeOff                = "off"
-	modeShadow             = "shadow"
-	modeBalanced           = "balanced"
-	rolloutMinDays         = 7.0
-	rolloutMinDivergences  = 30
-	reservationChangedText = "balance pool concurrency or reserve changed"
+	balanceShadowEvent         = "route_balance_shadow_diverged"
+	reasonManualOnly           = "manual_only"
+	reasonBalanceReserve       = "balance_reserve"
+	reasonOccupancyUnavailable = "occupancy_unavailable"
+	poolUnmanaged              = "unmanaged"
+	modeOff                    = "off"
+	modeShadow                 = "shadow"
+	modeBalanced               = "balanced"
+	rolloutMinDays             = 7.0
+	rolloutMinDivergences      = 30
+	reservationChangedText     = "balance pool concurrency or reserve changed"
 )
 
 // BalanceDefinitions documents each balanced-consumption metric.
@@ -110,7 +111,7 @@ func BalanceMetricDefinitions() BalanceDefinitions {
 		FamilyReserve:             "blocks count filtered candidates or excluded pools with reason balance_reserve. breaches count a chosen managed pool whose known remaining minus hard reserve is below the recorded estimated cost, or whose chosen pool is excluded for balance_reserve.",
 		ManualOnly:                "exclusions count filtered candidates with reason manual_only. mis-selections count a chosen route that was also filtered as manual_only.",
 		AdmissionRecheckConflicts: "counts stored events whose type or payload records a balance pool reservation change. The counter stays null when no such event exists.",
-		ShadowRollout:             "shadow divergence counts BalanceRecord trials in mode shadow whose baseline and chosen routes differ, plus route_balance_shadow_diverged events. Observed days is the span of those shadow attempts. Baseline and balanced distributions count chosen pools, using unmanaged when the trial stayed off the allowlist.",
+		ShadowRollout:             "Shadow divergence counts BalanceRecord trials in mode shadow whose baseline and chosen routes differ, plus route_balance_shadow_diverged events. Observed days spans shadow trials with occupancy available. Distributions count recorded baseline and hypothetical routes, using unmanaged for routes outside the pool mapping.",
 		EligibleCards:             "for each pool, eligible_cards_by_pool counts distinct cards eligible for balanced routing with a known eligible candidate in that pool. Repeated attempts by one card count once; ineligible cards and unavailable pools are excluded.",
 		UnknownQuotaRatio:         "for each pool, unknown or excluded-unknown observations divided by observations of that pool. The ratio stays null when the pool has no observations.",
 		QualityGate:               "tier_borrow_rate, tokens_per_frozen_node, and no_progress_attempt_rate are copied from Compute. Unavailable values stay null.",
@@ -199,7 +200,7 @@ func ComputeBalance(ctx context.Context, db *store.Store, filter Filter) (Balanc
 			observeEligibleCards(rec, attempt.Card, eligibleCards)
 		}
 
-		if rec.Mode == modeShadow {
+		if rec.Mode == modeShadow && rec.FallbackReason != reasonOccupancyUnavailable {
 			observeEligibleCards(rec, attempt.Card, shadowEligibleCards)
 			if !attempt.StartedAt.IsZero() {
 				if !haveShadowTime || attempt.StartedAt.Before(shadowFrom) {
@@ -210,10 +211,12 @@ func ComputeBalance(ctx context.Context, db *store.Store, filter Filter) (Balanc
 				}
 				haveShadowTime = true
 			}
-			baselinePool := poolForRoute(rec, rec.Baseline)
-			chosenPool := poolForRoute(rec, rec.Chosen)
-			report.Shadow.BaselineDistribution[baselinePool]++
-			report.Shadow.BalancedDistribution[chosenPool]++
+			if rec.Baseline != "" {
+				report.Shadow.BaselineDistribution[poolForRoute(rec, rec.Baseline)]++
+			}
+			if rec.Chosen != "" {
+				report.Shadow.BalancedDistribution[poolForRoute(rec, rec.Chosen)]++
+			}
 			if rec.Baseline != "" && rec.Chosen != "" && rec.Baseline != rec.Chosen {
 				report.Shadow.DivergenceCount++
 			}

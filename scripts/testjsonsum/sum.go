@@ -215,10 +215,11 @@ func (c *clock) finishOpen(t time.Time) {
 }
 
 type attempt struct {
-	elapsed *float64
-	result  string
-	clock   clock
-	excerpt string
+	elapsed     *float64
+	result      string
+	clock       clock
+	excerpt     string
+	diagnostics string
 	// wallEstimated is set when the terminal timestamp was synthesized because
 	// the test never finished.
 	wallEstimated bool
@@ -360,7 +361,12 @@ func (g *ingester) addTest(p *pkgState, e Event) {
 		cur.elapsed = e.Elapsed
 		cur.clock.on(e.Action, e.Time)
 	case "output":
-		s.cur().excerpt = appendExcerpt(s.cur().excerpt, e.Output)
+		cur := s.cur()
+		if keepOutput(e) {
+			cur.diagnostics = appendExcerpt(cur.diagnostics, e.Output)
+		} else {
+			cur.excerpt = appendExcerpt(cur.excerpt, e.Output)
+		}
 	}
 }
 
@@ -678,6 +684,7 @@ func (p *pkgState) build(full string) built {
 	runningN := 0
 	parallel := false
 	result := ""
+	diagnostics := ""
 	for _, a := range s.attempts {
 		if a.elapsed != nil {
 			elapsedSum += secToMS(*a.elapsed)
@@ -702,10 +709,14 @@ func (p *pkgState) build(full string) built {
 			parallel = true
 		}
 		result = combineResult(result, a.result)
+		if a.diagnostics != "" {
+			diagnostics = appendExcerpt(diagnostics, a.diagnostics)
+		}
 		if a.excerpt != "" {
 			b.excerpt = appendExcerpt(b.excerpt, a.excerpt)
 		}
 	}
+	b.excerpt = appendExcerpt(diagnostics, b.excerpt)
 	if elapsedN > 0 {
 		b.row.ElapsedKnown = true
 		b.row.ElapsedMS = elapsedSum

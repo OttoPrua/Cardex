@@ -14,6 +14,7 @@ const (
 	balanceShadowEvent         = "route_balance_shadow_diverged"
 	reasonManualOnly           = "manual_only"
 	reasonBalanceReserve       = "balance_reserve"
+	reasonIneligible           = "ineligible"
 	reasonOccupancyUnavailable = "occupancy_unavailable"
 	poolUnmanaged              = "unmanaged"
 	modeOff                    = "off"
@@ -312,7 +313,7 @@ func countFiltered(report *BalanceReport, reason model.RouteReason) {
 
 func countReservePools(report *BalanceReport, reason model.RouteReason) {
 	rec := reason.Balance
-	if rec == nil {
+	if rec == nil || rec.FallbackReason == reasonIneligible {
 		return
 	}
 	seen := map[string]bool{}
@@ -346,7 +347,7 @@ func observePools(rec *model.BalanceRecord, obs, unknown map[string]int) {
 }
 
 func observeEligibleCards(rec *model.BalanceRecord, cardID string, cards map[string]map[string]bool) {
-	if rec == nil || cardID == "" || rec.FallbackReason == "ineligible" {
+	if rec == nil || cardID == "" || rec.FallbackReason == reasonIneligible {
 		return
 	}
 	for _, pool := range rec.Pools {
@@ -382,7 +383,7 @@ func unknownRatios(obs, unknown map[string]int) map[string]*float64 {
 }
 
 func familyReserveBreach(attempt model.Attempt, rec *model.BalanceRecord) bool {
-	if rec == nil {
+	if rec == nil || rec.FallbackReason == reasonIneligible {
 		return false
 	}
 	chosen := attempt.Route.Channel + "/" + attempt.Route.Model

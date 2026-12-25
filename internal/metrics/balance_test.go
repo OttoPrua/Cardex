@@ -402,3 +402,36 @@ func TestComputeBalanceCountsShadowReservePools(t *testing.T) {
 		t.Fatalf("shadow reserve blocks %d", report.FamilyReserveBlocks)
 	}
 }
+
+func TestComputeBalanceSkipsShadowReserveForIneligibleCard(t *testing.T) {
+	db := openMetricsDB(t)
+	ctx := context.Background()
+	seedObjective(t, db, "o1")
+	mustCard(t, db, model.Card{ID: "c-ineligible", Objective: "o1", Kind: model.KindResearch, Title: "ineligible", Status: model.CardDone, Tier: model.TierT2})
+	remaining, reserve, cost := 0.15, 0.20, 0.05
+	mustAttempt(t, db, model.Attempt{
+		ID: "a-ineligible", Card: "c-ineligible", Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC), Outcome: model.OutcomePassed,
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode: modeShadow, FallbackReason: "ineligible",
+			Baseline: "alpha/workhorse", Chosen: "alpha/workhorse", ChosenPool: "alpha",
+			Remaining: &remaining, HardReserve: &reserve, EstimatedCost: &cost,
+			Pools: []model.BalancePoolCandidate{{
+				PoolID: "alpha", State: "excluded", ExcludeReason: reasonBalanceReserve,
+				TopCandidate: "alpha/workhorse", Remaining: &remaining, HardReserve: &reserve,
+			}},
+		}},
+	})
+
+	report, err := ComputeBalance(ctx, db, Filter{Objective: "o1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.FamilyReserveBreaches != 0 || report.Shadow.FamilyReserveBreaches != 0 || report.FamilyReserveBlocks != 0 {
+		t.Errorf("ineligible shadow attempt counted as reserve breach (overall=%d shadow=%d) or block (%d)",
+			report.FamilyReserveBreaches, report.Shadow.FamilyReserveBreaches, report.FamilyReserveBlocks)
+	}
+	if report.RolloutReady != nil {
+		t.Errorf("rollout readiness should be undetermined with one observation, got %t (%v)", *report.RolloutReady, report.RolloutNotes)
+	}
+}

@@ -1275,3 +1275,211 @@ func TestLaunchRouteUserChannelOnlyPinEnforcesPoolAdmissionAndPreservesChannelLi
 		}
 	})
 }
+
+func isolateT1Pool(t *testing.T, home string) {
+	t.Helper()
+	const config = `{
+		"subscription_routing": {"balance": {
+			"mode":"balanced", "eligible_tiers":["T1"],
+			"pools":[{
+				"id":"alpha","weight":1,"max_inflight":1,"match":{"channels":["alpha"]},
+				"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,
+					"estimated_cost":0.01,"cost_by_tier":{"T1":0.1}}]
+			}]
+		}}
+	}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLaunchRoutePinnedAndRetainedT1Admission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind model.CardKind
+		tier model.Tier
+		pin  string
+	}{
+		{"card channel", model.KindDev, model.TierT2, "card"},
+		{"objective channel", model.KindDev, model.TierT2, "objective"},
+		{"spike retry channel", model.KindSpike, model.TierT2, "retry"},
+		{"held review at T2", model.KindReview, model.TierT2, "held-model"},
+		{"held review at T3", model.KindReview, model.TierT3, "held-channel"},
+		{"saved review at T3", model.KindReview, model.TierT3, "saved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, objID, now := occupancyFixture(t)
+			isolateCX07Env(t, r.Home)
+			isolateT1Pool(t, r.Home)
+			ctx := t.Context()
+			target := model.Route{Channel: "alpha", Model: "workhorse"}
+			alpha, err := db.GetChannel(ctx, target.Channel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, err := db.GetPositioning(ctx, "pos-alpha")
+			if err != nil {
+				t.Fatal(err)
+			}
+			row.Tiers = []model.Tier{model.TierT1}
+			row.Capabilities = []string{"exec"}
+			if err := db.UpdatePositioning(ctx, &row); err != nil {
+				t.Fatal(err)
+			}
+			channels, pos := []model.Channel{alpha}, []model.Positioning{row}
+			obj, err := db.GetObjective(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			card := model.Card{ID: "probe", Objective: objID, Kind: tc.kind, Tier: tc.tier, Status: model.CardReady}
+			switch tc.pin {
+			case "card", "retry":
+				card.Channel = target.Channel
+			case "objective":
+				obj.Channel = target.Channel
+				if err := db.UpdateObjective(ctx, &obj); err != nil {
+					t.Fatal(err)
+				}
+			case "held-model":
+				card.Model = target.Model
+				card.Body = loop.AppendReviewHold("review", tc.tier, "", target.Model)
+			case "held-channel":
+				card.Channel = target.Channel
+				card.Body = loop.AppendReviewHold("review", tc.tier, target.Channel, "")
+			}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pin == "retry" {
+				if err := db.AppendEvent(ctx, &model.Event{TS: now.Add(-time.Second), Entity: "card:" + card.ID,
+					Type: "retry_backoff", Data: []byte(`{"channel":"alpha","pin":""}`)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			selectRoute := func() (model.Route, model.RouteReason, pinRelease, bool, error) {
+				r.balanceOccReady = false
+				switch tc.pin {
+				case "held-model", "held-channel":
+					return r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, nil, nil, "")
+				case "saved":
+					return r.reuseSavedRoute(ctx, db, card, obj, target, channels, pos, nil, nil, "")
+				default:
+					return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, nil, nil, "")
+				}
+			}
+			rt, reason, _, settled, err := selectRoute()
+			if err != nil || settled || rt != target || reason.SelectedTier(rt) != model.TierT1 {
+				t.Fatalf("healthy selection = %+v, tier=%s, settled=%v, err=%v", rt, reason.SelectedTier(rt), settled, err)
+			}
+			verify := func() error {
+				policy, maxAge := r.liveBalanceAdmissionConfig(channels)
+				return db.WithWriteTx(ctx, func(tx context.Context) error {
+					return r.verifyPoolAdmissionTx(tx, db, channels, policy, maxAge, card, rt, reason, now)
+				})
+			}
+			if err := verify(); err != nil {
+				t.Fatalf("healthy transaction: %v", err)
+			}
+			assertBlocked := func(want string) {
+				t.Helper()
+				_, rejected, _, settled, err := selectRoute()
+				if settled || !errors.Is(err, route.ErrNoCandidate) {
+					t.Fatalf("%s selection: settled=%v, err=%v, filtered=%+v", want, settled, err, rejected.Filtered)
+				}
+				found := false
+				for _, candidate := range rejected.Filtered {
+					if candidate.Channel == target.Channel && candidate.Model == target.Model && candidate.Reason == want {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("selection did not report %s: %+v", want, rejected.Filtered)
+				}
+				if err := verify(); !errors.Is(err, errPoolReservationChanged) {
+					t.Fatalf("%s transaction: %v, want errPoolReservationChanged", want, err)
+				}
+			}
+			writeBalanceWindow(t, r.Home, db, target.Channel, "alpha-week", now, 0.26)
+			assertBlocked(route.ReasonBalanceReserve)
+			writeBalanceWindow(t, r.Home, db, target.Channel, "alpha-week", now, 0.85)
+			holder := model.Card{ID: "holder", Objective: objID, Kind: model.KindDev, Tier: model.TierT1, Status: model.CardRunning}
+			if err := db.CreateCard(ctx, &holder); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CreateAttempt(ctx, &model.Attempt{ID: "holder-a", Card: holder.ID, Route: target, StartedAt: now, PID: os.Getpid()}); err != nil {
+				t.Fatal(err)
+			}
+			assertBlocked(route.ReasonPoolConcurrency)
+		})
+	}
+}
+
+func TestLaunchRouteSavedReviewReselectsRemovedPositioning(t *testing.T) {
+	r, db, objID, _ := occupancyFixture(t)
+	isolateCX07Env(t, r.Home)
+	isolateT1Pool(t, r.Home)
+	ctx := t.Context()
+	card := model.Card{ID: "saved-unpositioned-review", Objective: objID, Kind: model.KindReview, Tier: model.TierT3, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeletePositioning(ctx, "pos-alpha"); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, _, _, settled, err := r.reuseSavedRoute(ctx, db, card, obj, model.Route{Channel: "alpha", Model: "workhorse"}, channels, pos, nil, nil, "")
+	if err != nil || settled || rt.Channel != "beta" {
+		t.Fatalf("saved review with removed positioning: route=%+v settled=%v err=%v, want beta", rt, settled, err)
+	}
+}
+
+func TestVerifyPoolAdmissionTxReleasedLegacyPinDoesNotExemptReplacement(t *testing.T) {
+	r, db, objID, now := occupancyFixture(t)
+	isolateCX07Env(t, r.Home)
+	ctx := t.Context()
+	dead := model.Channel{ID: "dead", Runner: model.RunnerFake, Family: "alpha", Health: model.HealthAuthFailed, Models: []string{"workhorse"}}
+	if err := db.CreateChannel(ctx, &dead); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "legacy-pin", Objective: objID, Kind: model.KindDev, Tier: model.TierT2,
+		Status: model.CardReady, Channel: dead.ID, Model: "workhorse"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	alpha, err := db.GetChannel(ctx, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := db.ListPositioning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := []model.Channel{dead, alpha}
+	rt, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, nil, nil, "")
+	if err != nil || settled || !rel.released || rt != (model.Route{Channel: alpha.ID, Model: card.Model}) {
+		t.Fatalf("legacy pin release: route=%+v release=%+v settled=%v err=%v", rt, rel, settled, err)
+	}
+	writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", now, 0.22)
+	policy, maxAge := r.liveBalanceAdmissionConfig(channels)
+	err = db.WithWriteTx(ctx, func(tx context.Context) error {
+		return r.verifyPoolAdmissionTx(tx, db, channels, policy, maxAge, card, rt, reason, now)
+	})
+	if !errors.Is(err, errPoolReservationChanged) {
+		t.Fatalf("replacement with same model before pin_released event: %v, want errPoolReservationChanged", err)
+	}
+}

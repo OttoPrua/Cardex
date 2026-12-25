@@ -1721,11 +1721,8 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	}
 	if d.Tier != model.TierNone {
 		selected := reason.SelectedTier(rt)
-		for _, tier := range []model.Tier{model.TierT1, model.TierT2, model.TierT3} {
-			if tier.Rank() <= selected.Rank() && loop.ReviewFloorMet(channels, pos, rt.Channel, rt.Model, tier) {
-				d.ActualTier = tier
-				break
-			}
+		if selected != model.TierNone && loop.ReviewFloorMet(channels, pos, rt.Channel, rt.Model, selected) {
+			d.ActualTier = selected
 		}
 	}
 	if d.ActualTier == model.TierNone && reason.ActualTier != model.TierNone {

@@ -346,6 +346,7 @@ func TestFailoverBorrowedTierReserveRecovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFx(t, model.ModeManual)
+			t.Setenv("GOCACHE", filepath.Join(f.home, "go-build"))
 			now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
 			first := f.channel("first", "first", "m-first")
 			beta := f.channel("beta", "beta", "m-beta")

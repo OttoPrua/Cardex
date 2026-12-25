@@ -803,15 +803,15 @@ func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt 
 	}
 	userCh := route.CardUserChannel(card, events)
 	autoModel := route.CardAutomaticModel(card, events)
-	if userCh != "" && rt.Channel == userCh {
-		return card.Model != "" && autoModel == "" && routeMatchesModelPin(rt, card.Model)
+	if userCh != "" {
+		return card.Model != "" && autoModel == "" && routeMatchesPin(rt, userCh, card.Model)
 	}
 	if card.Model != "" && autoModel == "" {
 		if routeMatchesModelPin(rt, card.Model) {
 			return true
 		}
 	}
-	if userCh == "" && (card.Model == "" || autoModel != "") && card.Objective != "" {
+	if (card.Model == "" || autoModel != "") && card.Objective != "" {
 		obj, err := db.GetObjective(ctx, card.Objective)
 		if err == nil && obj.Model != "" {
 			return routeMatchesPin(rt, obj.Channel, obj.Model)

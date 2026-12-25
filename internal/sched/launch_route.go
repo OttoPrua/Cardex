@@ -198,21 +198,17 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	}
 	balanceRequired := balanceAdmissionOn(balancePolicy) && !balanceManualPin(ctx, db, card, rt)
 	tier := effectiveRequestTier(card, classified)
-	if card.Kind == model.KindReview {
-		// Recover the tier of the retained model, including a borrowed tier.
-		tier = dispatchExpectation(card, obj, classified, channels, pos).Tier
-		chCopy := ch
-		chCopy.Models = []string{modelName}
-		_, proof, err := route.Select(ctx, attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(card, obj, []model.Channel{chCopy}, pos, nil, nil, classified, r.now()))))
-		if err == nil && proof.SelectedTier(rt) != model.TierNone {
-			tier = proof.SelectedTier(rt)
+	if card.Kind == model.KindReview || !pinned || balanceRequired {
+		actual := automaticCandidateTier(ctx, req, ch, rt)
+		if card.Kind == model.KindReview && actual == model.TierNone {
+			// A retained review can be more than one tier above its request.
+			actual = positionedPinTier(req, rt.Model)
 		}
-	} else if !pinned || balanceRequired {
-		if actual := automaticCandidateTier(ctx, req, ch, rt); actual != model.TierNone {
+		if actual != model.TierNone {
 			tier = actual
 		} else if balanceRequired && attemptBalancePool(balancePolicy, model.Attempt{Route: rt}, nil) != "" &&
 			(len(balancePolicy.Balance.EligibleKinds) == 0 || slices.Contains(balancePolicy.Balance.EligibleKinds, string(card.Kind))) {
-			// A managed automatic retry needs its actual tier for admission.
+			// Reselect managed retries whose actual tier can no longer be established.
 			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 		}
 	}
@@ -471,35 +467,28 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 		req.CheckPinnedPool = internalPoolPin(card, events)
 	}
-	reqTier := effectiveRequestTier(probe, classified)
 	var balanceFiltered []model.FilteredCandidate
-	if balanceAdmissionOn(req.SubscriptionPolicy) && balanceCardEligible(req.SubscriptionPolicy, probe, reqTier) && (probe.Channel != "" || probe.Model != "") {
-		if !balanceManualPin(ctx, db, card, model.Route{Channel: probe.Channel, Model: probe.Model}) {
-			filteredChannels := make([]model.Channel, 0, len(req.Channels))
-			for _, ch := range req.Channels {
-				keptModels := make([]string, 0, len(ch.Models))
-				for _, name := range ch.Models {
-					if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, name, reqTier, r.now()); why != "" {
+	if balanceAdmissionOn(req.SubscriptionPolicy) && (probe.Channel != "" || probe.Model != "") {
+		filteredChannels := make([]model.Channel, 0, len(req.Channels))
+		for _, ch := range req.Channels {
+			var keptModels []string
+			for _, name := range ch.Models {
+				tier := pinnedCandidateTier(req, ch, name)
+				rt := model.Route{Channel: ch.ID, Model: name}
+				if balanceCardEligible(req.SubscriptionPolicy, probe, tier) && !balanceManualPin(ctx, db, card, rt) {
+					if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, name, tier, r.now()); why != "" {
 						balanceFiltered = append(balanceFiltered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: why})
 						continue
 					}
-					keptModels = append(keptModels, name)
 				}
-				if len(keptModels) > 0 {
-					ch.Models = keptModels
-					filteredChannels = append(filteredChannels, ch)
-				}
+				keptModels = append(keptModels, name)
 			}
-			req.Channels = filteredChannels
-		} else if probe.Channel != "" && probe.Model == "" {
-			if ch, found := channelByID(req.Channels, probe.Channel); found && len(ch.Models) > 1 {
-				admissible, refused := filterChannelBalanceModels(req, ch, reqTier, r.now())
-				if len(refused) > 0 && len(admissible) > 0 {
-					req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
-					balanceFiltered = append(balanceFiltered, refused...)
-				}
+			if len(keptModels) > 0 {
+				ch.Models = keptModels
+				filteredChannels = append(filteredChannels, ch)
 			}
 		}
+		req.Channels = filteredChannels
 	}
 	rt, reason, err := selectHeldReviewRoute(ctx, req)
 	if bypass {
@@ -590,6 +579,9 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 			}
 			rt, reason, err = next, nextReason, nextErr
 		}
+	}
+	if err == nil {
+		recordPinnedCandidateTier(req, rt, &reason)
 	}
 	if err == nil && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
 		(card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||
@@ -781,90 +773,53 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			}
 		}
 	}
-	var internalTarget model.Route
-	var internalTier model.Tier
 	if balanceAdmissionOn(req.SubscriptionPolicy) {
-		reqTier := effectiveRequestTier(probe, classified)
-		if req.Card.Channel != "" {
-			events := spikePinEvents
-			if events == nil && db != nil {
-				var err error
-				events, err = db.ListEvents(ctx, "card:"+card.ID)
-				if err != nil {
+		pinCh, pinModel := route.EffectivePin(req)
+		if ch, found := channelByID(req.Channels, pinCh); found {
+			var events []model.Event
+			if req.Card.Channel != "" && db != nil {
+				events = spikePinEvents
+				if events == nil {
+					events, err = db.ListEvents(ctx, "card:"+card.ID)
+					if err != nil {
+						return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+					}
+				}
+			}
+			internal := req.Card.Channel != "" && internalPoolPin(card, events)
+			pinBlocked := false
+			if pinModel == "" && len(ch.Models) > 0 {
+				admissible, refused := filterChannelBalanceModels(req, ch, r.now())
+				poolFiltered = append(poolFiltered, refused...)
+				if len(refused) > 0 {
+					pinBlocked = len(admissible) == 0
+					if !pinBlocked {
+						req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
+					}
+				}
+			} else if internal || pinModel == "" {
+				tier := pinnedCandidateTier(req, ch, pinModel)
+				if balanceCardEligible(req.SubscriptionPolicy, probe, tier) {
+					if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, pinModel, tier, r.now()); why != "" {
+						pinBlocked = true
+						poolFiltered = append(poolFiltered, model.FilteredCandidate{Channel: ch.ID, Model: pinModel, Reason: why})
+					}
+				}
+			}
+			if pinBlocked {
+				if !internal || route.ChannelScope(card, obj, events) == pinCh {
+					reason := model.RouteReason{Filtered: poolFiltered}
+					return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
+				}
+				if err := releasePoolPin(events); err != nil {
 					return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-				}
-			}
-			if ch, found := channelByID(req.Channels, req.Card.Channel); found && internalPoolPin(card, events) {
-				if spikeChannelPin {
-					if balanceCardEligible(req.SubscriptionPolicy, probe, reqTier) {
-						admissible, refused := filterChannelBalanceModels(req, ch, reqTier, r.now())
-						poolFiltered = append(poolFiltered, refused...)
-						if len(refused) > 0 {
-							if len(admissible) > 0 {
-								req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
-							} else if err := releasePoolPin(events); err != nil {
-								return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-							}
-						}
-					}
-				} else {
-					targetModel := pinnedAutomaticModel(req.Channels, ch.ID, req.Card.Model, req.SubscriptionPolicy)
-					internalTarget = model.Route{Channel: ch.ID, Model: targetModel}
-					internalTier = automaticCandidateTier(ctx, req, ch, internalTarget)
-					tier := internalTier
-					if tier == model.TierNone {
-						tier = reqTier
-					}
-					if balanceCardEligible(req.SubscriptionPolicy, probe, tier) {
-						if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, targetModel, tier, r.now()); why != "" {
-							poolFiltered = append(poolFiltered, model.FilteredCandidate{Channel: ch.ID, Model: targetModel, Reason: why})
-							internalTier = model.TierNone
-							if err := releasePoolPin(events); err != nil {
-								return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-							}
-						}
-					}
-				}
-			}
-		}
-		if balanceCardEligible(req.SubscriptionPolicy, probe, reqTier) {
-			if pinCh, pinModel := route.EffectivePin(req); pinCh != "" && pinModel == "" {
-				if ch, found := channelByID(req.Channels, pinCh); found {
-					if len(ch.Models) > 0 {
-						admissible, refused := filterChannelBalanceModels(req, ch, reqTier, r.now())
-						if len(refused) > 0 {
-							poolFiltered = append(poolFiltered, refused...)
-							if len(admissible) > 0 {
-								req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
-							} else {
-								reason := model.RouteReason{Filtered: poolFiltered}
-								if blocked := balanceRefusal(reason, card, classified); blocked != nil {
-									return model.Route{}, reason, pinRelease{}, false, blocked
-								}
-								return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
-							}
-						}
-					} else if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, "", reqTier, r.now()); why != "" {
-						poolFiltered = append(poolFiltered, model.FilteredCandidate{Channel: ch.ID, Reason: why})
-						reason := model.RouteReason{Filtered: poolFiltered}
-						if blocked := balanceRefusal(reason, card, classified); blocked != nil {
-							return model.Route{}, reason, pinRelease{}, false, blocked
-						}
-						return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
-					}
 				}
 			}
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)
-	if err == nil && rt == internalTarget && internalTier != model.TierNone {
-		for i := range reason.Candidates {
-			candidate := &reason.Candidates[i]
-			if candidate.Channel == rt.Channel && candidate.Model == rt.Model {
-				candidate.Tier = internalTier
-				break
-			}
-		}
+	if err == nil {
+		recordPinnedCandidateTier(req, rt, &reason)
 	}
 	if bypass {
 		bypassStrictBudgetBalance(&reason, balanceModeName)
@@ -876,6 +831,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 		var fallback model.RouteReason
 		rt, fallback, err = chooseRoute(ctx, req)
+		if err == nil {
+			recordPinnedCandidateTier(req, rt, &fallback)
+		}
 		if bypass {
 			bypassStrictBudgetBalance(&fallback, balanceModeName)
 		}
@@ -935,6 +893,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			req.SubscriptionPolicy = cloned
 		}
 		rt, reason, err2 = chooseRoute(ctx, req)
+		if err2 == nil {
+			recordPinnedCandidateTier(req, rt, &reason)
+		}
 		if bypass {
 			bypassStrictBudgetBalance(&reason, balanceModeName)
 		}
@@ -975,7 +936,63 @@ func automaticCandidateTier(ctx context.Context, req route.Request, ch model.Cha
 	return proof.SelectedTier(target)
 }
 
-func filterChannelBalanceModels(req route.Request, ch model.Channel, tier model.Tier, now time.Time) (admissible []string, refused []model.FilteredCandidate) {
+// A fixed route can select outside the selector's one-tier borrowing range.
+// Prefer the requested positioning, then the nearest stronger tier, then the
+// nearest weaker tier when the pin has no positioning that meets the request.
+func positionedPinTier(req route.Request, name string) model.Tier {
+	requested := effectiveRequestTier(req.Card, req.Classified)
+	var stronger, weaker model.Tier
+	for _, row := range req.Positioning {
+		if name == "" || row.Model != name || (len(row.Kinds) > 0 && !slices.Contains(row.Kinds, req.Card.Kind)) {
+			continue
+		}
+		for _, tier := range row.Tiers {
+			switch {
+			case tier == requested:
+				return tier
+			case tier.Rank() > requested.Rank():
+				if stronger == model.TierNone || tier.Rank() < stronger.Rank() {
+					stronger = tier
+				}
+			case tier.Rank() > weaker.Rank():
+				weaker = tier
+			}
+		}
+	}
+	if stronger != model.TierNone {
+		return stronger
+	}
+	return weaker
+}
+
+func pinnedCandidateTier(req route.Request, ch model.Channel, name string) model.Tier {
+	if tier := positionedPinTier(req, name); tier != model.TierNone {
+		return tier
+	}
+	if ch.Tier.Rank() > 0 {
+		return ch.Tier
+	}
+	return effectiveRequestTier(req.Card, req.Classified)
+}
+
+func recordPinnedCandidateTier(req route.Request, rt model.Route, reason *model.RouteReason) {
+	if reason.PinSelected == nil || !*reason.PinSelected || req.Card.StrictComparison() {
+		return
+	}
+	ch, ok := channelByID(req.Channels, rt.Channel)
+	if !ok {
+		return
+	}
+	for i := range reason.Candidates {
+		candidate := &reason.Candidates[i]
+		if candidate.Channel == rt.Channel && candidate.Model == rt.Model {
+			candidate.Tier = pinnedCandidateTier(req, ch, rt.Model)
+			return
+		}
+	}
+}
+
+func filterChannelBalanceModels(req route.Request, ch model.Channel, now time.Time) (admissible []string, refused []model.FilteredCandidate) {
 	for _, name := range ch.Models {
 		if ch.HealthBlocksModel(name) {
 			continue
@@ -993,9 +1010,12 @@ func filterChannelBalanceModels(req route.Request, ch model.Channel, tier model.
 			route.ReviewAuthorConflict(req, ch, name) != "" {
 			continue
 		}
-		if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, name, tier, now); why != "" {
-			refused = append(refused, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: why})
-			continue
+		tier := pinnedCandidateTier(req, ch, name)
+		if balanceCardEligible(req.SubscriptionPolicy, req.Card, tier) {
+			if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, name, tier, now); why != "" {
+				refused = append(refused, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: why})
+				continue
+			}
 		}
 		admissible = append(admissible, name)
 	}

@@ -33,6 +33,11 @@ import (
 // staged or historically healthy channel cannot supply a live adapter.
 var syntheticStrictComparisonRelay func(context.Context, []byte, ...string) (*runner.CompatibleRelay, error)
 
+// Set only by unit tests to simulate a host interruption right after
+// ClaimSingleShotHost commits attempt.PID and before canonical host.identity
+// is written.
+var beforeSingleShotHostIdentityFinalize func(attemptDir string, attempt model.Attempt) error
+
 type ptyChooser interface {
 	NeedsPTYFor(runner.LaunchSpec) bool
 }
@@ -131,13 +136,41 @@ func run(ctx context.Context, home, attemptID string) error {
 		if channel.Runner != model.RunnerCursor || channel.CompatibleRuntimeHeld() || channel.Health != model.HealthOK || attempt.Route != single.Route {
 			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
 		}
+		if err := os.MkdirAll(attemptDirEarly, 0o755); err != nil {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike attempt directory unavailable before executor start")
+		}
+		hostID, idErr := captureProcessIdentity(os.Getpid())
+		if idErr != nil {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike host identity unavailable before executor start")
+		}
+		// Stage this host's PID-scoped identity durably BEFORE ClaimSingleShotHost
+		// commits attempt.PID in SQLite. Concurrent contenders have distinct PIDs
+		// so staged files never collide, and if this process exits between
+		// ClaimSingleShotHost and canonical host.identity write, recovery reads
+		// host.identity.<pid> instead of treating the launch as a legacy record.
+		stagedHostIDPath := stagedHostIdentityPath(attemptDirEarly, os.Getpid())
+		if err := persistProcessIdentityFile(stagedHostIDPath, hostID); err != nil {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike host identity could not be recorded before claim")
+		}
 		claimed, claimErr := db.ClaimSingleShotHost(ctx, &attempt, os.Getpid(), time.Now())
 		if claimErr != nil {
+			// Retain stagedHostIDPath on uncertain commit error so recovery still
+			// sees the exact identity if SQLite committed the claim.
 			return claimErr
 		}
 		if !claimed {
+			_ = os.Remove(stagedHostIDPath)
 			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike launch could not claim authorization")
 		}
+		if beforeSingleShotHostIdentityFinalize != nil {
+			if err := beforeSingleShotHostIdentityFinalize(attemptDirEarly, attempt); err != nil {
+				return err
+			}
+		}
+		if err := persistProcessIdentityFile(filepath.Join(attemptDirEarly, hostIdentityName), hostID); err != nil {
+			return failSingleShotStart(ctx, db, &attempt, err)
+		}
+		_ = os.Remove(stagedHostIDPath)
 	}
 	if strict && !comparisonTargetReady(card, attempt, channel) {
 		return stopHostComparison(ctx, db, &attempt, &card, "strict comparison target is no longer available")
@@ -363,7 +396,7 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 
 	if card.StrictDeps {
-		allowed, err := strictLaunchGate(ctx, db, &attempt, strictClaim)
+		allowed, err := strictLaunchGateWithHostDir(ctx, db, &attempt, strictClaim, attemptDir)
 		if err != nil || !allowed {
 			return err
 		}
@@ -400,6 +433,9 @@ func run(ctx context.Context, home, attemptID string) error {
 				}
 			}
 			if err := db.ClaimStrictBudgetPreparation(tx, fresh); err != nil {
+				return err
+			}
+			if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
 				return err
 			}
 			attempt.PID = os.Getpid()
@@ -450,6 +486,7 @@ func run(ctx context.Context, home, attemptID string) error {
 			return err
 		}
 	}
+	groupUnconfirmed := false
 	if requiresBrowser(card) {
 		b, err := launchBrowser(ctx, cfg, attemptDir)
 		if err != nil {
@@ -457,6 +494,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			return failStart(ctx, db, &attempt, err)
 		}
 		defer func() {
+			if groupUnconfirmed {
+				return
+			}
 			b.Stop()
 			appendEvent(context.Background(), db, attempt.ID, "browser_stop", map[string]any{"pgid": b.pgid})
 		}()
@@ -467,7 +507,11 @@ func run(ctx context.Context, home, attemptID string) error {
 	if serr != nil {
 		return failStart(ctx, db, &attempt, serr)
 	}
-	defer cleanupScratch()
+	defer func() {
+		if !groupUnconfirmed {
+			cleanupScratch()
+		}
+	}()
 	if apiIsolated {
 		if err := runner.ProveAPIIsolation(spec, argv, env); err != nil {
 			return handoffReview(ctx, db, &attempt, &card, err.Error())
@@ -654,10 +698,14 @@ func run(ctx context.Context, home, attemptID string) error {
 			return failStart(ctx, db, &attempt, err)
 		}
 		pid = session.Cmd.Process.Pid
-		if err := persistExecutorGroup(attemptDir, pid); err != nil {
-			killGroup(pid)
-			_ = session.Wait()
+		executor, err := persistExecutorGroup(attemptDir, pid)
+		if err != nil {
+			groupUnconfirmed = executor.abortStart(session.Cmd.Process, err)
 			_ = session.Master.Close()
+			_ = session.Wait()
+			if groupUnconfirmed {
+				return err
+			}
 			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
@@ -695,7 +743,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		var stop func()
 		var killed <-chan struct{}
-		stop, killed, fired = armGroup(execCtx, pid, limit, release)
+		stop, killed, fired = executor.arm(execCtx, pid, limit, release)
 		driveErr = r.Drive(ctx, struct {
 			io.Reader
 			io.Writer
@@ -706,14 +754,12 @@ func run(ctx context.Context, home, attemptID string) error {
 			goalStatus = goalTerminalStatus(driveErr)
 		}
 		if goalStatus != "" || (goalMode && errors.Is(driveErr, runner.ErrGoalStartFailed)) {
-			// A delivered SIGTERM is not the group exiting. The deadline stays
-			// armed and killGroup is what reaps a group that ignores it.
-			if pid > 1 {
-				_ = SignalGroup(pid, syscall.SIGTERM)
-			}
+			// Keep the deadline armed until the verified group has exited.
+			executor.stopPTYGoal(pid)
 		}
-		waitErr = session.Wait()
-		copyResult = waitCopy(copied, stop, killed, pid)
+		waitErr, copyResult = osWaitExecutor(session.Wait, pid, func() waitCopyResult {
+			return executor.waitCopy(copied, stop, killed, pid)
+		})
 		_ = session.Master.Close()
 	} else {
 		if err := wrapped.Start(); err != nil {
@@ -730,10 +776,14 @@ func run(ctx context.Context, home, attemptID string) error {
 			return failStart(ctx, db, &attempt, err)
 		}
 		pid = wrapped.Process.Pid
-		if err := persistExecutorGroup(attemptDir, pid); err != nil {
-			killGroup(pid)
+		executor, err := persistExecutorGroup(attemptDir, pid)
+		if err != nil {
+			groupUnconfirmed = executor.abortStart(wrapped.Process, err)
 			_ = wrapped.Wait()
 			closePipe(logWrite, logRead)
+			if groupUnconfirmed {
+				return err
+			}
 			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
@@ -748,9 +798,10 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		var stop func()
 		var killed <-chan struct{}
-		stop, killed, fired = armGroup(execCtx, pid, limit, release)
-		waitErr = wrapped.Wait()
-		copyResult = waitCopy(copied, stop, killed, pid)
+		stop, killed, fired = executor.arm(execCtx, pid, limit, release)
+		waitErr, copyResult = osWaitExecutor(wrapped.Wait, pid, func() waitCopyResult {
+			return executor.waitCopy(copied, stop, killed, pid)
+		})
 		if logRead != nil {
 			_ = logRead.Close()
 		}

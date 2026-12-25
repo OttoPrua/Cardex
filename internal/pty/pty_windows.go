@@ -53,8 +53,9 @@ func Start(cmd *exec.Cmd) (*PTY, error) {
 		return nil, err
 	}
 	proc, err := os.FindProcess(int(pi.ProcessId))
-	closeAll(pi.Thread, pi.Process)
+	closeAll(pi.Thread)
 	if err != nil {
+		closeAll(pi.Process)
 		windows.ClosePseudoConsole(hpc)
 		closeAll(inWrite, outRead)
 		return nil, err
@@ -81,8 +82,13 @@ func Start(cmd *exec.Cmd) (*PTY, error) {
 		m.waitQuiet(250*time.Millisecond, 3*time.Second)
 		m.closeConsole()
 	}()
+	// Keep the original process object alive until the caller reaches Wait.
+	// The background wait can close its handle while the caller is capturing
+	// the start identity or attaching the executor to its Job.
+	var releaseProcess sync.Once
 	p.wait = func() error {
 		<-done
+		releaseProcess.Do(func() { closeAll(pi.Process) })
 		if werr != nil {
 			return werr
 		}

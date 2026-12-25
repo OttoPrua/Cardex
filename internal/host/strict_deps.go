@@ -28,7 +28,11 @@ const (
 // boundary. A prepared attempt can be reused, but a running or closed one
 // must never be relaunched by invoking 'host' directly.
 func strictLaunchGate(ctx context.Context, db *store.Store, attempt *model.Attempt, stage strictLaunchStage) (bool, error) {
-	return strictLaunchGateWithReviewScope(ctx, db, attempt, stage, nil)
+	return strictLaunchGateWithOptions(ctx, db, attempt, stage, nil, "")
+}
+
+func strictLaunchGateWithHostDir(ctx context.Context, db *store.Store, attempt *model.Attempt, stage strictLaunchStage, attemptDir string) (bool, error) {
+	return strictLaunchGateWithOptions(ctx, db, attempt, stage, nil, attemptDir)
 }
 
 type strictReviewScope struct {
@@ -76,6 +80,10 @@ func (p *strictReviewScope) matches(ctx context.Context, db *store.Store, card m
 }
 
 func strictLaunchGateWithReviewScope(ctx context.Context, db *store.Store, attempt *model.Attempt, stage strictLaunchStage, reviewScope *strictReviewScope) (bool, error) {
+	return strictLaunchGateWithOptions(ctx, db, attempt, stage, reviewScope, "")
+}
+
+func strictLaunchGateWithOptions(ctx context.Context, db *store.Store, attempt *model.Attempt, stage strictLaunchStage, reviewScope *strictReviewScope, attemptDir string) (bool, error) {
 	allowed := false
 	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
 		a, err := db.GetAttempt(ctx, attempt.ID)
@@ -193,6 +201,11 @@ func strictLaunchGateWithReviewScope(ctx context.Context, db *store.Store, attem
 			return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + a.ID, Type: EventDependencyDeferred, Data: raw})
 		}
 		if stage == strictClaim {
+			if attemptDir != "" {
+				if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
+					return err
+				}
+			}
 			a.PID = os.Getpid()
 			// The previous timestamp may be from a much earlier preparation.
 			// Reconciliation measures the real host's deadline from this claim.

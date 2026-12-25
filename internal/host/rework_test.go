@@ -1,13 +1,13 @@
 package host_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -622,7 +622,7 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	home, id, _ := seedAttempt(t, 1, func(string) any {
 		return map[string]any{
 			"attempts": map[string]any{
-				"0": map[string]any{"sleep": "30s", "output": "should-not-finish\n"},
+				"0": map[string]any{"sleep": "7s", "output": "executor finished\n"},
 			},
 		}
 	})
@@ -638,9 +638,14 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 		"CARDEX_REEXEC_HOME="+home,
 		"CARDEX_REEXEC_ATTEMPT="+id,
 	)
-	var logs bytes.Buffer
-	cmd.Stdout = &logs
-	cmd.Stderr = &logs
+	logPath := filepath.Join(t.TempDir(), "host.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logFile.Close() })
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -648,12 +653,13 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	var pgid int
 	waited := false
 	t.Cleanup(func() {
-		if pgid > 1 && groupAlive(pgid) {
+		if runtime.GOOS != "windows" && pgid > 1 && groupAlive(pgid) {
 			_ = host.SignalGroup(pgid, syscall.SIGKILL)
 		}
 		if !waited && cmd.Process != nil {
-			_ = host.SignalProcess(cmd.Process.Pid, syscall.SIGKILL)
-			_, _ = cmd.Process.Wait()
+			// Until Wait reaps the test host, its PID still belongs to this child.
+			_ = host.SignalProcess(hostPID, syscall.SIGKILL)
+			_ = cmd.Wait()
 		}
 	})
 	deadline := time.Now().Add(8 * time.Second)
@@ -669,7 +675,11 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if pgid <= 1 || !groupAlive(pgid) {
-		t.Fatalf("executor group did not start: %s", logs.String())
+		logs, readErr := os.ReadFile(logPath)
+		t.Fatalf("executor group did not start: %s (read error: %v)", logs, readErr)
+	}
+	if runtime.GOOS == "windows" {
+		host.RetainExecutorJobForTest(t, filepath.Join(home, "attempts", id), pgid)
 	}
 	if err := host.SignalProcess(hostPID, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
@@ -697,7 +707,7 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
 	live := model.Attempt{
 		ID: "live", Card: "c1", Route: model.Route{Channel: "ch1", Model: "fake"},
@@ -754,6 +764,27 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	}
 	if err := host.Reconcile(ctx, home); err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" {
+		held, err := db.GetAttempt(ctx, id)
+		if err != nil || !host.LiveHost(held) || !groupAlive(pgid) {
+			t.Fatalf("reconcile did not preserve a live, unbound orphan: attempt=%+v err=%v", held, err)
+		}
+		events, err := db.ListEvents(ctx, "attempt:"+id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused, ok := eventType(events, "deadline_kill_refused")
+		if !ok || !strings.Contains(string(refused.Data), "group_ownership_unverified") {
+			t.Fatalf("missing unbound group diagnostic: %+v", refused)
+		}
+		until := time.Now().Add(6 * time.Second)
+		for groupAlive(pgid) && time.Now().Before(until) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := host.Reconcile(ctx, home); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if groupAlive(pgid) {
 		t.Fatal("reconcile left the orphan group alive")

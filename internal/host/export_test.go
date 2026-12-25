@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"testing"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/runner"
@@ -32,3 +33,7 @@ func SetStrictComparisonRelayForTest(start func(context.Context, []byte, ...stri
 	syntheticStrictComparisonRelay = start
 	return func() { syntheticStrictComparisonRelay = old }
 }
+
+// RetainExecutorJobForTest keeps a Windows executor's Job open across host exit.
+// It is only available on Windows.
+var RetainExecutorJobForTest func(t *testing.T, attemptDir string, pid int)

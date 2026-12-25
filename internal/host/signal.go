@@ -64,9 +64,9 @@ func abortIsolatedSpikeWorkerGroup() {
 	}
 }
 
-// A direct OS handle remains owned until Wait. Used only to reap the private
-// worker after its report or when anchored group shutdown is necessary.
-func stopDirectSpikeWorker(p *os.Process) error {
+// stopDirectProcess uses the launching process handle while it is still
+// owned by the caller.
+func stopDirectProcess(p *os.Process) error {
 	if p == nil || p.Pid <= 1 || p.Pid == os.Getpid() {
 		return ErrRefused
 	}

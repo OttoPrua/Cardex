@@ -88,7 +88,12 @@ func TestPTYDeadlineReturnsWithDetachedSlaveHolder(t *testing.T) {
 	}
 
 	started := time.Now()
-	stop, killed, _ := armGroup(context.Background(), pid, 500*time.Millisecond, func() {
+	identity, err := captureProcessIdentity(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := trackedExecutor{identity: &identity}
+	stop, killed, _ := executor.arm(context.Background(), pid, 500*time.Millisecond, func() {
 		_ = session.Master.Close()
 	})
 	defer stop()
@@ -99,8 +104,9 @@ func TestPTYDeadlineReturnsWithDetachedSlaveHolder(t *testing.T) {
 	}
 	done := make(chan waitResult, 1)
 	go func() {
-		waitErr := session.Wait()
-		result := waitCopy(copied, stop, killed, pid)
+		waitErr, result := osWaitExecutor(session.Wait, pid, func() waitCopyResult {
+			return executor.waitCopy(copied, stop, killed, pid)
+		})
 		done <- waitResult{err: waitErr, copy: result}
 	}()
 	select {

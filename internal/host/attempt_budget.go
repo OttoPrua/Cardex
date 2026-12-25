@@ -82,6 +82,12 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 		if err := db.ClaimStrictBudgetPreparation(tx, a); err != nil {
 			return err
 		}
+		if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+			return err
+		}
+		if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
+			return err
+		}
 		a.PID = os.Getpid()
 		if a.StartedAt.IsZero() {
 			a.StartedAt = time.Now().UTC()
@@ -143,15 +149,19 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 		return stop("strict synthetic executor did not start", true)
 	}
 	pid := cmd.Process.Pid
-	if err := persistExecutorGroup(attemptDir, pid); err != nil {
-		killGroup(pid)
+	executor, err := persistExecutorGroup(attemptDir, pid)
+	if err != nil {
+		groupUnconfirmed := executor.abortStart(cmd.Process, err)
 		_ = cmd.Wait()
+		if groupUnconfirmed {
+			return err
+		}
 		return stop("strict synthetic executor group could not be recorded", true)
 	}
 	execCtx, cancelExec := context.WithCancel(ctx)
 	defer cancelExec()
 	go watchCardCanceled(execCtx, db, card.ID, a.ID, cancelExec)
-	disarm, killed, fired := armGroup(execCtx, pid, limit, func() {
+	disarm, killed, fired := executor.arm(execCtx, pid, limit, func() {
 		_ = stdin.Close()
 		_ = stdout.Close()
 	})
@@ -204,17 +214,23 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 			break
 		}
 	}
+	terminate := func() {
+		if res := killGroupWithIdentity(pid, executor.identity, false, true); res.outcome != killCompleted {
+			recordDeadlineKillRefusal(attemptDir, pid, res.diagnostic)
+		}
+	}
 	if reason != "" {
-		killGroup(pid)
+		terminate()
 	}
 	_ = stdin.Close()
 	if reason == "" && (receipts.Scan() || receipts.Err() != nil) {
 		reason = "strict synthetic stream had unexpected trailing data"
 		known = false
-		killGroup(pid)
+		terminate()
 	}
-	waitErr := cmd.Wait()
-	waitCopy(nil, disarm, killed, pid)
+	waitErr, _ := osWaitExecutor(cmd.Wait, pid, func() waitCopyResult {
+		return executor.waitCopy(nil, disarm, killed, pid)
+	})
 	if reason == "" && (waitErr != nil || fired.Load() || execCtx.Err() != nil) {
 		reason = "strict synthetic executor did not finish cleanly"
 		known = false

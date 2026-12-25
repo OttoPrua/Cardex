@@ -88,6 +88,11 @@ func balanceAdmissionOn(policy *route.SubscriptionPolicy) bool {
 	return balanceMode(policy) == "balanced"
 }
 
+func balanceOccupancyOn(policy *route.SubscriptionPolicy) bool {
+	mode := balanceMode(policy)
+	return mode == "balanced" || mode == "shadow"
+}
+
 func settleGraceOf(policy *route.SubscriptionPolicy) time.Duration {
 	if policy != nil && policy.Balance != nil && policy.Balance.SettleGrace > 0 {
 		return policy.Balance.SettleGrace
@@ -136,7 +141,7 @@ func (r *Runner) ensureBalanceOccupancy(ctx context.Context, db *store.Store, ch
 		return nil
 	}
 	policy := r.liveBalancePolicy(channels)
-	if !balanceAdmissionOn(policy) {
+	if !balanceOccupancyOn(policy) {
 		r.balanceOcc = BalanceOccupancy{}
 		r.balanceOccReady = false
 		return nil
@@ -157,7 +162,7 @@ func (r *Runner) ensureBalanceOccupancy(ctx context.Context, db *store.Store, ch
 }
 
 func (r *Runner) attachBalanceOccupancy(policy *route.SubscriptionPolicy) *route.SubscriptionPolicy {
-	if policy == nil || !balanceAdmissionOn(policy) || r == nil || !r.balanceOccReady {
+	if policy == nil || !balanceOccupancyOn(policy) || r == nil || !r.balanceOccReady {
 		return policy
 	}
 	cloned := *policy
@@ -170,7 +175,7 @@ func (r *Runner) attachBalanceOccupancy(policy *route.SubscriptionPolicy) *route
 }
 
 func (r *Runner) projectBalanceOccupancyLive(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, now time.Time) (BalanceOccupancy, error) {
-	if !balanceAdmissionOn(policy) {
+	if !balanceOccupancyOn(policy) {
 		return BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}, nil
 	}
 	grace := settleGraceOf(policy)
@@ -182,7 +187,7 @@ func (r *Runner) projectBalanceOccupancyLive(ctx context.Context, db *store.Stor
 // config from disk, making it safe to call inside SQLite write transactions.
 func (r *Runner) projectBalanceOccupancyLiveWithMaxAge(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, maxAge time.Duration, now time.Time) (BalanceOccupancy, error) {
 	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
-	if !balanceAdmissionOn(policy) {
+	if !balanceOccupancyOn(policy) {
 		return occ, nil
 	}
 	if maxAge <= 0 {
@@ -201,7 +206,7 @@ func projectBalanceOccupancyRows(channels []model.Channel, rows []store.BalanceA
 
 func projectBalanceOccupancyRowsWithStore(ctx context.Context, db *store.Store, channels []model.Channel, rows []store.BalanceAttemptRow, policy *route.SubscriptionPolicy, maxAge time.Duration, now time.Time) BalanceOccupancy {
 	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
-	if !balanceAdmissionOn(policy) {
+	if !balanceOccupancyOn(policy) {
 		return occ
 	}
 	byChannel := make(map[string]model.Channel, len(channels))
@@ -267,7 +272,7 @@ func projectBalanceOccupancyRowsWithStore(ctx context.Context, db *store.Store, 
 
 func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, channels []model.Channel, attempts []model.Attempt, policy *route.SubscriptionPolicy, now time.Time) (BalanceOccupancy, error) {
 	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
-	if !balanceAdmissionOn(policy) {
+	if !balanceOccupancyOn(policy) {
 		return occ, nil
 	}
 	cards, err := db.ListCards(ctx, "")
@@ -654,7 +659,7 @@ func (r *Runner) noteBalanceLaunch(policy *route.SubscriptionPolicy, card model.
 	if r == nil || !r.balanceOccReady {
 		return
 	}
-	if !balanceAdmissionOn(policy) {
+	if !balanceOccupancyOn(policy) {
 		return
 	}
 	poolID := admissionPoolID(policy, channels, rt, reason)

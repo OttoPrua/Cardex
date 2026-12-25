@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 
@@ -366,6 +367,65 @@ func TestBalanceProtectionBoundaries(t *testing.T) {
 	}
 	if !filteredHas(reason, "same", ReasonFamily) && !filteredHas(reason, "same", ReasonAuthorModel) {
 		t.Fatalf("review filter missing: %+v", reason.Filtered)
+	}
+}
+
+func TestBalanceShadowMatchesActiveEligibilityAndOccupancy(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name          string
+		eligibleTiers []string
+		wantLive      string
+	}{
+		{name: "eligible", eligibleTiers: []string{string(model.TierT2)}, wantLive: "beta"},
+		{name: "ineligible tier", eligibleTiers: []string{string(model.TierT1)}, wantLive: "alpha"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active := twoPoolRequest(now, "balanced")
+			active.SubscriptionPolicy.Balance.EligibleTiers = tc.eligibleTiers
+			active.SubscriptionPolicy.Balance.Pools[0].MaxInflight = 1
+			active.SubscriptionPolicy.PoolInFlight = map[string]int{"alpha": 1}
+			active.SubscriptionPolicy.PoolReserved = map[string]map[string]float64{"beta": {"beta-week": 0.05}}
+
+			shadow := active
+			shadow.Channels = append([]model.Channel(nil), active.Channels...)
+			shadow.Positioning = append([]model.Positioning(nil), active.Positioning...)
+			shadow.SubscriptionPolicy = clonePolicy(active.SubscriptionPolicy)
+			shadow.SubscriptionPolicy.Balance = cloneBalance(active.SubscriptionPolicy.Balance)
+			shadow.SubscriptionPolicy.Balance.Mode = "shadow"
+			off := active
+			off.Channels = append([]model.Channel(nil), active.Channels...)
+			off.Positioning = append([]model.Positioning(nil), active.Positioning...)
+			off.SubscriptionPolicy = clonePolicy(active.SubscriptionPolicy)
+			off.SubscriptionPolicy.Balance = nil
+
+			gotActive, activeReason, activeErr := Select(context.Background(), active)
+			gotShadow, shadowReason, shadowErr := Select(context.Background(), shadow)
+			gotOff, _, offErr := Select(context.Background(), off)
+			if activeErr != nil || shadowErr != nil || offErr != nil {
+				t.Fatalf("select errors active=%v shadow=%v off=%v", activeErr, shadowErr, offErr)
+			}
+			if gotActive.Channel != tc.wantLive || gotShadow != gotOff || gotShadow.Channel != "alpha" {
+				t.Fatalf("routes active=%+v shadow=%+v off=%+v", gotActive, gotShadow, gotOff)
+			}
+			activeBalance, shadowBalance := activeReason.Balance, shadowReason.Balance
+			if activeBalance == nil || shadowBalance == nil {
+				t.Fatalf("missing balance records active=%+v shadow=%+v", activeBalance, shadowBalance)
+			}
+			if activeBalance.Chosen != shadowBalance.Chosen || activeBalance.ChosenPool != shadowBalance.ChosenPool ||
+				activeBalance.FallbackReason != shadowBalance.FallbackReason || !reflect.DeepEqual(activeBalance.Pools, shadowBalance.Pools) {
+				t.Fatalf("shadow trial differs active=%+v shadow=%+v", activeBalance, shadowBalance)
+			}
+			if shadowBalance.Applied || shadowBalance.Mode != "shadow" {
+				t.Fatalf("shadow applied live balance: %+v", shadowBalance)
+			}
+			alpha := poolByID(shadowBalance.Pools, "alpha")
+			beta := poolByID(shadowBalance.Pools, "beta")
+			if alpha == nil || alpha.InFlightCount != 1 || alpha.ExcludeReason != ReasonPoolConcurrency ||
+				beta == nil || beta.InFlightReserved == nil || *beta.InFlightReserved != 0.05 {
+				t.Fatalf("shadow occupancy alpha=%+v beta=%+v", alpha, beta)
+			}
+		})
 	}
 }
 

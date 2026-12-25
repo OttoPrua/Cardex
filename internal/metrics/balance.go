@@ -33,6 +33,7 @@ type BalanceDefinitions struct {
 	ManualOnly                string `json:"manual_only"`
 	AdmissionRecheckConflicts string `json:"admission_recheck_conflicts"`
 	ShadowRollout             string `json:"shadow_rollout"`
+	EligibleCards             string `json:"eligible_cards"`
 	UnknownQuotaRatio         string `json:"unknown_quota_ratio"`
 	QualityGate               string `json:"quality_gate"`
 	RolloutReady              string `json:"rollout_ready"`
@@ -64,6 +65,7 @@ type BalanceReport struct {
 	RolloutReady              *bool               `json:"rollout_ready"`
 	RolloutNotes              []string            `json:"rollout_notes,omitempty"`
 	PoolUnknownQuotaRatio     map[string]*float64 `json:"pool_unknown_quota_ratio"`
+	EligibleCardsByPool       map[string]int      `json:"eligible_cards_by_pool"`
 }
 
 // ShadowRollout summarizes recorded balanced-consumption shadow trials.
@@ -75,6 +77,7 @@ type ShadowRollout struct {
 	ObservedDays            *float64            `json:"observed_days"`
 	BaselineDistribution    map[string]int      `json:"baseline_distribution"`
 	BalancedDistribution    map[string]int      `json:"balanced_distribution"`
+	EligibleCardsByPool     map[string]int      `json:"eligible_cards_by_pool"`
 	FamilyReserveBreaches   int                 `json:"family_reserve_breaches"`
 	ManualOnlyMisSelections int                 `json:"manual_only_mis_selections"`
 	UnknownQuotaRatioByPool map[string]*float64 `json:"unknown_quota_ratio_by_pool"`
@@ -108,6 +111,7 @@ func BalanceMetricDefinitions() BalanceDefinitions {
 		ManualOnly:                "exclusions count filtered candidates with reason manual_only. mis-selections count a chosen route that was also filtered as manual_only.",
 		AdmissionRecheckConflicts: "counts stored events whose type or payload records a balance pool reservation change. The counter stays null when no such event exists.",
 		ShadowRollout:             "shadow divergence counts BalanceRecord trials in mode shadow whose baseline and chosen routes differ, plus route_balance_shadow_diverged events. Observed days is the span of those shadow attempts. Baseline and balanced distributions count chosen pools, using unmanaged when the trial stayed off the allowlist.",
+		EligibleCards:             "for each pool, eligible_cards_by_pool counts distinct cards eligible for balanced routing with a known eligible candidate in that pool. Repeated attempts by one card count once; ineligible cards and unavailable pools are excluded.",
 		UnknownQuotaRatio:         "for each pool, unknown or excluded-unknown observations divided by observations of that pool. The ratio stays null when the pool has no observations.",
 		QualityGate:               "tier_borrow_rate, tokens_per_frozen_node, and no_progress_attempt_rate are copied from Compute. Unavailable values stay null.",
 		RolloutReady:              "true only when shadow observation covers at least 7 days or 30 divergences, family-reserve breaches and manual_only mis-selections are 0, and linked quality-gate values are present. Otherwise false when a hard guard failed, or null when observation is incomplete.",
@@ -145,6 +149,8 @@ func ComputeBalance(ctx context.Context, db *store.Store, filter Filter) (Balanc
 
 	poolObs := map[string]int{}
 	poolUnknown := map[string]int{}
+	eligibleCards := map[string]map[string]bool{}
+	shadowEligibleCards := map[string]map[string]bool{}
 	var shadowFrom, shadowTo time.Time
 	haveShadowTime := false
 
@@ -189,8 +195,12 @@ func ComputeBalance(ctx context.Context, db *store.Store, filter Filter) (Balanc
 			report.ManualOnlyMisSelections++
 		}
 		observePools(rec, poolObs, poolUnknown)
+		if rec.Mode == modeShadow || rec.Mode == modeBalanced {
+			observeEligibleCards(rec, attempt.Card, eligibleCards)
+		}
 
 		if rec.Mode == modeShadow {
+			observeEligibleCards(rec, attempt.Card, shadowEligibleCards)
 			if !attempt.StartedAt.IsZero() {
 				if !haveShadowTime || attempt.StartedAt.Before(shadowFrom) {
 					shadowFrom = attempt.StartedAt
@@ -246,6 +256,8 @@ func ComputeBalance(ctx context.Context, db *store.Store, filter Filter) (Balanc
 	}
 	report.PoolUnknownQuotaRatio = unknownRatios(poolObs, poolUnknown)
 	report.Shadow.UnknownQuotaRatioByPool = report.PoolUnknownQuotaRatio
+	report.EligibleCardsByPool = eligibleCardCounts(eligibleCards)
+	report.Shadow.EligibleCardsByPool = eligibleCardCounts(shadowEligibleCards)
 
 	quality, err := Compute(ctx, db, filter)
 	if err != nil {
@@ -262,9 +274,11 @@ func emptyBalanceReport(filter Filter) BalanceReport {
 		Objective:             filter.Objective,
 		ByMode:                map[string]int{modeOff: 0, modeShadow: 0, modeBalanced: 0},
 		PoolUnknownQuotaRatio: map[string]*float64{},
+		EligibleCardsByPool:   map[string]int{},
 		Shadow: ShadowRollout{
 			BaselineDistribution:    map[string]int{},
 			BalancedDistribution:    map[string]int{},
+			EligibleCardsByPool:     map[string]int{},
 			UnknownQuotaRatioByPool: map[string]*float64{},
 		},
 		QualityGate: QualityGateLink{
@@ -326,6 +340,29 @@ func observePools(rec *model.BalanceRecord, obs, unknown map[string]int) {
 			unknown[id]++
 		}
 	}
+}
+
+func observeEligibleCards(rec *model.BalanceRecord, cardID string, cards map[string]map[string]bool) {
+	if rec == nil || cardID == "" || rec.FallbackReason == "ineligible" {
+		return
+	}
+	for _, pool := range rec.Pools {
+		if pool.PoolID == "" || pool.State != "known" {
+			continue
+		}
+		if cards[pool.PoolID] == nil {
+			cards[pool.PoolID] = map[string]bool{}
+		}
+		cards[pool.PoolID][cardID] = true
+	}
+}
+
+func eligibleCardCounts(cards map[string]map[string]bool) map[string]int {
+	out := map[string]int{}
+	for pool, ids := range cards {
+		out[pool] = len(ids)
+	}
+	return out
 }
 
 func unknownRatios(obs, unknown map[string]int) map[string]*float64 {

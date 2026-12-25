@@ -264,6 +264,51 @@ func TestComputeBalanceLinksUnavailableQualityGateWithoutZero(t *testing.T) {
 	}
 }
 
+func TestComputeBalanceCountsDistinctEligibleCardsByPool(t *testing.T) {
+	db := openMetricsDB(t)
+	ctx := context.Background()
+	seedObjective(t, db, "o1")
+	start := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	for _, card := range []model.Card{
+		{ID: "c-repeat", Objective: "o1", Kind: model.KindDev, Title: "repeat", Status: model.CardDone, Tier: model.TierT2},
+		{ID: "c-other", Objective: "o1", Kind: model.KindDev, Title: "other", Status: model.CardDone, Tier: model.TierT2},
+		{ID: "c-ineligible", Objective: "o1", Kind: model.KindResearch, Title: "ineligible", Status: model.CardDone, Tier: model.TierT2},
+	} {
+		mustCard(t, db, card)
+	}
+	for _, attempt := range []model.Attempt{
+		{ID: "a-repeat-1", Card: "c-repeat", StartedAt: start, RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode:  modeShadow,
+			Pools: []model.BalancePoolCandidate{{PoolID: "alpha", State: "known"}, {PoolID: "beta", State: "excluded"}},
+		}}},
+		{ID: "a-repeat-2", Card: "c-repeat", StartedAt: start.Add(time.Minute), RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode:  modeShadow,
+			Pools: []model.BalancePoolCandidate{{PoolID: "alpha", State: "known"}, {PoolID: "beta", State: "excluded"}},
+		}}},
+		{ID: "a-other", Card: "c-other", StartedAt: start.Add(2 * time.Minute), RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode:  modeBalanced,
+			Pools: []model.BalancePoolCandidate{{PoolID: "alpha", State: "known"}, {PoolID: "beta", State: "known"}},
+		}}},
+		{ID: "a-ineligible", Card: "c-ineligible", StartedAt: start.Add(3 * time.Minute), RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode: modeShadow, FallbackReason: "ineligible",
+			Pools: []model.BalancePoolCandidate{{PoolID: "alpha", State: "known"}, {PoolID: "beta", State: "known"}},
+		}}},
+	} {
+		mustAttempt(t, db, attempt)
+	}
+
+	report, err := ComputeBalance(ctx, db, Filter{Objective: "o1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.EligibleCardsByPool["alpha"] != 2 || report.EligibleCardsByPool["beta"] != 1 {
+		t.Fatalf("balanced eligible cards %+v", report.EligibleCardsByPool)
+	}
+	if report.Shadow.EligibleCardsByPool["alpha"] != 1 || report.Shadow.EligibleCardsByPool["beta"] != 0 {
+		t.Fatalf("shadow eligible cards %+v", report.Shadow.EligibleCardsByPool)
+	}
+}
+
 func TestComputeBalanceCountsShadowReservePools(t *testing.T) {
 	db := openMetricsDB(t)
 	ctx := context.Background()

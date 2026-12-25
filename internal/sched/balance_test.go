@@ -211,6 +211,41 @@ func TestBalanceSameTickDispatchHonorsReserveAndInflight(t *testing.T) {
 	_ = now
 }
 
+func TestBalanceShadowSameTickTracksOccupancyWithoutChangingDispatch(t *testing.T) {
+	r, db, obj, _ := occupancyFixture(t)
+	writeOccupancyConfigForMode(t, r.Home, true, "shadow")
+	subscriptionCard(t, db, obj, "one", model.TierT2, model.KindDev, "")
+	subscriptionCard(t, db, obj, "two", model.TierT2, model.KindDev, "")
+	if err := r.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first := subscriptionAttempt(t, db, "one")
+	second := subscriptionAttempt(t, db, "two")
+	if first.Route.Channel != "alpha" || second.Route.Channel != "alpha" {
+		t.Fatalf("shadow changed baseline dispatch: %+v %+v", first.Route, second.Route)
+	}
+	if first.Outcome == model.OutcomeLaunchFailed || second.Outcome == model.OutcomeLaunchFailed {
+		t.Fatalf("shadow occupancy became a launch refusal: %+v %+v", first, second)
+	}
+	balance := second.RouteReason.Balance
+	if balance == nil || balance.Applied || balance.ChosenPool != "beta" || balance.Chosen != "beta/sidekick" {
+		t.Fatalf("second shadow trial ignored same-tick occupancy: %+v", balance)
+	}
+	alpha := poolByIDForTest(balance.Pools, "alpha")
+	if alpha == nil || alpha.InFlightCount != 1 || alpha.ExcludeReason != route.ReasonPoolConcurrency {
+		t.Fatalf("second shadow pool occupancy %+v", alpha)
+	}
+}
+
+func poolByIDForTest(pools []model.BalancePoolCandidate, id string) *model.BalancePoolCandidate {
+	for i := range pools {
+		if pools[i].PoolID == id {
+			return &pools[i]
+		}
+	}
+	return nil
+}
+
 func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
 	r, db, obj, now := occupancyFixture(t)
 	ctx := t.Context()
@@ -345,6 +380,11 @@ func occupancyFixture(t *testing.T) (*Runner, *store.Store, string, time.Time) {
 
 func writeOccupancyConfig(t *testing.T, home string, inflightLimit bool) {
 	t.Helper()
+	writeOccupancyConfigForMode(t, home, inflightLimit, "balanced")
+}
+
+func writeOccupancyConfigForMode(t *testing.T, home string, inflightLimit bool, mode string) {
+	t.Helper()
 	max := 0
 	if inflightLimit {
 		max = 1
@@ -353,7 +393,7 @@ func writeOccupancyConfig(t *testing.T, home string, inflightLimit bool) {
 		"schedules": []any{},
 		"subscription_routing": map[string]any{
 			"balance": map[string]any{
-				"mode": "balanced",
+				"mode": mode,
 				"pools": []any{
 					map[string]any{"id": "alpha", "weight": 4, "max_inflight": max, "match": map[string]any{"channels": []string{"alpha", "cursor"}, "models": []string{"workhorse"}},
 						"windows": []any{map[string]any{"id": "alpha-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.05}}},
@@ -371,6 +411,47 @@ func writeOccupancyConfig(t *testing.T, home string, inflightLimit bool) {
 	}
 	if err := os.WriteFile(filepath.Join(home, "config.json"), raw, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBalanceShadowProjectsAndAttachesLiveOccupancy(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	holder := model.Card{ID: "shadow-holder", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+	if err := db.CreateCard(ctx, &holder); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "shadow-holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{ActualTier: model.TierT2}, StartedAt: now, PID: os.Getpid(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	activePolicy := r.liveBalancePolicy(channels)
+	want, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, activePolicy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOccupancyConfigForMode(t, r.Home, true, "shadow")
+	shadowPolicy := r.liveBalancePolicy(channels)
+	if err := r.ensureBalanceOccupancy(ctx, db, channels, attempts); err != nil {
+		t.Fatal(err)
+	}
+	attached := r.attachBalanceOccupancy(shadowPolicy)
+	if !r.balanceOccReady || attached == shadowPolicy || attached.PoolInFlight["alpha"] != want.PoolInFlight["alpha"] ||
+		attached.PoolReserved["alpha"]["alpha-week"] != want.PoolReserved["alpha"]["alpha-week"] {
+		t.Fatalf("shadow occupancy active=%+v shadow=%+v attached=%+v", want, r.balanceOcc, attached)
+	}
+	if attached.PoolInFlight["alpha"] != 1 || attached.PoolReserved["alpha"]["alpha-week"] != 0.05 {
+		t.Fatalf("shadow live occupancy %+v", attached)
 	}
 }
 

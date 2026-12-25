@@ -206,13 +206,23 @@ func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, policy
 	if err != nil {
 		return nil, err
 	}
+	attemptIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.AttemptID != "" && row.Outcome == model.OutcomeLaunchFailed {
+			attemptIDs = append(attemptIDs, row.AttemptID)
+		}
+	}
+	unsent, unsentErr := db.UnsentAttemptIDs(ctx, attemptIDs)
+	if unsentErr != nil {
+		unsent = nil
+	}
 	inFlight := map[string]int{}
 	reserved := map[string]map[string]float64{}
 	for _, row := range rows {
 		if row.UsageSource == "strict_budget_no_send" {
 			continue
 		}
-		if row.Outcome == model.OutcomeLaunchFailed && failoverAttemptExplicitlyUnsent(ctx, db, row.AttemptID) {
+		if row.Outcome == model.OutcomeLaunchFailed && unsent[row.AttemptID] {
 			continue
 		}
 		if !row.CardFound {
@@ -254,29 +264,6 @@ func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, policy
 	cloned.PoolInFlight = inFlight
 	cloned.PoolReserved = reserved
 	return &cloned, nil
-}
-
-func failoverAttemptExplicitlyUnsent(ctx context.Context, db *store.Store, attemptID string) bool {
-	if db == nil || attemptID == "" {
-		return false
-	}
-	events, err := db.ListEvents(ctx, "attempt:"+attemptID)
-	if err != nil {
-		return false
-	}
-	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Type != "host_finish" {
-			continue
-		}
-		var payload struct {
-			Started *bool `json:"started"`
-		}
-		if err := json.Unmarshal(events[i].Data, &payload); err != nil {
-			return false
-		}
-		return payload.Started != nil && !*payload.Started
-	}
-	return false
 }
 
 func failoverBalancePool(policy *route.SubscriptionPolicy, row store.BalanceAttemptRow) string {
@@ -401,31 +388,19 @@ func failoverBalanceCosts(policy *route.SubscriptionPolicy, poolID string, row s
 }
 
 func unsentAttempts(ctx context.Context, db *store.Store, attempts []model.Attempt) map[string]bool {
-	var unsent map[string]bool
+	ids := make([]string, 0, len(attempts))
 	for i := range attempts {
 		a := attempts[i]
-		if a.ID == "" || (a.ErrorClass != model.ErrorLaunchFailed && a.Outcome != model.OutcomeLaunchFailed) {
-			continue
+		if a.ID != "" && (a.ErrorClass == model.ErrorLaunchFailed || a.Outcome == model.OutcomeLaunchFailed) {
+			ids = append(ids, a.ID)
 		}
-		events, err := db.ListEvents(ctx, "attempt:"+a.ID)
-		if err != nil {
-			continue
-		}
-		for j := len(events) - 1; j >= 0; j-- {
-			if events[j].Type != "host_finish" {
-				continue
-			}
-			var payload struct {
-				Started *bool `json:"started"`
-			}
-			if json.Unmarshal(events[j].Data, &payload) == nil && payload.Started != nil && !*payload.Started {
-				if unsent == nil {
-					unsent = map[string]bool{}
-				}
-				unsent[a.ID] = true
-			}
-			break
-		}
+	}
+	if db == nil {
+		return nil
+	}
+	unsent, err := db.UnsentAttemptIDs(ctx, ids)
+	if err != nil {
+		return nil
 	}
 	return unsent
 }

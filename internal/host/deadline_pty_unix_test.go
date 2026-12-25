@@ -73,12 +73,6 @@ func TestPTYDeadlineReturnsWithDetachedSlaveHolder(t *testing.T) {
 		defer close(copied)
 		_, _ = io.Copy(io.Discard, session.Master)
 	}()
-	started := time.Now()
-	stop, killed, _ := armGroup(context.Background(), pid, 500*time.Millisecond, func() {
-		_ = session.Master.Close()
-	})
-	defer stop()
-
 	for deadline := time.Now().Add(400 * time.Millisecond); time.Now().Before(deadline); {
 		raw, readErr := os.ReadFile(pidFile)
 		if readErr == nil {
@@ -92,6 +86,12 @@ func TestPTYDeadlineReturnsWithDetachedSlaveHolder(t *testing.T) {
 	if sleeperPID <= 1 {
 		t.Fatal("detached sleeper did not start")
 	}
+
+	started := time.Now()
+	stop, killed, _ := armGroup(context.Background(), pid, 500*time.Millisecond, func() {
+		_ = session.Master.Close()
+	})
+	defer stop()
 
 	type waitResult struct {
 		err  error

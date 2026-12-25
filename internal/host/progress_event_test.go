@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -420,6 +421,7 @@ func runProgressAttempt(t *testing.T, name string, cfg []byte, output, result st
 			}
 		}
 	}
+	slices.Sort(types)
 	exit := -1
 	if gotAttempt.Exit != nil {
 		exit = *gotAttempt.Exit

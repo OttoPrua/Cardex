@@ -131,12 +131,22 @@ func run(ctx context.Context, home, attemptID string) error {
 		if channel.Runner != model.RunnerCursor || channel.CompatibleRuntimeHeld() || channel.Health != model.HealthOK || attempt.Route != single.Route {
 			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike route unavailable before executor start")
 		}
+		if err := os.MkdirAll(attemptDirEarly, 0o755); err != nil {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike attempt directory unavailable before executor start")
+		}
+		hostID, idErr := captureProcessIdentity(os.Getpid())
+		if idErr != nil {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike host identity unavailable before executor start")
+		}
 		claimed, claimErr := db.ClaimSingleShotHost(ctx, &attempt, os.Getpid(), time.Now())
 		if claimErr != nil {
 			return claimErr
 		}
 		if !claimed {
 			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike launch could not claim authorization")
+		}
+		if err := persistProcessIdentityFile(filepath.Join(attemptDirEarly, hostIdentityName), hostID); err != nil {
+			return failSingleShotStart(ctx, db, &attempt, err)
 		}
 	}
 	if strict && !comparisonTargetReady(card, attempt, channel) {
@@ -363,7 +373,7 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 
 	if card.StrictDeps {
-		allowed, err := strictLaunchGate(ctx, db, &attempt, strictClaim)
+		allowed, err := strictLaunchGateWithHostDir(ctx, db, &attempt, strictClaim, attemptDir)
 		if err != nil || !allowed {
 			return err
 		}
@@ -400,6 +410,9 @@ func run(ctx context.Context, home, attemptID string) error {
 				}
 			}
 			if err := db.ClaimStrictBudgetPreparation(tx, fresh); err != nil {
+				return err
+			}
+			if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
 				return err
 			}
 			attempt.PID = os.Getpid()

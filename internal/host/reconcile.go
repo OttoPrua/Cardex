@@ -64,7 +64,8 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 			continue
 		}
 		dir := roots.AttemptDir(home, a.ID, a.PromptPath)
-		if hostAlive, _, _ := hostProcessAlive(dir, a.PID); hostAlive {
+		hostState, _ := hostProcessAlive(dir, a.PID)
+		if hostState == hostAlive || hostState == hostUnverifiable {
 			continue
 		}
 		// A saved disposition or lost claim since the scan invalidates
@@ -88,25 +89,53 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 		}
 		if !single.Enabled() {
 			if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); pgid > 1 {
-				execAlive, execRecycled, execDiag, execID := executorGroupAlive(dir, pgid)
-				if execRecycled {
+				execState, execReason, execDiag, execID, allowLegacy := executorGroupAlive(dir, pgid)
+				switch execState {
+				case executorGone:
+					// Confirmed exited; safe to reap browser/scratch and settle attempt.
+				case executorRecycled:
+					// Original executor and its process group are gone; PID is held
+					// by an unrelated process. Record refusal without signaling it.
 					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
 						"pgid":       pgid,
-						"reason":     "pid_recycled",
+						"reason":     execReason,
 						"diagnostic": execDiag,
 					})
-				} else if execAlive {
+				case executorUnverifiable:
+					// Cannot confirm executor exited (corrupt/unreadable/missing
+					// identity on a non-legacy attempt, or OS query error such as
+					// EPERM). Refuse raw kill and preserve running record, browser,
+					// and scratch.
+					if deadlineReached(dir, a.StartedAt, now) {
+						appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
+							"pgid":       pgid,
+							"reason":     execReason,
+							"diagnostic": execDiag,
+						})
+					}
+					continue
+				case executorAlive:
 					if !deadlineReached(dir, a.StartedAt, now) {
 						continue
 					}
-					killed, refuseDiag := killGroupVerified(pgid, execID)
-					if !killed {
+					res := killGroupVerified(pgid, execID, allowLegacy)
+					switch res.outcome {
+					case killCompleted:
+						if !waitGroupGoneVerified(pgid, execID, 3*time.Second) {
+							continue
+						}
+					case killRefusedRecycled:
 						appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
 							"pgid":       pgid,
-							"reason":     "identity_mismatch",
-							"diagnostic": refuseDiag,
+							"reason":     res.reason,
+							"diagnostic": res.diagnostic,
 						})
-					} else if !waitGroupGoneVerified(pgid, execID, 3*time.Second) {
+					case killRefusedUnverifiable:
+						appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
+							"pgid":       pgid,
+							"reason":     res.reason,
+							"diagnostic": res.diagnostic,
+						})
 						continue
 					}
 				}
@@ -153,10 +182,11 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 			return nil
 		}
 		dir := roots.AttemptDir(home, current.ID, current.PromptPath)
-		hostAlive, hostRecycled, hostDiag := hostProcessAlive(dir, current.PID)
-		if hostAlive {
+		hostState, hostDiag := hostProcessAlive(dir, current.PID)
+		if hostState == hostAlive || hostState == hostUnverifiable {
 			return nil
 		}
+		hostRecycled := hostState == hostRecycled
 		claimed, budgetErr := db.StrictBudgetAttemptClaimed(ctx, current)
 		if budgetErr != nil && !errors.Is(budgetErr, store.ErrStrictBudgetBlocked) {
 			return budgetErr
@@ -304,67 +334,129 @@ func diagnosticExcerpt(output []byte) string {
 	return ""
 }
 
+type hostLiveness int
+
+const (
+	// hostExited means no OS process holds the host PID.
+	hostExited hostLiveness = iota
+	// hostAlive means the recorded host process is still running.
+	hostAlive
+	// hostRecycled means a different process now holds the host PID.
+	hostRecycled
+	// hostUnverifiable means host identity could not be read or verified (e.g.
+	// corrupt/unreadable/PID-mismatched host.identity or OS permission error).
+	// Callers must NOT assume the host exited and must preserve attempt state
+	// and resources.
+	hostUnverifiable
+)
+
 // hostProcessAlive reports whether the host process recorded for an attempt is
-// still running. When host.identity is present for pid, the OS start identity
-// is verified before trusting liveness so a recycled PID is treated as exited
-// without signaling the unrelated process.
+// still running, recycled, exited, or unverifiable. When host.identity is
+// present for pid, the OS start identity is verified before trusting liveness
+// so a recycled PID is treated as exited without signaling the unrelated
+// process. Corrupt, unreadable, or PID-mismatched identity files and OS query
+// errors (including EPERM) return hostUnverifiable rather than treating the
+// host as exited or falling back to legacy raw PID checks.
 //
-// Backward compatibility: legacy attempts without host.identity fall back to
-// raw processAlive(pid).
-func hostProcessAlive(attemptDir string, pid int) (alive bool, recycled bool, detail string) {
+// Backward compatibility: genuinely pre-CX-16 attempts with no host.identity
+// file (ENOENT) fall back to raw processAlive(pid).
+func hostProcessAlive(attemptDir string, pid int) (hostLiveness, string) {
 	if pid <= 1 {
-		return false, false, ""
+		return hostExited, ""
 	}
-	recorded, ok := loadRecordedIdentity(filepath.Join(attemptDir, hostIdentityName), pid)
-	if !ok {
-		// Documented legacy fallback: no recorded host start identity.
-		return processAlive(pid), false, ""
+	recorded, loadState, loadDiag := loadRecordedIdentity(filepath.Join(attemptDir, hostIdentityName), pid)
+	switch loadState {
+	case identityFileMissing:
+		// Documented legacy fallback: genuinely absent host.identity (ENOENT).
+		if processAlive(pid) {
+			return hostAlive, ""
+		}
+		return hostExited, ""
+	case identityFileInvalid:
+		return hostUnverifiable, loadDiag
 	}
 	status, currentID, err := verifyProcessIdentity(*recorded)
 	switch status {
 	case identityMatch:
-		return processAlive(pid), false, ""
-	case identityMismatch:
-		return false, true, fmt.Sprintf("host pid %d recycled: recorded start_id %q != current start_id %q", pid, recorded.StartID, currentID)
-	case identityExited:
-		return false, false, ""
-	default:
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission) {
-			return false, true, fmt.Sprintf("host pid %d identity unverifiable (permission denied): %v", pid, err)
+		if processAlive(pid) {
+			return hostAlive, ""
 		}
-		return processAlive(pid), false, ""
+		return hostExited, ""
+	case identityMismatch:
+		return hostRecycled, fmt.Sprintf("host pid %d recycled: recorded start_id %q != current start_id %q", pid, recorded.StartID, currentID)
+	case identityExited:
+		return hostExited, ""
+	default:
+		// OS identity query failed (including EPERM / permission denied):
+		// cannot confirm host exited, so preserve running state and resources.
+		return hostUnverifiable, fmt.Sprintf("host pid %d identity unverifiable: %v", pid, err)
 	}
 }
 
-// executorGroupAlive reports whether the attempt's executor process group is
-// still running and returns its recorded start identity when present.
+type executorGroupState int
+
+const (
+	// executorGone means the executor and its entire group have exited.
+	executorGone executorGroupState = iota
+	// executorAlive means the verified executor (or its orphaned group members,
+	// or a legacy group) is still running.
+	executorAlive
+	// executorRecycled means the executor PID was recycled to an unrelated
+	// process; the original group is guaranteed gone and must not be signaled.
+	executorRecycled
+	// executorUnverifiable means executor identity is corrupt, unreadable,
+	// PID-mismatched, missing on a non-legacy attempt, or failed OS lookup
+	// (e.g. EPERM). Callers must refuse bare-PID signals and preserve attempt
+	// state, browser, and scratch.
+	executorUnverifiable
+)
+
+// executorGroupAlive reports the liveness/verification state of an attempt's
+// executor process group and returns its recorded start identity when valid.
 //
-// Backward compatibility: legacy attempts without executor.identity fall back
-// to raw processGroupAlive(pgid) with recorded == nil.
-func executorGroupAlive(attemptDir string, pgid int) (alive bool, recycled bool, detail string, recorded *processIdentity) {
+// Backward compatibility: only genuinely pre-CX-16 attempts where both
+// executor.identity and host.identity are absent (ENOENT) use the documented
+// legacy raw processGroupAlive fallback with allowLegacy == true.
+func executorGroupAlive(attemptDir string, pgid int) (state executorGroupState, reason string, detail string, recorded *processIdentity, allowLegacy bool) {
 	if pgid <= 1 {
-		return false, false, "", nil
+		return executorGone, "", "", nil, false
 	}
-	rec, ok := loadRecordedIdentity(filepath.Join(attemptDir, executorIdentityName), pgid)
-	if !ok {
-		// Documented legacy fallback: no recorded executor start identity.
-		return processGroupAlive(pgid), false, "", nil
+	rec, loadState, loadDiag := loadRecordedIdentity(filepath.Join(attemptDir, executorIdentityName), pgid)
+	switch loadState {
+	case identityFileMissing:
+		if attemptHasHostIdentity(attemptDir) {
+			// host.identity exists, proving this is a CX-16+ attempt rather
+			// than a legacy pre-upgrade attempt; never fall back to bare PID kill.
+			return executorUnverifiable, "identity_missing", fmt.Sprintf("executor pgid %d missing %s on identity-tracked attempt", pgid, executorIdentityName), nil, false
+		}
+		// Documented legacy fallback: no recorded executor or host identity.
+		if processGroupAlive(pgid) {
+			return executorAlive, "", "", nil, true
+		}
+		return executorGone, "", "", nil, true
+	case identityFileInvalid:
+		return executorUnverifiable, "identity_invalid", loadDiag, nil, false
 	}
 	status, currentID, err := verifyProcessIdentity(*rec)
 	switch status {
 	case identityMatch:
-		return processGroupAlive(pgid), false, "", rec
+		if processGroupAlive(pgid) || processAlive(pgid) {
+			return executorAlive, "", "", rec, false
+		}
+		return executorGone, "", "", rec, false
 	case identityMismatch:
-		return false, true, fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, currentID), rec
+		return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, currentID), rec, false
 	case identityExited:
 		// Leader exited; the group is alive only while orphaned descendants
 		// remain in the reserved PGID (Unix) or Job Object (Windows).
-		return processGroupAlive(pgid), false, "", rec
-	default:
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission) {
-			return false, true, fmt.Sprintf("executor pgid %d identity unverifiable (permission denied): %v", pgid, err), rec
+		if processGroupAlive(pgid) {
+			return executorAlive, "", "", rec, false
 		}
-		return processGroupAlive(pgid), false, "", rec
+		return executorGone, "", "", rec, false
+	default:
+		// OS identity query failed (including EPERM / permission denied):
+		// cannot confirm executor exited, so preserve running state and resources.
+		return executorUnverifiable, "identity_unverifiable", fmt.Sprintf("executor pgid %d identity unverifiable: %v", pgid, err), rec, false
 	}
 }
 

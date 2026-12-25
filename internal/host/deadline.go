@@ -100,28 +100,27 @@ func forgetTrackedExecutor(pgid int, id *processIdentity) {
 }
 
 func persistExecutorGroup(attemptDir string, pgid int) error {
+	// Capture and durably persist OS process start identities BEFORE
+	// publishing executor.pgid (without altering executor.pgid's integer
+	// format or SQLite schema v20). If capturing the new executor's identity
+	// fails, abort without writing a bare executor.pgid so deadline/reconcile
+	// never fall back to raw numeric PID signals for a new attempt.
+	execID, err := captureProcessIdentity(pgid)
+	if err != nil {
+		return fmt.Errorf("capture executor process identity for pid %d: %w", pgid, err)
+	}
+	if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
+		return err
+	}
+	if err := persistProcessIdentityFile(filepath.Join(attemptDir, executorIdentityName), execID); err != nil {
+		return err
+	}
 	// Best effort: without a job, Windows falls back to the taskkill tree walk.
 	_, _ = joinGroup(pgid)
 	if err := persistGroupFile(filepath.Join(attemptDir, executorGroupName), pgid); err != nil {
 		return err
 	}
-	// Persist OS process start identities alongside executor.pgid (without
-	// altering executor.pgid's integer format or SQLite schema v20). If
-	// capture fails because a short-lived executor already exited, skip the
-	// identity file and allow the documented legacy fallback path.
-	var execID *processIdentity
-	if id, err := captureProcessIdentity(pgid); err == nil {
-		if err := persistProcessIdentityFile(filepath.Join(attemptDir, executorIdentityName), id); err != nil {
-			return err
-		}
-		execID = &id
-	}
-	if hostID, err := captureProcessIdentity(os.Getpid()); err == nil {
-		if err := persistProcessIdentityFile(filepath.Join(attemptDir, hostIdentityName), hostID); err != nil {
-			return err
-		}
-	}
-	trackExecutor(pgid, attemptDir, execID)
+	trackExecutor(pgid, attemptDir, &execID)
 	return nil
 }
 
@@ -209,11 +208,14 @@ func armGroupWithIdentity(ctx context.Context, pgid int, recorded *processIdenti
 		case <-ctx.Done():
 		}
 		flag.Store(true)
-		if killedOK, diag := killGroupVerified(pgid, expected); !killedOK {
+		// armGroupWithIdentity only governs live executors launched by this
+		// host, never legacy pre-CX-16 attempts on disk. Do not allow bare
+		// PID fallback when start identity could not be captured.
+		if res := killGroupVerified(pgid, expected, false); res.outcome != killCompleted {
 			if onRefused != nil {
-				onRefused(diag)
+				onRefused(res.diagnostic)
 			} else {
-				recordDeadlineKillRefusal("", pgid, diag)
+				recordDeadlineKillRefusal("", pgid, res.diagnostic)
 			}
 		}
 		if release != nil {
@@ -337,10 +339,10 @@ func makeGroupAliveCheck(recorded *processIdentity) func(int) bool {
 		if rec.PID != 0 && rec.PID != pgid {
 			return false
 		}
-		status, _, err := verifyProcessIdentity(rec)
+		status, _, _ := verifyProcessIdentity(rec)
 		switch status {
 		case identityMatch:
-			return processGroupAlive(pgid)
+			return processGroupAlive(pgid) || processAlive(pgid)
 		case identityMismatch:
 			// PID was recycled to an unrelated process; the original group is gone.
 			return false
@@ -349,10 +351,10 @@ func makeGroupAliveCheck(recorded *processIdentity) func(int) bool {
 			// remain in the reserved process group or Windows job object.
 			return processGroupAlive(pgid)
 		default:
-			if errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission) {
-				return false
-			}
-			return processGroupAlive(pgid)
+			// identityUnverifiable (including EPERM or transient OS query error):
+			// cannot confirm the original group exited, so keep treating it as
+			// still active rather than prematurely reaping resources.
+			return true
 		}
 	}
 }
@@ -398,38 +400,85 @@ func killGroup(pid int) {
 	_ = SignalProcess(pid, syscall.SIGKILL)
 }
 
+type killVerificationOutcome int
+
+const (
+	// killCompleted means the verified target was signaled or had already exited.
+	killCompleted killVerificationOutcome = iota
+	// killRefusedRecycled means PID was recycled to a different process;
+	// no signal was sent and the original group is confirmed gone.
+	killRefusedRecycled
+	// killRefusedUnverifiable means identity was missing/invalid or could not
+	// be verified (e.g. EPERM); no signal was sent and the original executor
+	// cannot be assumed dead.
+	killRefusedUnverifiable
+)
+
+type killVerificationResult struct {
+	outcome    killVerificationOutcome
+	reason     string
+	diagnostic string
+}
+
 // killGroupVerified terminates process group pid after verifying its OS start
-// identity when recorded != nil.
+// identity and binding follow-up leader termination to the verified process
+// instance so a recycled PID cannot be hit after SignalGroup.
 //
-// Backward compatibility: legacy attempts without a recorded start identity
-// (recorded == nil) fall back to raw killGroup(pid) so in-flight attempts
-// across an upgrade continue to reap safely.
-//
-// When a start identity is recorded:
-//   - identityMatch: target is confirmed to be the original process; kill it.
-//   - identityExited: leader PID no longer exists (not recycled); signal only
-//     the group/job when orphaned members remain.
-//   - identityMismatch: a different process now holds pid (PID recycled);
-//     refuse to signal and return a diagnostic.
-//   - identityUnverifiable: fail closed, refuse to signal, and return a
-//     diagnostic.
-func killGroupVerified(pid int, recorded *processIdentity) (bool, string) {
+// Backward compatibility: legacy pre-CX-16 attempts (recorded == nil with
+// allowLegacy == true) fall back to raw killGroup(pid) so in-flight attempts
+// across an upgrade continue to reap safely. New attempts with missing,
+// corrupt, or capture-failed identities pass allowLegacy == false and fail
+// closed without signaling the bare PID.
+func killGroupVerified(pid int, recorded *processIdentity, allowLegacy bool) killVerificationResult {
 	if pid <= 1 {
-		return true, ""
+		return killVerificationResult{outcome: killCompleted}
 	}
 	if recorded == nil || strings.TrimSpace(recorded.StartID) == "" {
-		// Documented legacy fallback: no recorded start identity.
-		killGroup(pid)
-		return true, ""
+		if allowLegacy {
+			// Documented legacy fallback: genuinely pre-CX-16 attempt with no
+			// recorded start identity file.
+			killGroup(pid)
+			return killVerificationResult{outcome: killCompleted}
+		}
+		return killVerificationResult{
+			outcome:    killRefusedUnverifiable,
+			reason:     "identity_missing",
+			diagnostic: fmt.Sprintf("refused to kill pid %d: process start identity was not recorded", pid),
+		}
 	}
 	if recorded.PID != 0 && recorded.PID != pid {
-		return false, fmt.Sprintf("refused to kill pid %d: recorded identity belongs to pid %d", pid, recorded.PID)
+		return killVerificationResult{
+			outcome:    killRefusedUnverifiable,
+			reason:     "identity_invalid",
+			diagnostic: fmt.Sprintf("refused to kill pid %d: recorded identity belongs to pid %d", pid, recorded.PID),
+		}
 	}
-	status, currentID, err := verifyProcessIdentity(*recorded)
+	handle, status, currentID, err := bindVerifiedProcess(*recorded)
+	if handle != nil {
+		defer handle.Close()
+	}
 	switch status {
 	case identityMatch:
-		killGroup(pid)
-		return true, ""
+		wasInGroup := osLeaderInGroup(pid)
+		groupErr := SignalGroup(pid, syscall.SIGKILL)
+		// Never blindly send a raw numeric SignalProcess(pid, SIGKILL) after
+		// SignalGroup: the group leader may have exited during SignalGroup and
+		// its numeric PID may already have been recycled to another process.
+		postStatus, _, _ := verifyProcessIdentity(*recorded)
+		if postStatus != identityMatch {
+			return killVerificationResult{outcome: killCompleted}
+		}
+		if handle != nil {
+			if handled, _ := handle.SignalVerified(syscall.SIGKILL); handled {
+				return killVerificationResult{outcome: killCompleted}
+			}
+		}
+		if groupErr != nil || !wasInGroup || !osLeaderInGroup(pid) {
+			if finalStatus, _, _ := verifyProcessIdentity(*recorded); finalStatus == identityMatch {
+				_ = SignalProcess(pid, syscall.SIGKILL)
+			}
+		}
+		return killVerificationResult{outcome: killCompleted}
 	case identityExited:
 		// Leader process no longer exists (so PID was not recycled to an
 		// unrelated process). Signal only the group/job if orphaned members
@@ -437,10 +486,18 @@ func killGroupVerified(pid int, recorded *processIdentity) (bool, string) {
 		if processGroupAlive(pid) {
 			_ = SignalGroup(pid, syscall.SIGKILL)
 		}
-		return true, ""
+		return killVerificationResult{outcome: killCompleted}
 	case identityMismatch:
-		return false, fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, recorded.StartID, currentID)
+		return killVerificationResult{
+			outcome:    killRefusedRecycled,
+			reason:     "pid_recycled",
+			diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, recorded.StartID, currentID),
+		}
 	default:
-		return false, fmt.Sprintf("refused to kill pid %d: could not verify start identity (%v)", pid, err)
+		return killVerificationResult{
+			outcome:    killRefusedUnverifiable,
+			reason:     "identity_unverifiable",
+			diagnostic: fmt.Sprintf("refused to kill pid %d: could not verify start identity (%v)", pid, err),
+		}
 	}
 }

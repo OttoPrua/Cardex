@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -31,7 +32,24 @@ func TestProcIdentitySleepHelper(t *testing.T) {
 
 type testSleeper struct {
 	pid  int
+	proc *os.Process
 	done <-chan struct{}
+	once *sync.Once
+}
+
+func (s testSleeper) kill() {
+	s.once.Do(func() {
+		select {
+		case <-s.done:
+			// Already exited and reaped; never signal by numeric PID.
+			return
+		default:
+		}
+		if s.proc != nil {
+			_ = s.proc.Kill()
+		}
+		<-s.done
+	})
 }
 
 func startProcIdentitySleeper(t *testing.T) testSleeper {
@@ -42,20 +60,19 @@ func startProcIdentitySleeper(t *testing.T) testSleeper {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleeper helper: %v", err)
 	}
-	pid := cmd.Process.Pid
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(done)
 	}()
-	t.Cleanup(func() {
-		if pid > 1 {
-			_ = SignalGroup(pid, syscall.SIGKILL)
-			_ = SignalProcess(pid, syscall.SIGKILL)
-		}
-		<-done
-	})
-	return testSleeper{pid: pid, done: done}
+	s := testSleeper{
+		pid:  cmd.Process.Pid,
+		proc: cmd.Process,
+		done: done,
+		once: &sync.Once{},
+	}
+	t.Cleanup(s.kill)
+	return s
 }
 
 func seedProcIdentityAttempt(t *testing.T, id string, pid int, started time.Time) (string, *store.Store, string) {
@@ -97,6 +114,74 @@ func seedProcIdentityAttempt(t *testing.T, id string, pid int, started time.Time
 	return home, db, dir
 }
 
+type attemptResourceMarkers struct {
+	browserPGID    string
+	browserMarker  string
+	scratchRecord  string
+	scratchMarker  string
+}
+
+func seedAttemptResources(t *testing.T, home, attemptID, attemptDir string) attemptResourceMarkers {
+	t.Helper()
+	browserProfile := filepath.Join(attemptDir, browserDirName, "profile")
+	if err := os.MkdirAll(browserProfile, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	browserMarker := filepath.Join(browserProfile, "keep.txt")
+	if err := os.WriteFile(browserMarker, []byte("browser-live"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	browserPGID := filepath.Join(attemptDir, browserGroupName)
+	if err := os.WriteFile(browserPGID, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scratchDir := filepath.Join(home, "cardex-"+attemptID+"-scratch")
+	if err := os.MkdirAll(scratchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scratchMarker := filepath.Join(scratchDir, "keep.txt")
+	if err := os.WriteFile(scratchMarker, []byte("scratch-live"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordRunScratch(attemptDir, scratchDir); err != nil {
+		t.Fatal(err)
+	}
+	return attemptResourceMarkers{
+		browserPGID:   browserPGID,
+		browserMarker: browserMarker,
+		scratchRecord: filepath.Join(attemptDir, scratchRecord),
+		scratchMarker: scratchMarker,
+	}
+}
+
+func assertResourcesPreserved(t *testing.T, m attemptResourceMarkers) {
+	t.Helper()
+	for name, p := range map[string]string{
+		"browser.pgid":   m.browserPGID,
+		"browser marker": m.browserMarker,
+		"scratch record": m.scratchRecord,
+		"scratch marker": m.scratchMarker,
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected %s (%s) to be preserved, got err: %v", name, p, err)
+		}
+	}
+}
+
+func assertResourcesCleaned(t *testing.T, m attemptResourceMarkers) {
+	t.Helper()
+	for name, p := range map[string]string{
+		"browser.pgid":   m.browserPGID,
+		"browser marker": m.browserMarker,
+		"scratch record": m.scratchRecord,
+		"scratch marker": m.scratchMarker,
+	} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s (%s) to be cleaned up, stat err: %v", name, p, err)
+		}
+	}
+}
+
 func TestCaptureProcessIdentityNative(t *testing.T) {
 	self1, err := captureProcessIdentity(os.Getpid())
 	if err != nil {
@@ -119,9 +204,7 @@ func TestCaptureProcessIdentityNative(t *testing.T) {
 		t.Fatalf("verify live child: status=%v cur=%q err=%v", status, cur, err)
 	}
 
-	_ = SignalGroup(child.pid, syscall.SIGKILL)
-	_ = SignalProcess(child.pid, syscall.SIGKILL)
-	<-child.done
+	child.kill()
 
 	if status, _, err := verifyProcessIdentity(childID); err != nil || status != identityExited {
 		t.Fatalf("verify exited child: status=%v err=%v", status, err)
@@ -134,7 +217,7 @@ func TestCaptureProcessIdentityNative(t *testing.T) {
 	}
 }
 
-func TestParseLinuxProcStatStartTime(t *testing.T) {
+func TestParseLinuxProcStatStartTimeAndBootInstance(t *testing.T) {
 	cases := []struct {
 		name    string
 		input   string
@@ -184,20 +267,125 @@ func TestParseLinuxProcStatStartTime(t *testing.T) {
 			}
 		})
 	}
+
+	bootA, err := parseLinuxBootID([]byte("550e8400-e29b-41d4-a716-446655440000\n"))
+	if err != nil || bootA != "550e8400-e29b-41d4-a716-446655440000" {
+		t.Fatalf("parseLinuxBootID bootA = (%q, %v)", bootA, err)
+	}
+	bootB, err := parseLinuxBootID([]byte("660e8400-e29b-41d4-a716-446655440001\n"))
+	if err != nil || bootB != "660e8400-e29b-41d4-a716-446655440001" {
+		t.Fatalf("parseLinuxBootID bootB = (%q, %v)", bootB, err)
+	}
+	if _, err := parseLinuxBootID([]byte("   \n")); err == nil {
+		t.Fatal("expected error for empty boot_id")
+	}
+	if _, err := parseLinuxBootID([]byte("bad:boot\n")); err == nil {
+		t.Fatal("expected error for boot_id with colon")
+	}
+
+	btime, err := parseLinuxProcStatBtime([]byte("cpu 1 2 3\nbtime 1766620000\nprocesses 42\n"))
+	if err != nil || btime != 1766620000 {
+		t.Fatalf("parseLinuxProcStatBtime = (%d, %v)", btime, err)
+	}
+	if _, err := parseLinuxProcStatBtime([]byte("cpu 1 2 3\n")); err == nil {
+		t.Fatal("expected error for missing btime")
+	}
+
+	// Same PID and identical field-22 ticks across two Linux boots must NOT match.
+	const sameTicks uint64 = 987654321
+	idBootA, err := formatLinuxProcessStartID(bootA, sameTicks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idBootB, err := formatLinuxProcessStartID(bootB, sameTicks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idBootA == idBootB {
+		t.Fatalf("cross-boot Linux start IDs collided: %q == %q", idBootA, idBootB)
+	}
+
+	unrelated := startProcIdentitySleeper(t)
+	prevRead := readProcessStartID
+	readProcessStartID = func(pid int) (string, error) {
+		if pid == unrelated.pid {
+			return idBootB, nil
+		}
+		return "", errProcessNotFound
+	}
+	t.Cleanup(func() { readProcessStartID = prevRead })
+
+	// Direct verifyProcessIdentity must report mismatch across boot instances.
+	recordedPreReboot := processIdentity{PID: unrelated.pid, StartID: idBootA}
+	status, cur, err := verifyProcessIdentity(recordedPreReboot)
+	if err != nil || status != identityMismatch || cur != idBootB {
+		t.Fatalf("cross-boot verifyProcessIdentity = (%v, %q, %v), want mismatch with %q", status, cur, err, idBootB)
+	}
+
+	// Reconcile with a pre-reboot Linux host identity must treat the post-reboot
+	// process (same PID and same ticks, different boot_id) as recycled without killing it.
+	home, db, dir := seedProcIdentityAttempt(t, "att-linux-cross-boot", unrelated.pid, time.Now().UTC().Add(-time.Hour))
+	if err := persistProcessIdentityFile(filepath.Join(dir, hostIdentityName), recordedPreReboot); err != nil {
+		t.Fatal(err)
+	}
+	var killCalls atomic.Int32
+	prevKill := signalKill
+	signalKill = func(pid int, sig syscall.Signal) error {
+		if sig != 0 {
+			killCalls.Add(1)
+		}
+		return prevKill(pid, sig)
+	}
+	t.Cleanup(func() { signalKill = prevKill })
+
+	if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+		t.Fatalf("ReconcileWithStore cross-boot: %v", err)
+	}
+	if killCalls.Load() != 0 {
+		t.Fatalf("unexpected kill signals sent across Linux boot instances: %d", killCalls.Load())
+	}
+	if !processAlive(unrelated.pid) {
+		t.Fatal("post-reboot process was killed")
+	}
+	got, err := db.GetAttempt(context.Background(), "att-linux-cross-boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if LiveHost(got) || got.EndedAt.IsZero() {
+		t.Fatalf("pre-reboot Linux attempt was not reconciled: %+v", got)
+	}
 }
 
 func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, executorIdentityName)
 
-	if got, ok := loadRecordedIdentity(path, 1234); ok || got != nil {
-		t.Fatalf("missing file: got (%+v, %v)", got, ok)
+	if got, state, _ := loadRecordedIdentity(path, 1234); state != identityFileMissing || got != nil {
+		t.Fatalf("missing file: got (%+v, %v)", got, state)
 	}
 	if err := os.WriteFile(path, []byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := loadRecordedIdentity(path, 1234); ok || got != nil {
-		t.Fatalf("corrupt file: got (%+v, %v)", got, ok)
+	if got, state, diag := loadRecordedIdentity(path, 1234); state != identityFileInvalid || got != nil || diag == "" {
+		t.Fatalf("corrupt file: got (%+v, %v, %q), want identityFileInvalid", got, state, diag)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture failure for a new executor must fail BEFORE publishing executor.pgid.
+	prevRead := readProcessStartID
+	readProcessStartID = func(int) (string, error) { return "", errors.New("injected capture error") }
+	err := persistExecutorGroup(dir, 54321)
+	readProcessStartID = prevRead
+	if err == nil {
+		t.Fatal("persistExecutorGroup succeeded despite identity capture failure")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, executorGroupName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("executor.pgid was published despite identity capture failure (stat err=%v)", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, executorIdentityName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("executor.identity should not exist after capture failure (stat err=%v)", statErr)
 	}
 
 	child := startProcIdentitySleeper(t)
@@ -219,18 +407,169 @@ func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 		t.Fatalf("executor.pgid = %q (err=%v), want %d", rawPGID, err, child.pid)
 	}
 
-	execRec, ok := loadRecordedIdentity(filepath.Join(dir, executorIdentityName), child.pid)
-	if !ok || execRec == nil || execRec.StartID == "" {
-		t.Fatalf("executor.identity missing or empty: (%+v, %v)", execRec, ok)
+	execRec, state, _ := loadRecordedIdentity(filepath.Join(dir, executorIdentityName), child.pid)
+	if state != identityFileValid || execRec == nil || execRec.StartID == "" {
+		t.Fatalf("executor.identity missing or invalid: (%+v, %v)", execRec, state)
 	}
-	if wrong, ok := loadRecordedIdentity(filepath.Join(dir, executorIdentityName), child.pid+1); ok || wrong != nil {
-		t.Fatalf("mismatched PID should not load: (%+v, %v)", wrong, ok)
+	if wrong, state, diag := loadRecordedIdentity(filepath.Join(dir, executorIdentityName), child.pid+1); state != identityFileInvalid || wrong != nil || !strings.Contains(diag, "pid mismatch") {
+		t.Fatalf("mismatched PID should return identityFileInvalid: (%+v, %v, %q)", wrong, state, diag)
 	}
 
-	hostRec, ok := loadRecordedIdentity(filepath.Join(dir, hostIdentityName), os.Getpid())
-	if !ok || hostRec == nil || hostRec.StartID == "" {
-		t.Fatalf("host.identity missing or empty: (%+v, %v)", hostRec, ok)
+	hostRec, state, _ := loadRecordedIdentity(filepath.Join(dir, hostIdentityName), os.Getpid())
+	if state != identityFileValid || hostRec == nil || hostRec.StartID == "" {
+		t.Fatalf("host.identity missing or invalid: (%+v, %v)", hostRec, state)
 	}
+}
+
+func TestHostLostBeforeExecutorStartRecordsHostIdentityEarly(t *testing.T) {
+	t.Run("standard run publishes host.identity before executor starts", func(t *testing.T) {
+		ctx := context.Background()
+		home := t.TempDir()
+		db, err := store.Open(filepath.Join(home, "cardex.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		ch := model.Channel{
+			ID: "ch-early", Runner: model.RunnerFake, Health: model.HealthOK,
+			Tier: model.TierT2, Family: "fake", Models: []string{"fake"},
+		}
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		p := model.Project{ID: "p-early", RepoPath: filepath.Join(home, "repo")}
+		if err := db.CreateProject(ctx, &p); err != nil {
+			t.Fatal(err)
+		}
+		o := model.Objective{ID: "o-early", Project: p.ID, Title: "o-early", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive}
+		if err := db.CreateObjective(ctx, &o); err != nil {
+			t.Fatal(err)
+		}
+		c := model.Card{ID: "c-early", Objective: o.ID, Kind: model.KindDev, Status: model.CardRunning, Title: "c-early"}
+		if err := db.CreateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+		a := model.Attempt{
+			ID:         "att-std-early",
+			Card:       c.ID,
+			Route:      model.Route{Channel: ch.ID, Model: "fake"},
+			PromptPath: filepath.Join(home, "missing-prompt.md"),
+			Worktree:   filepath.Join(home, "work"),
+		}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		dir := roots.AttemptDir(home, a.ID, a.PromptPath)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1m\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Standard run claims the attempt (publishing attempt.PID at run.go:405)
+		// and then fails in openPrompt before any executor process is spawned.
+		_ = run(ctx, home, a.ID)
+
+		got, err := db.GetAttempt(ctx, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.PID != os.Getpid() {
+			t.Fatalf("attempt.PID = %d, want %d", got.PID, os.Getpid())
+		}
+		rec, state, diag := loadRecordedIdentity(filepath.Join(dir, hostIdentityName), os.Getpid())
+		if state != identityFileValid || rec == nil || rec.StartID == "" {
+			t.Fatalf("host.identity not persisted at standard host claim: (%+v, %v, %q)", rec, state, diag)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, executorGroupName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("executor.pgid should not exist before executor starts: %v", statErr)
+		}
+	})
+
+	t.Run("strictClaim publishes host.identity before executor starts", func(t *testing.T) {
+		ctx := context.Background()
+		home := t.TempDir()
+		db, err := store.Open(filepath.Join(home, "cardex.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		seedStrictHostObjective(t, db)
+		card := model.Card{ID: "strict-early", Objective: "strict-objective", Kind: model.KindDev, Status: model.CardRunning, StrictDeps: true}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		a := model.Attempt{
+			ID: "att-strict-early", Card: card.ID,
+			Worktree: filepath.Join(home, "fixture"),
+			Branch:   "cardex/strict-objective/c/strict-early", BaseCommit: "synthetic",
+		}
+		if err := db.CreateAttempt(ctx, &a); err != nil {
+			t.Fatal(err)
+		}
+		dir := roots.AttemptDir(home, a.ID, a.PromptPath)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		allowed, err := strictLaunchGateWithHostDir(ctx, db, &a, strictClaim, dir)
+		if err != nil || !allowed {
+			t.Fatalf("strictLaunchGateWithHostDir = (%v, %v)", allowed, err)
+		}
+		if a.PID != os.Getpid() {
+			t.Fatalf("attempt.PID = %d, want %d", a.PID, os.Getpid())
+		}
+		rec, state, diag := loadRecordedIdentity(filepath.Join(dir, hostIdentityName), os.Getpid())
+		if state != identityFileValid || rec == nil || rec.StartID == "" {
+			t.Fatalf("host.identity not persisted at strictClaim: (%+v, %v, %q)", rec, state, diag)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, executorGroupName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("executor.pgid should not exist before executor starts: %v", statErr)
+		}
+	})
+
+	t.Run("host lost before executor starts reconciles recycled host PID and cleans prep resources", func(t *testing.T) {
+		unrelated := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-host-lost-pre-exec", unrelated.pid, time.Now().UTC().Add(-time.Hour))
+		// Host recorded host.identity at PID-publish time, prepared browser and
+		// scratch, then crashed BEFORE spawning any executor (no executor.pgid).
+		if err := persistProcessIdentityFile(filepath.Join(dir, hostIdentityName), processIdentity{
+			PID:     unrelated.pid,
+			StartID: "crashed-prep-host:1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-host-lost-pre-exec", dir)
+
+		var killSignals atomic.Int32
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig != 0 {
+				killSignals.Add(1)
+			}
+			return prevKill(pid, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killSignals.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent to recycled host PID: %d", killSignals.Load())
+		}
+		if !processAlive(unrelated.pid) {
+			t.Fatal("unrelated process holding recycled host PID was killed")
+		}
+		got, err := db.GetAttempt(context.Background(), "att-host-lost-pre-exec")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if LiveHost(got) || got.EndedAt.IsZero() {
+			t.Fatalf("pre-executor lost host attempt was not reconciled: %+v", got)
+		}
+		assertResourcesCleaned(t, markers)
+	})
 }
 
 func TestReconcileHostPIDRecycledReconcilesWithoutKill(t *testing.T) {
@@ -381,6 +720,331 @@ func TestReconcileExecutorPGIDRecycledRefusesKillAndReconciles(t *testing.T) {
 	if !sawRefused || !sawLost {
 		t.Fatalf("want deadline_kill_refused and host_lost events, got: %+v", events)
 	}
+}
+
+func TestReconcilePreservesResourcesOnInvalidUnreadableOrFailedIdentity(t *testing.T) {
+	t.Run("corrupt executor.identity refuses kill and preserves attempt and resources", func(t *testing.T) {
+		execProc := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-corrupt-exec-id", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), execProc.pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, executorIdentityName), []byte("{corrupt"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-corrupt-exec-id", dir)
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(pid, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent on corrupt executor.identity: %d", killCalls.Load())
+		}
+		if !processGroupAlive(execProc.pid) {
+			t.Fatal("executor killed despite corrupt executor.identity")
+		}
+		got, err := db.GetAttempt(context.Background(), "att-corrupt-exec-id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled despite corrupt executor.identity: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+
+	t.Run("unreadable executor.identity refuses kill and preserves attempt and resources", func(t *testing.T) {
+		execProc := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-unreadable-exec-id", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), execProc.pid); err != nil {
+			t.Fatal(err)
+		}
+		// A directory at executor.identity cannot be read by os.ReadFile even as root.
+		if err := os.Mkdir(filepath.Join(dir, executorIdentityName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-unreadable-exec-id", dir)
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(pid, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent on unreadable executor.identity: %d", killCalls.Load())
+		}
+		got, err := db.GetAttempt(context.Background(), "att-unreadable-exec-id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled despite unreadable executor.identity: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+
+	t.Run("PID-mismatched executor.identity does not fall back to legacy kill", func(t *testing.T) {
+		execProc := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-pid-mismatch-exec-id", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), execProc.pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), processIdentity{
+			PID:     execProc.pid + 1,
+			StartID: "other-pid:1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-pid-mismatch-exec-id", dir)
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(pid, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent on PID-mismatched executor.identity: %d", killCalls.Load())
+		}
+		got, err := db.GetAttempt(context.Background(), "att-pid-mismatch-exec-id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled despite PID-mismatched executor.identity: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+
+	t.Run("missing executor.identity on non-legacy attempt with host.identity does not fall back to bare kill", func(t *testing.T) {
+		execProc := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-nonlegacy-missing-exec-id", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Presence of host.identity proves this attempt was created by CX-16+.
+		if err := persistProcessIdentityFile(filepath.Join(dir, hostIdentityName), processIdentity{
+			PID:     999999,
+			StartID: "dead-host:1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), execProc.pid); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-nonlegacy-missing-exec-id", dir)
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(pid, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent on non-legacy missing executor.identity: %d", killCalls.Load())
+		}
+		got, err := db.GetAttempt(context.Background(), "att-nonlegacy-missing-exec-id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled despite missing executor.identity on non-legacy attempt: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+
+	t.Run("host identity query EPERM preserves attempt and resources", func(t *testing.T) {
+		liveHost := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-host-eperm", liveHost.pid, time.Now().UTC().Add(-time.Hour))
+		if err := persistProcessIdentityFile(filepath.Join(dir, hostIdentityName), processIdentity{
+			PID:     liveHost.pid,
+			StartID: "real-host:1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-host-eperm", dir)
+
+		prevRead := readProcessStartID
+		readProcessStartID = func(int) (string, error) { return "", syscall.EPERM }
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		got, err := db.GetAttempt(context.Background(), "att-host-eperm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled despite host identity EPERM: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+
+	t.Run("corrupt or unreadable host.identity preserves attempt and resources", func(t *testing.T) {
+		liveHost := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-host-corrupt", liveHost.pid, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, hostIdentityName), []byte("{corrupt"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-host-corrupt", dir)
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		got, err := db.GetAttempt(context.Background(), "att-host-corrupt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled despite corrupt host.identity: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+
+	t.Run("executor identity query EPERM preserves attempt and resources", func(t *testing.T) {
+		execProc := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-exec-eperm", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), execProc.pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), processIdentity{
+			PID:     execProc.pid,
+			StartID: "real-exec:1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-exec-eperm", dir)
+
+		prevRead := readProcessStartID
+		readProcessStartID = func(int) (string, error) { return "", syscall.EPERM }
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(pid, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent on executor EPERM: %d", killCalls.Load())
+		}
+		got, err := db.GetAttempt(context.Background(), "att-exec-eperm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled despite executor identity EPERM: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+
+	t.Run("deadline kill refused due to EPERM during killGroupVerified preserves resources", func(t *testing.T) {
+		execProc := startProcIdentitySleeper(t)
+		home, db, dir := seedProcIdentityAttempt(t, "att-kill-eperm", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), execProc.pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), processIdentity{
+			PID:     execProc.pid,
+			StartID: "real-exec:1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-kill-eperm", dir)
+
+		// First query (executorGroupAlive) matches; second query (inside
+		// killGroupVerified) fails with EPERM. Reconcile must keep the attempt
+		// open and preserve browser + scratch instead of reaping them.
+		var reads atomic.Int32
+		prevRead := readProcessStartID
+		readProcessStartID = func(int) (string, error) {
+			if reads.Add(1) == 1 {
+				return "real-exec:1", nil
+			}
+			return "", syscall.EPERM
+		}
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(pid, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent when killGroupVerified hit EPERM: %d", killCalls.Load())
+		}
+		got, err := db.GetAttempt(context.Background(), "att-kill-eperm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled after killGroupVerified refused with EPERM: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
 }
 
 func TestReconcileMatchingIdentityKeepsLiveAndReapsExpiredExecutor(t *testing.T) {
@@ -534,6 +1198,43 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		forgetTrackedExecutor(pid, rec)
 	})
 
+	t.Run("armGroup with capture failure refuses bare PID kill", func(t *testing.T) {
+		unrelated := startProcIdentitySleeper(t)
+		pid := unrelated.pid
+
+		prevRead := readProcessStartID
+		readProcessStartID = func(int) (string, error) { return "", errors.New("capture failed") }
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(target int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(target, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		stop, killed, fired := armGroup(context.Background(), pid, 20*time.Millisecond, nil)
+		defer stop()
+
+		select {
+		case <-killed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadline did not fire")
+		}
+		if !fired.Load() {
+			t.Fatal("deadline fired flag not set")
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("armGroup sent %d kill signals despite identity capture failure", killCalls.Load())
+		}
+		if !processGroupAlive(pid) {
+			t.Fatal("unrelated process killed after armGroup identity capture failure")
+		}
+	})
+
 	t.Run("unverifiable identity fails closed", func(t *testing.T) {
 		prevRead := readProcessStartID
 		readProcessStartID = func(int) (string, error) { return "", syscall.EPERM }
@@ -547,12 +1248,12 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		}
 		t.Cleanup(func() { signalKill = prevKill })
 
-		killed, diag := killGroupVerified(99999, &processIdentity{PID: 99999, StartID: "prev:1"})
-		if killed {
-			t.Fatal("expected unverifiable identity to refuse kill")
+		res := killGroupVerified(99999, &processIdentity{PID: 99999, StartID: "prev:1"}, false)
+		if res.outcome != killRefusedUnverifiable {
+			t.Fatalf("want killRefusedUnverifiable, got %+v", res)
 		}
-		if !strings.Contains(diag, "could not verify start identity") {
-			t.Fatalf("unexpected diagnostic: %q", diag)
+		if !strings.Contains(res.diagnostic, "could not verify start identity") {
+			t.Fatalf("unexpected diagnostic: %q", res.diagnostic)
 		}
 		if calls != 0 {
 			t.Fatalf("expected 0 signal calls, got %d", calls)
@@ -577,12 +1278,81 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		}
 		t.Cleanup(func() { signalKill = prevKill })
 
-		killed, diag := killGroupVerified(99999, &processIdentity{PID: 99999, StartID: "prev:1"})
-		if !killed || diag != "" {
-			t.Fatalf("want killed=true diag='', got killed=%v diag=%q", killed, diag)
+		res := killGroupVerified(99999, &processIdentity{PID: 99999, StartID: "prev:1"}, false)
+		if res.outcome != killCompleted || res.diagnostic != "" {
+			t.Fatalf("want killCompleted diag='', got %+v", res)
 		}
 		if len(sigKills) != 1 || sigKills[0] != -99999 {
 			t.Fatalf("want single group SIGKILL to -99999, got %v", sigKills)
+		}
+	})
+
+	t.Run("verified leader recycled after group signal is not hit by follow-up kill", func(t *testing.T) {
+		for _, groupErr := range []error{nil, syscall.ESRCH} {
+			name := "group_ok"
+			if groupErr != nil {
+				name = "group_esrch"
+			}
+			t.Run(name, func(t *testing.T) {
+				// Use a real live sleeper to prove the newly assigned process
+				// holding the recycled PID survives completely untouched.
+				newOwner := startProcIdentitySleeper(t)
+				pid := newOwner.pid
+				var recycled atomic.Bool
+
+				prevRead := readProcessStartID
+				readProcessStartID = func(q int) (string, error) {
+					if q != pid {
+						return "", errProcessNotFound
+					}
+					if recycled.Load() {
+						return "recycled-new-owner:2", nil
+					}
+					return "original-leader:1", nil
+				}
+				t.Cleanup(func() { readProcessStartID = prevRead })
+
+				var mu sync.Mutex
+				var groupSignals, procSignals []int
+				prevKill := signalKill
+				signalKill = func(target int, sig syscall.Signal) error {
+					if sig == 0 {
+						return prevKill(target, sig)
+					}
+					mu.Lock()
+					if target < 0 {
+						groupSignals = append(groupSignals, target)
+						// Simulate original group leader exiting right as the
+						// group signal runs and its numeric PID immediately
+						// being recycled to newOwner.
+						recycled.Store(true)
+						mu.Unlock()
+						return groupErr
+					}
+					procSignals = append(procSignals, target)
+					mu.Unlock()
+					return prevKill(target, sig)
+				}
+				t.Cleanup(func() { signalKill = prevKill })
+
+				res := killGroupVerified(pid, &processIdentity{PID: pid, StartID: "original-leader:1"}, false)
+				if res.outcome != killCompleted {
+					t.Fatalf("want killCompleted after group signal, got %+v", res)
+				}
+				mu.Lock()
+				gotGroup := append([]int(nil), groupSignals...)
+				gotProc := append([]int(nil), procSignals...)
+				mu.Unlock()
+				if len(gotGroup) != 1 || gotGroup[0] != -pid {
+					t.Fatalf("want single group signal to -%d, got %v", pid, gotGroup)
+				}
+				if len(gotProc) != 0 {
+					t.Fatalf("follow-up single-PID kill hit recycled pid %d: %v", pid, gotProc)
+				}
+				if !processAlive(pid) {
+					t.Fatal("new process holding recycled PID was killed")
+				}
+			})
 		}
 	})
 }
@@ -642,7 +1412,7 @@ func TestLegacyAttemptWithoutIdentityFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("killGroupVerified nil recorded falls back to killGroup", func(t *testing.T) {
+	t.Run("killGroupVerified legacy allowed vs disallowed when recorded is nil", func(t *testing.T) {
 		var sigKills []int
 		prevKill := signalKill
 		signalKill = func(pid int, sig syscall.Signal) error {
@@ -653,9 +1423,16 @@ func TestLegacyAttemptWithoutIdentityFallback(t *testing.T) {
 		}
 		t.Cleanup(func() { signalKill = prevKill })
 
-		killed, diag := killGroupVerified(88888, nil)
-		if !killed || diag != "" {
-			t.Fatalf("got (%v, %q), want (true, '')", killed, diag)
+		// New attempt with missing identity (allowLegacy=false) must fail closed.
+		res := killGroupVerified(88888, nil, false)
+		if res.outcome != killRefusedUnverifiable || len(sigKills) != 0 {
+			t.Fatalf("allowLegacy=false: got (%+v, signals=%v), want refusal with 0 signals", res, sigKills)
+		}
+
+		// True legacy attempt (allowLegacy=true) falls back to killGroup.
+		res = killGroupVerified(88888, nil, true)
+		if res.outcome != killCompleted || res.diagnostic != "" {
+			t.Fatalf("allowLegacy=true: got %+v, want killCompleted", res)
 		}
 		if len(sigKills) != 2 || sigKills[0] != -88888 || sigKills[1] != 88888 {
 			t.Fatalf("unexpected fallback signals: %v", sigKills)

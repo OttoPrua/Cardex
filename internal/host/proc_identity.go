@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -19,9 +20,17 @@ const (
 // errProcessNotFound reports that no OS process currently holds the queried PID.
 var errProcessNotFound = errors.New("process not found")
 
-// readProcessStartID queries the OS for a stable start identity of pid.
-// Tests may replace this hook to simulate PID reuse deterministically.
-var readProcessStartID = osProcessStartID
+// readProcessStartID may be set by tests to simulate PID reuse, cross-boot
+// identities, or OS query failures deterministically. When nil, the native
+// OS helper osProcessStartID is used.
+var readProcessStartID func(int) (string, error)
+
+func queryProcessStartID(pid int) (string, error) {
+	if readProcessStartID != nil {
+		return readProcessStartID(pid)
+	}
+	return osProcessStartID(pid)
+}
 
 // processIdentity records a process's PID paired with its OS-level start
 // identity so later liveness checks and deadline kills can distinguish the
@@ -35,14 +44,14 @@ type identityStatus int
 
 const (
 	// identityUnrecorded means no valid start identity was recorded for this
-	// PID (for example, a legacy attempt created before CX-16). Callers use
-	// the documented legacy PID/PGID fallback path.
+	// PID (for example, a legacy attempt created before CX-16).
 	identityUnrecorded identityStatus = iota
 	// identityMatch means the OS process currently holding PID has the exact
 	// start identity recorded when the attempt launched.
 	identityMatch
 	// identityMismatch means a live OS process currently holds PID, but its
-	// start identity differs from the recorded identity (PID was recycled).
+	// start identity differs from the recorded identity (PID was recycled or
+	// the host rebooted on Linux).
 	identityMismatch
 	// identityExited means no OS process currently holds PID.
 	identityExited
@@ -51,11 +60,46 @@ const (
 	identityUnverifiable
 )
 
+type identityLoadState int
+
+const (
+	// identityFileMissing means the identity file is genuinely absent (ENOENT).
+	// Only this state (without newer CX-16 markers) qualifies for the
+	// documented legacy fallback path.
+	identityFileMissing identityLoadState = iota
+	// identityFileValid means the identity file was read, parsed, has a
+	// non-empty StartID, and matches expectedPID.
+	identityFileValid
+	// identityFileInvalid means the identity file exists (or failed to open
+	// with a non-ENOENT error), is corrupt/unparseable, has an empty StartID,
+	// or records a different PID than expectedPID. Callers must NOT treat
+	// this as a legacy attempt or fall back to raw PID/PGID signals.
+	identityFileInvalid
+)
+
+// verifiedProcessHandle binds a verified OS process instance so follow-up
+// termination cannot hit a newly recycled PID after a group signal.
+type verifiedProcessHandle interface {
+	SignalVerified(sig syscall.Signal) (handled bool, err error)
+	Close()
+}
+
+func bindVerifiedProcess(recorded processIdentity) (verifiedProcessHandle, identityStatus, string, error) {
+	if recorded.PID <= 1 || strings.TrimSpace(recorded.StartID) == "" {
+		return nil, identityUnrecorded, "", nil
+	}
+	if readProcessStartID != nil {
+		status, cur, err := verifyProcessIdentity(recorded)
+		return nil, status, cur, err
+	}
+	return osBindVerifiedProcess(recorded)
+}
+
 func captureProcessIdentity(pid int) (processIdentity, error) {
 	if pid <= 1 {
 		return processIdentity{}, errProcessNotFound
 	}
-	startID, err := readProcessStartID(pid)
+	startID, err := queryProcessStartID(pid)
 	if err != nil {
 		return processIdentity{}, err
 	}
@@ -63,6 +107,19 @@ func captureProcessIdentity(pid int) (processIdentity, error) {
 		return processIdentity{}, errors.New("empty process start identity")
 	}
 	return processIdentity{PID: pid, StartID: startID}, nil
+}
+
+func persistHostIdentity(attemptDir string, pid int) error {
+	id, err := captureProcessIdentity(pid)
+	if err != nil {
+		return fmt.Errorf("capture host process identity for pid %d: %w", pid, err)
+	}
+	return persistProcessIdentityFile(filepath.Join(attemptDir, hostIdentityName), id)
+}
+
+func attemptHasHostIdentity(attemptDir string) bool {
+	_, err := os.Stat(filepath.Join(attemptDir, hostIdentityName))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 func persistProcessIdentityFile(path string, id processIdentity) error {
@@ -105,31 +162,37 @@ func persistProcessIdentityFile(path string, id processIdentity) error {
 }
 
 // loadRecordedIdentity reads an attempt's recorded process identity file for
-// expectedPID. Missing or unparseable files return (nil, false) so callers
-// can apply the documented legacy fallback without panicking.
-func loadRecordedIdentity(path string, expectedPID int) (*processIdentity, bool) {
+// expectedPID, distinguishing a genuinely missing file (legacy attempt) from
+// unreadable, corrupt, or PID-mismatched files.
+func loadRecordedIdentity(path string, expectedPID int) (*processIdentity, identityLoadState, string) {
 	if expectedPID <= 1 {
-		return nil, false
+		return nil, identityFileInvalid, fmt.Sprintf("invalid expected pid %d", expectedPID)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, identityFileMissing, ""
+		}
+		return nil, identityFileInvalid, fmt.Sprintf("unreadable %s: %v", filepath.Base(path), err)
 	}
 	var id processIdentity
 	if err := json.Unmarshal(raw, &id); err != nil {
-		return nil, false
+		return nil, identityFileInvalid, fmt.Sprintf("corrupt %s: %v", filepath.Base(path), err)
 	}
-	if id.PID != expectedPID || strings.TrimSpace(id.StartID) == "" {
-		return nil, false
+	if strings.TrimSpace(id.StartID) == "" {
+		return nil, identityFileInvalid, fmt.Sprintf("empty start_id in %s", filepath.Base(path))
 	}
-	return &id, true
+	if id.PID != expectedPID {
+		return nil, identityFileInvalid, fmt.Sprintf("pid mismatch in %s: recorded pid %d != expected pid %d", filepath.Base(path), id.PID, expectedPID)
+	}
+	return &id, identityFileValid, ""
 }
 
 func verifyProcessIdentity(recorded processIdentity) (identityStatus, string, error) {
 	if recorded.PID <= 1 || strings.TrimSpace(recorded.StartID) == "" {
 		return identityUnrecorded, "", nil
 	}
-	currentID, err := readProcessStartID(recorded.PID)
+	currentID, err := queryProcessStartID(recorded.PID)
 	if err != nil {
 		if errors.Is(err, errProcessNotFound) {
 			return identityExited, "", nil
@@ -162,4 +225,39 @@ func parseLinuxProcStatStartTime(data []byte) (uint64, error) {
 		return 0, fmt.Errorf("malformed /proc stat starttime: %w", err)
 	}
 	return ticks, nil
+}
+
+// parseLinuxBootID validates and normalizes Linux /proc/sys/kernel/random/boot_id.
+func parseLinuxBootID(data []byte) (string, error) {
+	id := strings.TrimSpace(string(data))
+	if id == "" || strings.ContainsAny(id, " \t\r\n:") {
+		return "", errors.New("malformed linux boot_id")
+	}
+	return id, nil
+}
+
+// parseLinuxProcStatBtime extracts the system boot epoch timestamp ("btime")
+// from /proc/stat as a fallback boot-instance identifier when boot_id is unavailable.
+func parseLinuxProcStatBtime(data []byte) (uint64, error) {
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "btime" {
+			btime, err := strconv.ParseUint(fields[1], 10, 64)
+			if err != nil || btime == 0 {
+				return 0, fmt.Errorf("malformed /proc/stat btime: %q", fields[1])
+			}
+			return btime, nil
+		}
+	}
+	return 0, errors.New("missing btime in /proc/stat")
+}
+
+// formatLinuxProcessStartID combines the boot instance identifier with field 22
+// starttime ticks so persisted Linux process identities cannot collide across reboots.
+func formatLinuxProcessStartID(bootInstance string, ticks uint64) (string, error) {
+	bootInstance = strings.TrimSpace(bootInstance)
+	if bootInstance == "" || strings.ContainsAny(bootInstance, " \t\r\n:") {
+		return "", errors.New("invalid linux boot instance identifier")
+	}
+	return fmt.Sprintf("linux:%s:%d", bootInstance, ticks), nil
 }

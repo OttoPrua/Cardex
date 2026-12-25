@@ -10,6 +10,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func windowsStartIDFromHandle(h windows.Handle) (string, error) {
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return "", err
+	}
+	ticks := (uint64(creation.HighDateTime) << 32) | uint64(creation.LowDateTime)
+	if ticks == 0 {
+		return "", errors.New("windows GetProcessTimes returned zero creation time")
+	}
+	return fmt.Sprintf("windows:%d", ticks), nil
+}
+
 func osProcessStartID(pid int) (string, error) {
 	if pid <= 1 {
 		return "", errProcessNotFound
@@ -25,13 +37,57 @@ func osProcessStartID(pid int) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
-	var creation, exit, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
-		return "", err
-	}
-	ticks := (uint64(creation.HighDateTime) << 32) | uint64(creation.LowDateTime)
-	if ticks == 0 {
-		return "", errors.New("windows GetProcessTimes returned zero creation time")
-	}
-	return fmt.Sprintf("windows:%d", ticks), nil
+	return windowsStartIDFromHandle(h)
 }
+
+type windowsVerifiedHandle struct {
+	h windows.Handle
+}
+
+func (w *windowsVerifiedHandle) SignalVerified(sig syscall.Signal) (bool, error) {
+	if w == nil || w.h == 0 {
+		return false, nil
+	}
+	return true, windows.TerminateProcess(w.h, 1)
+}
+
+func (w *windowsVerifiedHandle) Close() {
+	if w == nil || w.h == 0 {
+		return
+	}
+	_ = windows.CloseHandle(w.h)
+	w.h = 0
+}
+
+func osBindVerifiedProcess(recorded processIdentity) (verifiedProcessHandle, identityStatus, string, error) {
+	if recorded.PID <= 1 {
+		return nil, identityExited, "", nil
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, uint32(recorded.PID))
+	if err != nil {
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return nil, identityExited, "", nil
+		}
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil, identityUnverifiable, "", syscall.EPERM
+		}
+		return nil, identityUnverifiable, "", err
+	}
+	currentID, err := windowsStartIDFromHandle(h)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, identityUnverifiable, "", err
+	}
+	if currentID != recorded.StartID {
+		_ = windows.CloseHandle(h)
+		return nil, identityMismatch, currentID, nil
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err == nil && code != stillActive {
+		_ = windows.CloseHandle(h)
+		return nil, identityExited, "", nil
+	}
+	return &windowsVerifiedHandle{h: h}, identityMatch, currentID, nil
+}
+
+func osLeaderInGroup(int) bool { return false }

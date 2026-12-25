@@ -82,6 +82,12 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 		if err := db.ClaimStrictBudgetPreparation(tx, a); err != nil {
 			return err
 		}
+		if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+			return err
+		}
+		if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
+			return err
+		}
 		a.PID = os.Getpid()
 		if a.StartedAt.IsZero() {
 			a.StartedAt = time.Now().UTC()

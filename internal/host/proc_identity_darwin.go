@@ -5,6 +5,7 @@ package host
 import (
 	"errors"
 	"fmt"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,4 +28,17 @@ func osProcessStartID(pid int) (string, error) {
 		}
 	}
 	return "", errProcessNotFound
+}
+
+func osBindVerifiedProcess(recorded processIdentity) (verifiedProcessHandle, identityStatus, string, error) {
+	status, cur, err := verifyProcessIdentity(recorded)
+	return nil, status, cur, err
+}
+
+func osLeaderInGroup(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	pgid, err := syscall.Getpgid(pid)
+	return err == nil && pgid == pid
 }

@@ -252,9 +252,10 @@ func TestDefaultHarvestDisposition(t *testing.T) {
 			}, "", "quota hit reset at "+resetAt, false, nil)
 			tickDefault(t, home)
 			ch, err := db.GetChannel(context.Background(), "cha")
-			if err != nil || !strings.Contains(ch.LastError, "quota blocked") {
+			if err != nil || ch.Health != model.HealthOK {
 				t.Fatalf("channel %+v %v", ch, err)
 			}
+			requireQuotaBlock(t, db, "cha")
 			got := mustCard(t, db, "c")
 			if got.Channel != "chb" || !readyOrRunning(got.Status) {
 				t.Fatalf("card %+v", got)

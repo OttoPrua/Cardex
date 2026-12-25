@@ -502,6 +502,22 @@ func findDeadPID(t *testing.T) int {
 	return 0
 }
 
+func simulateDeadHost(t *testing.T, ctx context.Context, db *store.Store, home string, attempt model.Attempt) {
+	t.Helper()
+	attempt.PID = findDeadPID(t)
+	if err := db.UpdateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{"pid": attempt.PID, "start_id": "simulated-dead-host:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
+	if err := os.WriteFile(filepath.Join(dir, "host.identity"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCaptureFailureCommitWriteRollbackReconcileAndHarvest(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -614,10 +630,7 @@ func TestCaptureFailureCommitWriteRollbackReconcileAndHarvest(t *testing.T) {
 			if afterRun.Exit != nil || !afterRun.EndedAt.IsZero() || afterRun.HeadCommit != "" || afterRun.Outcome != "" {
 				t.Fatalf("attempt finish was not rolled back: %+v", afterRun)
 			}
-			afterRun.PID = findDeadPID(t)
-			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
-				t.Fatal(err)
-			}
+			simulateDeadHost(t, ctx, db, home, afterRun)
 
 			r := New(home)
 			launches := 0
@@ -957,14 +970,15 @@ func TestCaptureFailureUnreadableReceiptDefersUntilReadable(t *testing.T) {
 			}
 
 			afterRun := mustAttempt(t, db, attemptID)
-			afterRun.PID = findDeadPID(t)
 			if tc.directEnd {
 				exitZero := 0
 				afterRun.Exit = &exitZero
 				afterRun.EndedAt = time.Now().UTC()
-			}
-			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
-				t.Fatal(err)
+				if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				simulateDeadHost(t, ctx, db, home, afterRun)
 			}
 
 			receiptPath := filepath.Join(dir, "capture-failure.json")
@@ -1205,11 +1219,11 @@ func TestCaptureSuccessWithEventInsertFailurePreservesCandidateForReview(t *test
 
 func TestCaptureFailureQuotaHitAfterChannelRebindDoesNotBlockNewAccount(t *testing.T) {
 	cases := []struct {
-		name        string
-		rebind      func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time)
-		output      string
-		excerpt     string
-		expectSus   bool
+		name      string
+		rebind    func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time)
+		output    string
+		excerpt   string
+		expectSus bool
 	}{
 		{
 			name:    "rebound account pool confirmed quota hit",
@@ -1617,7 +1631,8 @@ func TestCaptureFailureSubscriptionExhaustedAfterChannelRebindDoesNotBlockNewAcc
 		{
 			name:           "same bound account still records exhaustion",
 			wantExhaustion: true,
-			rebind:         func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {},
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+			},
 		},
 	}
 	for _, tc := range cases {
@@ -2204,10 +2219,7 @@ func TestCaptureFailureReceiptAndSQLiteWriteFailureSkipsAcceptanceOnLostHostReco
 			if !afterRun.EndedAt.IsZero() || afterRun.Exit != nil || afterRun.HeadCommit != "" || afterRun.Outcome != "" {
 				t.Fatalf("attempt finish did not roll back: %+v", afterRun)
 			}
-			afterRun.PID = findDeadPID(t)
-			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
-				t.Fatal(err)
-			}
+			simulateDeadHost(t, ctx, db, home, afterRun)
 
 			r := New(home)
 			launches := 0
@@ -2286,5 +2298,59 @@ func TestCaptureFailureReceiptAndSQLiteWriteFailureSkipsAcceptanceOnLostHostReco
 				}
 			}
 		})
+	}
+}
+
+func TestCaptureFailureLostHostDetectsExcludedResultFile(t *testing.T) {
+	ctx, home, db, repo, obj := dispositionHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", filepath.Join(home, "go-build"))
+	seedRoutes(t, db)
+
+	card := devCard(obj, "research-lost")
+	card.Kind = model.KindResearch
+	card.Tier = model.TierT3
+	card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{ID: "a-research-lost", Card: card.ID, Route: model.Route{Channel: "cha", Model: "model-a"}}
+	wt, err := (workspace.Git{}).Create(ctx, workspace.CreateRequest{
+		RepoPath: repo, WorktreeRoot: filepath.Join(filepath.Dir(repo), "wt"),
+		IntegrationBranch: "main", ObjectiveID: obj, CardID: card.ID, AttemptID: attempt.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, ".cardex-result.md"), []byte("## 结论\n复查完成。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exit := 0
+	attempt.Worktree = wt.Path
+	attempt.BaseCommit = wt.BaseCommit
+	attempt.Exit = &exit
+	attempt.StartedAt = time.Now().Add(-time.Minute).UTC()
+	attempt.EndedAt = time.Now().UTC()
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "host_lost", Data: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatalf("harvest lost-host result-only candidate: %v", err)
+	}
+	gotAttempt := mustAttempt(t, db, attempt.ID)
+	if gotAttempt.Outcome != model.OutcomeViolation || gotAttempt.HeadCommit != "" {
+		t.Fatalf("attempt = %+v, want capture violation", gotAttempt)
+	}
+	gotCard := mustCard(t, db, card.ID)
+	if gotCard.Status != model.CardNeedsInput || gotCard.WaitQuestionID == "" {
+		t.Fatalf("card = %+v, want needs_input with bound question", gotCard)
+	}
+	if _, err := os.Stat(filepath.Join(wt.Path, "acceptance-ran.txt")); !os.IsNotExist(err) {
+		t.Fatalf("acceptance ran for uncaptured result-only candidate: %v", err)
 	}
 }

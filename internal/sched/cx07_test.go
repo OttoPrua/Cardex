@@ -417,6 +417,60 @@ func TestHeldReviewBalanceAdmissionRespectsReserveAndMaxInflight(t *testing.T) {
 	})
 }
 
+func TestHeldReviewWaitsWhenConcurrencyMasksBalance(t *testing.T) {
+	for _, limit := range []string{"max_inflight", "reserve"} {
+		t.Run(limit, func(t *testing.T) {
+			r, db, objID, now := occupancyFixture(t)
+			isolateCX07Env(t, r.Home)
+			ctx := t.Context()
+			alpha, err := db.GetChannel(ctx, "alpha")
+			if err != nil {
+				t.Fatal(err)
+			}
+			alpha.Concurrency = 1
+			if err := db.UpdateChannel(ctx, &alpha); err != nil {
+				t.Fatal(err)
+			}
+			beta, err := db.GetChannel(ctx, "beta")
+			if err != nil {
+				t.Fatal(err)
+			}
+			beta.Health = model.HealthAuthFailed
+			if err := db.UpdateChannel(ctx, &beta); err != nil {
+				t.Fatal(err)
+			}
+			if limit == "reserve" {
+				writeOccupancyConfig(t, r.Home, false)
+				writeBalanceWindow(t, r.Home, db, alpha.ID, "alpha-week", now, 0.22)
+			}
+
+			holder := model.Card{ID: "holder", Objective: objID, Kind: model.KindDev, Tier: model.TierT2,
+				Channel: alpha.ID, Status: model.CardRunning}
+			review := model.Card{ID: "tier-only-review", Objective: objID, Kind: model.KindReview, Tier: model.TierT2,
+				Status: model.CardReady, Body: loop.AppendReviewHold("held", model.TierT2, "", "")}
+			for _, card := range []*model.Card{&holder, &review} {
+				if err := db.CreateCard(ctx, card); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.CreateAttempt(ctx, &model.Attempt{ID: "holder-attempt", Card: holder.ID,
+				Route: model.Route{Channel: alpha.ID, Model: "workhorse"}, StartedAt: now, PID: os.Getpid()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.GetCard(ctx, review.ID)
+			if err != nil || got.Status != model.CardReady {
+				t.Fatalf("held review status = %s, err = %v, want ready", got.Status, err)
+			}
+			if questions, err := db.ListQuestions(ctx, objID); err != nil || len(questions) != 0 {
+				t.Fatalf("questions = %+v, err = %v, want none", questions, err)
+			}
+		})
+	}
+}
+
 func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -1792,8 +1846,8 @@ func TestBalanceDiscardedObjectiveModelPinOnSavedReview(t *testing.T) {
 	}
 }
 
-func TestBalanceReleasedModelOnlyPinReroutesFirstTick(t *testing.T) {
-	for _, pin := range []string{"manual", "legacy", "objective"} {
+func TestBalanceReleasedModelPinReroutesFirstTick(t *testing.T) {
+	for _, pin := range []string{"manual", "legacy", "objective", "same-channel", "same-channel-manual", "same-channel-objective"} {
 		for _, limit := range []string{"reserve", "max_inflight"} {
 			t.Run(pin+"/"+limit, func(t *testing.T) {
 				r, db, objID, now := occupancyFixture(t)
@@ -1805,6 +1859,7 @@ func TestBalanceReleasedModelOnlyPinReroutesFirstTick(t *testing.T) {
 				}
 				card := model.Card{ID: "released-model", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
 				const oldModel = "unavailable-model"
+				var oldChannel string
 				switch pin {
 				case "manual":
 					card.Model, card.ManualModel = oldModel, oldModel
@@ -1814,6 +1869,30 @@ func TestBalanceReleasedModelOnlyPinReroutesFirstTick(t *testing.T) {
 					obj.Model = oldModel
 					if err := db.UpdateObjective(ctx, &obj); err != nil {
 						t.Fatal(err)
+					}
+				case "same-channel", "same-channel-manual", "same-channel-objective":
+					oldChannel = "alpha"
+					card.Channel, card.Model = oldChannel, oldModel
+					if pin == "same-channel-objective" {
+						obj.Channel, obj.Model = oldChannel, oldModel
+						if err := db.UpdateObjective(ctx, &obj); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if pin == "same-channel-manual" {
+						card.ManualChannel, card.ManualModel = oldChannel, oldModel
+					} else {
+						card.Requires = []string{"exec"}
+						for _, id := range []string{"pos-alpha", "pos-beta"} {
+							row, err := db.GetPositioning(ctx, id)
+							if err != nil {
+								t.Fatal(err)
+							}
+							row.Capabilities = []string{"exec"}
+							if err := db.UpdatePositioning(ctx, &row); err != nil {
+								t.Fatal(err)
+							}
+						}
 					}
 				}
 				if err := db.CreateCard(ctx, &card); err != nil {
@@ -1829,8 +1908,8 @@ func TestBalanceReleasedModelOnlyPinReroutesFirstTick(t *testing.T) {
 				}
 				saved := model.Route{Channel: "alpha", Model: "workhorse"}
 				rt, _, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, nil, nil, "")
-				if err != nil || settled || rt != saved || !rel.released || rel.channel != "" || rel.model != oldModel {
-					t.Fatalf("model-only release: route=%+v release=%+v settled=%v err=%v", rt, rel, settled, err)
+				if err != nil || settled || rt != saved || !rel.released || rel.channel != oldChannel || rel.model != oldModel {
+					t.Fatalf("model pin release: route=%+v release=%+v settled=%v err=%v", rt, rel, settled, err)
 				}
 				card.Channel, card.Model = rt.Channel, rt.Model
 				if err := db.UpdateCard(ctx, &card); err != nil {

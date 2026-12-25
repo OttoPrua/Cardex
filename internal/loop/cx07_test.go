@@ -226,6 +226,12 @@ func TestFailoverBalanceOccupancyWaitsAndRecovers(t *testing.T) {
 			betaRemain:  0.26,
 			releaseMode: "settle",
 		},
+		{
+			name:        "waits at reserve floor after occupancy clears and recovers after refresh",
+			maxInflight: 2,
+			betaRemain:  0.22,
+			releaseMode: "refresh",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFx(t, model.ModeManual)
@@ -274,7 +280,8 @@ func TestFailoverBalanceOccupancyWaitsAndRecovers(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			holder := f.card(model.Card{ID: "holder", Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning})
+			// The holder fills both the channel's local slot and pool occupancy.
+			holder := f.card(model.Card{ID: "holder", Kind: model.KindDev, Tier: model.TierT2, Channel: beta.ID, Status: model.CardRunning})
 			holderAttempt := model.Attempt{
 				ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "beta", Model: "sidekick"},
 				RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "beta"}},
@@ -322,6 +329,17 @@ func TestFailoverBalanceOccupancyWaitsAndRecovers(t *testing.T) {
 				// Advance past settle_grace and refresh beta's snapshot to release reserve occupancy.
 				resumeAt = holderAttempt.EndedAt.Add(3 * time.Minute)
 				writeLoopBalanceWindow(t, f.home, beta, "beta-week", resumeAt, tc.betaRemain)
+			}
+			if tc.releaseMode == "refresh" {
+				if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, got, resumeAt); err != nil {
+					t.Fatal(err)
+				}
+				got = f.mustCard(card.ID)
+				if got.Status != model.CardWaiting || len(f.questions()) != 0 {
+					t.Fatalf("reserve floor after channel release must remain waiting, got %+v questions=%d", got, len(f.questions()))
+				}
+				resumeAt = holderAttempt.EndedAt.Add(3 * time.Minute)
+				writeLoopBalanceWindow(t, f.home, beta, "beta-week", resumeAt, 0.80)
 			}
 
 			if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, got, resumeAt); err != nil {

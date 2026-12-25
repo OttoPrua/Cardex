@@ -781,8 +781,8 @@ func routeMatchesPin(rt model.Route, pinChannel, pinModel string) bool {
 	return routeMatchesModelPin(rt, pinModel)
 }
 
-// releasedModelPoolPin identifies the automatic replacement of a model-only
-// pin. Unlike a channel pin, its release has no original channel to compare.
+// releasedModelPoolPin identifies an automatic replacement after a model-only
+// pin was released or after a model pin was released on the same channel.
 func releasedModelPoolPin(card model.Card, events []model.Event) (model.Route, bool) {
 	if card.Channel == "" {
 		return model.Route{}, false
@@ -800,9 +800,9 @@ func releasedModelPoolPin(card model.Card, events []model.Event) (model.Route, b
 		if json.Unmarshal(event.Data, &data) != nil {
 			continue
 		}
-		if data.PinChannel == "" && data.PinModel != "" &&
-			data.Route == (model.Route{Channel: card.Channel, Model: card.Model}) {
-			return model.Route{Model: data.PinModel}, true
+		if data.PinModel != "" && data.Route == (model.Route{Channel: card.Channel, Model: card.Model}) &&
+			(data.PinChannel == "" || (data.PinChannel == data.Channel && !routeMatchesModelPin(data.Route, data.PinModel))) {
+			return model.Route{Channel: data.PinChannel, Model: data.PinModel}, true
 		}
 		break
 	}

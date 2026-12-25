@@ -541,6 +541,12 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		if !errors.Is(withoutOccupancy, route.ErrNoCandidate) && !errors.Is(withoutOccupancy, route.ErrPinnedUnavailable) {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, withoutOccupancy
 		}
+		if blocked := subscriptionRefusal(withoutReason, probe, classified); errors.Is(withoutOccupancy, route.ErrNoCandidate) && blocked != nil {
+			return model.Route{}, withoutReason, pinRelease{}, false, blocked
+		}
+		if blocked := balanceRefusal(withoutReason, probe, classified); blocked != nil {
+			return model.Route{}, withoutReason, pinRelease{}, false, blocked
+		}
 		if len(withoutReason.Filtered) > 0 {
 			filtered = withoutReason.Filtered
 		}
@@ -735,8 +741,8 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		pin, replaced := route.ReleasedPinForReplacement(card, events)
 		if modelPin, released := releasedModelPoolPin(card, events); released {
 			pin, replaced = modelPin, true
-			// Keep the model-only release attached to the new replacement.
-			rel.released, rel.channel, rel.model, rel.reason = true, "", modelPin.Model, why
+			// Keep the original pin release attached to the new replacement.
+			rel.released, rel.channel, rel.model, rel.reason = true, modelPin.Channel, modelPin.Model, why
 		}
 		if avoid[objectivePin.Channel] || (replaced && pin == objectivePin) {
 			req.Objective.Channel, req.Objective.Model = "", ""
@@ -795,8 +801,11 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			}
 			internal := req.Card.Channel != "" && balanceInternalPoolPin(card, events)
 			scope := route.ChannelScope(card, obj, events)
-			if _, released := releasedModelPoolPin(card, events); internal && released {
+			if pin, released := releasedModelPoolPin(card, events); internal && released {
 				scope = obj.Channel
+				if pin == (model.Route{Channel: obj.Channel, Model: obj.Model}) {
+					scope = ""
+				}
 			}
 			if hasManualCardPin(req.Card) && req.Card.ManualChannel != "" {
 				scope = req.Card.ManualChannel

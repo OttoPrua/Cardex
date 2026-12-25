@@ -857,14 +857,30 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 			return "", "", poolRetryPrefix, nil
 		}
 	}
-	hasBalanceCapacity := req.SubscriptionPolicy != nil &&
-		req.SubscriptionPolicy.Balance != nil &&
-		req.SubscriptionPolicy.Balance.Mode == "balanced" &&
-		slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
-			return f.Reason == route.ReasonPoolConcurrency || f.Reason == route.ReasonBalanceReserve
-		})
+	if !errors.Is(err, route.ErrNoCandidate) {
+		return "", "", "", nil
+	}
+	balanced := req.SubscriptionPolicy != nil && req.SubscriptionPolicy.Balance != nil &&
+		req.SubscriptionPolicy.Balance.Mode == "balanced"
+	poolCapacityRefusal := func(f model.FilteredCandidate) bool {
+		return f.Reason == route.ReasonPoolConcurrency || f.Reason == route.ReasonBalanceReserve
+	}
+	hasBalanceCapacity := balanced && slices.ContainsFunc(reason.Filtered, poolCapacityRefusal)
+	if balanced && !hasBalanceCapacity && slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
+		return f.Reason == route.ReasonConcurrency
+	}) {
+		// Channel concurrency is evaluated before pool admission. Keep the
+		// pool occupancy in this probe to expose any masked pool refusal.
+		probe := req
+		probe.InUse = nil
+		_, withoutChannelUse, probeErr := route.Select(st.ctx, probe)
+		if probeErr != nil && !errors.Is(probeErr, route.ErrNoCandidate) && !errors.Is(probeErr, route.ErrPinnedUnavailable) {
+			return "", "", "", probeErr
+		}
+		hasBalanceCapacity = slices.ContainsFunc(withoutChannelUse.Filtered, poolCapacityRefusal)
+	}
 	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions() || hasBalanceCapacity)
-	if !errors.Is(err, route.ErrNoCandidate) || (!enforcing && !alreadyWaiting) {
+	if !enforcing && !alreadyWaiting {
 		return "", "", "", nil
 	}
 	// Probe reachability without transient gates. A free slot on one channel,
@@ -878,8 +894,9 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 		probe.PoolReserved = nil
 		req.SubscriptionPolicy = &probe
 	}
-	otherwise, _, probeErr := route.Select(st.ctx, req)
-	if errors.Is(probeErr, route.ErrNoCandidate) && hasBalanceCapacity {
+	otherwise, probeReason, probeErr := route.Select(st.ctx, req)
+	if errors.Is(probeErr, route.ErrNoCandidate) && balanced &&
+		(hasBalanceCapacity || slices.ContainsFunc(probeReason.Filtered, poolCapacityRefusal)) {
 		// Test a full quota window with the real balance evaluator. Keep the
 		// candidate's effective tier and channel/default redline in the probe.
 		req.SubscriptionPolicy = fullFailoverBalancePolicy(req.SubscriptionPolicy)

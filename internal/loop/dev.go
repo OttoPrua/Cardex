@@ -223,23 +223,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 		defer db.Close()
 	}
 	cfg := LoadConfig(home)
-	s, err := loadSnap(ctx, db, objectiveID)
-	if err != nil {
-		return err
-	}
-	_, marked := s.comparisonCompletionReceipt()
-	if marked && s.obj.Status == model.ObjectiveDoneCandidate {
-		// Marked completion exclusively owns its dedicated writer. No
-		// ordinary budget, disposition or delivery can roll back its fence.
-		return runOptionalComparisonCandidate(ctx, db, s.obj, false)
-	}
-	if marked && s.comparisonNeedsReconciliation(ctx, db) {
-		return comparisonResumeDiagnostic(s.obj)
-	}
-	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: clockFrom(ctx)}
 	var notices []Notice
-	err = db.WithTx(ctx, func(ctx context.Context) error {
-		st.ctx = ctx
+	runOrdinary := func(ctx context.Context, s *snap, diffs map[string]preparedAttemptDiff) error {
+		st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: clockFrom(ctx), diffs: diffs}
 		if err := st.warn(); err != nil {
 			return err
 		}
@@ -266,17 +252,80 @@ func devStep(ctx context.Context, objectiveID string) error {
 		}
 		notices = append(notices, st.notices...)
 		return nil
+	}
+	var candidate, diagnostic model.Objective
+	loadOrdinary := func(ctx context.Context) (*snap, bool, error) {
+		s, err := loadSnap(ctx, db, objectiveID)
+		if err != nil {
+			return nil, false, err
+		}
+		_, marked := s.comparisonCompletionReceipt()
+		if marked && s.obj.Status == model.ObjectiveDoneCandidate {
+			candidate = s.obj
+			return nil, true, nil
+		}
+		if marked && s.comparisonNeedsReconciliation(ctx, db) {
+			diagnostic = s.obj
+			return nil, true, nil
+		}
+		return s, false, nil
+	}
+	var planned *snap
+	err = db.WithWriteTx(ctx, func(ctx context.Context) error {
+		s, handled, err := loadOrdinary(ctx)
+		if err != nil || handled {
+			return err
+		}
+		if reviewDiffsNeedGit(reviewDiffAttempts(s, cfg, "")) {
+			planned = s
+			return nil
+		}
+		return runOrdinary(ctx, s, make(map[string]preparedAttemptDiff))
 	})
 	if err != nil {
 		return err
 	}
+	if candidate.ID != "" {
+		// Marked completion exclusively owns its dedicated writer. No
+		// ordinary budget, disposition or delivery can roll back its fence.
+		return runOptionalComparisonCandidate(ctx, db, candidate, false)
+	}
+	if diagnostic.ID != "" {
+		return comparisonResumeDiagnostic(diagnostic)
+	}
+	if planned != nil {
+		diffs := prepareAttemptDiffs(ctx, planned, home, cfg, "")
+		candidate, diagnostic = model.Objective{}, model.Objective{}
+		err = db.WithWriteTx(ctx, func(ctx context.Context) error {
+			s, handled, err := loadOrdinary(ctx)
+			if err != nil || handled {
+				return err
+			}
+			return runOrdinary(ctx, s, diffs)
+		})
+		if err != nil {
+			return err
+		}
+		if candidate.ID != "" {
+			return runOptionalComparisonCandidate(ctx, db, candidate, false)
+		}
+		if diagnostic.ID != "" {
+			return comparisonResumeDiagnostic(diagnostic)
+		}
+	}
+	var noticeErr error
 	n := notifierFrom(ctx, home)
 	for _, notice := range notices {
 		if err := n.Deliver(ctx, notice); err != nil {
-			return err
+			label := notice.QuestionID
+			if label == "" {
+				label = notice.Kind
+			}
+			noticeErr = errors.Join(noticeErr, fmt.Errorf("deliver notice %s: %w", label, err))
 		}
 	}
-	return evaluateObjectiveCompletion(ctx, db, home, objectiveID, cfg, clockFrom(ctx))
+	completionErr := evaluateObjectiveCompletion(ctx, db, home, objectiveID, cfg, clockFrom(ctx))
+	return errors.Join(noticeErr, completionErr)
 }
 
 // ResumeOrdinaryCandidate is the scheduler-only continuation for an ordinary
@@ -926,6 +975,7 @@ type step struct {
 	completionReserved    bool
 	comparisonDiagnostic  error
 	pendingComparisonTest **pendingComparisonRequalification
+	diffs                 map[string]preparedAttemptDiff
 }
 
 type pendingComparisonRequalification struct {

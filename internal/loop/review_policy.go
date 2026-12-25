@@ -132,6 +132,115 @@ func attemptDiff(ctx context.Context, project model.Project, attempt model.Attem
 	return nil
 }
 
+type preparedAttemptDiff struct {
+	base, head        string
+	status            model.CardStatus
+	stat              *diffStat
+	admissionPrepared bool
+	admissionPrev     string
+	admissionRepo     string
+	observed          observedAdmissionRange
+	admissionErr      error
+}
+
+type preparedAttemptDiffsKey struct{}
+
+func withPreparedAttemptDiffs(ctx context.Context, diffs map[string]preparedAttemptDiff) context.Context {
+	return context.WithValue(ctx, preparedAttemptDiffsKey{}, diffs)
+}
+
+func preparedAttemptDiffsFrom(ctx context.Context) map[string]preparedAttemptDiff {
+	diffs, _ := ctx.Value(preparedAttemptDiffsKey{}).(map[string]preparedAttemptDiff)
+	return diffs
+}
+
+func reviewDiffAttempts(s *snap, cfg Config, onlyAttempt string) []model.Attempt {
+	var attempts []model.Attempt
+	st := step{snap: s, cfg: cfg}
+	for _, card := range s.cards {
+		if card.StrictComparison() || terminalCard(card.Status) || reviewModeFor(card, s.obj, s.project) != model.ReviewFull {
+			continue
+		}
+		for _, attempt := range s.attempts[card.ID] {
+			if onlyAttempt != "" && attempt.ID != onlyAttempt {
+				continue
+			}
+			if attempt.StrictComparison() || s.disposed(attempt.ID) {
+				continue
+			}
+			dec := Decide(card, attempt.Outcome, attempt.ErrorExcerpt, cfg.ReworkLimit, cfg.TransportRetries, st.budgetLeft(), historyBefore(s.attempts[card.ID], attempt))
+			if dec.Action != ActionReview {
+				continue
+			}
+			reused := false
+			for _, other := range s.cards {
+				if reviewCovers(s, other, card.ID) {
+					reused = true
+					break
+				}
+			}
+			if !reused {
+				attempts = append(attempts, attempt)
+			}
+		}
+	}
+	return attempts
+}
+
+func reviewDiffsNeedGit(attempts []model.Attempt) bool {
+	for _, attempt := range attempts {
+		if strings.TrimSpace(attempt.BaseCommit) != "" && strings.TrimSpace(attempt.HeadCommit) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareAttemptDiffs(ctx context.Context, s *snap, home string, cfg Config, onlyAttempt string) map[string]preparedAttemptDiff {
+	attempts := reviewDiffAttempts(s, cfg, onlyAttempt)
+	diffs := make(map[string]preparedAttemptDiff, len(attempts))
+	admissionEnabled := incrementalReviewAdmissionEnabled(home)
+	for _, attempt := range attempts {
+		card, _ := s.card(attempt.Card)
+		base := strings.TrimSpace(attempt.BaseCommit)
+		head := strings.TrimSpace(attempt.HeadCommit)
+		entry := preparedAttemptDiff{
+			base:   base,
+			head:   head,
+			status: card.Status,
+			stat:   attemptDiff(ctx, s.project, attempt),
+		}
+		if admissionEnabled && card.ID != "" && attempt.Card == card.ID && card.Kind != model.KindRepair && card.Kind != model.KindRebase {
+			entry.admissionPrepared = true
+			entry.admissionPrev = base
+			repo := admissionRepo(ctx, admissionDirs(s.project, attempt), base, head)
+			if err := ctx.Err(); err != nil {
+				entry.admissionErr = err
+			} else if repo != "" {
+				observed, err := observeAdmissionRange(ctx, repo, base, head, base)
+				entry.admissionRepo = repo
+				entry.observed = observed
+				entry.admissionErr = err
+			}
+		}
+		diffs[attempt.ID] = entry
+	}
+	return diffs
+}
+
+func (st *step) reviewAttemptDiff(attempt model.Attempt) *diffStat {
+	if st.diffs == nil {
+		return attemptDiff(st.ctx, st.snap.project, attempt)
+	}
+	prepared, ok := st.diffs[attempt.ID]
+	card, cardOK := st.snap.card(attempt.Card)
+	if !ok || !cardOK || card.Status != prepared.status ||
+		prepared.base != strings.TrimSpace(attempt.BaseCommit) || prepared.head != strings.TrimSpace(attempt.HeadCommit) {
+		return nil
+	}
+	return prepared.stat
+}
+
 func parseNumstat(out string) *diffStat {
 	stat := &diffStat{}
 	for _, line := range strings.Split(out, "\n") {
@@ -538,16 +647,37 @@ func (st *step) reviewAdmissionFacts(card model.Card, attempt model.Attempt, pla
 		return facts, err
 	}
 	facts.DescriptionChanged = changed
-	repo := admissionRepo(st.ctx, admissionDirs(st.snap.project, attempt), facts.Previous, facts.Current)
-	if err := st.ctx.Err(); err != nil {
-		return facts, err
-	}
-	if repo == "" {
-		return facts, nil
-	}
-	observed, err := observeAdmissionRange(st.ctx, repo, facts.Previous, facts.Current, strings.TrimSpace(attempt.BaseCommit))
-	if err != nil {
-		return facts, err
+	var repo string
+	var observed observedAdmissionRange
+	if st.diffs != nil {
+		prepared, ok := st.diffs[attempt.ID]
+		if !ok || !prepared.admissionPrepared ||
+			prepared.base != strings.TrimSpace(attempt.BaseCommit) ||
+			prepared.head != facts.Current ||
+			prepared.admissionPrev != facts.Previous {
+			return facts, nil
+		}
+		if prepared.admissionErr != nil {
+			return facts, prepared.admissionErr
+		}
+		repo = prepared.admissionRepo
+		if repo == "" {
+			return facts, nil
+		}
+		observed = prepared.observed
+	} else {
+		repo = admissionRepo(st.ctx, admissionDirs(st.snap.project, attempt), facts.Previous, facts.Current)
+		if err := st.ctx.Err(); err != nil {
+			return facts, err
+		}
+		if repo == "" {
+			return facts, nil
+		}
+		var err error
+		observed, err = observeAdmissionRange(st.ctx, repo, facts.Previous, facts.Current, strings.TrimSpace(attempt.BaseCommit))
+		if err != nil {
+			return facts, err
+		}
 	}
 	facts.CoordinatesReliable = observed.reliable
 	facts.Ancestry = observed.ancestry

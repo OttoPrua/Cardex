@@ -27,6 +27,9 @@ type fx struct {
 func newFx(t *testing.T, mode model.ObjectiveMode) *fx {
 	t.Helper()
 	home := t.TempDir()
+	if physical, err := filepath.EvalSymlinks(home); err == nil {
+		home = physical
+	}
 	t.Setenv("CARDEX_HOME", home)
 	db := openFixtureDB(t, filepath.Join(home, "cardex.db"))
 	t.Cleanup(func() { _ = db.Close() })

@@ -3,9 +3,12 @@ package sched
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -507,6 +510,141 @@ func TestRetainedReviewPreparationRecordsObservedDetachedCheckout(t *testing.T) 
 		receipt.Tip != first.BaseCommit || second.Worktree == first.Worktree || launches != 1 ||
 		!(workspace.Git{}).VerifyPreparedRetainedRetry(ctx, repo, second.Worktree, *receipt) {
 		t.Fatalf("retry did not record its observed detached checkout: %+v receipt=%+v guarded=%t launches=%d err=%v",
+			second, receipt, guarded, launches, err)
+	}
+}
+
+func TestRetainedRetryRechecksVerifiedCandidateSHA(t *testing.T) {
+	receipt := &model.RetainedCheckoutReceipt{Tip: "verified-tip"}
+	attempt := model.Attempt{BaseCommit: "verified-tip"}
+	if !preparedRetainedRetryMatches(receipt.Tip, receipt, attempt, receipt.Tip) {
+		t.Fatal("matching candidate was rejected")
+	}
+	attempt.BaseCommit = "changed-head"
+	if preparedRetainedRetryMatches(receipt.Tip, receipt, attempt, receipt.Tip) {
+		t.Fatal("changed candidate head reused the pre-transaction verification")
+	}
+	attempt.BaseCommit = receipt.Tip
+	if preparedRetainedRetryMatches(receipt.Tip, receipt, attempt, "changed-retry-base") {
+		t.Fatal("changed retry base reused the pre-transaction verification")
+	}
+	if preparedRetainedRetryMatches(receipt.Tip, nil, attempt, receipt.Tip) {
+		t.Fatal("missing receipt passed verification")
+	}
+}
+
+func TestRetainedRetryVerifiesCheckoutBeforeWriter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Git probe is a shell script")
+	}
+	ctx := t.Context()
+	home, db, repo := newHome(t)
+	writeEmptySchedules(t, home)
+	_, obj := seedRepo(t, db, repo, "true")
+	seedRoutes(t, db)
+	card := model.Card{ID: "review", Objective: obj, Kind: model.KindReview, Title: "review",
+		Tier: model.TierT2, Status: model.CardReady, Channel: "cha", Model: "model-a"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	branch(t, repo, obj, card.ID, "candidate.txt", "review candidate\n")
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r := New(home)
+	r.Now = func() time.Time { return now }
+	prompts, launches := 0, 0
+	r.Prompt = func(context.Context, prompt.Input) (string, error) {
+		prompts++
+		if prompts == 1 {
+			return "", errors.New("fixture prompt unavailable")
+		}
+		return "review fixture ready", nil
+	}
+	r.Launch = func(context.Context, string, string) (int, error) {
+		launches++
+		return 651, nil
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := failedAttempt(t, db, card.ID)
+	now = now.Add(time.Minute)
+	if err := releaseDueBackoff(ctx, db, now); err != nil {
+		t.Fatal(err)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := t.TempDir()
+	detachedMarker := filepath.Join(probe, "detached")
+	verifyStarted := filepath.Join(probe, "verify-started")
+	verifyRelease := filepath.Join(probe, "verify-release")
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"checkout --detach"*) : > %q ;;
+  *"symbolic-ref --quiet HEAD"*)
+    if [ -f %q ] && [ ! -f %q ]; then
+      : > %q
+      while [ ! -f %q ]; do sleep 0.01; done
+    fi
+    ;;
+esac
+exec %q "$@"
+`, detachedMarker, detachedMarker, verifyRelease, verifyStarted, verifyRelease, realGit)
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	defer func() { _ = os.WriteFile(verifyRelease, nil, 0o644) }()
+
+	blocker, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+
+	dispatchDone := make(chan error, 1)
+	go func() {
+		_, err := r.dispatch(ctx, db)
+		dispatchDone <- err
+	}()
+	started := false
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		if _, err := os.Stat(verifyStarted); err == nil {
+			started = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !started {
+		t.Fatal("VerifyPreparedRetainedRetry did not start after detachHead")
+	}
+
+	// Prove no SQLite writer lock is held while VerifyPreparedRetainedRetry runs.
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelWrite()
+	writeErr := blocker.WithWriteTx(writeCtx, func(tx context.Context) error {
+		return blocker.AppendEvent(tx, &model.Event{
+			Entity: "probe:cx12",
+			Type:   "writer_free_during_verify",
+			TS:     now.UTC(),
+		})
+	})
+	if err := os.WriteFile(verifyRelease, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if writeErr != nil {
+		t.Fatalf("SQLite writer was held during VerifyPreparedRetainedRetry: %v", writeErr)
+	}
+	if err := <-dispatchDone; err != nil {
+		t.Fatalf("dispatch retained retry: %v", err)
+	}
+	second := startedAttempt(t, db, card.ID)
+	receipt, guarded, err := db.AttemptCheckoutReceipt(ctx, second)
+	if err != nil || !guarded || receipt == nil || !receipt.Detached || receipt.Tip != first.BaseCommit || launches != 1 {
+		t.Fatalf("retry did not record verified detached checkout: %+v receipt=%+v guarded=%t launches=%d err=%v",
 			second, receipt, guarded, launches, err)
 	}
 }

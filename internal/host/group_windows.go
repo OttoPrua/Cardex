@@ -3,6 +3,8 @@
 package host
 
 import (
+	"errors"
+	"fmt"
 	"strconv"
 	"sync"
 	"syscall"
@@ -19,14 +21,21 @@ import (
 
 var (
 	jobsMu sync.Mutex
-	// jobs keeps this host's job handles open for its lifetime. Processes in a
-	// job also hold it, so the name still resolves after the host dies.
+	// jobs keeps legacy PID-keyed job handles (e.g. browser) open for this
+	// host's lifetime.
 	jobs = map[int]windows.Handle{}
+	// namedJobs keeps identity-scoped executor job handles open for this host's
+	// lifetime, keyed by unique job name so recycled PIDs never collide.
+	namedJobs = map[string]windows.Handle{}
 
 	procOpenJobObjectW = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobObjectW")
 )
 
-const jobObjectAllAccess = 0x1F001F
+const (
+	jobObjectAllAccess       = 0x1F001F
+	jobObjectQueryAccess     = 0x0004
+	jobObjectTerminateAccess = 0x0008
+)
 
 func jobName(pid int) *uint16 {
 	p, _ := windows.UTF16PtrFromString(`Local\cardex-exec-` + strconv.Itoa(pid))
@@ -64,6 +73,128 @@ func joinGroup(pid int) (release func(), err error) {
 	return func() {
 		releaseJob(pid, job)
 	}, nil
+}
+
+// joinGroupWithIdentity creates an identity-scoped Windows Job Object bound to
+// (id.PID, id.StartID), verifying the target process handle's creation time
+// before assigning it so a recycled PID can never be attached to the job.
+func joinGroupWithIdentity(id processIdentity) (name string, release func(), err error) {
+	name = windowsExecutorJobName(id)
+	if id.PID <= 1 || name == "" {
+		return "", func() {}, errors.New("invalid process identity for windows job")
+	}
+	ph, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(id.PID))
+	if err != nil {
+		return "", func() {}, err
+	}
+	defer windows.CloseHandle(ph)
+	curID, err := windowsStartIDFromHandle(ph)
+	if err != nil {
+		return "", func() {}, err
+	}
+	if curID != id.StartID {
+		return "", func() {}, fmt.Errorf("pid %d recycled before job attach (%q != %q)", id.PID, id.StartID, curID)
+	}
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return "", func() {}, err
+	}
+	job, err := windows.CreateJobObject(nil, namePtr)
+	if err != nil {
+		return "", func() {}, err
+	}
+	if err := windows.AssignProcessToJobObject(job, ph); err != nil {
+		_ = windows.CloseHandle(job)
+		return "", func() {}, err
+	}
+	jobsMu.Lock()
+	if old, ok := namedJobs[name]; ok {
+		_ = windows.CloseHandle(old)
+	}
+	namedJobs[name] = job
+	jobsMu.Unlock()
+	return name, func() {
+		releaseNamedJob(name, job)
+	}, nil
+}
+
+func releaseNamedJob(name string, job windows.Handle) {
+	jobsMu.Lock()
+	defer jobsMu.Unlock()
+	if namedJobs[name] != job {
+		return
+	}
+	var info jobAccounting
+	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
+		return
+	}
+	if info.ActiveProcesses != 0 {
+		return
+	}
+	delete(namedJobs, name)
+	_ = windows.CloseHandle(job)
+}
+
+func openJobByName(name string, access uint32) (windows.Handle, error) {
+	ptr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, err
+	}
+	r, _, callErr := procOpenJobObjectW.Call(uintptr(access), 0, uintptr(unsafe.Pointer(ptr)))
+	if r == 0 {
+		if callErr == nil || callErr == windows.ERROR_SUCCESS {
+			return 0, windows.ERROR_FILE_NOT_FOUND
+		}
+		return 0, callErr
+	}
+	return windows.Handle(r), nil
+}
+
+func osQueryOwnedJob(name string) (ownedJobState, error) {
+	job, err := openJobByName(name, jobObjectQueryAccess)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			return ownedJobGone, nil
+		}
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return ownedJobUnverifiable, syscall.EPERM
+		}
+		return ownedJobUnverifiable, err
+	}
+	defer windows.CloseHandle(job)
+	var info jobAccounting
+	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
+		return ownedJobUnverifiable, err
+	}
+	if info.ActiveProcesses == 0 {
+		return ownedJobGone, nil
+	}
+	return ownedJobAlive, nil
+}
+
+func osTerminateOwnedJob(name string) (ownedJobState, error) {
+	job, err := openJobByName(name, jobObjectQueryAccess|jobObjectTerminateAccess)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			return ownedJobGone, nil
+		}
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return ownedJobUnverifiable, syscall.EPERM
+		}
+		return ownedJobUnverifiable, err
+	}
+	defer windows.CloseHandle(job)
+	if err := windows.TerminateJobObject(job, 1); err != nil {
+		return ownedJobUnverifiable, err
+	}
+	return ownedJobGone, nil
+}
+
+func osQueryLegacyBareJob(pid int) (ownedJobState, error) {
+	if pid <= 1 {
+		return ownedJobGone, nil
+	}
+	return osQueryOwnedJob(`Local\cardex-exec-` + strconv.Itoa(pid))
 }
 
 func releaseJob(pid int, job windows.Handle) {

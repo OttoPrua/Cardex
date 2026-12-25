@@ -33,6 +33,11 @@ import (
 // staged or historically healthy channel cannot supply a live adapter.
 var syntheticStrictComparisonRelay func(context.Context, []byte, ...string) (*runner.CompatibleRelay, error)
 
+// Set only by unit tests to simulate a host interruption right after
+// ClaimSingleShotHost commits attempt.PID and before canonical host.identity
+// is written.
+var beforeSingleShotHostIdentityFinalize func(attemptDir string, attempt model.Attempt) error
+
 type ptyChooser interface {
 	NeedsPTYFor(runner.LaunchSpec) bool
 }
@@ -138,16 +143,34 @@ func run(ctx context.Context, home, attemptID string) error {
 		if idErr != nil {
 			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike host identity unavailable before executor start")
 		}
+		// Stage this host's PID-scoped identity durably BEFORE ClaimSingleShotHost
+		// commits attempt.PID in SQLite. Concurrent contenders have distinct PIDs
+		// so staged files never collide, and if this process exits between
+		// ClaimSingleShotHost and canonical host.identity write, recovery reads
+		// host.identity.<pid> instead of treating the launch as a legacy record.
+		stagedHostIDPath := stagedHostIdentityPath(attemptDirEarly, os.Getpid())
+		if err := persistProcessIdentityFile(stagedHostIDPath, hostID); err != nil {
+			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike host identity could not be recorded before claim")
+		}
 		claimed, claimErr := db.ClaimSingleShotHost(ctx, &attempt, os.Getpid(), time.Now())
 		if claimErr != nil {
+			// Retain stagedHostIDPath on uncertain commit error so recovery still
+			// sees the exact identity if SQLite committed the claim.
 			return claimErr
 		}
 		if !claimed {
+			_ = os.Remove(stagedHostIDPath)
 			return stopUnclaimedSingleShot(ctx, db, attempt, "protected spike launch could not claim authorization")
+		}
+		if beforeSingleShotHostIdentityFinalize != nil {
+			if err := beforeSingleShotHostIdentityFinalize(attemptDirEarly, attempt); err != nil {
+				return err
+			}
 		}
 		if err := persistProcessIdentityFile(filepath.Join(attemptDirEarly, hostIdentityName), hostID); err != nil {
 			return failSingleShotStart(ctx, db, &attempt, err)
 		}
+		_ = os.Remove(stagedHostIDPath)
 	}
 	if strict && !comparisonTargetReady(card, attempt, channel) {
 		return stopHostComparison(ctx, db, &attempt, &card, "strict comparison target is no longer available")
@@ -725,8 +748,9 @@ func run(ctx context.Context, home, attemptID string) error {
 				_ = SignalGroup(pid, syscall.SIGTERM)
 			}
 		}
-		waitErr = session.Wait()
-		copyResult = waitCopy(copied, stop, killed, pid)
+		waitErr, copyResult = osWaitExecutor(session.Wait, pid, func() waitCopyResult {
+			return waitCopy(copied, stop, killed, pid)
+		})
 		_ = session.Master.Close()
 	} else {
 		if err := wrapped.Start(); err != nil {
@@ -762,8 +786,9 @@ func run(ctx context.Context, home, attemptID string) error {
 		var stop func()
 		var killed <-chan struct{}
 		stop, killed, fired = armGroup(execCtx, pid, limit, release)
-		waitErr = wrapped.Wait()
-		copyResult = waitCopy(copied, stop, killed, pid)
+		waitErr, copyResult = osWaitExecutor(wrapped.Wait, pid, func() waitCopyResult {
+			return waitCopy(copied, stop, killed, pid)
+		})
 		if logRead != nil {
 			_ = logRead.Close()
 		}

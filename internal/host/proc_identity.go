@@ -38,7 +38,110 @@ func queryProcessStartID(pid int) (string, error) {
 type processIdentity struct {
 	PID     int    `json:"pid"`
 	StartID string `json:"start_id"`
+	// JobName records the Windows identity-scoped Job Object name when the
+	// executor was assigned to a dedicated job. Empty on Unix or when no
+	// dedicated job was created.
+	JobName string `json:"job_name,omitempty"`
 }
+
+// windowsExecutorJobName returns a Windows object-namespace-safe Job Object
+// name uniquely bound to (PID, StartID) so a recycled PID can never collide
+// with or hijack an older attempt's Job Object.
+func windowsExecutorJobName(id processIdentity) string {
+	if id.PID <= 1 {
+		return ""
+	}
+	raw := strings.TrimSpace(id.StartID)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-':
+			b.WriteByte(c)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	token := strings.Trim(b.String(), "-")
+	if token == "" {
+		return ""
+	}
+	return fmt.Sprintf(`Local\cardex-exec-id-%d-%s`, id.PID, token)
+}
+
+type ownedJobState int
+
+const (
+	// ownedJobNotApplicable means this OS does not use Windows Job Objects.
+	ownedJobNotApplicable ownedJobState = iota
+	// ownedJobGone means the Job Object does not exist or has zero active processes.
+	ownedJobGone
+	// ownedJobAlive means the Job Object exists and has active processes.
+	ownedJobAlive
+	// ownedJobUnverifiable means querying or terminating the Job Object failed
+	// with a non-not-found error (e.g. access denied).
+	ownedJobUnverifiable
+)
+
+var (
+	queryOwnedJobHook      func(jobName string) (ownedJobState, error)
+	terminateOwnedJobHook  func(jobName string) (ownedJobState, error)
+	queryLegacyBareJobHook func(pid int) (ownedJobState, error)
+)
+
+func queryOwnedJob(jobName string) (ownedJobState, error) {
+	if strings.TrimSpace(jobName) == "" {
+		return ownedJobGone, nil
+	}
+	if queryOwnedJobHook != nil {
+		return queryOwnedJobHook(jobName)
+	}
+	return osQueryOwnedJob(jobName)
+}
+
+func terminateOwnedJob(jobName string) (ownedJobState, error) {
+	if strings.TrimSpace(jobName) == "" {
+		return ownedJobGone, nil
+	}
+	if terminateOwnedJobHook != nil {
+		return terminateOwnedJobHook(jobName)
+	}
+	return osTerminateOwnedJob(jobName)
+}
+
+func queryLegacyBareJob(pid int) (ownedJobState, error) {
+	if pid <= 1 {
+		return ownedJobGone, nil
+	}
+	if queryLegacyBareJobHook != nil {
+		return queryLegacyBareJobHook(pid)
+	}
+	return osQueryLegacyBareJob(pid)
+}
+
+type groupConfirmState int
+
+const (
+	groupConfirmLeaderMatch groupConfirmState = iota
+	groupConfirmRecycled
+	groupConfirmExited
+	groupConfirmLeaderLeftGroup
+	groupConfirmOrphanUnverified
+	groupConfirmUnverifiable
+)
+
+type groupKillStatus int
+
+const (
+	groupKillUnsupported groupKillStatus = iota
+	groupKillSent
+	groupKillRecycled
+	groupKillUnverifiable
+)
 
 type identityStatus int
 
@@ -77,11 +180,80 @@ const (
 	identityFileInvalid
 )
 
-// verifiedProcessHandle binds a verified OS process instance so follow-up
-// termination cannot hit a newly recycled PID after a group signal.
+// verifiedProcessHandle binds a verified OS process instance so termination
+// cannot hit a newly recycled PID or process group.
 type verifiedProcessHandle interface {
 	SignalVerified(sig syscall.Signal) (handled bool, err error)
+	SignalGroupVerified(sig syscall.Signal) (status groupKillStatus, currentID string, err error)
 	Close()
+}
+
+func confirmGroupForSignal(recorded processIdentity) (groupConfirmState, string, error) {
+	if recorded.PID <= 1 || strings.TrimSpace(recorded.StartID) == "" {
+		return groupConfirmUnverifiable, "", errors.New("missing recorded process identity")
+	}
+	if readProcessStartID != nil {
+		return confirmGroupForSignalViaVerify(recorded)
+	}
+	return osConfirmGroupForSignal(recorded)
+}
+
+func confirmGroupForSignalViaVerify(recorded processIdentity) (groupConfirmState, string, error) {
+	status, curID, err := verifyProcessIdentity(recorded)
+	switch status {
+	case identityMatch:
+		if osLeaderInGroup(recorded.PID) {
+			return groupConfirmLeaderMatch, curID, nil
+		}
+		return groupConfirmLeaderLeftGroup, curID, nil
+	case identityMismatch:
+		return groupConfirmRecycled, curID, nil
+	case identityExited:
+		if !processGroupAlive(recorded.PID) {
+			return groupConfirmExited, "", nil
+		}
+		// Re-check in case PID was recycled between identityExited and processGroupAlive.
+		reStatus, reCurID, reErr := verifyProcessIdentity(recorded)
+		switch reStatus {
+		case identityMismatch:
+			return groupConfirmRecycled, reCurID, nil
+		case identityUnverifiable:
+			return groupConfirmUnverifiable, "", reErr
+		case identityMatch:
+			if osLeaderInGroup(recorded.PID) {
+				return groupConfirmLeaderMatch, reCurID, nil
+			}
+			return groupConfirmLeaderLeftGroup, reCurID, nil
+		default:
+			return groupConfirmOrphanUnverified, "", nil
+		}
+	default:
+		return groupConfirmUnverifiable, "", err
+	}
+}
+
+func classifyLeaderGoneAfterVerify(recorded processIdentity) (groupKillStatus, string, error) {
+	status, curID, err := verifyProcessIdentity(recorded)
+	switch status {
+	case identityMismatch:
+		return groupKillRecycled, curID, nil
+	case identityExited:
+		if !processGroupAlive(recorded.PID) {
+			return groupKillSent, "", nil
+		}
+		reStatus, reCurID, reErr := verifyProcessIdentity(recorded)
+		if reStatus == identityMismatch {
+			return groupKillRecycled, reCurID, nil
+		}
+		if reStatus == identityUnverifiable {
+			return groupKillUnverifiable, "", reErr
+		}
+		return groupKillUnverifiable, "", errors.New("leader exited leaving unverified process group")
+	case identityUnverifiable:
+		return groupKillUnverifiable, "", err
+	default:
+		return groupKillUnverifiable, "", errors.New("verified process handle no longer active")
+	}
 }
 
 func bindVerifiedProcess(recorded processIdentity) (verifiedProcessHandle, identityStatus, string, error) {
@@ -115,6 +287,22 @@ func persistHostIdentity(attemptDir string, pid int) error {
 		return fmt.Errorf("capture host process identity for pid %d: %w", pid, err)
 	}
 	return persistProcessIdentityFile(filepath.Join(attemptDir, hostIdentityName), id)
+}
+
+func stagedHostIdentityPath(attemptDir string, pid int) string {
+	return filepath.Join(attemptDir, hostIdentityName+"."+strconv.Itoa(pid))
+}
+
+// loadHostIdentity reads the canonical host.identity file for expectedPID,
+// falling back to a PID-scoped staged identity file written prior to an
+// atomic store claim (such as ClaimSingleShotHost) so a crash between claim
+// commit and canonical file promotion never downgrades to legacy bare-PID checks.
+func loadHostIdentity(attemptDir string, expectedPID int) (*processIdentity, identityLoadState, string) {
+	id, state, diag := loadRecordedIdentity(filepath.Join(attemptDir, hostIdentityName), expectedPID)
+	if state != identityFileMissing {
+		return id, state, diag
+	}
+	return loadRecordedIdentity(stagedHostIdentityPath(attemptDir, expectedPID), expectedPID)
 }
 
 func attemptHasHostIdentity(attemptDir string) bool {
@@ -203,6 +391,41 @@ func verifyProcessIdentity(recorded processIdentity) (identityStatus, string, er
 		return identityMismatch, currentID, nil
 	}
 	return identityMatch, currentID, nil
+}
+
+// parseLinuxProcStatState extracts field 3 (process state, e.g. 'R', 'S', 'Z')
+// from Linux /proc/<pid>/stat content. Parsing starts after the final ')'.
+func parseLinuxProcStatState(data []byte) (byte, error) {
+	s := strings.TrimSpace(string(data))
+	end := strings.LastIndexByte(s, ')')
+	if end < 0 || end+1 >= len(s) {
+		return 0, errors.New("malformed /proc stat: missing comm terminator")
+	}
+	fields := strings.Fields(s[end+1:])
+	if len(fields) == 0 || len(fields[0]) == 0 {
+		return 0, errors.New("malformed /proc stat: missing state field")
+	}
+	return fields[0][0], nil
+}
+
+// parseLinuxProcStatPgrp extracts field 5 (pgrp) from Linux /proc/<pid>/stat
+// content. Parsing starts after the final ')' of field 2 (comm).
+func parseLinuxProcStatPgrp(data []byte) (int, error) {
+	s := strings.TrimSpace(string(data))
+	end := strings.LastIndexByte(s, ')')
+	if end < 0 || end+1 >= len(s) {
+		return 0, errors.New("malformed /proc stat: missing comm terminator")
+	}
+	fields := strings.Fields(s[end+1:])
+	// Field 3 (state) is fields[0], so field 5 (pgrp) is fields[2].
+	if len(fields) <= 2 {
+		return 0, fmt.Errorf("malformed /proc stat: only %d fields after comm", len(fields))
+	}
+	pgrp, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, fmt.Errorf("malformed /proc stat pgrp: %w", err)
+	}
+	return pgrp, nil
 }
 
 // parseLinuxProcStatStartTime extracts field 22 (starttime in clock ticks

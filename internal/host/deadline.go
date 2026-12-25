@@ -45,6 +45,7 @@ func attemptDeadline(attemptDir string) (time.Duration, string) {
 type trackedExecutor struct {
 	dir      string
 	identity *processIdentity
+	release  func()
 }
 
 var (
@@ -53,6 +54,10 @@ var (
 )
 
 func trackExecutor(pgid int, dir string, id *processIdentity) {
+	trackExecutorWithRelease(pgid, dir, id, nil)
+}
+
+func trackExecutorWithRelease(pgid int, dir string, id *processIdentity, release func()) {
 	if pgid <= 1 {
 		return
 	}
@@ -62,7 +67,7 @@ func trackExecutor(pgid int, dir string, id *processIdentity) {
 		copyID = &v
 	}
 	trackedExecutorsMu.Lock()
-	trackedExecutors[pgid] = trackedExecutor{dir: dir, identity: copyID}
+	trackedExecutors[pgid] = trackedExecutor{dir: dir, identity: copyID, release: release}
 	trackedExecutorsMu.Unlock()
 }
 
@@ -88,15 +93,20 @@ func forgetTrackedExecutor(pgid int, id *processIdentity) {
 	if pgid <= 1 {
 		return
 	}
+	var release func()
 	trackedExecutorsMu.Lock()
 	if cur, ok := trackedExecutors[pgid]; ok {
 		same := (cur.identity == nil && id == nil) ||
 			(cur.identity != nil && id != nil && *cur.identity == *id)
 		if same {
+			release = cur.release
 			delete(trackedExecutors, pgid)
 		}
 	}
 	trackedExecutorsMu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 func persistExecutorGroup(attemptDir string, pgid int) error {
@@ -112,15 +122,28 @@ func persistExecutorGroup(attemptDir string, pgid int) error {
 	if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
 		return err
 	}
+	// Best effort on Windows: create an identity-scoped Job Object bound to
+	// (pgid, StartID) BEFORE writing executor.identity so recovery and deadline
+	// enforcement can independently verify and terminate this attempt's job
+	// even if the leader PID is later recycled.
+	var releaseJob func()
+	if jobName, rel, jerr := joinGroupWithIdentity(execID); jerr == nil && jobName != "" {
+		execID.JobName = jobName
+		releaseJob = rel
+	}
 	if err := persistProcessIdentityFile(filepath.Join(attemptDir, executorIdentityName), execID); err != nil {
+		if releaseJob != nil {
+			releaseJob()
+		}
 		return err
 	}
-	// Best effort: without a job, Windows falls back to the taskkill tree walk.
-	_, _ = joinGroup(pgid)
 	if err := persistGroupFile(filepath.Join(attemptDir, executorGroupName), pgid); err != nil {
+		if releaseJob != nil {
+			releaseJob()
+		}
 		return err
 	}
-	trackExecutor(pgid, attemptDir, &execID)
+	trackExecutorWithRelease(pgid, attemptDir, &execID, releaseJob)
 	return nil
 }
 
@@ -192,9 +215,14 @@ func armGroupWithIdentity(ctx context.Context, pgid int, recorded *processIdenti
 	}
 	ch := make(chan struct{})
 	done := make(chan struct{})
+	finished := make(chan struct{})
 	var stopOnce sync.Once
-	stop = func() { stopOnce.Do(func() { close(done) }) }
+	stop = func() {
+		stopOnce.Do(func() { close(done) })
+		<-finished
+	}
 	go func() {
+		defer close(finished)
 		var timer <-chan time.Time
 		if limit > 0 {
 			t := time.NewTimer(limit)
@@ -339,17 +367,55 @@ func makeGroupAliveCheck(recorded *processIdentity) func(int) bool {
 		if rec.PID != 0 && rec.PID != pgid {
 			return false
 		}
+		if rec.JobName != "" {
+			jState, _ := queryOwnedJob(rec.JobName)
+			switch jState {
+			case ownedJobAlive, ownedJobUnverifiable, ownedJobNotApplicable:
+				return true
+			case ownedJobGone:
+				status, _, _ := verifyProcessIdentity(rec)
+				switch status {
+				case identityMatch:
+					return processAlive(pgid)
+				case identityMismatch, identityExited:
+					return false
+				default:
+					return true
+				}
+			}
+		}
 		status, _, _ := verifyProcessIdentity(rec)
 		switch status {
 		case identityMatch:
-			return processGroupAlive(pgid) || processAlive(pgid)
+			if readProcessStartID != nil {
+				return processGroupAlive(pgid) || processAlive(pgid)
+			}
+			// Exclude unreaped zombie leader so waitCopy finishes once all
+			// live descendants exit while still keeping leader unreaped until
+			// armGroup is disarmed.
+			return osGroupHasLiveMember(pgid) || osProcessIsLiveNonZombie(pgid)
 		case identityMismatch:
+			// On Windows without an identity-bound job name, a legacy bare-PID
+			// job object could still hold active descendants; do not report gone
+			// if such a job is active or unverifiable.
+			if jState, _ := queryLegacyBareJob(pgid); jState == ownedJobAlive || jState == ownedJobUnverifiable {
+				return true
+			}
 			// PID was recycled to an unrelated process; the original group is gone.
 			return false
 		case identityExited:
+			if jState, _ := queryLegacyBareJob(pgid); jState != ownedJobNotApplicable {
+				return jState == ownedJobAlive || jState == ownedJobUnverifiable
+			}
 			// Group leader exited; keep waiting only while orphaned members
-			// remain in the reserved process group or Windows job object.
-			return processGroupAlive(pgid)
+			// remain in the reserved process group.
+			if !processGroupAlive(pgid) {
+				return false
+			}
+			if reStatus, _, _ := verifyProcessIdentity(rec); reStatus == identityMismatch {
+				return false
+			}
+			return true
 		default:
 			// identityUnverifiable (including EPERM or transient OS query error):
 			// cannot confirm the original group exited, so keep treating it as
@@ -420,9 +486,16 @@ type killVerificationResult struct {
 	diagnostic string
 }
 
-// killGroupVerified terminates process group pid after verifying its OS start
-// identity and binding follow-up leader termination to the verified process
-// instance so a recycled PID cannot be hit after SignalGroup.
+// beforeVerifiedGroupSignal is an optional test hook invoked after the initial
+// process identity check and immediately before confirming group ownership /
+// delivering a group termination signal.
+var beforeVerifiedGroupSignal func(pid int)
+
+// killGroupVerified terminates process group pid after binding the signal to a
+// group whose ownership is confirmed (an identity-scoped Windows Job Object, a
+// verified Linux pidfd, or a pre-signal kernel group snapshot on Darwin). If
+// PID/PGID recycling occurs before the signal or group ownership cannot be
+// confirmed, it refuses to send a bare PGID signal.
 //
 // Backward compatibility: legacy pre-CX-16 attempts (recorded == nil with
 // allowLegacy == true) fall back to raw killGroup(pid) so in-flight attempts
@@ -453,45 +526,253 @@ func killGroupVerified(pid int, recorded *processIdentity, allowLegacy bool) kil
 			diagnostic: fmt.Sprintf("refused to kill pid %d: recorded identity belongs to pid %d", pid, recorded.PID),
 		}
 	}
-	handle, status, currentID, err := bindVerifiedProcess(*recorded)
+	rec := *recorded
+	if rec.PID == 0 {
+		rec.PID = pid
+	}
+
+	// Windows identity-scoped Job Object path: group liveness and termination
+	// are bound directly to the attempt's unique Job Object name, completely
+	// independent of numeric PID reuse.
+	if rec.JobName != "" {
+		jState, jErr := queryOwnedJob(rec.JobName)
+		switch jState {
+		case ownedJobNotApplicable:
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "job_unverifiable",
+				diagnostic: fmt.Sprintf("refused to kill pid %d: windows job %q cannot be verified on this OS", pid, rec.JobName),
+			}
+		case ownedJobUnverifiable:
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "job_unverifiable",
+				diagnostic: fmt.Sprintf("refused to kill pid %d: could not verify owned job %q (%v)", pid, rec.JobName, jErr),
+			}
+		case ownedJobAlive:
+			handle, status, _, _ := bindVerifiedProcess(rec)
+			if handle != nil {
+				defer handle.Close()
+			}
+			tState, tErr := terminateOwnedJob(rec.JobName)
+			if tState == ownedJobUnverifiable {
+				return killVerificationResult{
+					outcome:    killRefusedUnverifiable,
+					reason:     "job_unverifiable",
+					diagnostic: fmt.Sprintf("refused to kill pid %d: could not terminate owned job %q (%v)", pid, rec.JobName, tErr),
+				}
+			}
+			if status == identityMatch && handle != nil {
+				_, _ = handle.SignalVerified(syscall.SIGKILL)
+			}
+			return killVerificationResult{outcome: killCompleted}
+		case ownedJobGone:
+			handle, status, currentID, err := bindVerifiedProcess(rec)
+			if handle != nil {
+				defer handle.Close()
+			}
+			switch status {
+			case identityMismatch:
+				return killVerificationResult{
+					outcome:    killRefusedRecycled,
+					reason:     "pid_recycled",
+					diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, rec.StartID, currentID),
+				}
+			case identityExited:
+				return killVerificationResult{outcome: killCompleted}
+			case identityMatch:
+				if handle != nil {
+					if handled, _ := handle.SignalVerified(syscall.SIGKILL); handled {
+						return killVerificationResult{outcome: killCompleted}
+					}
+				}
+				return killVerificationResult{
+					outcome:    killRefusedUnverifiable,
+					reason:     "identity_unverifiable",
+					diagnostic: fmt.Sprintf("refused to kill pid %d: verified process handle unavailable", pid),
+				}
+			default:
+				return killVerificationResult{
+					outcome:    killRefusedUnverifiable,
+					reason:     "identity_unverifiable",
+					diagnostic: fmt.Sprintf("refused to kill pid %d: could not verify start identity (%v)", pid, err),
+				}
+			}
+		}
+	}
+
+	handle, status, currentID, err := bindVerifiedProcess(rec)
 	if handle != nil {
 		defer handle.Close()
 	}
-	switch status {
-	case identityMatch:
-		wasInGroup := osLeaderInGroup(pid)
-		groupErr := SignalGroup(pid, syscall.SIGKILL)
-		// Never blindly send a raw numeric SignalProcess(pid, SIGKILL) after
-		// SignalGroup: the group leader may have exited during SignalGroup and
-		// its numeric PID may already have been recycled to another process.
-		postStatus, _, _ := verifyProcessIdentity(*recorded)
-		if postStatus != identityMatch {
-			return killVerificationResult{outcome: killCompleted}
-		}
-		if handle != nil {
-			if handled, _ := handle.SignalVerified(syscall.SIGKILL); handled {
+
+	// Windows without an identity-scoped JobName: never invoke bare taskkill
+	// or bare-PID Local\cardex-exec-<pid>; only handle-bound leader termination
+	// is allowed when no unverified legacy job object is active.
+	if legacyJobState, legacyJobErr := queryLegacyBareJob(pid); legacyJobState != ownedJobNotApplicable {
+		switch status {
+		case identityMismatch:
+			return killVerificationResult{
+				outcome:    killRefusedRecycled,
+				reason:     "pid_recycled",
+				diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, rec.StartID, currentID),
+			}
+		case identityExited:
+			if legacyJobState == ownedJobGone {
 				return killVerificationResult{outcome: killCompleted}
 			}
-		}
-		if groupErr != nil || !wasInGroup || !osLeaderInGroup(pid) {
-			if finalStatus, _, _ := verifyProcessIdentity(*recorded); finalStatus == identityMatch {
-				_ = SignalProcess(pid, syscall.SIGKILL)
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "job_ownership_unverified",
+				diagnostic: fmt.Sprintf("refused to kill bare windows job for pid %d: leader exited and job ownership cannot be confirmed (%v)", pid, legacyJobErr),
+			}
+		case identityMatch:
+			if legacyJobState == ownedJobAlive || legacyJobState == ownedJobUnverifiable {
+				return killVerificationResult{
+					outcome:    killRefusedUnverifiable,
+					reason:     "job_ownership_unverified",
+					diagnostic: fmt.Sprintf("refused to kill bare windows job for pid %d: job ownership cannot be confirmed (%v)", pid, legacyJobErr),
+				}
+			}
+			if handle != nil {
+				if handled, _ := handle.SignalVerified(syscall.SIGKILL); handled {
+					return killVerificationResult{outcome: killCompleted}
+				}
+			}
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "identity_unverifiable",
+				diagnostic: fmt.Sprintf("refused to kill pid %d: verified process handle unavailable", pid),
+			}
+		default:
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "identity_unverifiable",
+				diagnostic: fmt.Sprintf("refused to kill pid %d: could not verify start identity (%v)", pid, err),
 			}
 		}
-		return killVerificationResult{outcome: killCompleted}
-	case identityExited:
-		// Leader process no longer exists (so PID was not recycled to an
-		// unrelated process). Signal only the group/job if orphaned members
-		// remain.
-		if processGroupAlive(pid) {
-			_ = SignalGroup(pid, syscall.SIGKILL)
+	}
+
+	switch status {
+	case identityMatch:
+		if beforeVerifiedGroupSignal != nil {
+			beforeVerifiedGroupSignal(pid)
 		}
-		return killVerificationResult{outcome: killCompleted}
+		if handle != nil {
+			gStatus, gCurID, gErr := handle.SignalGroupVerified(syscall.SIGKILL)
+			switch gStatus {
+			case groupKillSent:
+				return killVerificationResult{outcome: killCompleted}
+			case groupKillRecycled:
+				return killVerificationResult{
+					outcome:    killRefusedRecycled,
+					reason:     "pid_recycled",
+					diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, rec.StartID, gCurID),
+				}
+			case groupKillUnverifiable:
+				return killVerificationResult{
+					outcome:    killRefusedUnverifiable,
+					reason:     "group_ownership_unverified",
+					diagnostic: fmt.Sprintf("refused to kill pgid %d: %v", pid, gErr),
+				}
+			}
+		}
+		cState, cCurID, cErr := confirmGroupForSignal(rec)
+		switch cState {
+		case groupConfirmRecycled:
+			return killVerificationResult{
+				outcome:    killRefusedRecycled,
+				reason:     "pid_recycled",
+				diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, rec.StartID, cCurID),
+			}
+		case groupConfirmExited:
+			return killVerificationResult{outcome: killCompleted}
+		case groupConfirmOrphanUnverified:
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "group_ownership_unverified",
+				diagnostic: fmt.Sprintf("refused to kill bare pgid %d: leader exited before signal and group ownership cannot be confirmed", pid),
+			}
+		case groupConfirmUnverifiable:
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "identity_unverifiable",
+				diagnostic: fmt.Sprintf("refused to kill pid %d: could not confirm group ownership (%v)", pid, cErr),
+			}
+		case groupConfirmLeaderLeftGroup:
+			// Leader is not leading process group pid; never send a group kill
+			// to an unowned group. Signal only the verified leader instance.
+			if handle != nil {
+				if handled, _ := handle.SignalVerified(syscall.SIGKILL); handled {
+					return killVerificationResult{outcome: killCompleted}
+				}
+			}
+			if finalStatus, _, _ := verifyProcessIdentity(rec); finalStatus == identityMatch {
+				_ = SignalProcess(pid, syscall.SIGKILL)
+			}
+			return killVerificationResult{outcome: killCompleted}
+		case groupConfirmLeaderMatch:
+			groupErr := SignalGroup(pid, syscall.SIGKILL)
+			// Never blindly send a raw numeric SignalProcess(pid, SIGKILL) after
+			// SignalGroup: the group leader may have exited during SignalGroup and
+			// its numeric PID may already have been recycled to another process.
+			postStatus, _, _ := verifyProcessIdentity(rec)
+			if postStatus != identityMatch {
+				return killVerificationResult{outcome: killCompleted}
+			}
+			if handle != nil {
+				if handled, _ := handle.SignalVerified(syscall.SIGKILL); handled {
+					return killVerificationResult{outcome: killCompleted}
+				}
+			}
+			if groupErr != nil || !osLeaderInGroup(pid) {
+				if finalStatus, _, _ := verifyProcessIdentity(rec); finalStatus == identityMatch {
+					_ = SignalProcess(pid, syscall.SIGKILL)
+				}
+			}
+			return killVerificationResult{outcome: killCompleted}
+		default:
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "identity_unverifiable",
+				diagnostic: fmt.Sprintf("refused to kill pid %d: unexpected group confirmation state %d", pid, cState),
+			}
+		}
+	case identityExited:
+		if beforeVerifiedGroupSignal != nil {
+			beforeVerifiedGroupSignal(pid)
+		}
+		if !processGroupAlive(pid) {
+			return killVerificationResult{outcome: killCompleted}
+		}
+		reStatus, reCurID, reErr := verifyProcessIdentity(rec)
+		switch reStatus {
+		case identityMismatch:
+			return killVerificationResult{
+				outcome:    killRefusedRecycled,
+				reason:     "pid_recycled",
+				diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, rec.StartID, reCurID),
+			}
+		case identityUnverifiable:
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "identity_unverifiable",
+				diagnostic: fmt.Sprintf("refused to kill pid %d: could not verify start identity (%v)", pid, reErr),
+			}
+		}
+		// Leader process no longer exists on Unix and there is no OS group
+		// handle proving ownership of remaining processes in bare PGID pid.
+		// Refuse to send a bare PGID SIGKILL that could hit a recycled group.
+		return killVerificationResult{
+			outcome:    killRefusedUnverifiable,
+			reason:     "group_ownership_unverified",
+			diagnostic: fmt.Sprintf("refused to kill bare pgid %d: leader exited and group ownership cannot be confirmed", pid),
+		}
 	case identityMismatch:
 		return killVerificationResult{
 			outcome:    killRefusedRecycled,
 			reason:     "pid_recycled",
-			diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, recorded.StartID, currentID),
+			diagnostic: fmt.Sprintf("refused to kill recycled pid %d: recorded start_id %q != current start_id %q", pid, rec.StartID, currentID),
 		}
 	default:
 		return killVerificationResult{

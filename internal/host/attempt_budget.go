@@ -219,8 +219,9 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 		known = false
 		killGroup(pid)
 	}
-	waitErr := cmd.Wait()
-	waitCopy(nil, disarm, killed, pid)
+	waitErr, _ := osWaitExecutor(cmd.Wait, pid, func() waitCopyResult {
+		return waitCopy(nil, disarm, killed, pid)
+	})
 	if reason == "" && (waitErr != nil || fired.Load() || execCtx.Err() != nil) {
 		reason = "strict synthetic executor did not finish cleanly"
 		known = false

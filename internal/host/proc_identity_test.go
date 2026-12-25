@@ -1260,7 +1260,7 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		}
 	})
 
-	t.Run("exited leader with live orphan group signals group only", func(t *testing.T) {
+	t.Run("exited leader with live unverified bare group refuses bare PGID kill", func(t *testing.T) {
 		prevRead := readProcessStartID
 		readProcessStartID = func(int) (string, error) { return "", errProcessNotFound }
 		t.Cleanup(func() { readProcessStartID = prevRead })
@@ -1279,11 +1279,36 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		t.Cleanup(func() { signalKill = prevKill })
 
 		res := killGroupVerified(99999, &processIdentity{PID: 99999, StartID: "prev:1"}, false)
+		if res.outcome != killRefusedUnverifiable || res.reason != "group_ownership_unverified" {
+			t.Fatalf("want killRefusedUnverifiable (group_ownership_unverified), got %+v", res)
+		}
+		if len(sigKills) != 0 {
+			t.Fatalf("expected 0 termination signals to unverified bare PGID, got %v", sigKills)
+		}
+	})
+
+	t.Run("exited leader with gone group completes without signals", func(t *testing.T) {
+		prevRead := readProcessStartID
+		readProcessStartID = func(int) (string, error) { return "", errProcessNotFound }
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		var sigKills []int
+		prevKill := signalKill
+		signalKill = func(pid int, sig syscall.Signal) error {
+			if sig == 0 {
+				return syscall.ESRCH
+			}
+			sigKills = append(sigKills, pid)
+			return nil
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		res := killGroupVerified(99999, &processIdentity{PID: 99999, StartID: "prev:1"}, false)
 		if res.outcome != killCompleted || res.diagnostic != "" {
 			t.Fatalf("want killCompleted diag='', got %+v", res)
 		}
-		if len(sigKills) != 1 || sigKills[0] != -99999 {
-			t.Fatalf("want single group SIGKILL to -99999, got %v", sigKills)
+		if len(sigKills) != 0 {
+			t.Fatalf("expected 0 termination signals when group is already gone, got %v", sigKills)
 		}
 	})
 
@@ -1438,4 +1463,546 @@ func TestLegacyAttemptWithoutIdentityFallback(t *testing.T) {
 			t.Fatalf("unexpected fallback signals: %v", sigKills)
 		}
 	})
+}
+
+func TestParseLinuxProcStatPgrpAndWindowsJobName(t *testing.T) {
+	pgrp, err := parseLinuxProcStatPgrp([]byte("42 (my (weird) proc name) R 1 4242 4242 0 -1 0\n"))
+	if err != nil || pgrp != 4242 {
+		t.Fatalf("parseLinuxProcStatPgrp = (%d, %v), want (4242, nil)", pgrp, err)
+	}
+	if _, err := parseLinuxProcStatPgrp([]byte("42 (cardex) S 1")); err == nil {
+		t.Fatal("expected error for truncated /proc stat pgrp")
+	}
+	st, err := parseLinuxProcStatState([]byte("42 (my (weird) proc name) Z 1 4242 4242 0 -1 0\n"))
+	if err != nil || st != 'Z' {
+		t.Fatalf("parseLinuxProcStatState = (%q, %v), want ('Z', nil)", st, err)
+	}
+	if _, err := parseLinuxProcStatState([]byte("42 (cardex)")); err == nil {
+		t.Fatal("expected error for missing /proc stat state")
+	}
+	jobA := windowsExecutorJobName(processIdentity{PID: 5000, StartID: "windows:100"})
+	jobB := windowsExecutorJobName(processIdentity{PID: 5000, StartID: "windows:200"})
+	if jobA == "" || jobB == "" || jobA == jobB {
+		t.Fatalf("windowsExecutorJobName must be non-empty and unique per start_id: %q vs %q", jobA, jobB)
+	}
+	if !strings.HasPrefix(jobA, `Local\cardex-exec-id-5000-`) {
+		t.Fatalf("unexpected job name prefix: %q", jobA)
+	}
+}
+
+func TestDeadlineGroupSignalRefusesRecyclingAfterInitialVerify(t *testing.T) {
+	t.Run("leader matched then recycled before group signal sends zero kill signals", func(t *testing.T) {
+		unrelated := startProcIdentitySleeper(t)
+		pid := unrelated.pid
+		var recycled atomic.Bool
+
+		prevRead := readProcessStartID
+		readProcessStartID = func(q int) (string, error) {
+			if q != pid {
+				return "", errProcessNotFound
+			}
+			if recycled.Load() {
+				return "recycled-unrelated:2", nil
+			}
+			return "original-leader:1", nil
+		}
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		prevHook := beforeVerifiedGroupSignal
+		beforeVerifiedGroupSignal = func(target int) {
+			if target == pid {
+				recycled.Store(true)
+			}
+		}
+		t.Cleanup(func() { beforeVerifiedGroupSignal = prevHook })
+
+		var mu sync.Mutex
+		var termSignals []int
+		prevKill := signalKill
+		signalKill = func(target int, sig syscall.Signal) error {
+			if sig != 0 {
+				mu.Lock()
+				termSignals = append(termSignals, target)
+				mu.Unlock()
+			}
+			return prevKill(target, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		res := killGroupVerified(pid, &processIdentity{PID: pid, StartID: "original-leader:1"}, false)
+		if res.outcome != killRefusedRecycled || res.reason != "pid_recycled" {
+			t.Fatalf("want killRefusedRecycled (pid_recycled), got %+v", res)
+		}
+		mu.Lock()
+		gotSignals := append([]int(nil), termSignals...)
+		mu.Unlock()
+		if len(gotSignals) != 0 {
+			t.Fatalf("unrelated process group received termination signals: %v", gotSignals)
+		}
+		if !processGroupAlive(pid) {
+			t.Fatal("unrelated process group was killed after recycling before group signal")
+		}
+	})
+
+	t.Run("leader exited then recycled before group signal sends zero kill signals", func(t *testing.T) {
+		unrelated := startProcIdentitySleeper(t)
+		pid := unrelated.pid
+		var recycled atomic.Bool
+
+		prevRead := readProcessStartID
+		readProcessStartID = func(q int) (string, error) {
+			if q != pid {
+				return "", errProcessNotFound
+			}
+			if recycled.Load() {
+				return "recycled-unrelated:2", nil
+			}
+			return "", errProcessNotFound
+		}
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		prevHook := beforeVerifiedGroupSignal
+		beforeVerifiedGroupSignal = func(target int) {
+			if target == pid {
+				recycled.Store(true)
+			}
+		}
+		t.Cleanup(func() { beforeVerifiedGroupSignal = prevHook })
+
+		var mu sync.Mutex
+		var termSignals []int
+		prevKill := signalKill
+		signalKill = func(target int, sig syscall.Signal) error {
+			if sig != 0 {
+				mu.Lock()
+				termSignals = append(termSignals, target)
+				mu.Unlock()
+			}
+			return prevKill(target, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		res := killGroupVerified(pid, &processIdentity{PID: pid, StartID: "original-leader:1"}, false)
+		if res.outcome != killRefusedRecycled || res.reason != "pid_recycled" {
+			t.Fatalf("want killRefusedRecycled (pid_recycled), got %+v", res)
+		}
+		mu.Lock()
+		gotSignals := append([]int(nil), termSignals...)
+		mu.Unlock()
+		if len(gotSignals) != 0 {
+			t.Fatalf("unrelated process group received termination signals: %v", gotSignals)
+		}
+		if !processGroupAlive(pid) {
+			t.Fatal("unrelated process group was killed after leader-exited recycling")
+		}
+	})
+
+	t.Run("reconcile refuses group kill when recycling happens after initial verify", func(t *testing.T) {
+		unrelated := startProcIdentitySleeper(t)
+		pid := unrelated.pid
+		home, db, dir := seedProcIdentityAttempt(t, "att-recycled-before-group-sig", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), processIdentity{
+			PID:     pid,
+			StartID: "original-leader:1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var recycled atomic.Bool
+		prevRead := readProcessStartID
+		readProcessStartID = func(q int) (string, error) {
+			if q != pid {
+				return "", errProcessNotFound
+			}
+			if recycled.Load() {
+				return "recycled-unrelated:2", nil
+			}
+			return "original-leader:1", nil
+		}
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		prevHook := beforeVerifiedGroupSignal
+		beforeVerifiedGroupSignal = func(target int) {
+			if target == pid {
+				recycled.Store(true)
+			}
+		}
+		t.Cleanup(func() { beforeVerifiedGroupSignal = prevHook })
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(target int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(target, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("expected 0 termination signals to recycled group, got %d", killCalls.Load())
+		}
+		if !processGroupAlive(pid) {
+			t.Fatal("unrelated process group was killed during reconcile")
+		}
+		got, err := db.GetAttempt(context.Background(), "att-recycled-before-group-sig")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if LiveHost(got) || got.EndedAt.IsZero() {
+			t.Fatalf("attempt not reconciled after recycling refused group kill: %+v", got)
+		}
+	})
+}
+
+func TestReconcileWindowsRecycledLeaderWithActiveJobPreservesResources(t *testing.T) {
+	t.Run("owned Windows job active with recycled leader PID preserves resources before deadline then terminates only owned job", func(t *testing.T) {
+		unrelated := startProcIdentitySleeper(t)
+		pid := unrelated.pid
+		home, db, dir := seedProcIdentityAttempt(t, "att-win-recycled-job-live", 1, time.Now().UTC().Add(-time.Minute))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("2h\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), pid); err != nil {
+			t.Fatal(err)
+		}
+		execID := processIdentity{
+			PID:     pid,
+			StartID: "windows:100",
+		}
+		execID.JobName = windowsExecutorJobName(execID)
+		if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), execID); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-win-recycled-job-live", dir)
+
+		// Leader PID is now held by a completely unrelated Windows process,
+		// while the original identity-scoped Job Object still has active children.
+		prevRead := readProcessStartID
+		readProcessStartID = func(q int) (string, error) {
+			if q == pid {
+				return "windows:200", nil
+			}
+			return "", errProcessNotFound
+		}
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		var jobActive atomic.Bool
+		jobActive.Store(true)
+		var terminatedJobs []string
+		var mu sync.Mutex
+
+		prevQueryJob := queryOwnedJobHook
+		queryOwnedJobHook = func(name string) (ownedJobState, error) {
+			if name != execID.JobName {
+				return ownedJobGone, nil
+			}
+			if jobActive.Load() {
+				return ownedJobAlive, nil
+			}
+			return ownedJobGone, nil
+		}
+		t.Cleanup(func() { queryOwnedJobHook = prevQueryJob })
+
+		prevTermJob := terminateOwnedJobHook
+		terminateOwnedJobHook = func(name string) (ownedJobState, error) {
+			mu.Lock()
+			terminatedJobs = append(terminatedJobs, name)
+			mu.Unlock()
+			if name == execID.JobName {
+				jobActive.Store(false)
+			}
+			return ownedJobGone, nil
+		}
+		t.Cleanup(func() { terminateOwnedJobHook = prevTermJob })
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(target int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(target, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		// Before deadline: reconcile MUST preserve attempt and running resources
+		// because the original Job Object still has active child processes.
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore before deadline: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected raw PID/PGID signals before deadline: %d", killCalls.Load())
+		}
+		mu.Lock()
+		preTerm := append([]string(nil), terminatedJobs...)
+		mu.Unlock()
+		if len(preTerm) != 0 {
+			t.Fatalf("owned job terminated before deadline: %v", preTerm)
+		}
+		got, err := db.GetAttempt(context.Background(), "att-win-recycled-job-live")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled while original Windows Job Object still had active children: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+
+		// After deadline: reconcile terminates ONLY the owned Job Object (never
+		// signaling the recycled PID), waits for the owned job to drain, and then
+		// cleans up resources and settles the attempt.
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore after deadline: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("recycled leader PID received %d raw kill signals instead of job-only termination", killCalls.Load())
+		}
+		if !processAlive(pid) {
+			t.Fatal("unrelated process holding recycled leader PID was killed")
+		}
+		mu.Lock()
+		postTerm := append([]string(nil), terminatedJobs...)
+		mu.Unlock()
+		if len(postTerm) != 1 || postTerm[0] != execID.JobName {
+			t.Fatalf("expected single termination of owned job %q, got %v", execID.JobName, postTerm)
+		}
+		got, err = db.GetAttempt(context.Background(), "att-win-recycled-job-live")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if LiveHost(got) || got.EndedAt.IsZero() {
+			t.Fatalf("attempt not reconciled after owned Windows Job Object exited: %+v", got)
+		}
+		assertResourcesCleaned(t, markers)
+	})
+
+	t.Run("unverified legacy Windows job active with recycled leader PID refuses kill and preserves resources", func(t *testing.T) {
+		unrelated := startProcIdentitySleeper(t)
+		pid := unrelated.pid
+		home, db, dir := seedProcIdentityAttempt(t, "att-win-recycled-legacy-job", 1, time.Now().UTC().Add(-time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := persistGroupFile(filepath.Join(dir, executorGroupName), pid); err != nil {
+			t.Fatal(err)
+		}
+		// No JobName recorded: ownership of bare-PID job cannot be verified.
+		if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), processIdentity{
+			PID:     pid,
+			StartID: "windows:100",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		markers := seedAttemptResources(t, home, "att-win-recycled-legacy-job", dir)
+
+		prevRead := readProcessStartID
+		readProcessStartID = func(q int) (string, error) {
+			if q == pid {
+				return "windows:200", nil
+			}
+			return "", errProcessNotFound
+		}
+		t.Cleanup(func() { readProcessStartID = prevRead })
+
+		prevLegacyJob := queryLegacyBareJobHook
+		queryLegacyBareJobHook = func(q int) (ownedJobState, error) {
+			if q == pid {
+				return ownedJobAlive, nil
+			}
+			return ownedJobGone, nil
+		}
+		t.Cleanup(func() { queryLegacyBareJobHook = prevLegacyJob })
+
+		var killCalls atomic.Int32
+		prevKill := signalKill
+		signalKill = func(target int, sig syscall.Signal) error {
+			if sig != 0 {
+				killCalls.Add(1)
+			}
+			return prevKill(target, sig)
+		}
+		t.Cleanup(func() { signalKill = prevKill })
+
+		if err := ReconcileWithStore(context.Background(), db, home); err != nil {
+			t.Fatalf("ReconcileWithStore: %v", err)
+		}
+		if killCalls.Load() != 0 {
+			t.Fatalf("unexpected kill signals sent to unverified bare Windows job: %d", killCalls.Load())
+		}
+		if !processAlive(pid) {
+			t.Fatal("unrelated process holding recycled PID was killed")
+		}
+		got, err := db.GetAttempt(context.Background(), "att-win-recycled-legacy-job")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !LiveHost(got) || !got.EndedAt.IsZero() {
+			t.Fatalf("attempt settled while unverified legacy Windows job was active: %+v", got)
+		}
+		assertResourcesPreserved(t, markers)
+	})
+}
+
+func TestSingleShotInterruptedBetweenClaimAndHostIdentityWrite(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	attemptDir := filepath.Join(home, "attempts", "att-ss-interrupt")
+	workDir := filepath.Join(home, "work")
+	for _, p := range []string{attemptDir, workDir} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	promptPath := filepath.Join(attemptDir, "prompt.txt")
+	if err := os.WriteFile(promptPath, []byte("protected spike prompt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const limit = 2 * time.Second
+	if err := os.WriteFile(filepath.Join(attemptDir, attemptDurationName), []byte(limit.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	project := model.Project{ID: "p-ss", RepoPath: workDir, Sandbox: "off"}
+	objective := model.Objective{ID: "o-ss", Title: "ss", Project: project.ID, Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+	channel := model.Channel{ID: "cursor-ss", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"spike-model"}}
+	card := model.Card{ID: "c-ss", Objective: objective.ID, Kind: model.KindSpike, Title: "ss", Status: model.CardReady, Channel: channel.ID, Model: channel.Models[0], Acceptance: []string{"true"}}
+	attempt := model.Attempt{ID: "att-ss-interrupt", Card: card.ID, Route: model.Route{Channel: channel.ID, Model: card.Model}, Worktree: workDir, PromptPath: promptPath}
+
+	for _, step := range []func() error{
+		func() error { return db.CreateProject(ctx, &project) },
+		func() error { return db.CreateObjective(ctx, &objective) },
+		func() error { return db.CreateChannel(ctx, &channel) },
+		func() error { return db.CreateSingleShotCard(ctx, &card, limit) },
+		func() error {
+			ok, err := db.ReserveSingleShot(ctx, card, attempt.ID, time.Now())
+			if !ok && err == nil {
+				t.Fatal("ReserveSingleShot refused")
+			}
+			return err
+		},
+		func() error { return db.CreateAttempt(ctx, &attempt) },
+		func() error { card.Status = model.CardRunning; return db.UpdateCard(ctx, &card) },
+		func() error {
+			ok, err := db.IssueSingleShotLaunch(ctx, attempt, time.Now())
+			if !ok && err == nil {
+				t.Fatal("IssueSingleShotLaunch refused")
+			}
+			return err
+		},
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Interrupt run() immediately after ClaimSingleShotHost commits attempt.PID
+	// and BEFORE canonical host.identity is written (simulating abrupt crash).
+	errSimulatedCrash := errors.New("simulated crash between ClaimSingleShotHost and host.identity write")
+	prevFinalizeHook := beforeSingleShotHostIdentityFinalize
+	beforeSingleShotHostIdentityFinalize = func(dir string, claimedAttempt model.Attempt) error {
+		if claimedAttempt.PID != os.Getpid() {
+			t.Fatalf("expected committed host PID %d in hook, got %d", os.Getpid(), claimedAttempt.PID)
+		}
+		return errSimulatedCrash
+	}
+	t.Cleanup(func() { beforeSingleShotHostIdentityFinalize = prevFinalizeHook })
+
+	if err := run(ctx, home, attempt.ID); !errors.Is(err, errSimulatedCrash) {
+		t.Fatalf("run() = %v, want %v", err, errSimulatedCrash)
+	}
+	beforeSingleShotHostIdentityFinalize = prevFinalizeHook
+
+	// Confirm ClaimSingleShotHost committed attempt.PID, canonical host.identity
+	// was NOT yet written, and the staged PID-scoped identity IS durable on disk.
+	got, err := db.GetAttempt(ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !LiveHost(got) || got.PID != os.Getpid() {
+		t.Fatalf("expected live claimed single-shot attempt with PID %d, got %+v", os.Getpid(), got)
+	}
+	if _, statErr := os.Stat(filepath.Join(attemptDir, hostIdentityName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canonical host.identity should not exist after simulated interruption (stat err=%v)", statErr)
+	}
+	stagedPath := stagedHostIdentityPath(attemptDir, os.Getpid())
+	stagedRec, stagedState, stagedDiag := loadRecordedIdentity(stagedPath, os.Getpid())
+	if stagedState != identityFileValid || stagedRec == nil || stagedRec.StartID == "" {
+		t.Fatalf("staged host identity missing or invalid: (%+v, %v, %q)", stagedRec, stagedState, stagedDiag)
+	}
+
+	// Simulate PID reuse: attempt.PID is alive at the OS level (os.Getpid()),
+	// but its current OS start identity belongs to a different process.
+	prevRead := readProcessStartID
+	readProcessStartID = func(q int) (string, error) {
+		if q == got.PID {
+			return "recycled-unrelated-host:999", nil
+		}
+		return "", errProcessNotFound
+	}
+	t.Cleanup(func() { readProcessStartID = prevRead })
+
+	var killCalls atomic.Int32
+	prevKill := signalKill
+	signalKill = func(target int, sig syscall.Signal) error {
+		if sig != 0 {
+			killCalls.Add(1)
+		}
+		return prevKill(target, sig)
+	}
+	t.Cleanup(func() { signalKill = prevKill })
+
+	if err := ReconcileWithStore(ctx, db, home); err != nil {
+		t.Fatalf("ReconcileWithStore: %v", err)
+	}
+	if killCalls.Load() != 0 {
+		t.Fatalf("unexpected kill signals sent during single-shot recovery: %d", killCalls.Load())
+	}
+
+	// Recovery MUST NOT treat the attempt as alive using bare PID liveness.
+	reconciled, err := db.GetAttempt(ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if LiveHost(reconciled) || reconciled.EndedAt.IsZero() {
+		t.Fatalf("recovery wrongly treated interrupted single-shot host as alive by bare PID: %+v", reconciled)
+	}
+	events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRecycled bool
+	for _, ev := range events {
+		if ev.Type != "host_lost" {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(ev.Data, &payload); err != nil {
+			t.Fatalf("unmarshal host_lost: %v", err)
+		}
+		if recycled, _ := payload["pid_recycled"].(bool); recycled {
+			sawRecycled = true
+		}
+	}
+	if !sawRecycled {
+		t.Fatalf("expected host_lost with pid_recycled=true, got events: %+v", events)
+	}
 }

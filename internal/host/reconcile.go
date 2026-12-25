@@ -364,7 +364,7 @@ func hostProcessAlive(attemptDir string, pid int) (hostLiveness, string) {
 	if pid <= 1 {
 		return hostExited, ""
 	}
-	recorded, loadState, loadDiag := loadRecordedIdentity(filepath.Join(attemptDir, hostIdentityName), pid)
+	recorded, loadState, loadDiag := loadHostIdentity(attemptDir, pid)
 	switch loadState {
 	case identityFileMissing:
 		// Documented legacy fallback: genuinely absent host.identity (ENOENT).
@@ -437,22 +437,80 @@ func executorGroupAlive(attemptDir string, pgid int) (state executorGroupState, 
 	case identityFileInvalid:
 		return executorUnverifiable, "identity_invalid", loadDiag, nil, false
 	}
+	// Independently verify an identity-scoped Windows Job Object before
+	// trusting leader PID recycling: on Windows, the leader PID may be recycled
+	// while orphaned children remain active inside the original Job Object.
+	if rec.JobName != "" {
+		jState, jErr := queryOwnedJob(rec.JobName)
+		switch jState {
+		case ownedJobAlive:
+			return executorAlive, "", "", rec, false
+		case ownedJobUnverifiable:
+			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d owned job %q unverifiable: %v", pgid, rec.JobName, jErr), rec, false
+		case ownedJobNotApplicable:
+			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d has windows job %q on non-windows host", pgid, rec.JobName), rec, false
+		case ownedJobGone:
+			// Owned job has no active processes; fall through to verify leader.
+		}
+	}
 	status, currentID, err := verifyProcessIdentity(*rec)
 	switch status {
 	case identityMatch:
+		if rec.JobName != "" {
+			if processAlive(pgid) {
+				return executorAlive, "", "", rec, false
+			}
+			return executorGone, "", "", rec, false
+		}
 		if processGroupAlive(pgid) || processAlive(pgid) {
 			return executorAlive, "", "", rec, false
 		}
 		return executorGone, "", "", rec, false
 	case identityMismatch:
+		if rec.JobName == "" {
+			// On Windows without an identity-scoped JobName, a bare-PID job
+			// object may still hold active descendants from the old executor.
+			// Do not settle or clean up resources if its state is active or
+			// unverifiable.
+			jState, jErr := queryLegacyBareJob(pgid)
+			switch jState {
+			case ownedJobAlive:
+				return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor pgid %d recycled (%q != %q) while unverified windows job object is still active", pgid, rec.StartID, currentID), rec, false
+			case ownedJobUnverifiable:
+				return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d recycled (%q != %q) and windows job object state unverifiable: %v", pgid, rec.StartID, currentID, jErr), rec, false
+			}
+		}
 		return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, currentID), rec, false
 	case identityExited:
-		// Leader exited; the group is alive only while orphaned descendants
-		// remain in the reserved PGID (Unix) or Job Object (Windows).
-		if processGroupAlive(pgid) {
-			return executorAlive, "", "", rec, false
+		if rec.JobName != "" {
+			// Owned job was already confirmed gone above, and leader exited.
+			return executorGone, "", "", rec, false
 		}
-		return executorGone, "", "", rec, false
+		if jState, jErr := queryLegacyBareJob(pgid); jState != ownedJobNotApplicable {
+			switch jState {
+			case ownedJobAlive:
+				return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor pgid %d leader exited while unverified windows job object is still active", pgid), rec, false
+			case ownedJobUnverifiable:
+				return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d leader exited and windows job object state unverifiable: %v", pgid, jErr), rec, false
+			case ownedJobGone:
+				return executorGone, "", "", rec, false
+			}
+		}
+		// Unix: leader exited. If no processes remain in PGID, the group is gone.
+		if !processGroupAlive(pgid) {
+			return executorGone, "", "", rec, false
+		}
+		// Re-verify in case PID was recycled between identityExited and processGroupAlive.
+		reStatus, reCurID, reErr := verifyProcessIdentity(*rec)
+		switch reStatus {
+		case identityMismatch:
+			return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, reCurID), rec, false
+		case identityUnverifiable:
+			return executorUnverifiable, "identity_unverifiable", fmt.Sprintf("executor pgid %d identity unverifiable: %v", pgid, reErr), rec, false
+		}
+		// Processes remain in bare PGID without a live verified leader or OS
+		// group handle; preserve resources and refuse bare PGID kill.
+		return executorUnverifiable, "group_ownership_unverified", fmt.Sprintf("executor pgid %d leader exited while processes remain in unverified bare pgid", pgid), rec, false
 	default:
 		// OS identity query failed (including EPERM / permission denied):
 		// cannot confirm executor exited, so preserve running state and resources.

@@ -51,6 +51,10 @@ func (w *windowsVerifiedHandle) SignalVerified(sig syscall.Signal) (bool, error)
 	return true, windows.TerminateProcess(w.h, 1)
 }
 
+func (w *windowsVerifiedHandle) SignalGroupVerified(sig syscall.Signal) (groupKillStatus, string, error) {
+	return groupKillUnsupported, "", nil
+}
+
 func (w *windowsVerifiedHandle) Close() {
 	if w == nil || w.h == 0 {
 		return
@@ -90,4 +94,17 @@ func osBindVerifiedProcess(recorded processIdentity) (verifiedProcessHandle, ide
 	return &windowsVerifiedHandle{h: h}, identityMatch, currentID, nil
 }
 
+func osConfirmGroupForSignal(recorded processIdentity) (groupConfirmState, string, error) {
+	return confirmGroupForSignalViaVerify(recorded)
+}
+
 func osLeaderInGroup(int) bool { return false }
+
+func osProcessIsLiveNonZombie(pid int) bool { return processAlive(pid) }
+
+func osGroupHasLiveMember(pgid int) bool { return processGroupAlive(pgid) }
+
+func osWaitExecutor(waitFn func() error, _ int, runWaitCopy func() waitCopyResult) (error, waitCopyResult) {
+	waitErr := waitFn()
+	return waitErr, runWaitCopy()
+}

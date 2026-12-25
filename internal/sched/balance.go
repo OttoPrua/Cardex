@@ -238,6 +238,13 @@ func projectBalanceOccupancyRowsWithStore(ctx context.Context, db *store.Store, 
 		byChannel[ch.ID] = ch
 	}
 	grace := settleGraceOf(policy)
+	attemptIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.AttemptID != "" && row.Outcome == model.OutcomeLaunchFailed {
+			attemptIDs = append(attemptIDs, row.AttemptID)
+		}
+	}
+	unsent := explicitlyUnsentIDs(ctx, db, attemptIDs)
 	for _, row := range rows {
 		var exitPtr *int
 		if row.Exited {
@@ -254,7 +261,7 @@ func projectBalanceOccupancyRowsWithStore(ctx context.Context, db *store.Store, 
 			Exit:        exitPtr,
 			Usage:       model.Usage{Source: row.UsageSource},
 		}
-		if skipBalanceAttempt(attempt) || (attempt.Outcome == model.OutcomeLaunchFailed && attemptExplicitlyUnsent(ctx, db, attempt)) {
+		if skipBalanceAttempt(attempt) || (attempt.Outcome == model.OutcomeLaunchFailed && unsent[attempt.ID]) {
 			continue
 		}
 		if !row.CardFound {
@@ -314,8 +321,15 @@ func (r *Runner) projectBalanceOccupancy(ctx context.Context, db *store.Store, c
 	shots := map[string]model.SingleShot{}
 	grace := settleGraceOf(policy)
 	maxAge := r.reserveMaxAge(grace)
+	attemptIDs := make([]string, 0, len(attempts))
 	for _, attempt := range attempts {
-		if skipBalanceAttempt(attempt) || (attempt.Outcome == model.OutcomeLaunchFailed && attemptExplicitlyUnsent(ctx, db, attempt)) {
+		if attempt.ID != "" && attempt.Outcome == model.OutcomeLaunchFailed {
+			attemptIDs = append(attemptIDs, attempt.ID)
+		}
+	}
+	unsent := explicitlyUnsentIDs(ctx, db, attemptIDs)
+	for _, attempt := range attempts {
+		if skipBalanceAttempt(attempt) || (attempt.Outcome == model.OutcomeLaunchFailed && unsent[attempt.ID]) {
 			continue
 		}
 		card := byCard[attempt.Card]
@@ -373,26 +387,18 @@ func attemptExplicitlyUnsent(ctx context.Context, db *store.Store, attempt model
 	if attempt.Usage.Source == "strict_budget_no_send" {
 		return true
 	}
-	if db == nil || attempt.ID == "" {
-		return false
+	return explicitlyUnsentIDs(ctx, db, []string{attempt.ID})[attempt.ID]
+}
+
+func explicitlyUnsentIDs(ctx context.Context, db *store.Store, attemptIDs []string) map[string]bool {
+	if db == nil {
+		return nil
 	}
-	events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
+	unsent, err := db.UnsentAttemptIDs(ctx, attemptIDs)
 	if err != nil {
-		return false
+		return nil
 	}
-	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Type != "host_finish" {
-			continue
-		}
-		var payload struct {
-			Started *bool `json:"started"`
-		}
-		if err := json.Unmarshal(events[i].Data, &payload); err != nil {
-			return false
-		}
-		return payload.Started != nil && !*payload.Started
-	}
-	return false
+	return unsent
 }
 
 func balanceAttemptHold(attempt model.Attempt, sig quota.SubscriptionSignal, grace, maxAge time.Duration, now time.Time) (open, reserve bool) {

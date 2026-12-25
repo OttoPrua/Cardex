@@ -3600,7 +3600,7 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 			Usage:        row.Usage,
 		})
 	}
-	events, err := db.ListEventsByTypes(ctx, "quota_block")
+	events, err := db.ListActiveRecentQuotaBlocks(ctx, earliest, now)
 	if err != nil {
 		return nil, err
 	}
@@ -3641,31 +3641,16 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 			Source:     "attempt_quota_hit",
 		})
 	}
-	var unsent map[string]bool
+	attemptIDs := make([]string, 0, len(attempts))
 	for i := range attempts {
 		a := attempts[i]
-		if a.ID == "" || (a.ErrorClass != model.ErrorLaunchFailed && a.Outcome != model.OutcomeLaunchFailed) {
-			continue
+		if a.ID != "" && (a.ErrorClass == model.ErrorLaunchFailed || a.Outcome == model.OutcomeLaunchFailed) {
+			attemptIDs = append(attemptIDs, a.ID)
 		}
-		events, err := db.ListEvents(ctx, "attempt:"+a.ID)
-		if err != nil {
-			continue
-		}
-		for j := len(events) - 1; j >= 0; j-- {
-			if events[j].Type != "host_finish" {
-				continue
-			}
-			var payload struct {
-				Started *bool `json:"started"`
-			}
-			if json.Unmarshal(events[j].Data, &payload) == nil && payload.Started != nil && !*payload.Started {
-				if unsent == nil {
-					unsent = map[string]bool{}
-				}
-				unsent[a.ID] = true
-			}
-			break
-		}
+	}
+	unsent, unsentErr := db.UnsentAttemptIDs(ctx, attemptIDs)
+	if unsentErr != nil {
+		unsent = nil
 	}
 	return quota.BuildLedger(ctx, quota.BuildInput{
 		Channels: channels,

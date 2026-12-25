@@ -92,26 +92,39 @@ func modelFamily(name string) string {
 	return name
 }
 
-func windowMatchesModel(id, name string) bool {
+func genericWindow(id string) bool {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "primary", "secondary", "tertiary":
+		return true
+	}
+	return false
+}
+
+func windowMatchesModel(w SubscriptionWindow, name string) bool {
+	if genericWindow(w.ID) {
+		return true
+	}
 	family := modelFamily(name)
 	if family == "" {
 		return false
 	}
-	for _, token := range strings.FieldsFunc(strings.ToLower(id), func(r rune) bool {
-		return r < 'a' || r > 'z'
-	}) {
-		if token == family {
-			return true
+	for _, value := range []string{w.ID, w.Name} {
+		for _, token := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
+			return r < 'a' || r > 'z'
+		}) {
+			if token == family {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func runtimeMatchesWindow(scope string, w SubscriptionWindow) bool {
-	if scope == "window:"+w.ID || scope == "*" && w.ID == "primary" {
+	if scope == "window:"+w.ID || scope == "*" && genericWindow(w.ID) {
 		return true
 	}
-	return strings.HasPrefix(scope, "model:") && windowMatchesModel(w.ID, strings.TrimPrefix(scope, "model:"))
+	return strings.HasPrefix(scope, "model:") && windowMatchesModel(w, strings.TrimPrefix(scope, "model:"))
 }
 
 func putPoolObservation(records map[string]exhaustionObservation, id string, observation exhaustionObservation) bool {
@@ -247,12 +260,17 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		if s == nil || s.Confirmed || !snapshot.CapturedAt.After(observation.At) {
 			continue
 		}
+		matched, healthy := false, true
 		for _, w := range snapshot.Windows {
-			if knownWindow(w, now) && w.Remaining != nil && *w.Remaining > 0 && windowMatchesModel(w.ID, s.Model) {
-				records[id] = exhaustionObservation{At: snapshot.CapturedAt}
-				changed = true
-				break
+			if !knownWindow(w, now) || !runtimeMatchesWindow(modelScope(s.Model), w) {
+				continue
 			}
+			matched = true
+			healthy = healthy && *w.Remaining > 0
+		}
+		if matched && healthy {
+			records[id] = exhaustionObservation{At: snapshot.CapturedAt}
+			changed = true
 		}
 	}
 	return changed
@@ -306,14 +324,15 @@ func (s ExhaustionScopes) Blocks(pool ExhaustionPool, modelName string) bool {
 	if s["*"] || s[modelExhaustionScope(pool, modelName)] {
 		return true
 	}
-	if strings.TrimSpace(modelName) == "" {
-		return s["window:primary"]
-	}
 	if s[modelFamily(modelName)] {
 		return true
 	}
 	for scope := range s {
-		if strings.HasPrefix(scope, "window:") && windowMatchesModel(strings.TrimPrefix(scope, "window:"), modelName) {
+		if !strings.HasPrefix(scope, "window:") {
+			continue
+		}
+		id := strings.TrimPrefix(scope, "window:")
+		if genericWindow(id) || strings.TrimSpace(modelName) != "" && windowMatchesModel(SubscriptionWindow{ID: id}, modelName) {
 			return true
 		}
 	}

@@ -3602,7 +3602,7 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 		if !ok {
 			continue
 		}
-		if loop.QuotaAttemptScope(ch, a) != "*" {
+		if r.quotaAttemptScope(ch, a) != "*" {
 			continue
 		}
 		reset, ok := r.quotaResetCached(a)
@@ -3655,6 +3655,15 @@ func (r *Runner) quotaView(ctx context.Context, db *store.Store, channels []mode
 		Unsent:   unsent,
 		Now:      now,
 	})
+}
+
+func (r *Runner) quotaAttemptScope(ch model.Channel, a model.Attempt) string {
+	if len(ch.Models) < 2 || strings.TrimSpace(a.Route.Model) == "" {
+		return loop.QuotaAttemptScope(ch, a)
+	}
+	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
+	prompt, _ := os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+	return loop.QuotaAttemptScopeWithEvidence(ch, a, output, string(prompt))
 }
 
 type cachedQuotaReset struct {

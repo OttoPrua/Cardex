@@ -25,15 +25,8 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 	}
 	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
 	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
-	cursorExhausted := false
-	if a.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
-		prompt, err := os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
-		cursorExhausted = err == nil && runner.CursorUsageExhaustion(output, string(prompt)) != ""
-	}
-	confirmed := runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output)
-	if !cursorExhausted && !confirmed {
-		return nil
-	}
+	prompt, _ := os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+	modelExhausted := runner.ModelSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output, string(prompt))
 	reset, ok := quotaReset(r.Home, a)
 	if !ok || !reset.After(a.EndedAt) {
 		reset = time.Time{}
@@ -56,21 +49,15 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 				return nil
 			}
 		}
-		if ch.Runner == model.RunnerCursor && cursorExhausted {
-			if name := strings.TrimSpace(a.Route.Model); name == "" || strings.EqualFold(name, "auto") {
-				return nil
-			}
+		if modelExhausted && strings.TrimSpace(a.Route.Model) != "" {
 			if reset.IsZero() {
 				interval := cfg.SuspectedRecheck
 				return quota.ObserveModelExhaustionForRecheck(r.Home, pool, a.Route.Model, a.ID, a.EndedAt, interval)
 			}
 			return quota.ObserveModelExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
 		}
-		if !confirmed {
-			return nil
-		}
 		name := a.Route.Model
-		if loop.QuotaAttemptScope(ch, a) == "*" {
+		if loop.QuotaAttemptScopeWithEvidence(ch, a, output, string(prompt)) == "*" {
 			name = ""
 		}
 		return quota.ObserveRuntimeExhaustion(r.Home, pool, name, a.EndedAt, reset)
@@ -258,6 +245,7 @@ func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.
 func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, func(), error) {
 	allowed := false
 	var release func()
+	cfg := loop.LoadConfig(r.Home)
 	err := db.WithWriteTx(ctx, func(tx context.Context) error {
 		ch, err := db.GetChannel(tx, a.Route.Channel)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -276,7 +264,6 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 		if err != nil || allowed {
 			return err
 		}
-		cfg := loop.LoadConfig(r.Home)
 		native := false
 		if ch.Runner != model.RunnerCursor && cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
 			channels, err := db.ListChannels(tx)

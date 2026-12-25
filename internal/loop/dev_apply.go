@@ -913,18 +913,29 @@ func (st *step) matchesDispatchQuotaTarget(attempt model.Attempt, ch model.Chann
 }
 
 func QuotaAttemptScope(ch model.Channel, attempt model.Attempt) string {
+	return QuotaAttemptScopeWithEvidence(ch, attempt, nil, "")
+}
+
+func QuotaAttemptScopeWithEvidence(ch model.Channel, attempt model.Attempt, output []byte, prompt string) string {
 	name := strings.TrimSpace(attempt.Route.Model)
 	if attempt.ErrorClass != model.ErrorQuotaHit || name == "" {
 		return "*"
 	}
-	if len(ch.Models) > 1 || runner.ModelSubscriptionExhaustion(attempt.ErrorClass, attempt.ErrorExcerpt, nil, "") {
+	if runner.ModelSubscriptionExhaustion(attempt.ErrorClass, attempt.ErrorExcerpt, output, prompt) ||
+		len(ch.Models) > 1 && runner.ConfirmedSubscriptionExhaustion(attempt.ErrorClass, attempt.ErrorExcerpt, output) {
 		return "model:" + strings.ToLower(name)
 	}
 	return "*"
 }
 
 func (st *step) blockQuota(ch model.Channel, attempt model.Attempt) error {
-	scope := QuotaAttemptScope(ch, attempt)
+	home := st.home
+	if strings.TrimSpace(home) == "" {
+		home = HomeFrom(st.ctx)
+	}
+	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), "output.log"))
+	prompt, _ := os.ReadFile(roots.ResolveStored(home, attempt.PromptPath))
+	scope := QuotaAttemptScopeWithEvidence(ch, attempt, output, string(prompt))
 	if scope != "*" {
 		return nil
 	}

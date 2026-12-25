@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/store"
 	"golang.org/x/sys/windows"
 )
 
@@ -221,6 +222,72 @@ func TestReconcileWindowsHostExitPreservesLiveDescendant(t *testing.T) {
 		t.Fatalf("reconcile lost custody of the live descendant: attempt=%+v err=%v", a, err)
 	}
 	assertResourcesPreserved(t, markers)
+
+	// A normal descendant exit on the same boot cannot be inferred from the
+	// missing Job name. A proven reboot provides independent evidence.
+	child, err := os.FindProcess(childPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Release()
+	if err := stopDirectProcess(child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := child.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReconcileWithStore(ctx, db, home); err != nil {
+		t.Fatal(err)
+	}
+	a, err = db.GetAttempt(ctx, attemptID)
+	if err != nil || !LiveHost(a) {
+		t.Fatalf("missing same-boot Job was treated as an exit: attempt=%+v err=%v", a, err)
+	}
+
+	path := filepath.Join(dir, executorIdentityName)
+	recorded, state, diag := loadRecordedIdentity(path, 0)
+	if state != identityFileValid || recorded.WindowsUptime <= 0 {
+		t.Fatalf("missing Windows uptime in executor identity: state=%v diagnostic=%q", state, diag)
+	}
+	other := startProcIdentitySleeper(t)
+	// Simulate a reboot to a lower uptime and reuse of the leader PID.
+	recorded.WindowsUptime = osWindowsUptime() + time.Hour
+	recorded.PID = other.pid
+	recorded.JobName = windowsExecutorJobName(*recorded)
+	if err := persistProcessIdentityFile(path, *recorded); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistGroupFile(filepath.Join(dir, executorGroupName), other.pid); err != nil {
+		t.Fatal(err)
+	}
+	assertNoWindowsPIDTermination(t)
+	previousTerminate := terminateOwnedJobHook
+	terminateOwnedJobHook = func(name string) (ownedJobState, error) {
+		t.Errorf("unexpected Job termination after reboot: %q", name)
+		return ownedJobUnverifiable, errors.New("unexpected termination")
+	}
+	t.Cleanup(func() { terminateOwnedJobHook = previousTerminate })
+	if got := killGroupVerified(other.pid, recorded, false); got.outcome != killCompleted {
+		t.Fatalf("prior-boot Job required a deadline signal: %+v", got)
+	}
+	if !waitGroupGoneVerified(other.pid, recorded, time.Millisecond) {
+		t.Fatal("prior-boot Job blocked group wait")
+	}
+	if err := ReconcileWithStore(ctx, db, home); err != nil {
+		t.Fatal(err)
+	}
+	a, err = db.GetAttempt(ctx, attemptID)
+	if err != nil || LiveHost(a) || a.EndedAt.IsZero() || !processAlive(other.pid) {
+		t.Fatalf("prior-boot attempt not settled safely: attempt=%+v err=%v", a, err)
+	}
+	events, err := db.ListEventsLookup(ctx, store.EventLookup{
+		Entity: "attempt:" + attemptID,
+		Types:  []string{"host_lost"},
+	})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected one host_lost event, got %d: %v", len(events), err)
+	}
+	assertResourcesCleaned(t, markers)
 }
 
 func TestReconcileWindowsMissingJobNamePreservesExecutorTree(t *testing.T) {

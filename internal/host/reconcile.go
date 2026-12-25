@@ -458,6 +458,9 @@ func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, lo
 	if err := executorJobIdentityError(*rec); err != nil {
 		return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor %d: %v", pgid, err), false
 	}
+	if executorFromPreviousWindowsBoot(*rec) {
+		return executorGone, "", "", false
+	}
 	// Independently verify an identity-scoped Windows Job Object before
 	// trusting leader PID recycling: on Windows, the leader PID may be recycled
 	// while orphaned children remain active inside the original Job Object.

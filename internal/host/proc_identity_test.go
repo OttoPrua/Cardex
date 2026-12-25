@@ -395,6 +395,14 @@ func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 	}
 
 	child := startProcIdentitySleeper(t)
+	hostPath := filepath.Join(dir, hostIdentityName)
+	if err := persistHostIdentity(dir, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(hostPath, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
 	executor, err := persistExecutorGroup(dir, child.pid)
 	if err != nil {
 		t.Fatalf("persistExecutorGroup: %v", err)
@@ -422,9 +430,12 @@ func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 		t.Fatalf("mismatched PID should return identityFileInvalid: (%+v, %v, %q)", wrong, state, diag)
 	}
 
-	hostRec, state, _ := loadRecordedIdentity(filepath.Join(dir, hostIdentityName), os.Getpid())
+	hostRec, state, _ := loadRecordedIdentity(hostPath, os.Getpid())
 	if state != identityFileValid || hostRec == nil || hostRec.StartID == "" {
 		t.Fatalf("host.identity missing or invalid: (%+v, %v)", hostRec, state)
+	}
+	if info, err := os.Stat(hostPath); err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("already-persisted host.identity was replaced: info=%v err=%v", info, err)
 	}
 }
 

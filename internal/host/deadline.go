@@ -72,6 +72,7 @@ func persistExecutorGroup(attemptDir string, pgid int) (trackedExecutor, error) 
 	// presence lets recovery hold resources after the root process exits.
 	jobName, releaseJob, jobErr := attachExecutorJob(execID)
 	execID.JobName = jobName
+	execID.WindowsUptime = osWindowsUptime()
 	executor.release = releaseJob
 	if jobErr == nil {
 		jobErr = executorJobIdentityError(execID)
@@ -336,6 +337,9 @@ func makeGroupAliveCheck(recorded *processIdentity) func(int) bool {
 		if rec.PID != pgid || executorJobIdentityError(rec) != nil {
 			return true
 		}
+		if executorFromPreviousWindowsBoot(rec) {
+			return false
+		}
 		if rec.JobName != "" {
 			jState, _ := queryOwnedJob(rec.JobName)
 			switch jState {
@@ -495,6 +499,9 @@ func signalExecutorWithIdentity(pid int, recorded *processIdentity, allowLegacy,
 			reason:     "job_ownership_unverified",
 			diagnostic: fmt.Sprintf("refused to kill executor %d: %v", pid, err),
 		}
+	}
+	if executorFromPreviousWindowsBoot(rec) {
+		return killVerificationResult{outcome: killCompleted}
 	}
 	// A validated name derives from the recorded leader identity. The job
 	// can still own live descendants after that leader's PID is recycled.

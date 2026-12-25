@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -42,6 +43,17 @@ type processIdentity struct {
 	// executor was assigned to a dedicated job. Empty on Unix or when no
 	// dedicated job was created.
 	JobName string `json:"job_name,omitempty"`
+	// WindowsUptime is the system uptime sampled when recording a Windows
+	// executor. A lower later reading proves the original kernel is gone.
+	WindowsUptime time.Duration `json:"windows_uptime_ns,omitempty"`
+}
+
+func executorFromPreviousWindowsBoot(id processIdentity) bool {
+	if id.WindowsUptime <= 0 || !strings.HasPrefix(id.StartID, "windows:") {
+		return false
+	}
+	current := osWindowsUptime()
+	return current > 0 && current < id.WindowsUptime
 }
 
 // windowsExecutorJobName returns a Windows object-namespace-safe Job Object
@@ -296,7 +308,14 @@ func persistHostIdentity(attemptDir string, pid int) error {
 	if err != nil {
 		return fmt.Errorf("capture host process identity for pid %d: %w", pid, err)
 	}
-	return persistProcessIdentityFile(filepath.Join(attemptDir, hostIdentityName), id)
+	path := filepath.Join(attemptDir, hostIdentityName)
+	// The normal launch paths already wrote this identity before claiming
+	// the attempt. Avoid a second sync between Start and Windows Job attach.
+	existing, state, _ := loadRecordedIdentity(path, pid)
+	if state == identityFileValid && *existing == id {
+		return nil
+	}
+	return persistProcessIdentityFile(path, id)
 }
 
 func stagedHostIdentityPath(attemptDir string, pid int) string {

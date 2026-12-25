@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
+
+func osWindowsUptime() time.Duration { return windows.DurationSinceBoot() }
 
 func windowsStartIDFromHandle(h windows.Handle) (string, error) {
 	var creation, exit, kernel, user windows.Filetime

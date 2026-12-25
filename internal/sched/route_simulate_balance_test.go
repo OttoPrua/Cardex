@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -208,6 +210,101 @@ func TestRouteSimulationAttachesLiveBalanceOccupancy(t *testing.T) {
 			attempts, err := db.ListAttempts(t.Context(), "")
 			if err != nil || len(attempts) != 1 || launches != 0 {
 				t.Fatalf("simulation side effects attempts=%d launches=%d err=%v", len(attempts), launches, err)
+			}
+		})
+	}
+}
+
+func TestRouteSimulationPinBypassesDoNotReportPoolRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wantPath     string
+		strictBudget bool
+		setup        func(*testing.T, *store.Store, string, time.Time) string
+	}{
+		{name: "strict comparison", wantPath: "strict_comparison", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "strict-comparison", Objective: obj, Kind: model.KindResearch, Status: model.CardReady,
+				Channel: "alpha", Model: "workhorse", Body: "synthetic", Requires: []string{model.RequireStrictComparison}}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "approved recovery pin", wantPath: "approved_recovery_pin", setup: func(t *testing.T, db *store.Store, obj string, now time.Time) string {
+			card := model.Card{ID: "recovery", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			auto := model.Event{TS: now, Entity: "card:" + card.ID, Type: "auto_route", Data: []byte(`{"channel":"alpha","model":"workhorse","pin":""}`)}
+			if err := db.AppendEvent(t.Context(), &auto); err != nil {
+				t.Fatal(err)
+			}
+			recovered, err := route.RecoveryPinEvent(card.ID, route.RecoveryAuthorization{
+				Route: model.Route{Channel: "alpha", Model: "workhorse"}, Question: "q", Attempt: "a", AutoRoute: auto.ID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recovered.TS = now.Add(time.Second)
+			if err := db.AppendEvent(t.Context(), &recovered); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "manual pinned", wantPath: "pinned", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "manual-pinned", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "manual held review", wantPath: "held_review", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "manual-held", Objective: obj, Kind: model.KindReview, Status: model.CardReady,
+				Channel: "beta", Model: "sidekick", Body: loop.AppendReviewHold("held", model.TierT2, "alpha", "workhorse")}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "manual saved route", wantPath: "saved_route", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "manual-saved", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(t.Context(), &model.Event{Entity: "card:" + card.ID, Type: model.EventLaunchFailed,
+				Data: []byte(`{"channel":"alpha","model":"workhorse"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "strict attempt budget", wantPath: "pinned", strictBudget: true, setup: func(t *testing.T, db *store.Store, obj string, now time.Time) string {
+			card := model.Card{ID: "strict-budget-pin", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(t.Context(), &model.Event{TS: now, Entity: "card:" + card.ID, Type: "auto_route",
+				Data: []byte(`{"channel":"alpha","model":"workhorse","pin":""}`)}); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			writeBalanceFixture(t, r, db, obj, *now)
+			subscriptionConfig(t, r.Home, `{"balance":{"mode":"balanced","pools":[`+
+				`{"id":"alpha","match":{"channels":["alpha"],"models":["workhorse"]},"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]},`+
+				`{"id":"beta","match":{"channels":["beta"],"models":["sidekick"]},"windows":[{"id":"beta-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}`)
+			writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", *now, 0.12)
+			id := tc.setup(t, db, obj, *now)
+			if tc.strictBudget {
+				if err := db.ConfigureStrictAttemptBudget(t.Context(), obj, model.StrictAttemptBudget{AttemptTokens: 6, ObjectiveTokens: 20}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := r.SimulateRoute(t.Context(), db, id, "current")
+			if err != nil || got.Path != tc.wantPath || len(got.PoolRefusals) != 0 {
+				t.Fatalf("simulation path=%s refusals=%+v want=%s: %v", got.Path, got.PoolRefusals, tc.wantPath, err)
 			}
 		})
 	}

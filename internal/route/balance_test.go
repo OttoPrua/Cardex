@@ -835,3 +835,115 @@ func TestBalanceMultiChannelPoolUsesEligibleSibling(t *testing.T) {
 		t.Fatalf("top candidate was not filtered independently: %+v", reason.Filtered)
 	}
 }
+
+func TestBalanceMultiChannelUnknownFallbackIgnoresExcludedSibling(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	for _, boosted := range []bool{false, true} {
+		name := "ordinary fallback"
+		if boosted {
+			name = "boost fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			req := twoPoolRequest(now, "balanced")
+			shared := poolFixture("shared", "alpha", "shared-week", 1)
+			shared.Match.Channels = []string{"alpha", "beta"}
+			req.SubscriptionPolicy.Balance.Pools = []BalancePool{shared}
+			req.SubscriptionPolicy.Signals = map[string]quota.SubscriptionSignal{
+				"alpha": {State: quota.SignalUnknown, UnknownWhy: quota.ReasonMissing},
+				"beta":  knownSignal(now, "shared-week", 0.12),
+			}
+			if boosted {
+				req.Channels = append(req.Channels, model.Channel{ID: "gamma", Family: "fam-c", Health: model.HealthOK, Models: []string{"workhorse"}})
+				req.SubscriptionPolicy.Balance.Pools = append(req.SubscriptionPolicy.Balance.Pools, poolFixture("gamma", "gamma", "gamma-week", 1))
+				req.SubscriptionPolicy.Signals["gamma"] = knownSignal(now, "gamma-week", 0.80)
+				req.SubscriptionPolicy.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+					"alpha": {"workhorse": {{Mode: "on", Action: RuleBoost, Channel: "alpha", Model: "workhorse"}}},
+					"beta":  {"workhorse": {{Mode: "on", Action: RuleBoost, Channel: "beta", Model: "workhorse"}}},
+				}
+			}
+			got, reason, err := Select(context.Background(), req)
+			if err != nil || got.Channel != "alpha" {
+				t.Fatalf("unknown sibling lost to excluded sibling: %+v %+v %v", got, reason.Balance, err)
+			}
+			pool := poolByID(reason.Balance.Pools, "shared")
+			if pool == nil || pool.State != "unknown" || pool.ExcludeReason != "missing" || pool.TopCandidate != "alpha/workhorse" {
+				t.Fatalf("shared pool representative %+v", pool)
+			}
+			if reason.Balance.FallbackReason != "missing" || !filteredHas(reason, "beta", ReasonBalanceReserve) {
+				t.Fatalf("fallback attribution %+v filtered %+v", reason.Balance, reason.Filtered)
+			}
+		})
+	}
+}
+
+func TestBalanceAllInFlightExclusionsReportInFlight(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	setRemain(req, "alpha", 0.30)
+	setRemain(req, "beta", 0.30)
+	req.SubscriptionPolicy.PoolReserved = map[string]map[string]float64{
+		"alpha": {"alpha-week": 0.10},
+		"beta":  {"beta-week": 0.10},
+	}
+	_, reason, err := Select(context.Background(), req)
+	if !errors.Is(err, ErrNoCandidate) {
+		t.Fatalf("all in-flight exclusions returned %v", err)
+	}
+	if reason.Balance == nil || reason.Balance.FallbackReason != "in_flight" {
+		t.Fatalf("fallback reason %+v, want in_flight", reason.Balance)
+	}
+}
+
+func TestBalanceMultiChannelWeightUsesRepresentativeDemotion(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	shared := poolFixture("shared", "alpha", "shared-week", 1)
+	shared.Match.Channels = []string{"alpha", "beta"}
+	req.SubscriptionPolicy.Balance.Pools = []BalancePool{shared}
+	req.SubscriptionPolicy.Signals = map[string]quota.SubscriptionSignal{
+		"alpha": knownSignal(now, "shared-week", 0.12),
+		"beta":  knownSignal(now, "shared-week", 0.80),
+	}
+	req.SubscriptionPolicy.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+		"alpha": {"workhorse": {{Mode: "on", Action: RuleDemote, Channel: "alpha", Model: "workhorse"}}},
+	}
+	_, reason, err := Select(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := req
+	reference.SubscriptionPolicy = clonePolicy(req.SubscriptionPolicy)
+	reference.SubscriptionPolicy.Balance = cloneBalance(req.SubscriptionPolicy.Balance)
+	reference.SubscriptionPolicy.RuleHits = nil
+	_, wantReason, err := Select(context.Background(), reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := poolWeightOf(reason.Balance, "shared"), poolWeightOf(wantReason.Balance, "shared"); got != want || got == 0 {
+		t.Fatalf("representative weight %v, want undemoted %v", got, want)
+	}
+}
+
+func TestBalanceUnknownIDOnlyWindowHasNoReservedBottleneck(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	req := twoPoolRequest(now, "balanced")
+	pool := poolFixture("alpha", "alpha", "custom", 1)
+	pool.Windows[0].Period = ""
+	pool.UnknownPolicy = "exclude"
+	req.SubscriptionPolicy.Balance.Pools = []BalancePool{pool}
+	req.SubscriptionPolicy.Signals["alpha"] = quota.SubscriptionSignal{
+		State: quota.SignalUsable,
+		Windows: []quota.SubscriptionWindow{{
+			ID: "custom", ResetAt: now.Add(time.Hour),
+		}},
+	}
+	req.SubscriptionPolicy.PoolReserved = map[string]map[string]float64{"alpha": {"custom": 0.05}}
+	_, reason, err := Select(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolRecord := poolByID(reason.Balance.Pools, "alpha")
+	if poolRecord == nil || poolRecord.State != "excluded" || poolRecord.InFlightReserved != nil {
+		t.Fatalf("unknown id-only window reserved bottleneck %+v", poolRecord)
+	}
+}

@@ -91,27 +91,32 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
-	var addRefusal func(string, string)
-	addRefusal = func(ch, name string) {
+	balancePolicy, _, err := r.strictBudgetBalanceBypass(ctx, db, card, poolPolicy)
+	if err != nil {
+		return out, err
+	}
+	var addRefusal func(string, string, bool, bool)
+	addRefusal = func(ch, name string, checkPool, manualPoolBypass bool) {
 		if ch == "" && name != "" {
 			for _, channel := range channels {
 				if slices.Contains(channel.Models, name) {
-					addRefusal(channel.ID, name)
+					addRefusal(channel.ID, name, checkPool, manualPoolBypass)
 				}
 			}
 			return
 		}
 		name = pinnedAutomaticModel(channels, ch, name, poolPolicy)
-		if poolPolicy.PoolBlocked(ch, name) {
+		manual := balanceManualPin(ctx, db, card, model.Route{Channel: ch, Model: name}, true)
+		if checkPool && !(manualPoolBypass && manual) && poolPolicy.PoolBlocked(ch, name) {
 			out.PoolRefusals = append(out.PoolRefusals, poolRefusal(ch, name).Filtered...)
 		}
 		channel, ok := channelByID(channels, ch)
-		if !ok || name == "" || !balanceAdmissionOn(poolPolicy) {
+		if !ok || name == "" || manual || !balanceAdmissionOn(balancePolicy) {
 			return
 		}
 		tier := pinnedCandidateTier(req, channel, name)
-		if balanceCardEligible(poolPolicy, card, tier) {
-			if why := balanceCandidateRefusal(poolPolicy, channel, name, tier, r.now()); why != "" {
+		if balanceCardEligible(balancePolicy, card, tier) {
+			if why := balanceCandidateRefusal(balancePolicy, channel, name, tier, r.now()); why != "" {
 				out.PoolRefusals = append(out.PoolRefusals, model.FilteredCandidate{Channel: ch, Model: name, Reason: why})
 			}
 		}
@@ -119,23 +124,23 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	switch {
 	case card.StrictComparison():
 		out.Path = "strict_comparison"
-		addRefusal(card.Channel, card.Model)
 	case len(route.ExplicitCompatibleHold(req)) != 0:
 		out.Path = "api_hold"
 	case held:
 		out.Path = "held_review"
-		if heldChannel != "" {
-			addRefusal(heldChannel, heldModel)
-		} else {
-			for _, ch := range channels {
-				if slices.Contains(ch.Models, heldModel) {
-					addRefusal(ch.ID, heldModel)
+		if internal {
+			if heldChannel != "" {
+				addRefusal(heldChannel, heldModel, true, true)
+			} else {
+				for _, ch := range channels {
+					if slices.Contains(ch.Models, heldModel) {
+						addRefusal(ch.ID, heldModel, true, true)
+					}
 				}
 			}
 		}
 	case recovery:
 		out.Path = "approved_recovery_pin"
-		addRefusal(pinCh, pinModel)
 	default:
 		if pinCh == "" {
 			savedRoute, saved, err := savedLaunchRoute(ctx, db, id)
@@ -144,11 +149,11 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			}
 			if saved {
 				out.Path = "saved_route"
-				addRefusal(savedRoute.Channel, savedRoute.Model)
+				addRefusal(savedRoute.Channel, savedRoute.Model, true, false)
 			}
 		}
 		if out.Path == "automatic" && internal {
-			addRefusal(pinCh, pinModel)
+			addRefusal(pinCh, pinModel, true, true)
 			if len(out.PoolRefusals) != 0 {
 				card.Channel, card.Model, obj.Channel, obj.Model = "", "", "", ""
 			} else {
@@ -156,7 +161,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			}
 		} else if out.Path == "automatic" && (pinCh != "" || pinModel != "") {
 			out.Path = "pinned"
-			addRefusal(pinCh, pinModel)
+			addRefusal(pinCh, pinModel, pinCh == "" && pinModel != "", true)
 		}
 	}
 	if out.Path != "automatic" {

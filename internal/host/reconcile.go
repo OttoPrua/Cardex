@@ -467,6 +467,13 @@ func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, lo
 		case ownedJobAlive:
 			return executorAlive, "", "", false
 		case ownedJobUnverifiable:
+			if errors.Is(jErr, errOwnedJobNameMissing) {
+				alive, diagnostic := inspectMissingOwnedJob(*rec)
+				if alive {
+					return executorAlive, "", "", false
+				}
+				return executorUnverifiable, "job_unverifiable", diagnostic, false
+			}
 			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d owned job %q unverifiable: %v", pgid, rec.JobName, jErr), false
 		case ownedJobNotApplicable:
 			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d has windows job %q on non-windows host", pgid, rec.JobName), false

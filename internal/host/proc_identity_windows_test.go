@@ -11,11 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"golang.org/x/sys/windows"
 )
 
 const windowsJobParentEnv = "CARDEX_TEST_JOB_PARENT"
@@ -84,6 +86,65 @@ func spawnWindowsJobChild(t *testing.T, input io.Writer, output io.Reader) int {
 		_ = child.Release()
 	})
 	return pid
+}
+
+func TestReconcileWindowsMissingJobNamePreservesExecutorTree(t *testing.T) {
+	ctx := context.Background()
+	const attemptID = "att-win-missing-job"
+	home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC().Add(-time.Minute))
+	root, input, output := startWindowsJobParent(t)
+	executor, err := persistExecutorGroup(dir, root.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(executor.release)
+	childPID := spawnWindowsJobChild(t, input, output)
+	id := executor.identity
+	// Close the only named handle, as the OS does when the host exits.
+	jobsMu.Lock()
+	job := namedJobs[id.JobName]
+	delete(namedJobs, id.JobName)
+	jobsMu.Unlock()
+	if job == 0 {
+		t.Fatal("host did not retain a job handle")
+	}
+	if err := windows.CloseHandle(job); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := queryOwnedJob(id.JobName); state != ownedJobUnverifiable || !errors.Is(err, errOwnedJobNameMissing) {
+		t.Fatalf("closed job name: state=%v err=%v", state, err)
+	}
+	markers := seedAttemptResources(t, home, attemptID, dir)
+	reconcile := func(duration string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte(duration+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReconcileWithStore(ctx, db, home); err != nil {
+			t.Fatal(err)
+		}
+		a, err := db.GetAttempt(ctx, attemptID)
+		if err != nil || !LiveHost(a) || !a.EndedAt.IsZero() {
+			t.Fatalf("reconcile settled an unverified tree: %+v, %v", a, err)
+		}
+		if !processAlive(childPID) {
+			t.Fatal("orphanable child was terminated")
+		}
+		assertResourcesPreserved(t, markers)
+	}
+	reconcile("2h")
+	reconcile("1ms")
+	res := killGroupVerified(id.PID, id, false)
+	if res.outcome != killRefusedUnverifiable || !strings.Contains(res.diagnostic, "still matches") || !processAlive(id.PID) {
+		t.Fatalf("deadline did not preserve the verified root: %+v", res)
+	}
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	reconcile("1ms")
 }
 
 func TestReconcileWindowsNativeOwnedJobSurvivesRecycledLeaderPID(t *testing.T) {

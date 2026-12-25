@@ -73,17 +73,41 @@ func executorJobIdentityError(id processIdentity) error {
 
 type ownedJobState int
 
+// Losing the last handle can remove a Job's name while members still run.
+var errOwnedJobNameMissing = errors.New("owned Windows job name is unavailable")
+
 const (
 	// ownedJobNotApplicable means this OS does not use Windows Job Objects.
 	ownedJobNotApplicable ownedJobState = iota
-	// ownedJobGone means the Job Object does not exist or has zero active processes.
+	// ownedJobGone means the Job Object has no active processes or was
+	// successfully terminated.
 	ownedJobGone
 	// ownedJobAlive means the Job Object exists and has active processes.
 	ownedJobAlive
 	// ownedJobUnverifiable means querying or terminating the Job Object failed
-	// with a non-not-found error (e.g. access denied).
+	// (e.g. its name disappeared or access was denied).
 	ownedJobUnverifiable
 )
+
+// A leader check can show that the root survived loss of the Job name.
+// Even a gone or recycled leader cannot establish that descendants exited.
+func inspectMissingOwnedJob(id processIdentity) (leaderAlive bool, diagnostic string) {
+	handle, status, currentID, err := bindVerifiedProcess(id)
+	if handle != nil {
+		defer handle.Close()
+	}
+	prefix := fmt.Sprintf("owned job %q cannot be opened; executor %d", id.JobName, id.PID)
+	switch status {
+	case identityMatch:
+		return true, prefix + " still matches its recorded process identity"
+	case identityMismatch:
+		return false, fmt.Sprintf("%s PID was recycled (current start_id %q); descendant exit unconfirmed", prefix, currentID)
+	case identityExited:
+		return false, prefix + " exited; descendant exit unconfirmed"
+	default:
+		return false, fmt.Sprintf("%s identity could not be verified (%v); descendant exit unconfirmed", prefix, err)
+	}
+}
 
 var (
 	queryOwnedJobHook     func(jobName string) (ownedJobState, error)

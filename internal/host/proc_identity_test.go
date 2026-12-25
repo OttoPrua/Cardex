@@ -1763,6 +1763,44 @@ func TestDeadlineGroupSignalRefusesRecyclingAfterInitialVerify(t *testing.T) {
 	})
 }
 
+func TestMissingOwnedJobDoesNotProveExecutorTreeExited(t *testing.T) {
+	id := processIdentity{PID: 12345, StartID: "windows:100"}
+	id.JobName = windowsExecutorJobName(id)
+	prevQuery, prevTerminate, prevRead := queryOwnedJobHook, terminateOwnedJobHook, readProcessStartID
+	missing := func(string) (ownedJobState, error) {
+		return ownedJobUnverifiable, errOwnedJobNameMissing
+	}
+	queryOwnedJobHook, terminateOwnedJobHook = missing, missing
+	t.Cleanup(func() {
+		queryOwnedJobHook, terminateOwnedJobHook, readProcessStartID = prevQuery, prevTerminate, prevRead
+	})
+	for _, tc := range []struct {
+		name    string
+		startID string
+		err     error
+		want    executorGroupState
+	}{
+		{name: "matching", startID: id.StartID, want: executorAlive},
+		{name: "recycled", startID: "windows:200", want: executorUnverifiable},
+		{name: "exited", err: errProcessNotFound, want: executorUnverifiable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readProcessStartID = func(int) (string, error) { return tc.startID, tc.err }
+			state, _, _, legacy := executorGroupLiveness("", id.PID, &id, identityFileValid, "")
+			if state != tc.want || legacy {
+				t.Fatalf("liveness state=%v, legacy=%v; want %v, false", state, legacy, tc.want)
+			}
+			res := killGroupVerified(id.PID, &id, false)
+			if res.outcome != killRefusedUnverifiable || res.reason != "job_unverifiable" {
+				t.Fatalf("unexpected deadline result: %+v", res)
+			}
+			if !makeGroupAliveCheck(&id)(id.PID) {
+				t.Fatal("group wait treated missing job name as confirmed exit")
+			}
+		})
+	}
+}
+
 func TestReconcileWindowsRecycledLeaderWithActiveJobPreservesResources(t *testing.T) {
 	t.Run("owned Windows job active with recycled leader PID preserves resources before deadline then terminates only owned job", func(t *testing.T) {
 		unrelated := startProcIdentitySleeper(t)

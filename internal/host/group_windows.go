@@ -154,7 +154,7 @@ func osQueryOwnedJob(name string) (ownedJobState, error) {
 	job, err := openJobByName(name, jobObjectQueryAccess)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-			return ownedJobGone, nil
+			return ownedJobUnverifiable, errOwnedJobNameMissing
 		}
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			return ownedJobUnverifiable, syscall.EPERM
@@ -176,7 +176,7 @@ func osTerminateOwnedJob(name string) (ownedJobState, error) {
 	job, err := openJobByName(name, jobObjectQueryAccess|jobObjectTerminateAccess)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-			return ownedJobGone, nil
+			return ownedJobUnverifiable, errOwnedJobNameMissing
 		}
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			return ownedJobUnverifiable, syscall.EPERM

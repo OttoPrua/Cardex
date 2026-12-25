@@ -503,6 +503,14 @@ func signalExecutorWithIdentity(pid int, recorded *processIdentity, allowLegacy,
 		if state == ownedJobGone {
 			return killVerificationResult{outcome: killCompleted}
 		}
+		if errors.Is(err, errOwnedJobNameMissing) {
+			_, diagnostic := inspectMissingOwnedJob(rec)
+			return killVerificationResult{
+				outcome:    killRefusedUnverifiable,
+				reason:     "job_unverifiable",
+				diagnostic: "refused to kill: " + diagnostic,
+			}
+		}
 		return killVerificationResult{
 			outcome:    killRefusedUnverifiable,
 			reason:     "job_unverifiable",

@@ -224,8 +224,18 @@ func devStep(ctx context.Context, objectiveID string) error {
 	}
 	cfg := LoadConfig(home)
 	var notices []Notice
-	runOrdinary := func(ctx context.Context, s *snap, diffs map[string]preparedAttemptDiff) error {
-		st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s, now: clockFrom(ctx), diffs: diffs}
+	runOrdinary := func(ctx context.Context, s *snap, diffs map[string]preparedAttemptDiff, candidates map[string]preparedReviewCandidate) error {
+		st := &step{
+			ctx:               ctx,
+			db:                db,
+			home:              home,
+			cfg:               cfg,
+			snap:              s,
+			now:               clockFrom(ctx),
+			diffs:             diffs,
+			reviewCandidates:  candidates,
+			initialCardStatus: snapshotCardStatuses(s.cards),
+		}
 		if err := st.warn(); err != nil {
 			return err
 		}
@@ -270,17 +280,25 @@ func devStep(ctx context.Context, objectiveID string) error {
 		}
 		return s, false, nil
 	}
-	var planned *snap
+	var (
+		planned    *snap
+		candCoords map[string]reviewCandidateCoord
+	)
 	err = db.WithWriteTx(ctx, func(ctx context.Context) error {
 		s, handled, err := loadOrdinary(ctx)
 		if err != nil || handled {
 			return err
 		}
-		if reviewDiffsNeedGit(reviewDiffAttempts(s, cfg, "")) {
+		coords, err := reviewCandidateCoordsForSnap(ctx, db, home, s, cfg, "")
+		if err != nil {
+			return err
+		}
+		if reviewDiffsNeedGit(reviewDiffAttempts(s, cfg, "")) || len(coords) > 0 {
 			planned = s
+			candCoords = coords
 			return nil
 		}
-		return runOrdinary(ctx, s, make(map[string]preparedAttemptDiff))
+		return runOrdinary(ctx, s, make(map[string]preparedAttemptDiff), make(map[string]preparedReviewCandidate))
 	})
 	if err != nil {
 		return err
@@ -293,16 +311,52 @@ func devStep(ctx context.Context, objectiveID string) error {
 	if diagnostic.ID != "" {
 		return comparisonResumeDiagnostic(diagnostic)
 	}
-	if planned != nil {
+	const maxGitPrepAttempts = 3
+	for attempt := 0; planned != nil; attempt++ {
+		if attempt >= maxGitPrepAttempts {
+			return errReviewCandidateStale
+		}
 		diffs := prepareAttemptDiffs(ctx, planned, home, cfg, "")
+		candidates := prepareReviewCandidates(ctx, candCoords)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		planned = nil
+		candCoords = nil
 		candidate, diagnostic = model.Objective{}, model.Objective{}
+		notices = nil
 		err = db.WithWriteTx(ctx, func(ctx context.Context) error {
 			s, handled, err := loadOrdinary(ctx)
 			if err != nil || handled {
 				return err
 			}
-			return runOrdinary(ctx, s, diffs)
+			curCoords, err := reviewCandidateCoordsForSnap(ctx, db, home, s, cfg, "")
+			if err != nil {
+				return err
+			}
+			curDiffs := reviewDiffAttempts(s, cfg, "")
+			if !preparedReviewCandidatesCover(curCoords, candidates) || !preparedAttemptDiffsCover(curDiffs, diffs) {
+				planned = s
+				candCoords = curCoords
+				return nil
+			}
+			return runOrdinary(ctx, s, diffs, candidates)
 		})
+		if errors.Is(err, errReviewCandidateStale) {
+			if attempt+1 >= maxGitPrepAttempts {
+				return err
+			}
+			var reloadErr error
+			planned, reloadErr = loadSnap(ctx, db, objectiveID)
+			if reloadErr != nil {
+				return reloadErr
+			}
+			candCoords, reloadErr = reviewCandidateCoordsForSnap(ctx, db, home, planned, cfg, "")
+			if reloadErr != nil {
+				return reloadErr
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -976,6 +1030,8 @@ type step struct {
 	comparisonDiagnostic  error
 	pendingComparisonTest **pendingComparisonRequalification
 	diffs                 map[string]preparedAttemptDiff
+	reviewCandidates      map[string]preparedReviewCandidate
+	initialCardStatus     map[string]model.CardStatus
 }
 
 type pendingComparisonRequalification struct {

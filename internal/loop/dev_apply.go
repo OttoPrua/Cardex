@@ -1577,11 +1577,9 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		prefixReview := reviewNames(card, parent.ID)
 		autoDepPass := !prefixReview && !foreign && verdict == "pass" && hasDep(card, parent.ID)
 		if prefixReview || autoDepPass {
-			reviewed, candidate := st.devCandidateReviewed(parent, attempt)
-			if autoDepPass && reviewed == "" {
-				if coord := st.boundVerdictCoordinate(parent, attempt); coord.Status == harvest.VerdictBound && coord.Head != "" {
-					reviewed = st.resolveRepoCommit(coord.Head)
-				}
+			reviewed, candidate, ok := st.reviewCandidateMatch(parent, attempt, autoDepPass)
+			if !ok {
+				return errReviewCandidateStale
 			}
 			mismatch := false
 			if prefixReview {
@@ -3458,12 +3456,16 @@ func (st *step) devCandidateReviewed(parent model.Card, attempt model.Attempt) (
 }
 
 func (st *step) resolveRepoCommit(rev string) string {
-	repo := strings.TrimSpace(st.snap.project.RepoPath)
+	return resolveRepoCommitIn(st.ctx, strings.TrimSpace(st.snap.project.RepoPath), rev)
+}
+
+func resolveRepoCommitIn(ctx context.Context, repo, rev string) string {
+	repo = strings.TrimSpace(repo)
 	rev = strings.TrimSpace(rev)
 	if repo == "" || rev == "" {
 		return ""
 	}
-	out, err := git(st.ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
+	out, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
 	if err != nil {
 		return ""
 	}

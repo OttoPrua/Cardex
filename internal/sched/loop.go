@@ -810,8 +810,16 @@ func worktreeMissing(path string) (bool, error) {
 }
 
 func uncapturedCandidate(ctx context.Context, attempt model.Attempt) (bool, error) {
-	missing, err := worktreeMissing(attempt.Worktree)
-	if err != nil || missing {
+	state, err := inspectGitCheckout(attempt.Worktree)
+	switch state {
+	case checkoutMissing:
+		return false, nil
+	case checkoutError:
+		return false, err
+	}
+	if _, err := os.Stat(filepath.Join(attempt.Worktree, ".cardex-result.md")); err == nil {
+		return true, nil
+	} else if !isPathAbsent(err) {
 		return false, err
 	}
 	status, err := stageGitOutput(ctx, attempt.Worktree, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")

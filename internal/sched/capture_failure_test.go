@@ -2300,3 +2300,57 @@ func TestCaptureFailureReceiptAndSQLiteWriteFailureSkipsAcceptanceOnLostHostReco
 		})
 	}
 }
+
+func TestCaptureFailureLostHostDetectsExcludedResultFile(t *testing.T) {
+	ctx, home, db, repo, obj := dispositionHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", filepath.Join(home, "go-build"))
+	seedRoutes(t, db)
+
+	card := devCard(obj, "research-lost")
+	card.Kind = model.KindResearch
+	card.Tier = model.TierT3
+	card.Acceptance = []string{"printf ran > acceptance-ran.txt"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	attempt := model.Attempt{ID: "a-research-lost", Card: card.ID, Route: model.Route{Channel: "cha", Model: "model-a"}}
+	wt, err := (workspace.Git{}).Create(ctx, workspace.CreateRequest{
+		RepoPath: repo, WorktreeRoot: filepath.Join(filepath.Dir(repo), "wt"),
+		IntegrationBranch: "main", ObjectiveID: obj, CardID: card.ID, AttemptID: attempt.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.Path, ".cardex-result.md"), []byte("## 结论\n复查完成。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exit := 0
+	attempt.Worktree = wt.Path
+	attempt.BaseCommit = wt.BaseCommit
+	attempt.Exit = &exit
+	attempt.StartedAt = time.Now().Add(-time.Minute).UTC()
+	attempt.EndedAt = time.Now().UTC()
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "host_lost", Data: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatalf("harvest lost-host result-only candidate: %v", err)
+	}
+	gotAttempt := mustAttempt(t, db, attempt.ID)
+	if gotAttempt.Outcome != model.OutcomeViolation || gotAttempt.HeadCommit != "" {
+		t.Fatalf("attempt = %+v, want capture violation", gotAttempt)
+	}
+	gotCard := mustCard(t, db, card.ID)
+	if gotCard.Status != model.CardNeedsInput || gotCard.WaitQuestionID == "" {
+		t.Fatalf("card = %+v, want needs_input with bound question", gotCard)
+	}
+	if _, err := os.Stat(filepath.Join(wt.Path, "acceptance-ran.txt")); !os.IsNotExist(err) {
+		t.Fatalf("acceptance ran for uncaptured result-only candidate: %v", err)
+	}
+}

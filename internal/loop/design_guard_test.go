@@ -1,6 +1,7 @@
 package loop
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +144,54 @@ func TestDesignDispatchCaps(t *testing.T) {
 			}
 			if n := len(cardsOf(t, st, obj.ID)); n != tc.max || nodeOf(t, st, node.ID).DesignHoldReason != tc.name {
 				t.Fatalf("cap=%d cards=%d node=%+v", tc.max, n, nodeOf(t, st, node.ID))
+			}
+		})
+	}
+}
+
+func TestBoundedResearchRecheckDispatchLimits(t *testing.T) {
+	recheck := model.OpenQuestion{ID: "Q1", Type: model.OQFact, Status: model.OQOpen, Asks: 1, Text: "复查既有事实"}
+	newFact := model.OpenQuestion{ID: "Q2", Type: model.OQFact, Status: model.OQOpen, Text: "调查新事实"}
+	for _, tc := range []struct {
+		name      string
+		questions model.OpenQuestionList
+		rounds    int
+		allowed   bool
+		hold      string
+	}{
+		{name: "pure recheck bypasses rate limit", questions: model.OpenQuestionList{recheck}, rounds: 3, allowed: true},
+		{name: "new fact remains rate limited", questions: model.OpenQuestionList{recheck, newFact}, rounds: 3, hold: designRate},
+		{name: "recheck remains round limited", questions: model.OpenQuestionList{recheck}, rounds: 6, hold: designLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CARDEX_HOME", root+"/home")
+			t.Setenv("GOCACHE", root+"/go-build")
+			st := openLoop(t)
+			obj := seedObjective(t, st, "", model.ModeAuto, model.FreezeSafe)
+			node := seedNode(t, st, obj.ID, "", model.LayerModule)
+			node.OpenQuestions = tc.questions
+			if err := st.UpdateNode(t.Context(), &node); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			for i := 0; i < tc.rounds; i++ {
+				if err := st.AppendEvent(t.Context(), &model.Event{
+					TS: now.Add(-time.Minute), Entity: "node:" + node.ID,
+					Type: designDispatched, Data: designEventCard(fmt.Sprintf("research-%d", i)),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			allowed, err := depsOf(st).designDispatchAllowedExcluding(WithClock(t.Context(), now), obj, node, nil, model.KindResearch, false, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v", allowed, tc.allowed)
+			}
+			if got := nodeOf(t, st, node.ID).DesignHoldReason; got != tc.hold {
+				t.Fatalf("DesignHoldReason = %q, want %q", got, tc.hold)
 			}
 		})
 	}

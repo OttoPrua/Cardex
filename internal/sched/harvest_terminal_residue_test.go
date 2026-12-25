@@ -763,6 +763,77 @@ func TestHarvestFailedResearchTransitionsLinkedQuestionOnAdvance(t *testing.T) {
 	})
 }
 
+func TestCaptureFailureTerminalLostHostInvalidCheckoutSettles(t *testing.T) {
+	for _, status := range []model.CardStatus{model.CardCanceled, model.CardMerged} {
+		for _, corrupt := range []bool{false, true} {
+			name := string(status) + "/missing-git"
+			if corrupt {
+				name = string(status) + "/corrupt-gitfile"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				home, db, repo := newHome(t)
+				t.Setenv("CARDEX_HOME", home)
+				t.Setenv("GOCACHE", filepath.Join(home, "go-build"))
+				_, obj := seedRepo(t, db, repo, "true")
+				card := model.Card{
+					ID: "c-terminal-lost", Objective: obj, Kind: model.KindDev,
+					Title: "terminal lost host", Tier: model.TierT2, Status: status,
+				}
+				if err := db.CreateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+				wt := filepath.Join(repo, "nested-checkout")
+				if err := os.MkdirAll(wt, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("## 结论\nresidue\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if corrupt {
+					if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: missing-metadata\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				exit := 0
+				attempt := model.Attempt{
+					ID: "a-terminal-lost", Card: card.ID, Worktree: wt,
+					BaseCommit: rev(t, repo, "HEAD"), Exit: &exit,
+					StartedAt: time.Now().Add(-time.Minute).UTC(), EndedAt: time.Now().UTC(),
+				}
+				if err := db.CreateAttempt(ctx, &attempt); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "host_lost", Data: []byte(`{}`)}); err != nil {
+					t.Fatal(err)
+				}
+
+				r := New(home)
+				for i := 0; i < 2; i++ {
+					if err := r.harvest(ctx, db); err != nil {
+						t.Fatalf("harvest %d returned error for invalid terminal checkout: %v", i+1, err)
+					}
+				}
+				gotAttempt := mustAttempt(t, db, attempt.ID)
+				if gotAttempt.Outcome != model.OutcomeNoOutput || !strings.Contains(gotAttempt.ErrorExcerpt, "worktree unavailable on terminal card") {
+					t.Fatalf("attempt = %+v, want terminal unavailable settlement", gotAttempt)
+				}
+				if gotCard := mustCard(t, db, card.ID); gotCard.Status != status {
+					t.Fatalf("card status = %s, want %s", gotCard.Status, status)
+				}
+				pending, err := db.ListHarvestableAttempts(ctx)
+				if err != nil || len(pending) != 0 {
+					t.Fatalf("pending attempts = %+v, err=%v", pending, err)
+				}
+				tickErrs, err := db.ListEventsByTypes(ctx, model.EventTickError)
+				if err != nil || len(tickErrs) != 0 {
+					t.Fatalf("tick errors = %+v, err=%v", tickErrs, err)
+				}
+			})
+		}
+	}
+}
+
 func TestHarvestPermissionAndNestedGitfileErrorsDoNotSettle(t *testing.T) {
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 

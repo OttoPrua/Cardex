@@ -134,6 +134,7 @@ func TestWindowsJobParentHelper(t *testing.T) {
 	}
 	child := exec.Command(os.Args[0], "-test.run=^TestProcIdentitySleepHelper$")
 	child.Env = append(os.Environ(), procIdentitySleepEnv+"=1")
+	proc.Detach(child)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -734,6 +735,7 @@ func TestWindowsExecutorAttachBeforeResumeCapturesImmediateGrandchild(t *testing
 			var output io.Reader
 			var session *pty.PTY
 			var rootWait func() error
+			var outputDrained chan struct{}
 			var pidFile string
 			if usePTY {
 				pidFile = filepath.Join(t.TempDir(), "immediate-grandchild.pid")
@@ -744,6 +746,11 @@ func TestWindowsExecutorAttachBeforeResumeCapturesImmediateGrandchild(t *testing
 					t.Fatal(err)
 				}
 				input, output, rootWait = session.Master, session.Master, session.Wait
+				outputDrained = make(chan struct{})
+				go func() {
+					defer close(outputDrained)
+					_, _ = io.Copy(io.Discard, output)
+				}()
 			} else {
 				stdin, err := root.StdinPipe()
 				if err != nil {
@@ -771,6 +778,9 @@ func TestWindowsExecutorAttachBeforeResumeCapturesImmediateGrandchild(t *testing
 				if session != nil {
 					_ = session.Master.Close()
 				}
+				if outputDrained != nil {
+					<-outputDrained
+				}
 				_ = stopDirectProcess(root.Process)
 				_ = rootWait()
 			})
@@ -795,6 +805,9 @@ func TestWindowsExecutorAttachBeforeResumeCapturesImmediateGrandchild(t *testing
 			}
 			if err := rootWait(); err != nil {
 				t.Fatal(err)
+			}
+			if outputDrained != nil {
+				<-outputDrained
 			}
 			if state, err := queryOwnedJob(executor.identity.JobName); state != ownedJobAlive || err != nil {
 				t.Fatalf("immediate grandchild escaped the Job before parent exit: state=%v err=%v", state, err)

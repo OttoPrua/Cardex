@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -90,13 +91,14 @@ func TestReconcileWindowsNativeOwnedJobSurvivesRecycledLeaderPID(t *testing.T) {
 	const attemptID = "att-win-native-job-recycled"
 	home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC().Add(-time.Minute))
 	root, input, output := startWindowsJobParent(t)
-	if err := persistExecutorGroup(dir, root.Process.Pid); err != nil {
+	executor, err := persistExecutorGroup(dir, root.Process.Pid)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, owned := lookupTrackedExecutor(root.Process.Pid)
+	owned := executor.identity
 	t.Cleanup(func() {
 		_, _ = terminateOwnedJob(owned.JobName)
-		forgetTrackedExecutor(owned.PID, owned)
+		executor.release()
 	})
 	childPID := spawnWindowsJobChild(t, input, output)
 	if err := input.Close(); err != nil {
@@ -187,8 +189,8 @@ func TestWindowsJobAttachFailureDoesNotConfirmGroupExit(t *testing.T) {
 		return "", nil, errors.New("injected job attach failure")
 	}
 	t.Cleanup(func() { attachExecutorJob = prev })
-	err := persistExecutorGroup(dir, root.Process.Pid)
-	if !errors.Is(err, errExecutorJobUnconfirmed) || !abortExecutorStart(dir, root.Process, err) {
+	executor, err := persistExecutorGroup(dir, root.Process.Pid)
+	if !errors.Is(err, errExecutorJobUnconfirmed) || !executor.abortStart(root.Process, err) {
 		t.Fatalf("attach failure did not hold the attempt: %v", err)
 	}
 	_ = root.Wait()
@@ -214,4 +216,112 @@ func TestWindowsJobAttachFailureDoesNotConfirmGroupExit(t *testing.T) {
 		t.Fatalf("unattached descendant lost custody: attempt=%+v err=%v", attempt, err)
 	}
 	assertResourcesPreserved(t, markers)
+}
+
+func TestWindowsPTYGoalStopsOwnedJobAfterLeaderExit(t *testing.T) {
+	root, input, output := startWindowsJobParent(t)
+	executor, err := persistExecutorGroup(t.TempDir(), root.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = terminateOwnedJob(executor.identity.JobName)
+		executor.release()
+	})
+	childPID := spawnWindowsJobChild(t, input, output)
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := queryOwnedJob(executor.identity.JobName); state != ownedJobAlive || err != nil {
+		t.Fatalf("expected an active orphan before goal shutdown: state=%v err=%v", state, err)
+	}
+	other := startProcIdentitySleeper(t)
+	otherID, err := captureProcessIdentity(other.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevRead := readProcessStartID
+	readProcessStartID = func(pid int) (string, error) {
+		if pid == root.Process.Pid {
+			return otherID.StartID, nil
+		}
+		return osProcessStartID(pid)
+	}
+	t.Cleanup(func() { readProcessStartID = prevRead })
+	assertNoWindowsPIDTermination(t)
+
+	stop, killed, fired := executor.arm(context.Background(), root.Process.Pid, postKillWaitBound, nil)
+	defer stop()
+	executor.stopPTYGoal(root.Process.Pid)
+	result := executor.waitCopy(nil, stop, killed, root.Process.Pid)
+	if fired.Load() || result.unreapedGroup || processAlive(childPID) || !processAlive(other.pid) {
+		t.Fatalf("goal shutdown did not stop only the owned descendants: %+v", result)
+	}
+	assertWindowsJobReleased(t, executor.identity.JobName)
+}
+
+func TestWindowsExecutorStartAbortTerminatesAndReleasesOwnedJob(t *testing.T) {
+	for _, blockedFile := range []string{executorIdentityName, executorGroupName} {
+		t.Run(blockedFile, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, blockedFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			root, input, output := startWindowsJobParent(t)
+			var childPID int
+			previousAttach := attachExecutorJob
+			attachExecutorJob = func(id processIdentity) (string, func(), error) {
+				name, release, err := previousAttach(id)
+				if err == nil {
+					t.Cleanup(func() {
+						_, _ = terminateOwnedJob(name)
+						release()
+					})
+					childPID = spawnWindowsJobChild(t, input, output)
+				}
+				return name, release, err
+			}
+			t.Cleanup(func() { attachExecutorJob = previousAttach })
+			assertNoWindowsPIDTermination(t)
+
+			executor, err := persistExecutorGroup(dir, root.Process.Pid)
+			if err == nil || executor.identity == nil || executor.identity.JobName == "" || childPID <= 1 {
+				t.Fatalf("expected persistence failure after attaching root and descendant: %v", err)
+			}
+			if executor.abortStart(root.Process, err) {
+				t.Fatal("could not confirm exit of the owned Job")
+			}
+			_ = root.Wait()
+			if processAlive(childPID) {
+				t.Fatal("owned Job descendant survived start abort")
+			}
+			assertWindowsJobReleased(t, executor.identity.JobName)
+		})
+	}
+}
+
+func assertNoWindowsPIDTermination(t *testing.T) {
+	t.Helper()
+	previous := signalKill
+	signalKill = func(pid int, sig syscall.Signal) error {
+		if sig != 0 {
+			t.Errorf("unexpected numeric Windows signal %d to %d", sig, pid)
+			return syscall.EPERM
+		}
+		return previous(pid, sig)
+	}
+	t.Cleanup(func() { signalKill = previous })
+}
+
+func assertWindowsJobReleased(t *testing.T, name string) {
+	t.Helper()
+	jobsMu.Lock()
+	_, retained := namedJobs[name]
+	jobsMu.Unlock()
+	if retained {
+		t.Fatalf("owned Job %q handle was retained", name)
+	}
 }

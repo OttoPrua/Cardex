@@ -95,22 +95,14 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 			case executorRecycled:
 				// Original executor and its process group are gone; PID is held
 				// by an unrelated process. Record refusal without signaling it.
-				appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
-					"pgid":       pgid,
-					"reason":     execReason,
-					"diagnostic": execDiag,
-				})
+				recordReconcileKillRefusal(ctx, db, a.ID, pgid, execReason, execDiag)
 			case executorUnverifiable:
 				// Cannot confirm executor exited (corrupt/unreadable/missing
 				// identity on a non-legacy attempt, or OS query error such as
 				// EPERM). Refuse raw kill and preserve running record, browser,
 				// and scratch.
 				if deadlineReached(dir, a.StartedAt, now) {
-					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
-						"pgid":       pgid,
-						"reason":     execReason,
-						"diagnostic": execDiag,
-					})
+					recordReconcileKillRefusal(ctx, db, a.ID, pgid, execReason, execDiag)
 				}
 				continue
 			case executorAlive:
@@ -124,17 +116,9 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 						continue
 					}
 				case killRefusedRecycled:
-					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
-						"pgid":       pgid,
-						"reason":     res.reason,
-						"diagnostic": res.diagnostic,
-					})
+					recordReconcileKillRefusal(ctx, db, a.ID, pgid, res.reason, res.diagnostic)
 				case killRefusedUnverifiable:
-					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
-						"pgid":       pgid,
-						"reason":     res.reason,
-						"diagnostic": res.diagnostic,
-					})
+					recordReconcileKillRefusal(ctx, db, a.ID, pgid, res.reason, res.diagnostic)
 					continue
 				}
 			}
@@ -158,6 +142,31 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 		}
 	}
 	return first
+}
+
+func recordReconcileKillRefusal(ctx context.Context, db *store.Store, attemptID string, pgid int, reason, diagnostic string) {
+	const kind = "deadline_kill_refused"
+	// Serialize the lookup and insert across scheduler processes.
+	_ = db.WithWriteTx(ctx, func(ctx context.Context) error {
+		events, err := db.ListEventsLookup(ctx, store.EventLookup{
+			Entity: "attempt:" + attemptID,
+			Types:  []string{kind},
+		})
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			var previous struct {
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal(event.Data, &previous) == nil && previous.Reason == reason {
+				return nil
+			}
+		}
+		return insertEvent(ctx, db, attemptID, kind, map[string]any{
+			"pgid": pgid, "reason": reason, "diagnostic": diagnostic,
+		})
+	})
 }
 
 func sameReconcileClaim(observed, current model.Attempt) bool {
@@ -430,6 +439,9 @@ func executorGroupAlive(attemptDir string) (int, executorGroupState, string, str
 func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, loadState identityLoadState, loadDiag string) (executorGroupState, string, string, bool) {
 	switch loadState {
 	case identityFileMissing:
+		if _, err := os.Stat(filepath.Join(attemptDir, executorStartUnconfirmedName)); !errors.Is(err, os.ErrNotExist) {
+			return executorUnverifiable, "identity_missing", "executor start aborted without confirmed group exit", false
+		}
 		if pgid <= 1 {
 			return executorGone, "", "", false
 		}

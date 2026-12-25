@@ -49,88 +49,30 @@ type trackedExecutor struct {
 }
 
 var (
-	trackedExecutorsMu sync.Mutex
-	trackedExecutors   = map[int]trackedExecutor{}
-)
-
-func trackExecutor(pgid int, dir string, id *processIdentity) {
-	trackExecutorWithRelease(pgid, dir, id, nil)
-}
-
-func trackExecutorWithRelease(pgid int, dir string, id *processIdentity, release func()) {
-	if pgid <= 1 {
-		return
-	}
-	var copyID *processIdentity
-	if id != nil {
-		v := *id
-		copyID = &v
-	}
-	trackedExecutorsMu.Lock()
-	trackedExecutors[pgid] = trackedExecutor{dir: dir, identity: copyID, release: release}
-	trackedExecutorsMu.Unlock()
-}
-
-func lookupTrackedExecutor(pgid int) (string, *processIdentity) {
-	if pgid <= 1 {
-		return "", nil
-	}
-	trackedExecutorsMu.Lock()
-	entry, ok := trackedExecutors[pgid]
-	trackedExecutorsMu.Unlock()
-	if !ok {
-		return "", nil
-	}
-	var copyID *processIdentity
-	if entry.identity != nil {
-		v := *entry.identity
-		copyID = &v
-	}
-	return entry.dir, copyID
-}
-
-func forgetTrackedExecutor(pgid int, id *processIdentity) {
-	if pgid <= 1 {
-		return
-	}
-	var release func()
-	trackedExecutorsMu.Lock()
-	if cur, ok := trackedExecutors[pgid]; ok {
-		same := (cur.identity == nil && id == nil) ||
-			(cur.identity != nil && id != nil && *cur.identity == *id)
-		if same {
-			release = cur.release
-			delete(trackedExecutors, pgid)
-		}
-	}
-	trackedExecutorsMu.Unlock()
-	if release != nil {
-		release()
-	}
-}
-
-var (
 	errExecutorJobUnconfirmed = errors.New("executor group ownership unconfirmed")
 	attachExecutorJob         = joinGroupWithIdentity
 )
 
-func persistExecutorGroup(attemptDir string, pgid int) error {
-	// Capture and durably persist OS process start identities BEFORE
-	// publishing executor.pgid (without altering executor.pgid's integer
-	// format or SQLite schema v20). If capturing the new executor's identity
-	// fails, abort without writing a bare executor.pgid so deadline/reconcile
-	// never fall back to raw numeric PID signals for a new attempt.
+const executorStartUnconfirmedName = "executor-start-unconfirmed"
+
+// The launcher owns this executor record through abort or wait. Concurrent
+// attempts can hold records for different instances of the same numeric PID.
+func persistExecutorGroup(attemptDir string, pgid int) (trackedExecutor, error) {
+	executor := trackedExecutor{dir: attemptDir}
 	execID, err := captureProcessIdentity(pgid)
 	if err != nil {
-		return fmt.Errorf("capture executor process identity for pid %d: %w", pgid, err)
+		return executor, fmt.Errorf("capture executor process identity for pid %d: %w", pgid, err)
 	}
+	executor.identity = &execID
 	if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
-		return err
+		return executor, err
 	}
+
 	// Keep the executor identity even when job attachment fails. Its
 	// presence lets recovery hold resources after the root process exits.
 	jobName, releaseJob, jobErr := attachExecutorJob(execID)
 	execID.JobName = jobName
+	executor.release = releaseJob
 	if jobErr == nil {
 		jobErr = executorJobIdentityError(execID)
 	}
@@ -138,35 +80,46 @@ func persistExecutorGroup(attemptDir string, pgid int) error {
 		jobErr = fmt.Errorf("%w: attach executor %d to Windows job: %v", errExecutorJobUnconfirmed, pgid, jobErr)
 	}
 	if err := persistProcessIdentityFile(filepath.Join(attemptDir, executorIdentityName), execID); err != nil {
-		if releaseJob != nil {
-			releaseJob()
-		}
-		return errors.Join(jobErr, err)
+		return executor, errors.Join(jobErr, err)
 	}
-	if err := persistGroupFile(filepath.Join(attemptDir, executorGroupName), pgid); err != nil {
-		if execID.JobName != "" {
-			return errors.Join(errExecutorJobUnconfirmed, err)
-		}
-		if releaseJob != nil {
-			releaseJob()
-		}
-		return errors.Join(jobErr, err)
-	}
-	if jobErr != nil {
-		return jobErr
-	}
-	trackExecutorWithRelease(pgid, attemptDir, &execID, releaseJob)
-	return nil
+	// Publish the legacy integer file only after the identity is durable.
+	return executor, errors.Join(jobErr, persistGroupFile(filepath.Join(attemptDir, executorGroupName), pgid))
 }
 
-func abortExecutorStart(attemptDir string, process *os.Process, cause error) (groupUnconfirmed bool) {
-	if errors.Is(cause, errExecutorJobUnconfirmed) {
-		_ = stopDirectProcess(process)
-		recordDeadlineKillRefusal(attemptDir, process.Pid, cause.Error())
-		return true
+func (e trackedExecutor) abortStart(process *os.Process, cause error) (groupUnconfirmed bool) {
+	pid := process.Pid
+	res := killGroupWithIdentity(pid, e.identity, false, true)
+	if (res.outcome == killCompleted || res.outcome == killRefusedRecycled) &&
+		waitGroupGoneVerified(pid, e.identity, postKillWaitBound) {
+		if e.release != nil {
+			e.release()
+		}
+		return false
 	}
-	killGroup(process.Pid)
-	return false
+	// The original process handle can stop the direct child even when the
+	// process tree cannot be identified. It proves nothing about descendants.
+	_ = stopDirectProcess(process)
+	if res.diagnostic == "" {
+		res.diagnostic = "executor group exit could not be confirmed"
+	}
+	diag := fmt.Sprintf("%v: %s", cause, res.diagnostic)
+	// A failure before identity publication must not look like a never-started
+	// executor after this host exits. A valid on-disk identity can still be
+	// used by reconcile to establish group ownership.
+	if err := os.WriteFile(filepath.Join(e.dir, executorStartUnconfirmedName), []byte(diag+"\n"), 0o644); err != nil {
+		diag += fmt.Sprintf("; could not record unconfirmed executor start: %v", err)
+	}
+	recordDeadlineKillRefusal(e.dir, pid, diag)
+	return true
+}
+
+func (e trackedExecutor) stopPTYGoal(pid int) {
+	// Windows routes this through the recorded Job, which owns descendants
+	// even after the ConPTY root exits. An unreaped Unix child pins the PGID.
+	res := signalExecutorWithIdentity(pid, e.identity, false, true, syscall.SIGTERM)
+	if res.outcome != killCompleted {
+		recordDeadlineKillRefusal(e.dir, pid, res.diagnostic)
+	}
 }
 
 func persistGroupFile(path string, pgid int) error {
@@ -210,16 +163,9 @@ func processGroupAlive(pgid int) bool {
 // Stop cancels the timer without killing, and only after the process group
 // is gone. The killed channel closes after the group has been signalled.
 // Closing or redirecting the output pipe must not call stop.
-func armGroup(ctx context.Context, pgid int, limit time.Duration, release func()) (stop func(), killed <-chan struct{}, fired *atomic.Bool) {
-	dir, recorded := lookupTrackedExecutor(pgid)
-	if recorded == nil && pgid > 1 {
-		if id, err := captureProcessIdentity(pgid); err == nil {
-			recorded = &id
-			trackExecutor(pgid, dir, recorded)
-		}
-	}
-	return armGroupWithIdentity(ctx, pgid, recorded, limit, release, func(diag string) {
-		recordDeadlineKillRefusal(dir, pgid, diag)
+func (e trackedExecutor) arm(ctx context.Context, pgid int, limit time.Duration, release func()) (stop func(), killed <-chan struct{}, fired *atomic.Bool) {
+	return armGroupWithIdentity(ctx, pgid, e.identity, limit, release, func(diag string) {
+		recordDeadlineKillRefusal(e.dir, pgid, diag)
 	})
 }
 
@@ -303,10 +249,11 @@ type waitCopyResult struct {
 // pgid is gone. A closed pipe is not the end of the process group. Once the
 // group has been killed, both waits are bounded so a stuck descendant cannot
 // hold the attempt forever.
-func waitCopy(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int) waitCopyResult {
-	_, recorded := lookupTrackedExecutor(pgid)
-	defer forgetTrackedExecutor(pgid, recorded)
-	return waitCopyBounded(copied, stop, killed, pgid, postKillWaitBound, makeGroupAliveCheck(recorded))
+func (e trackedExecutor) waitCopy(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int) waitCopyResult {
+	if e.release != nil {
+		defer e.release()
+	}
+	return waitCopyBounded(copied, stop, killed, pgid, postKillWaitBound, makeGroupAliveCheck(e.identity))
 }
 
 func waitCopyBounded(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int, bound time.Duration, alive func(int) bool) (result waitCopyResult) {
@@ -514,6 +461,10 @@ func killGroupVerified(pid int, recorded *processIdentity, allowLegacy bool) kil
 // drain and waits for the deadline goroutine to stop before reaping Unix
 // children. Holding the child keeps its PID and same-numbered PGID reserved.
 func killGroupWithIdentity(pid int, recorded *processIdentity, allowLegacy, childUnreaped bool) killVerificationResult {
+	return signalExecutorWithIdentity(pid, recorded, allowLegacy, childUnreaped, syscall.SIGKILL)
+}
+
+func signalExecutorWithIdentity(pid int, recorded *processIdentity, allowLegacy, childUnreaped bool, sig syscall.Signal) killVerificationResult {
 	if pid <= 1 {
 		return killVerificationResult{outcome: killCompleted}
 	}
@@ -578,7 +529,7 @@ func killGroupWithIdentity(pid int, recorded *processIdentity, allowLegacy, chil
 			beforeVerifiedGroupSignal(pid)
 		}
 		if handle != nil {
-			gStatus, gCurID, gErr := handle.SignalGroupVerified(syscall.SIGKILL)
+			gStatus, gCurID, gErr := handle.SignalGroupVerified(sig)
 			switch gStatus {
 			case groupKillSent:
 				return killVerificationResult{outcome: killCompleted}
@@ -629,8 +580,11 @@ func killGroupWithIdentity(pid int, recorded *processIdentity, allowLegacy, chil
 			// The launch contract reserves both IDs until Wait. Signal both
 			// so descendants in the original group and a leader that moved
 			// out of it are covered.
-			groupErr := SignalGroup(pid, syscall.SIGKILL)
-			leaderErr := SignalProcess(pid, syscall.SIGKILL)
+			groupErr := SignalGroup(pid, sig)
+			var leaderErr error
+			if sig == syscall.SIGKILL || cState == groupConfirmLeaderLeftGroup {
+				leaderErr = SignalProcess(pid, sig)
+			}
 			if errors.Is(groupErr, syscall.ESRCH) {
 				groupErr = nil
 			}

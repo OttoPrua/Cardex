@@ -382,7 +382,7 @@ func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 	// Capture failure for a new executor must fail BEFORE publishing executor.pgid.
 	prevRead := readProcessStartID
 	readProcessStartID = func(int) (string, error) { return "", errors.New("injected capture error") }
-	err := persistExecutorGroup(dir, 54321)
+	_, err := persistExecutorGroup(dir, 54321)
 	readProcessStartID = prevRead
 	if err == nil {
 		t.Fatal("persistExecutorGroup succeeded despite identity capture failure")
@@ -395,13 +395,13 @@ func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 	}
 
 	child := startProcIdentitySleeper(t)
-	if err := persistExecutorGroup(dir, child.pid); err != nil {
+	executor, err := persistExecutorGroup(dir, child.pid)
+	if err != nil {
 		t.Fatalf("persistExecutorGroup: %v", err)
 	}
 	t.Cleanup(func() {
 		child.kill()
-		_, rec := lookupTrackedExecutor(child.pid)
-		forgetTrackedExecutor(child.pid, rec)
+		executor.release()
 	})
 
 	// executor.pgid must remain a plain integer for existing readers.
@@ -425,6 +425,57 @@ func TestProcessIdentityFilePersistenceAndPersistExecutorGroup(t *testing.T) {
 	hostRec, state, _ := loadRecordedIdentity(filepath.Join(dir, hostIdentityName), os.Getpid())
 	if state != identityFileValid || hostRec == nil || hostRec.StartID == "" {
 		t.Fatalf("host.identity missing or invalid: (%+v, %v)", hostRec, state)
+	}
+}
+
+func TestExecutorStartCaptureFailureHoldsResources(t *testing.T) {
+	ctx := context.Background()
+	const attemptID = "att-exec-start-unconfirmed"
+	home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC().Add(-time.Minute))
+	markers := seedAttemptResources(t, home, attemptID, dir)
+	if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("1ms\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	child := startProcIdentitySleeper(t)
+	previousRead := readProcessStartID
+	readProcessStartID = func(int) (string, error) { return "", syscall.EPERM }
+	t.Cleanup(func() { readProcessStartID = previousRead })
+
+	previousSignal := signalKill
+	var signals int
+	signalKill = func(pid int, sig syscall.Signal) error {
+		if sig != 0 {
+			signals++
+			return syscall.EPERM
+		}
+		return previousSignal(pid, sig)
+	}
+	t.Cleanup(func() { signalKill = previousSignal })
+
+	executor, err := persistExecutorGroup(dir, child.pid)
+	if err == nil || !executor.abortStart(child.proc, err) {
+		t.Fatalf("capture failure did not preserve group custody: %v", err)
+	}
+	select {
+	case <-child.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("direct child was not stopped")
+	}
+	// Repeated scheduler passes must keep the attempt open and log one
+	// event for this reason across passes.
+	for i := 0; i < 3; i++ {
+		if err := ReconcileWithStore(ctx, db, home); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempt, err := db.GetAttempt(ctx, attemptID)
+	if err != nil || !LiveHost(attempt) || signals != 0 {
+		t.Fatalf("lost custody or sent a numeric signal: attempt=%+v signals=%d err=%v", attempt, signals, err)
+	}
+	assertResourcesPreserved(t, markers)
+	events, err := db.ListEventsLookup(ctx, store.EventLookup{Entity: "attempt:" + attemptID, Types: []string{"deadline_kill_refused"}})
+	if err != nil || len(events) != 1 || !strings.Contains(string(events[0].Data), "identity_missing") {
+		t.Fatalf("want one identity_missing refusal: events=%+v err=%v", events, err)
 	}
 }
 
@@ -1084,13 +1135,14 @@ func TestReconcileMatchingIdentityKeepsLiveAndReapsExpiredExecutor(t *testing.T)
 		if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("2h\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := persistExecutorGroup(dir, execProc.pid); err != nil {
+		executor, err := persistExecutorGroup(dir, execProc.pid)
+		if err != nil {
 			t.Fatal(err)
 		}
-		_, execID := lookupTrackedExecutor(execProc.pid)
+		execID := executor.identity
 		defer func() {
 			execProc.kill()
-			forgetTrackedExecutor(execProc.pid, execID)
+			executor.release()
 		}()
 
 		// Before deadline: matching executor must remain alive and attempt open.
@@ -1151,13 +1203,13 @@ func TestReconcileExecutorIdentityBeforePGIDPublication(t *testing.T) {
 	target := startProcIdentitySleeper(t)
 	const attemptID = "att-unpublished-executor-pgid"
 	home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC())
-	if err := persistExecutorGroup(dir, target.pid); err != nil {
+	executor, err := persistExecutorGroup(dir, target.pid)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, identity := lookupTrackedExecutor(target.pid)
 	defer func() {
 		target.kill()
-		forgetTrackedExecutor(target.pid, identity)
+		executor.release()
 	}()
 	if err := os.Remove(filepath.Join(dir, executorGroupName)); err != nil {
 		t.Fatal(err)
@@ -1246,14 +1298,13 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 				_ = stopDirectProcess(target.Process)
 				_ = target.Wait()
 			}
-			_, rec := lookupTrackedExecutor(pid)
-			forgetTrackedExecutor(pid, rec)
 		}()
-		if err := persistExecutorGroup(t.TempDir(), pid); err != nil {
+		executor, err := persistExecutorGroup(t.TempDir(), pid)
+		if err != nil {
 			t.Fatal(err)
 		}
 
-		stop, killed, fired := armGroup(context.Background(), pid, 20*time.Millisecond, nil)
+		stop, killed, fired := executor.arm(context.Background(), pid, 20*time.Millisecond, nil)
 		defer stop()
 
 		select {
@@ -1267,12 +1318,13 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		if err := target.Wait(); err == nil {
 			t.Fatal("executor exited without deadline termination")
 		}
-		if !waitGroupGone(pid, 3*time.Second) {
+		if !waitGroupGoneVerified(pid, executor.identity, 3*time.Second) {
 			t.Fatal("matching executor group still alive after deadline")
 		}
+		executor.release()
 	})
 
-	t.Run("armGroup with capture failure refuses bare PID kill", func(t *testing.T) {
+	t.Run("armGroup without identity refuses bare PID kill", func(t *testing.T) {
 		unrelated := startProcIdentitySleeper(t)
 		pid := unrelated.pid
 
@@ -1290,7 +1342,7 @@ func TestDeadlineVerificationRefusesRecycledAndPermitsMatching(t *testing.T) {
 		}
 		t.Cleanup(func() { signalKill = prevKill })
 
-		stop, killed, fired := armGroup(context.Background(), pid, 20*time.Millisecond, nil)
+		stop, killed, fired := (trackedExecutor{}).arm(context.Background(), pid, 20*time.Millisecond, nil)
 		defer stop()
 
 		select {

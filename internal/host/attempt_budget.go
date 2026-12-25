@@ -149,8 +149,9 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 		return stop("strict synthetic executor did not start", true)
 	}
 	pid := cmd.Process.Pid
-	if err := persistExecutorGroup(attemptDir, pid); err != nil {
-		groupUnconfirmed := abortExecutorStart(attemptDir, cmd.Process, err)
+	executor, err := persistExecutorGroup(attemptDir, pid)
+	if err != nil {
+		groupUnconfirmed := executor.abortStart(cmd.Process, err)
 		_ = cmd.Wait()
 		if groupUnconfirmed {
 			return err
@@ -160,7 +161,7 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 	execCtx, cancelExec := context.WithCancel(ctx)
 	defer cancelExec()
 	go watchCardCanceled(execCtx, db, card.ID, a.ID, cancelExec)
-	disarm, killed, fired := armGroup(execCtx, pid, limit, func() {
+	disarm, killed, fired := executor.arm(execCtx, pid, limit, func() {
 		_ = stdin.Close()
 		_ = stdout.Close()
 	})
@@ -213,9 +214,8 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 			break
 		}
 	}
-	_, executorID := lookupTrackedExecutor(pid)
 	terminate := func() {
-		if res := killGroupWithIdentity(pid, executorID, false, true); res.outcome != killCompleted {
+		if res := killGroupWithIdentity(pid, executor.identity, false, true); res.outcome != killCompleted {
 			recordDeadlineKillRefusal(attemptDir, pid, res.diagnostic)
 		}
 	}
@@ -229,7 +229,7 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 		terminate()
 	}
 	waitErr, _ := osWaitExecutor(cmd.Wait, pid, func() waitCopyResult {
-		return waitCopy(nil, disarm, killed, pid)
+		return executor.waitCopy(nil, disarm, killed, pid)
 	})
 	if reason == "" && (waitErr != nil || fired.Load() || execCtx.Err() != nil) {
 		reason = "strict synthetic executor did not finish cleanly"

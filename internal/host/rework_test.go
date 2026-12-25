@@ -1,7 +1,6 @@
 package host_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -639,9 +638,14 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 		"CARDEX_REEXEC_HOME="+home,
 		"CARDEX_REEXEC_ATTEMPT="+id,
 	)
-	var logs bytes.Buffer
-	cmd.Stdout = &logs
-	cmd.Stderr = &logs
+	logPath := filepath.Join(t.TempDir(), "host.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logFile.Close() })
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -653,8 +657,8 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 			_ = host.SignalGroup(pgid, syscall.SIGKILL)
 		}
 		if !waited && cmd.Process != nil {
-			_ = host.SignalProcess(cmd.Process.Pid, syscall.SIGKILL)
-			_, _ = cmd.Process.Wait()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 		}
 	})
 	deadline := time.Now().Add(8 * time.Second)
@@ -670,7 +674,8 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if pgid <= 1 || !groupAlive(pgid) {
-		t.Fatalf("executor group did not start: %s", logs.String())
+		logs, readErr := os.ReadFile(logPath)
+		t.Fatalf("executor group did not start: %s (read error: %v)", logs, readErr)
 	}
 	if err := host.SignalProcess(hostPID, syscall.SIGKILL); err != nil {
 		t.Fatal(err)

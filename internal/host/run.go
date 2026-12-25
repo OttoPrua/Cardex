@@ -698,8 +698,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			return failStart(ctx, db, &attempt, err)
 		}
 		pid = session.Cmd.Process.Pid
-		if err := persistExecutorGroup(attemptDir, pid); err != nil {
-			groupUnconfirmed = abortExecutorStart(attemptDir, session.Cmd.Process, err)
+		executor, err := persistExecutorGroup(attemptDir, pid)
+		if err != nil {
+			groupUnconfirmed = executor.abortStart(session.Cmd.Process, err)
 			_ = session.Master.Close()
 			_ = session.Wait()
 			if groupUnconfirmed {
@@ -742,7 +743,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		var stop func()
 		var killed <-chan struct{}
-		stop, killed, fired = armGroup(execCtx, pid, limit, release)
+		stop, killed, fired = executor.arm(execCtx, pid, limit, release)
 		driveErr = r.Drive(ctx, struct {
 			io.Reader
 			io.Writer
@@ -753,14 +754,11 @@ func run(ctx context.Context, home, attemptID string) error {
 			goalStatus = goalTerminalStatus(driveErr)
 		}
 		if goalStatus != "" || (goalMode && errors.Is(driveErr, runner.ErrGoalStartFailed)) {
-			// A delivered SIGTERM is not the group exiting. The deadline stays
-			// armed and killGroup is what reaps a group that ignores it.
-			if pid > 1 {
-				_ = SignalGroup(pid, syscall.SIGTERM)
-			}
+			// Keep the deadline armed until the verified group has exited.
+			executor.stopPTYGoal(pid)
 		}
 		waitErr, copyResult = osWaitExecutor(session.Wait, pid, func() waitCopyResult {
-			return waitCopy(copied, stop, killed, pid)
+			return executor.waitCopy(copied, stop, killed, pid)
 		})
 		_ = session.Master.Close()
 	} else {
@@ -778,8 +776,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			return failStart(ctx, db, &attempt, err)
 		}
 		pid = wrapped.Process.Pid
-		if err := persistExecutorGroup(attemptDir, pid); err != nil {
-			groupUnconfirmed = abortExecutorStart(attemptDir, wrapped.Process, err)
+		executor, err := persistExecutorGroup(attemptDir, pid)
+		if err != nil {
+			groupUnconfirmed = executor.abortStart(wrapped.Process, err)
 			_ = wrapped.Wait()
 			closePipe(logWrite, logRead)
 			if groupUnconfirmed {
@@ -799,9 +798,9 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		var stop func()
 		var killed <-chan struct{}
-		stop, killed, fired = armGroup(execCtx, pid, limit, release)
+		stop, killed, fired = executor.arm(execCtx, pid, limit, release)
 		waitErr, copyResult = osWaitExecutor(wrapped.Wait, pid, func() waitCopyResult {
-			return waitCopy(copied, stop, killed, pid)
+			return executor.waitCopy(copied, stop, killed, pid)
 		})
 		if logRead != nil {
 			_ = logRead.Close()

@@ -22,6 +22,47 @@ import (
 
 const windowsJobParentEnv = "CARDEX_TEST_JOB_PARENT"
 
+func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
+	child := startProcIdentitySleeper(t)
+	current, err := captureProcessIdentity(child.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.OpenProcess(windows.WRITE_DAC, false, uint32(child.pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = windows.CloseHandle(h) })
+	// Allow querying this process and explicitly deny PROCESS_TERMINATE.
+	// Cleanup still owns the handle obtained at process creation.
+	sd, err := windows.SecurityDescriptorFromString("D:(D;;0x0001;;;WD)(A;;0x1000;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if terminate, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(child.pid)); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if err == nil {
+			_ = windows.CloseHandle(terminate)
+		}
+		t.Fatalf("opening child for termination: want access denied, got %v", err)
+	}
+	stale := current
+	stale.StartID = "windows:1"
+	bound, status, got, err := osBindVerifiedProcess(stale)
+	if bound != nil {
+		defer bound.Close()
+	}
+	if bound != nil || status != identityMismatch || got != current.StartID || err != nil {
+		t.Fatalf("checking stale identity: handle=%v status=%v identity=%q err=%v", bound, status, got, err)
+	}
+}
+
 func TestWindowsJobParentHelper(t *testing.T) {
 	if os.Getenv(windowsJobParentEnv) != "1" {
 		return
@@ -77,6 +118,12 @@ func spawnWindowsJobChild(t *testing.T, input io.Writer, output io.Reader) int {
 	if _, err := fmt.Fscan(output, &pid); err != nil || pid <= 1 {
 		t.Fatalf("could not read child PID: %d, %v", pid, err)
 	}
+	ownWindowsJobTestChild(t, pid)
+	return pid
+}
+
+func ownWindowsJobTestChild(t *testing.T, pid int) {
+	t.Helper()
 	child, err := os.FindProcess(pid)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +132,95 @@ func spawnWindowsJobChild(t *testing.T, input io.Writer, output io.Reader) int {
 		_ = stopDirectProcess(child)
 		_ = child.Release()
 	})
-	return pid
+}
+
+func TestWindowsJobHostHelper(t *testing.T) {
+	if os.Getenv("CARDEX_TEST_JOB_HOST") != "1" {
+		return
+	}
+	commands := bufio.NewReader(os.Stdin)
+	path, err := commands.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, input, output := startWindowsJobParent(t)
+	executor, err := persistExecutorGroup(strings.TrimSuffix(path, "\n"), root.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(executor.release)
+	childPID := spawnWindowsJobChild(t, input, output)
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(os.Stdout, childPID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := commands.ReadByte(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate host loss after the parent test has a cleanup handle for the
+	// descendant. The OS closes this host's Job handle as part of its exit.
+	os.Exit(0)
+}
+
+func TestReconcileWindowsHostExitPreservesLiveDescendant(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWindowsJobHostHelper$")
+	cmd.Env = append(os.Environ(), "CARDEX_TEST_JOB_HOST=1")
+	cmd.Stderr = os.Stderr
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = input.Close()
+		if cmd.ProcessState == nil {
+			_ = cmd.Wait()
+		}
+	})
+	const attemptID = "att-win-host-exit"
+	home, db, dir := seedProcIdentityAttempt(t, attemptID, cmd.Process.Pid, time.Now().UTC().Add(-time.Minute))
+	markers := seedAttemptResources(t, home, attemptID, dir)
+	if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("2h\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(input, dir); err != nil {
+		t.Fatal(err)
+	}
+	var childPID int
+	if _, err := fmt.Fscan(bufio.NewReader(output), &childPID); err != nil || childPID <= 1 {
+		t.Fatalf("could not read descendant PID: %d, %v", childPID, err)
+	}
+	ownWindowsJobTestChild(t, childPID)
+	if _, err := input.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if state, diag := hostProcessAlive(dir, cmd.Process.Pid); state != hostExited && state != hostRecycled {
+		t.Fatalf("lost host was not recognized as exited: state=%v diagnostic=%q", state, diag)
+	}
+	if err := ReconcileWithStore(ctx, db, home); err != nil {
+		t.Fatal(err)
+	}
+	a, err := db.GetAttempt(ctx, attemptID)
+	if err != nil || !LiveHost(a) || !a.EndedAt.IsZero() || !processAlive(childPID) {
+		t.Fatalf("reconcile lost custody of the live descendant: attempt=%+v err=%v", a, err)
+	}
+	assertResourcesPreserved(t, markers)
 }
 
 func TestReconcileWindowsMissingJobNamePreservesExecutorTree(t *testing.T) {

@@ -60,7 +60,9 @@ func osBindVerifiedProcess(recorded processIdentity) (verifiedProcessHandle, ide
 	if recorded.PID <= 1 {
 		return nil, identityExited, "", nil
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, uint32(recorded.PID))
+	// The retained process handle is used for identity checks only. Windows
+	// executor termination uses the separately verified Job Object.
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(recorded.PID))
 	if err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return nil, identityExited, "", nil

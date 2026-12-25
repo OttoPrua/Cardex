@@ -87,9 +87,12 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	_, heldChannel, heldModel, held := loop.ReviewHold(card)
 	internal := internalPoolPin(card, events)
 	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
-	poolPolicy, err := r.simulationSubscriptionPolicy(ctx, db, channels, r.now(), cfg)
-	if err != nil {
-		return out, err
+	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
+	if balanceAdmissionOn(poolPolicy) {
+		poolPolicy, err = r.simulationSubscriptionPolicy(ctx, db, channels, r.now(), cfg)
+		if err != nil {
+			return out, err
+		}
 	}
 	balancePolicy, _, err := r.strictBudgetBalanceBypass(ctx, db, card, poolPolicy)
 	if err != nil {
@@ -190,11 +193,16 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse,
 		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
 	}, card, now))
+	const shadowOccupancyUnavailableCoverage = "shadow balance trial unavailable: live occupancy projection failed"
 	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {
 		var err error
 		req.SubscriptionPolicy, err = r.simulationSubscriptionPolicy(ctx, db, channels, now, cfg)
 		if err != nil {
 			return nil, err
+		}
+		if req.SubscriptionPolicy != nil && req.SubscriptionPolicy.BalanceOccupancyUnavailable &&
+			!slices.Contains(out.Coverage, shadowOccupancyUnavailableCoverage) {
+			out.Coverage = append(out.Coverage, shadowOccupancyUnavailableCoverage)
 		}
 		picked, reason, err := route.Select(ctx, req)
 		result := &SimulatedRoute{Route: picked, Reason: reason}
@@ -248,6 +256,11 @@ func (r *Runner) simulationSubscriptionPolicy(ctx context.Context, db *store.Sto
 	}
 	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)
 	if err != nil {
+		if balanceMode(policy) == "shadow" && ctx.Err() == nil {
+			cloned := *policy
+			cloned.BalanceOccupancyUnavailable = true
+			return &cloned, nil
+		}
 		return nil, err
 	}
 	cloned := *policy

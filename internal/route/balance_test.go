@@ -505,6 +505,33 @@ func TestBalanceShadowMatchesActiveWhenAllPoolsExcluded(t *testing.T) {
 	}
 }
 
+func TestBalanceShadowOccupancyUnavailablePreservesBaseline(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	shadow := twoPoolRequest(now, "shadow")
+	shadow.SubscriptionPolicy.BalanceOccupancyUnavailable = true
+
+	off := twoPoolRequest(now, "off")
+	off.SubscriptionPolicy.Balance = nil
+
+	gotShadow, shadowReason, shadowErr := Select(context.Background(), shadow)
+	gotOff, offReason, offErr := Select(context.Background(), off)
+	if shadowErr != nil || offErr != nil {
+		t.Fatalf("select errors shadow=%v off=%v", shadowErr, offErr)
+	}
+	if gotShadow != gotOff || gotShadow.Channel != "alpha" {
+		t.Fatalf("shadow altered baseline route shadow=%+v off=%+v", gotShadow, gotOff)
+	}
+	if !reflect.DeepEqual(shadowReason.Filtered, offReason.Filtered) {
+		t.Fatalf("shadow leaked filtered candidates shadow=%+v off=%+v", shadowReason.Filtered, offReason.Filtered)
+	}
+	bal := shadowReason.Balance
+	if bal == nil || bal.Mode != "shadow" || bal.Applied || bal.Baseline != "alpha/workhorse" ||
+		bal.Chosen != "" || bal.ChosenPool != "" || bal.FallbackReason != "occupancy_unavailable" ||
+		bal.Confidence != "unknown" || len(bal.Pools) != 0 {
+		t.Fatalf("unexpected shadow unavailable balance record: %+v", bal)
+	}
+}
+
 func TestBalanceShadowMatchesOff(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	for i := 0; i < 1000; i++ {

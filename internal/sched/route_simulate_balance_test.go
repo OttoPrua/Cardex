@@ -3,8 +3,11 @@ package sched
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -291,6 +294,85 @@ func TestShadowRouteSimulationAttachesLiveBalanceOccupancy(t *testing.T) {
 				t.Fatalf("shadow pinned simulation path=%s refusals=%+v err=%v", pinnedSim.Path, pinnedSim.PoolRefusals, err)
 			}
 		})
+	}
+}
+
+func TestShadowRouteSimulationSurvivesOccupancyQueryError(t *testing.T) {
+	r, db, obj, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	writeBalanceFixture(t, r, db, obj, *now)
+
+	offSim, err := r.SimulateRoute(ctx, db, "work", "current")
+	if err != nil || offSim.Current == nil {
+		t.Fatalf("off baseline simulation %+v: %v", offSim, err)
+	}
+
+	subscriptionConfig(t, r.Home, `{"balance":{"mode":"shadow","pools":[`+
+		`{"id":"alpha","max_inflight":1,"weight":4,"match":{"channels":["alpha"],"models":["workhorse"]},"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]},`+
+		`{"id":"beta","weight":1,"match":{"channels":["beta"],"models":["sidekick"]},"windows":[{"id":"beta-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}`)
+
+	pinned := model.Card{ID: "manual-pin", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+	if err := db.CreateCard(ctx, &pinned); err != nil {
+		t.Fatal(err)
+	}
+	saved := model.Card{ID: "saved-pin", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + saved.ID, Type: model.EventLaunchFailed,
+		Data: []byte(`{"channel":"alpha","model":"workhorse"}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	injected := errors.New("injected shadow simulate occupancy failure")
+	orig := listBalanceAttempts
+	listBalanceAttempts = func(context.Context, *store.Store, time.Time) ([]store.BalanceAttemptRow, error) {
+		return nil, injected
+	}
+	t.Cleanup(func() { listBalanceAttempts = orig })
+
+	// Fixed-route simulations must still complete and preserve their path.
+	pinnedSim, err := r.SimulateRoute(ctx, db, pinned.ID, "current")
+	if err != nil || pinnedSim.Path != "pinned" || len(pinnedSim.PoolRefusals) != 0 {
+		t.Fatalf("shadow pinned simulation with occupancy error: path=%s refusals=%+v err=%v", pinnedSim.Path, pinnedSim.PoolRefusals, err)
+	}
+	savedSim, err := r.SimulateRoute(ctx, db, saved.ID, "current")
+	if err != nil || savedSim.Path != "saved_route" || len(savedSim.PoolRefusals) != 0 {
+		t.Fatalf("shadow saved_route simulation with occupancy error: path=%s refusals=%+v err=%v", savedSim.Path, savedSim.PoolRefusals, err)
+	}
+
+	// Automatic-route simulations in shadow mode preserve baseline routing and mark the shadow trial unavailable.
+	for _, policyName := range []string{"current", "soft", "full"} {
+		sim, err := r.SimulateRoute(ctx, db, "work", policyName)
+		if err != nil {
+			t.Fatalf("shadow automatic simulation policy=%s failed: %v", policyName, err)
+		}
+		if sim.Path != "automatic" || sim.Current == nil || sim.Current.Error != "" {
+			t.Fatalf("policy=%s simulation %+v", policyName, sim)
+		}
+		if sim.Current.Route != offSim.Current.Route {
+			t.Fatalf("policy=%s changed baseline route got=%+v want=%+v", policyName, sim.Current.Route, offSim.Current.Route)
+		}
+		bal := sim.Current.Reason.Balance
+		if bal == nil || bal.Mode != "shadow" || bal.Applied || bal.Baseline != "alpha/workhorse" ||
+			bal.Chosen != "" || bal.FallbackReason != "occupancy_unavailable" || bal.Confidence != "unknown" || len(bal.Pools) != 0 {
+			t.Fatalf("policy=%s balance record %+v", policyName, bal)
+		}
+		hasCoverageNote := slices.ContainsFunc(sim.Coverage, func(note string) bool {
+			return strings.Contains(note, "shadow balance trial unavailable")
+		})
+		if !hasCoverageNote {
+			t.Fatalf("policy=%s missing shadow unavailable coverage note: %+v", policyName, sim.Coverage)
+		}
+	}
+
+	// Explicit active balanced comparison still surfaces the occupancy error after preserving current baseline.
+	balSim, err := r.SimulateRoute(ctx, db, "work", "balanced")
+	if !errors.Is(err, injected) {
+		t.Fatalf("balanced simulation err=%v want %v", err, injected)
+	}
+	if balSim.Current == nil || balSim.Current.Route != offSim.Current.Route {
+		t.Fatalf("balanced simulation lost baseline current result: %+v", balSim.Current)
 	}
 }
 

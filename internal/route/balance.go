@@ -24,6 +24,18 @@ func applyBalance(req Request, kept []ranked, reason *model.RouteReason, now tim
 		return kept, nil
 	}
 	baseline := slices.Clone(kept)
+	if policy.Mode == "shadow" && req.SubscriptionPolicy != nil && req.SubscriptionPolicy.BalanceOccupancyUnavailable {
+		reason.Balance = &model.BalanceRecord{
+			Version:        balanceRecordVersion,
+			Mode:           policy.Mode,
+			Applied:        false,
+			AttemptIndex:   req.AttemptIndex,
+			Baseline:       rankedKey(baseline[0]),
+			FallbackReason: "occupancy_unavailable",
+			Confidence:     "unknown",
+		}
+		return baseline, nil
+	}
 	record, chosen, filtered, applied := trialBalance(req, policy, baseline, now)
 	record.Mode = policy.Mode
 	record.AttemptIndex = req.AttemptIndex

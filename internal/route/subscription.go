@@ -46,6 +46,10 @@ type SubscriptionPolicy struct {
 	// PR 2 accepts empty maps and treats missing keys as zero.
 	PoolInFlight map[string]int
 	PoolReserved map[string]map[string]float64
+	// BalanceOccupancyUnavailable records that live occupancy projection failed
+	// in shadow mode, so shadow trials record unavailability instead of
+	// fabricating zero-occupancy choices.
+	BalanceOccupancyUnavailable bool
 }
 
 // BalancePolicy is the parsed opt-in balanced-consumption allowlist.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -27,9 +28,15 @@ const (
 type BalanceOccupancy struct {
 	PoolInFlight map[string]int
 	PoolReserved map[string]map[string]float64
+	Unavailable  bool
 }
 
-var errPoolReservationChanged = errors.New("balance pool concurrency or reserve changed")
+var (
+	errPoolReservationChanged = errors.New("balance pool concurrency or reserve changed")
+	listBalanceAttempts       = func(ctx context.Context, db *store.Store, since time.Time) ([]store.BalanceAttemptRow, error) {
+		return db.ListBalanceAttempts(ctx, since)
+	}
+)
 
 func (o *BalanceOccupancy) ensure() {
 	if o.PoolInFlight == nil {
@@ -154,6 +161,14 @@ func (r *Runner) ensureBalanceOccupancy(ctx context.Context, db *store.Store, ch
 		occ, err = r.projectBalanceOccupancy(ctx, db, channels, attempts, policy, r.now())
 	}
 	if err != nil {
+		if balanceMode(policy) == "shadow" && ctx.Err() == nil {
+			r.noteTickError(ctx, db, "subscription_routing", "", "", fmt.Errorf("shadow balance occupancy unavailable: %w", err))
+			r.balanceOcc = BalanceOccupancy{Unavailable: true}
+			r.balanceOccReady = true
+			return nil
+		}
+		r.balanceOcc = BalanceOccupancy{}
+		r.balanceOccReady = false
 		return err
 	}
 	r.balanceOcc = occ
@@ -166,6 +181,15 @@ func (r *Runner) attachBalanceOccupancy(policy *route.SubscriptionPolicy) *route
 		return policy
 	}
 	cloned := *policy
+	if r.balanceOcc.Unavailable {
+		if balanceMode(policy) == "shadow" {
+			cloned.BalanceOccupancyUnavailable = true
+		}
+		cloned.PoolInFlight = nil
+		cloned.PoolReserved = nil
+		return &cloned
+	}
+	cloned.BalanceOccupancyUnavailable = false
 	cloned.PoolInFlight = maps.Clone(r.balanceOcc.PoolInFlight)
 	cloned.PoolReserved = map[string]map[string]float64{}
 	for pool, windows := range r.balanceOcc.PoolReserved {
@@ -193,7 +217,7 @@ func (r *Runner) projectBalanceOccupancyLiveWithMaxAge(ctx context.Context, db *
 	if maxAge <= 0 {
 		maxAge = reserveMaxAgeOf(settleGraceOf(policy), 0)
 	}
-	rows, err := db.ListBalanceAttempts(ctx, now.Add(-maxAge))
+	rows, err := listBalanceAttempts(ctx, db, now.Add(-maxAge))
 	if err != nil {
 		return occ, err
 	}
@@ -656,7 +680,7 @@ func poolWindowSpecs(pool route.BalancePool) []quota.WindowReserveSpec {
 }
 
 func (r *Runner) noteBalanceLaunch(policy *route.SubscriptionPolicy, card model.Card, rt model.Route, reason model.RouteReason, channels []model.Channel) {
-	if r == nil || !r.balanceOccReady {
+	if r == nil || !r.balanceOccReady || r.balanceOcc.Unavailable {
 		return
 	}
 	if !balanceOccupancyOn(policy) {

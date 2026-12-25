@@ -173,3 +173,67 @@ func TestCandidatesFromChannelsSkipsManualOnly(t *testing.T) {
 		t.Fatalf("filtered %+v %+v", bound, rows)
 	}
 }
+
+func TestBalanceExplicitZeroInflightPenaltyConfig(t *testing.T) {
+	home := t.TempDir()
+	raw := `{"subscription_routing":{"balance":{"mode":"balanced","inflight_penalty":0,"pools":[{"id":"alpha","match":{"channels":["ch"]},"windows":[{"id":"week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig(home)
+	if len(cfg.Warnings) != 0 || cfg.SubscriptionRouting.Balance.InflightPenalty != 0 {
+		t.Fatalf("explicit zero penalty %+v warnings %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
+	}
+	policy := SubscriptionPolicyFor(home, []model.Channel{{ID: "ch"}}, time.Now(), cfg.SubscriptionRouting)
+	if policy == nil || policy.Balance == nil || policy.Balance.InflightPenalty != 0 {
+		t.Fatalf("route policy lost explicit zero: %+v", policy)
+	}
+}
+
+func TestBalanceIDOnlyWindowHasMinimumHorizon(t *testing.T) {
+	home := t.TempDir()
+	raw := `{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"alpha","match":{"channels":["ch"]},"windows":[{"id":"custom","reserve":0,"estimated_cost":0.05}]}]}}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig(home)
+	if len(cfg.Warnings) != 0 || cfg.SubscriptionRouting.Balance.Mode != "balanced" {
+		t.Fatalf("id-only window config %+v warnings %v", cfg.SubscriptionRouting.Balance, cfg.Warnings)
+	}
+	window := cfg.SubscriptionRouting.Balance.Pools[0].Windows[0]
+	if window.MinHorizon != time.Hour {
+		t.Fatalf("id-only minimum horizon %s, want 1h", window.MinHorizon)
+	}
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	remaining := 0.50
+	eval := quota.EvaluatePoolBalance("alpha", quota.SubscriptionSignal{
+		State:   quota.SignalUsable,
+		Windows: []quota.SubscriptionWindow{{ID: "custom", Remaining: &remaining, ResetAt: now.Add(5 * time.Minute)}},
+	}, 0, cfg.SubscriptionRouting.Balance.Pools[0].specs(), nil, model.TierT2, now)
+	if len(eval.Windows) != 1 || eval.Windows[0].EffectiveHours != 1 || eval.Windows[0].Throughput != 10 {
+		t.Fatalf("near-reset weight inputs %+v", eval.Windows)
+	}
+}
+
+func TestBalanceInvalidWindowFieldHasExactWarning(t *testing.T) {
+	home := t.TempDir()
+	raw := `{"subscription_routing":{"balance":{"mode":"balanced","pools":[{"id":"alpha","match":{"channels":["ch"]},"windows":[{"id":"week","period":"weekly","reserve":2,"estimated_cost":0.05}]}]}}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig(home)
+	want := "invalid subscription_routing.balance.pools[0].windows[0].reserve"
+	if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), want) {
+		t.Fatalf("invalid reserve fail-safe %+v warnings %v, want %q", cfg.SubscriptionRouting.Balance, cfg.Warnings, want)
+	}
+
+	raw = `{"subscription_routing":{"balance":{"mode":"balanced","inflight_penalty":"zero"}}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = LoadConfig(home)
+	want = "invalid subscription_routing.balance.inflight_penalty"
+	if cfg.SubscriptionRouting.Balance.Mode != "off" || !strings.Contains(strings.Join(cfg.Warnings, "\n"), want) {
+		t.Fatalf("invalid penalty fail-safe %+v warnings %v, want %q", cfg.SubscriptionRouting.Balance, cfg.Warnings, want)
+	}
+}

@@ -2,6 +2,7 @@ package loop
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -67,6 +68,8 @@ type BalanceWindowConfig struct {
 	MinHorizon    time.Duration
 }
 
+const defaultIDOnlyMinHorizon = time.Hour
+
 func defaultBalanceConfig() BalanceConfig {
 	return BalanceConfig{
 		Mode:            "off",
@@ -114,7 +117,7 @@ func parseBalanceConfig(raw json.RawMessage, warnings *[]string) BalanceConfig {
 		Pools           []json.RawMessage  `json:"pools"`
 	}{Mode: "off", UnmanagedPolicy: "fallback_only"}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		*warnings = append(*warnings, "invalid subscription_routing.balance")
+		*warnings = append(*warnings, "invalid "+balanceJSONFieldPath("subscription_routing.balance", err))
 		return defaultBalanceConfig()
 	}
 	fail := false
@@ -193,9 +196,9 @@ func parseBalanceConfig(raw json.RawMessage, warnings *[]string) BalanceConfig {
 	}
 	ids := map[string]int{}
 	for i, value := range body.Pools {
-		pool, ok := parseBalancePool(value, c.MinHorizonHours, warnings)
+		path := fmt.Sprintf("subscription_routing.balance.pools[%d]", i)
+		pool, ok := parseBalancePool(value, c.MinHorizonHours, warnings, path)
 		if !ok {
-			*warnings = append(*warnings, fmt.Sprintf("invalid subscription_routing.balance.pools[%d]", i))
 			fail = true
 			continue
 		}
@@ -218,7 +221,14 @@ func parseBalanceConfig(raw json.RawMessage, warnings *[]string) BalanceConfig {
 	return c
 }
 
-func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings *[]string) (BalancePoolConfig, bool) {
+func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings *[]string, path string) (BalancePoolConfig, bool) {
+	fail := func(field string) (BalancePoolConfig, bool) {
+		if field != "" {
+			path += "." + field
+		}
+		*warnings = append(*warnings, "invalid "+path)
+		return BalancePoolConfig{}, false
+	}
 	body := struct {
 		ID            string            `json:"id"`
 		Weight        *float64          `json:"weight"`
@@ -228,52 +238,52 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 		Windows       []json.RawMessage `json:"windows"`
 	}{}
 	if err := json.Unmarshal(raw, &body); err != nil {
+		*warnings = append(*warnings, "invalid "+balanceJSONFieldPath(path, err))
 		return BalancePoolConfig{}, false
 	}
 	pool := BalancePoolConfig{ID: strings.TrimSpace(body.ID), Weight: 1, UnknownPolicy: "fallback_only", Match: body.Match}
 	if pool.ID == "" {
-		return BalancePoolConfig{}, false
+		return fail("id")
 	}
 	if body.Weight != nil {
 		if *body.Weight <= 0 {
-			return BalancePoolConfig{}, false
+			return fail("weight")
 		}
 		pool.Weight = *body.Weight
 	}
 	if body.MaxInflight != nil {
 		if *body.MaxInflight < 0 {
-			return BalancePoolConfig{}, false
+			return fail("max_inflight")
 		}
 		pool.MaxInflight = *body.MaxInflight
 	}
 	if body.UnknownPolicy != "" {
 		if body.UnknownPolicy != "fallback_only" && body.UnknownPolicy != "exclude" {
-			return BalancePoolConfig{}, false
+			return fail("unknown_policy")
 		}
 		pool.UnknownPolicy = body.UnknownPolicy
 	}
-	for _, pattern := range pool.Match.Models {
+	for i, pattern := range pool.Match.Models {
 		if !model.ValidModelPattern(pattern) {
-			*warnings = append(*warnings, "invalid subscription_routing.balance pool model glob")
-			return BalancePoolConfig{}, false
+			return fail(fmt.Sprintf("match.models[%d]", i))
 		}
 	}
 	if !balanceMatchHasCriterion(pool.Match) {
-		*warnings = append(*warnings, "invalid subscription_routing.balance pool match")
-		return BalancePoolConfig{}, false
+		return fail("match")
 	}
 	if len(body.Windows) == 0 {
-		return BalancePoolConfig{}, false
+		return fail("windows")
 	}
 	seen := map[string]bool{}
-	for _, value := range body.Windows {
-		window, ok := parseBalanceWindow(value, horizons)
+	for i, value := range body.Windows {
+		windowPath := fmt.Sprintf("%s.windows[%d]", path, i)
+		window, ok := parseBalanceWindow(value, horizons, warnings, windowPath)
 		if !ok {
 			return BalancePoolConfig{}, false
 		}
 		key := window.ID + "\x00" + window.Period
 		if seen[key] {
-			return BalancePoolConfig{}, false
+			return fail(fmt.Sprintf("windows[%d]", i))
 		}
 		seen[key] = true
 		pool.Windows = append(pool.Windows, window)
@@ -281,7 +291,19 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 	return pool, true
 }
 
-func parseBalanceWindow(raw json.RawMessage, horizons map[string]float64) (BalanceWindowConfig, bool) {
+func balanceJSONFieldPath(path string, err error) string {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) && typeErr.Field != "" {
+		return path + "." + typeErr.Field
+	}
+	return path
+}
+
+func parseBalanceWindow(raw json.RawMessage, horizons map[string]float64, warnings *[]string, path string) (BalanceWindowConfig, bool) {
+	fail := func(field string) (BalanceWindowConfig, bool) {
+		*warnings = append(*warnings, "invalid "+path+"."+field)
+		return BalanceWindowConfig{}, false
+	}
 	body := struct {
 		ID            string             `json:"id"`
 		Period        string             `json:"period"`
@@ -294,24 +316,25 @@ func parseBalanceWindow(raw json.RawMessage, horizons map[string]float64) (Balan
 		MinHorizon    string             `json:"min_horizon"`
 	}{}
 	if err := json.Unmarshal(raw, &body); err != nil {
+		*warnings = append(*warnings, "invalid "+balanceJSONFieldPath(path, err))
 		return BalanceWindowConfig{}, false
 	}
 	w := BalanceWindowConfig{ID: strings.TrimSpace(body.ID), Period: body.Period}
 	if w.ID == "" && w.Period == "" {
-		return BalanceWindowConfig{}, false
+		return fail("id")
 	}
 	if w.Period != "" && !slices.Contains([]string{"5h", "daily", "weekly", "monthly"}, w.Period) {
-		return BalanceWindowConfig{}, false
+		return fail("period")
 	}
 	if body.Reserve != nil {
 		if *body.Reserve < 0 || *body.Reserve > 1 {
-			return BalanceWindowConfig{}, false
+			return fail("reserve")
 		}
 		w.Reserve = *body.Reserve
 	}
 	if body.TailReserve != nil {
 		if *body.TailReserve < 0 || *body.TailReserve > w.Reserve {
-			return BalanceWindowConfig{}, false
+			return fail("tail_reserve")
 		}
 		tail := *body.TailReserve
 		w.TailReserve = &tail
@@ -319,42 +342,44 @@ func parseBalanceWindow(raw json.RawMessage, horizons map[string]float64) (Balan
 	if body.TailRampStart != "" {
 		d, err := time.ParseDuration(body.TailRampStart)
 		if err != nil || d < 0 {
-			return BalanceWindowConfig{}, false
+			return fail("tail_ramp_start")
 		}
 		w.TailRampStart = d
 	}
 	if body.TailWithin != "" {
 		d, err := time.ParseDuration(body.TailWithin)
 		if err != nil || d < 0 {
-			return BalanceWindowConfig{}, false
+			return fail("tail_within")
 		}
 		w.TailWithin = d
 	}
 	if w.TailRampStart > 0 && w.TailWithin > w.TailRampStart {
-		return BalanceWindowConfig{}, false
+		return fail("tail_within")
 	}
 	if body.EstimatedCost != nil {
 		if *body.EstimatedCost <= 0 || *body.EstimatedCost > 1 {
-			return BalanceWindowConfig{}, false
+			return fail("estimated_cost")
 		}
 		w.EstimatedCost = *body.EstimatedCost
 	} else {
-		return BalanceWindowConfig{}, false
+		return fail("estimated_cost")
 	}
 	for tier, cost := range body.CostByTier {
 		if (tier != "T1" && tier != "T2" && tier != "T3") || cost <= 0 || cost > 1 {
-			return BalanceWindowConfig{}, false
+			return fail("cost_by_tier." + tier)
 		}
 	}
 	w.CostByTier = body.CostByTier
 	if body.MinHorizon != "" {
 		d, err := time.ParseDuration(body.MinHorizon)
 		if err != nil || d <= 0 {
-			return BalanceWindowConfig{}, false
+			return fail("min_horizon")
 		}
 		w.MinHorizon = d
 	} else if hours, ok := horizons[w.Period]; ok && hours > 0 {
 		w.MinHorizon = time.Duration(hours * float64(time.Hour))
+	} else if w.ID != "" && w.Period == "" {
+		w.MinHorizon = defaultIDOnlyMinHorizon
 	}
 	return w, true
 }

@@ -29,7 +29,8 @@ var (
 	// lifetime, keyed by unique job name so recycled PIDs never collide.
 	namedJobs = map[string]windows.Handle{}
 
-	procOpenJobObjectW = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobObjectW")
+	procOpenJobObjectW       = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobObjectW")
+	procGetProcessIDOfThread = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIdOfThread")
 )
 
 const (
@@ -90,9 +91,21 @@ func openExecutorThread(pid int) (windows.Handle, error) {
 	if threadID == 0 {
 		return 0, fmt.Errorf("executor %d primary thread not found", pid)
 	}
-	thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, threadID)
+	thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME|windows.THREAD_QUERY_LIMITED_INFORMATION, false, threadID)
 	if err != nil {
 		return 0, fmt.Errorf("open executor %d primary thread: %w", pid, err)
+	}
+	ownerPID, _, callErr := procGetProcessIDOfThread.Call(uintptr(thread))
+	if ownerPID == 0 {
+		_ = windows.CloseHandle(thread)
+		if callErr == nil || callErr == windows.ERROR_SUCCESS {
+			callErr = windows.ERROR_INVALID_HANDLE
+		}
+		return 0, fmt.Errorf("verify executor %d primary thread: %w", pid, callErr)
+	}
+	if uint32(ownerPID) != uint32(pid) {
+		_ = windows.CloseHandle(thread)
+		return 0, fmt.Errorf("executor %d primary thread %d belongs to process %d", pid, threadID, ownerPID)
 	}
 	return thread, nil
 }

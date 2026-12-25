@@ -10,19 +10,16 @@ import (
 )
 
 func grantUnlockPTY(master *os.File) error {
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCPTYGRANT, 0); errno != 0 {
-		return errno
+	if err := ioctl(master, uintptr(syscall.TIOCPTYGRANT), nil); err != nil {
+		return err
 	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCPTYUNLK, 0); errno != 0 {
-		return errno
-	}
-	return nil
+	return ioctl(master, uintptr(syscall.TIOCPTYUNLK), nil)
 }
 
 func ptySlaveName(master *os.File) (string, error) {
 	var buf [128]byte
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCPTYGNAME, uintptr(unsafe.Pointer(&buf[0]))); errno != 0 {
-		return "", errno
+	if err := ioctl(master, uintptr(syscall.TIOCPTYGNAME), unsafe.Pointer(&buf[0])); err != nil {
+		return "", err
 	}
 	n := 0
 	for n < len(buf) && buf[n] != 0 {

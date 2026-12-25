@@ -121,12 +121,30 @@ func armGroup(ctx context.Context, pgid int, limit time.Duration, release func()
 	return stop, ch, flag
 }
 
+const (
+	postKillWaitBound = 3 * time.Second
+	groupPollInterval = 10 * time.Millisecond
+)
+
+type waitCopyResult struct {
+	captureTimedOut bool
+	unreapedGroup   bool
+}
+
 // waitCopy drains the capture goroutine, then keeps the deadline armed until
-// pgid is gone. A closed pipe is not the end of the process group.
-func waitCopy(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int) {
+// pgid is gone. A closed pipe is not the end of the process group. Once the
+// group has been killed, both waits are bounded so a stuck descendant cannot
+// hold the attempt forever.
+func waitCopy(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int) waitCopyResult {
+	return waitCopyBounded(copied, stop, killed, pgid, postKillWaitBound, processGroupAlive)
+}
+
+func waitCopyBounded(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int, bound time.Duration, alive func(int) bool) (result waitCopyResult) {
 	if stop == nil {
 		stop = func() {}
 	}
+	defer stop()
+	var postKillDeadline time.Time
 	if copied != nil {
 		if killed == nil {
 			<-copied
@@ -134,36 +152,73 @@ func waitCopy(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid 
 			select {
 			case <-copied:
 			case <-killed:
-				<-copied
+				postKillDeadline = time.Now().Add(bound)
+				if !waitClosed(copied, time.Until(postKillDeadline)) {
+					result.captureTimedOut = true
+				}
 			}
 		}
 	}
-	if pgid > 1 {
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-		for processGroupAlive(pgid) {
-			select {
-			case <-killed:
-			case <-ticker.C:
-			}
+	if pgid <= 1 {
+		return result
+	}
+	groupBound := bound
+	if !postKillDeadline.IsZero() {
+		groupBound = time.Until(postKillDeadline)
+	}
+	select {
+	case <-killed:
+		result.unreapedGroup = !waitGroupGoneAlive(pgid, groupBound, alive)
+		return result
+	default:
+	}
+	ticker := time.NewTicker(groupPollInterval)
+	defer ticker.Stop()
+	for alive(pgid) {
+		select {
+		case <-killed:
+			result.unreapedGroup = !waitGroupGoneAlive(pgid, bound, alive)
+			return result
+		case <-ticker.C:
 		}
 	}
-	stop()
+	return result
+}
+
+func waitClosed(ch <-chan struct{}, bound time.Duration) bool {
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // waitGroupGone reports whether pgid is gone before bound elapses.
 func waitGroupGone(pgid int, bound time.Duration) bool {
-	if pgid <= 1 || !processGroupAlive(pgid) {
+	return waitGroupGoneAlive(pgid, bound, processGroupAlive)
+}
+
+func waitGroupGoneAlive(pgid int, bound time.Duration, alive func(int) bool) bool {
+	if pgid <= 1 || !alive(pgid) {
 		return true
 	}
-	deadline := time.Now().Add(bound)
-	for processGroupAlive(pgid) {
-		if !time.Now().Before(deadline) {
-			return false
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	ticker := time.NewTicker(groupPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return !alive(pgid)
+		case <-ticker.C:
+			if !alive(pgid) {
+				return true
+			}
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	return true
 }
 
 // deadlineReached reports that this attempt's own hard duration has elapsed

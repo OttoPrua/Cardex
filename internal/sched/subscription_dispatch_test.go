@@ -371,6 +371,126 @@ func TestSuspectedPoolPreservesPinOnAlternateModelCarrier(t *testing.T) {
 	}
 }
 
+func TestSuspectedPoolModelPinPrefersHealthyAlternateCarrier(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		allSuspected bool
+		want         string
+	}{
+		{name: "healthy alternate", want: "second"},
+		{name: "all carriers suspected", allSuspected: true, want: "first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, objID, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			addPinChannel(t, db, pinChannel{id: "first", modelName: "shared", pref: 1})
+			addPinChannel(t, db, pinChannel{id: "second", modelName: "shared", pref: 2})
+			channels, err := db.ListChannels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos, err := db.ListPositioning(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj, err := db.GetObjective(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj.Model = "shared"
+			if err := db.UpdateObjective(ctx, &obj); err != nil {
+				t.Fatal(err)
+			}
+			card := model.Card{ID: "suspected-carrier", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			blocked := []string{"first"}
+			if tc.allSuspected {
+				blocked = append(blocked, "second")
+			}
+			for _, id := range blocked {
+				ch, _ := channelByID(channels, id)
+				if err := quota.ObserveSuspectedExhaustion(r.Home, quota.PoolForChannel(r.Home, ch), "shared", "failed-"+id, *now, true, false, 1, time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			}
+			started, err := r.launchCard(ctx, db, card, obj, channels, pos, map[string]int{}, nil)
+			if err != nil || started != tc.want {
+				t.Fatalf("model pin started %q, err %v; want %q", started, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExhaustionPoolConfirmedModelPinStaysBlocked(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		alternate bool
+	}{
+		{name: "healthy alternate", alternate: true},
+		{name: "no available carrier"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, objID, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			addPinChannel(t, db, pinChannel{id: "first", modelName: "shared", pref: 1})
+			if tc.alternate {
+				addPinChannel(t, db, pinChannel{id: "second", modelName: "shared", pref: 2})
+			}
+			channels, err := db.ListChannels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos, err := db.ListPositioning(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj, err := db.GetObjective(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj.Model = "shared"
+			if err := db.UpdateObjective(ctx, &obj); err != nil {
+				t.Fatal(err)
+			}
+			card := model.Card{ID: "confirmed-carrier", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+			first, _ := channelByID(channels, "first")
+			if err := quota.ObserveModelExhaustionForRecheck(r.Home, quota.PoolForChannel(r.Home, first), "shared", "confirmed", *now, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			rt, reason, _, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, nil, nil, model.TierT2)
+			if tc.alternate {
+				if err != nil || settled || rt != (model.Route{Channel: "second", Model: "shared"}) {
+					t.Fatalf("confirmed exhaustion chose %+v, settled %t, err %v", rt, settled, err)
+				}
+				return
+			}
+			blocked := model.FilteredCandidate{Channel: "first", Model: "shared", Reason: route.ReasonExhaustionPool}
+			if !errors.Is(err, route.ErrNoCandidate) || settled || !slices.Contains(reason.Filtered, blocked) {
+				t.Fatalf("confirmed exhaustion was bypassed: route %+v, reason %+v, settled %t, err %v", rt, reason, settled, err)
+			}
+		})
+	}
+}
+
+func TestExhaustionPoolAdoptedModelPinClonesExcludedScopes(t *testing.T) {
+	r := New(t.TempDir())
+	shared := quota.ExhaustionScopes{"model:shared": true}
+	policy := &route.SubscriptionPolicy{PoolBlocks: map[string]route.PoolBlock{
+		"first": {Scopes: shared},
+	}}
+	excluded := map[model.Route]bool{{Channel: "first", Model: "next"}: true}
+	ctx := context.WithValue(t.Context(), recheckExclusionsKey{}, excluded)
+	got := r.adoptedModelPinPoolPolicy(ctx, policy)
+	if policy.PoolBlocked("first", "next") {
+		t.Fatal("recheck exclusion mutated the input policy")
+	}
+	if !got.PoolBlocked("first", "next") || !got.PoolBlocked("first", "shared") {
+		t.Fatalf("cloned policy lost a required block: %+v", got.PoolBlocks)
+	}
+}
+
 func TestExhaustionPoolDispatchPaths(t *testing.T) {
 	r, db, objID, now := subscriptionDispatch(t)
 	ctx := t.Context()

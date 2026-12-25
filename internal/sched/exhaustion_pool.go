@@ -205,6 +205,41 @@ func (r *Runner) poolPolicy(ctx context.Context, channels []model.Channel) *rout
 	return r.attachBalanceOccupancy(&policy)
 }
 
+// adoptedModelPinPoolPolicy lets an effective model pin reach reservePoolRecheck.
+// Confirmed exhaustion and synthetic recheck exclusions stay enforced.
+func (r *Runner) adoptedModelPinPoolPolicy(ctx context.Context, policy *route.SubscriptionPolicy) *route.SubscriptionPolicy {
+	if policy == nil || len(policy.PoolBlocks) == 0 {
+		return policy
+	}
+	now := r.now()
+	excluded, _ := ctx.Value(recheckExclusionsKey{}).(map[model.Route]bool)
+	cloned := *policy
+	cloned.PoolBlocks = make(map[string]route.PoolBlock, len(policy.PoolBlocks))
+	for channel, block := range policy.PoolBlocks {
+		block.Scopes = maps.Clone(block.Scopes)
+		suspected := quota.UnconfirmedSuspectedExhaustionBlocks(r.Home, block.Pool, now, true)
+		if len(suspected) > 0 {
+			active := quota.ActiveExhaustion(r.Home, block.Pool, now)
+			for scope := range suspected {
+				if !active[scope] {
+					delete(block.Scopes, scope)
+				}
+			}
+		}
+		for rt := range excluded {
+			if rt.Channel == channel {
+				name := route.SubscriptionModelName(rt.Model, rt.Channel)
+				if block.Scopes == nil {
+					block.Scopes = make(quota.ExhaustionScopes)
+				}
+				block.Scopes["model:"+strings.ToLower(strings.TrimSpace(name))] = true
+			}
+		}
+		cloned.PoolBlocks[channel] = block
+	}
+	return &cloned
+}
+
 func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store, a model.Attempt) error {
 	if a.EndedAt.IsZero() || a.Route.Channel == "" || a.StrictComparison() {
 		return nil

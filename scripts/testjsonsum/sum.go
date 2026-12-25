@@ -360,9 +360,7 @@ func (g *ingester) addTest(p *pkgState, e Event) {
 		cur.elapsed = e.Elapsed
 		cur.clock.on(e.Action, e.Time)
 	case "output":
-		if keepOutput(e) {
-			s.cur().excerpt = appendExcerpt(s.cur().excerpt, e.Output)
-		}
+		s.cur().excerpt = appendExcerpt(s.cur().excerpt, e.Output)
 	}
 }
 

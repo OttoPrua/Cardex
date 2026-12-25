@@ -223,7 +223,7 @@ func TestTopLevelParallelOverlap(t *testing.T) {
 func TestFailureIsNotPass(t *testing.T) {
 	sum := mustSum(t, 20,
 		Event{Time: at(0), Action: "run", Package: "p", Test: "TestBad"},
-		Event{Time: at(10), Action: "output", Package: "p", Test: "TestBad", OutputType: "error", Output: "p_test.go:1: marker-fail\n"},
+		Event{Time: at(10), Action: "output", Package: "p", Test: "TestBad", Output: "p_test.go:1: marker-fail\n"},
 		Event{Time: at(40), Action: "fail", Package: "p", Test: "TestBad", Elapsed: el(0.04)},
 		Event{Time: at(50), Action: "fail", Package: "p", Elapsed: el(0.05), FailedBuild: ""},
 	)
@@ -537,7 +537,7 @@ package timingfail
 import "testing"
 
 func TestBad(t *testing.T) {
-	panic("marker-fail")
+	t.Fatal("marker-fail")
 }
 
 func TestOk(t *testing.T) {}

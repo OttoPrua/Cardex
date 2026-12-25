@@ -718,7 +718,8 @@ func skipBalanceAdmission(ctx context.Context, db *store.Store, policy *route.Su
 	if policy == nil || policy.Balance == nil {
 		return true
 	}
-	if balanceManualPin(ctx, db, card, rt) {
+	pinSelected := reason.PinSelected != nil && *reason.PinSelected
+	if balanceManualPin(ctx, db, card, rt, pinSelected) {
 		return true
 	}
 	if reason.Balance != nil && reason.Balance.FallbackReason == "ineligible" {
@@ -780,7 +781,43 @@ func routeMatchesPin(rt model.Route, pinChannel, pinModel string) bool {
 	return routeMatchesModelPin(rt, pinModel)
 }
 
-func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt model.Route) bool {
+// releasedModelPoolPin identifies the automatic replacement of a model-only
+// pin. Unlike a channel pin, its release has no original channel to compare.
+func releasedModelPoolPin(card model.Card, events []model.Event) (model.Route, bool) {
+	if card.Channel == "" {
+		return model.Route{}, false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event.Type != eventPinReleased || event.Entity != "card:"+card.ID {
+			continue
+		}
+		var data struct {
+			PinChannel string `json:"pin_channel"`
+			PinModel   string `json:"pin_model"`
+			model.Route
+		}
+		if json.Unmarshal(event.Data, &data) != nil {
+			continue
+		}
+		if data.PinChannel == "" && data.PinModel != "" &&
+			data.Route == (model.Route{Channel: card.Channel, Model: card.Model}) {
+			return model.Route{Model: data.PinModel}, true
+		}
+		break
+	}
+	return model.Route{}, false
+}
+
+func balanceInternalPoolPin(card model.Card, events []model.Event) bool {
+	if _, released := releasedModelPoolPin(card, events); released && !hasManualCardPin(card) {
+		_, approved := route.RecoveryPin(card, events)
+		return !approved
+	}
+	return internalPoolPin(card, events)
+}
+
+func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt model.Route, pinSelected bool) bool {
 	if hasManualCardPin(card) {
 		if card.ManualModel == "" {
 			return false
@@ -806,7 +843,7 @@ func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt 
 		}
 		return routeMatchesPin(rt, rec.Channel, rec.Model)
 	}
-	if internalPoolPin(card, events) {
+	if balanceInternalPoolPin(card, events) {
 		return false
 	}
 	if _, replaced := route.ReleasedPinForReplacement(card, events); replaced {
@@ -822,7 +859,9 @@ func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt 
 			return true
 		}
 	}
-	if (card.Model == "" || autoModel != "") && card.Objective != "" {
+	// A matching objective model is evidence only on the pin path. Review
+	// policy or requirements can discard it before the same model is chosen.
+	if pinSelected && (card.Model == "" || autoModel != "") && card.Objective != "" {
 		obj, err := db.GetObjective(ctx, card.Objective)
 		if err == nil && obj.Model != "" {
 			return routeMatchesPin(rt, obj.Channel, obj.Model)

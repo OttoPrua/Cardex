@@ -1695,3 +1695,194 @@ func TestVerifyPoolAdmissionTxReleasedLegacyPinDoesNotExemptReplacement(t *testi
 		t.Fatalf("replacement with same model before pin_released event: %v, want errPoolReservationChanged", err)
 	}
 }
+
+func TestBalanceDiscardedObjectiveModelPinOnSavedReview(t *testing.T) {
+	for _, limit := range []string{"reserve", "max_inflight"} {
+		t.Run(limit, func(t *testing.T) {
+			r, db, objID, now := occupancyFixture(t)
+			isolateCX07Env(t, r.Home)
+			ctx := context.WithValue(t.Context(), reviewRoutingKey{}, route.ReviewRouting{Mode: route.PreferDifferent})
+			obj, err := db.GetObjective(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := model.Route{Channel: "alpha", Model: "workhorse"}
+			obj.Model = saved.Model
+			if err := db.UpdateObjective(ctx, &obj); err != nil {
+				t.Fatal(err)
+			}
+			channels, err := db.ListChannels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos, err := db.ListPositioning(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db2, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db2.Close() })
+
+			var cards [2]model.Card
+			var reasons [2]model.RouteReason
+			for i, id := range []string{"saved-review-a", "saved-review-b"} {
+				cards[i] = model.Card{ID: id, Objective: objID, Kind: model.KindReview, Tier: model.TierT2,
+					AuthorFamily: "alpha", Status: model.CardReady}
+				if err := db.CreateCard(ctx, &cards[i]); err != nil {
+					t.Fatal(err)
+				}
+				req := reviewRequest(ctx, launchRequest(cards[i], obj, channels, pos, nil, nil, "", now))
+				if channel, name := route.EffectivePin(req); channel != "" || name != "" {
+					t.Fatalf("objective pin still effective: %q/%q", channel, name)
+				}
+				if err := db.AppendEvent(ctx, &model.Event{TS: now, Entity: "card:" + id, Type: model.EventLaunchFailed,
+					Data: balanceEventJSON(saved)}); err != nil {
+					t.Fatal(err)
+				}
+				rt, reason, _, settled, err := r.resolveLaunchRoute(ctx, db, cards[i], obj, channels, pos, nil, nil, "")
+				if err != nil || settled || rt != saved || reason.PinSelected == nil || *reason.PinSelected {
+					t.Fatalf("expected automatic saved route: route=%+v reason=%+v settled=%v err=%v", rt, reason, settled, err)
+				}
+				reasons[i] = reason
+			}
+
+			wantAdmissions := 1
+			if limit == "reserve" {
+				writeBalanceWindow(t, r.Home, db, saved.Channel, "alpha-week", now, 0.22)
+				wantAdmissions = 0
+			}
+			policy, maxAge := r.liveBalanceAdmissionConfig(channels)
+			stores := []*store.Store{db, db2}
+			var outcomes [2]error
+			var writers sync.WaitGroup
+			writers.Add(len(stores))
+			for i, writer := range stores {
+				go func() {
+					defer writers.Done()
+					outcomes[i] = writer.WithWriteTx(ctx, func(tx context.Context) error {
+						if err := r.verifyPoolAdmissionTx(tx, writer, channels, policy, maxAge, cards[i], saved, reasons[i], now); err != nil {
+							return err
+						}
+						return writer.CreateAttempt(tx, &model.Attempt{ID: cards[i].ID + "-attempt", Card: cards[i].ID,
+							Route: saved, RouteReason: reasons[i], StartedAt: now, PID: os.Getpid()})
+					})
+				}()
+			}
+			writers.Wait()
+			admissions := 0
+			for _, err := range outcomes {
+				if err == nil {
+					admissions++
+				} else if !errors.Is(err, errPoolReservationChanged) {
+					t.Fatal(err)
+				}
+			}
+			if admissions != wantAdmissions {
+				t.Errorf("admitted %d saved reviews, want %d", admissions, wantAdmissions)
+			}
+
+			r.balanceOccReady = false
+			rt, _, _, settled, err := r.resolveLaunchRoute(ctx, db, cards[0], obj, channels, pos, nil, nil, "")
+			if err != nil || settled || rt.Channel != "beta" {
+				t.Fatalf("saved review at %s: route=%+v settled=%v err=%v, want beta", limit, rt, settled, err)
+			}
+		})
+	}
+}
+
+func TestBalanceReleasedModelOnlyPinReroutesFirstTick(t *testing.T) {
+	for _, pin := range []string{"manual", "legacy", "objective"} {
+		for _, limit := range []string{"reserve", "max_inflight"} {
+			t.Run(pin+"/"+limit, func(t *testing.T) {
+				r, db, objID, now := occupancyFixture(t)
+				isolateCX07Env(t, r.Home)
+				ctx := t.Context()
+				obj, err := db.GetObjective(ctx, objID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				card := model.Card{ID: "released-model", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+				const oldModel = "unavailable-model"
+				switch pin {
+				case "manual":
+					card.Model, card.ManualModel = oldModel, oldModel
+				case "legacy":
+					card.Model = oldModel
+				case "objective":
+					obj.Model = oldModel
+					if err := db.UpdateObjective(ctx, &obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := db.CreateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+				channels, err := db.ListChannels(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pos, err := db.ListPositioning(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved := model.Route{Channel: "alpha", Model: "workhorse"}
+				rt, _, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, nil, nil, "")
+				if err != nil || settled || rt != saved || !rel.released || rel.channel != "" || rel.model != oldModel {
+					t.Fatalf("model-only release: route=%+v release=%+v settled=%v err=%v", rt, rel, settled, err)
+				}
+				card.Channel, card.Model = rt.Channel, rt.Model
+				if err := db.UpdateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+				if err := appendPinRelease(ctx, db, now.Add(-time.Second), card.ID, rel, rt); err != nil {
+					t.Fatal(err)
+				}
+
+				if limit == "reserve" {
+					writeBalanceWindow(t, r.Home, db, saved.Channel, "alpha-week", now, 0.22)
+				} else {
+					holder := model.Card{ID: "holder", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+					if err := db.CreateCard(ctx, &holder); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.CreateAttempt(ctx, &model.Attempt{ID: "holder-attempt", Card: holder.ID,
+						Route: saved, StartedAt: now, PID: os.Getpid()}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				policy, maxAge := r.liveBalanceAdmissionConfig(channels)
+				pinned := true
+				err = db.WithWriteTx(ctx, func(tx context.Context) error {
+					return r.verifyPoolAdmissionTx(tx, db, channels, policy, maxAge, card, saved, model.RouteReason{PinSelected: &pinned}, now)
+				})
+				if !errors.Is(err, errPoolReservationChanged) {
+					t.Errorf("admission at %s = %v, want errPoolReservationChanged", limit, err)
+				}
+				if err := r.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+				attempts, err := db.ListAttempts(ctx, card.ID)
+				if err != nil || len(attempts) != 1 || attempts[0].Route.Channel != "beta" {
+					t.Fatalf("first tick at %s: attempts=%+v err=%v, want beta", limit, attempts, err)
+				}
+				if conflicts := countEventsByType(t, db, "card:"+card.ID, "route_balance_admission_conflict"); conflicts != 0 {
+					t.Fatalf("admission conflicts = %d, want 0", conflicts)
+				}
+				current, err := db.GetCard(ctx, card.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				events, err := db.ListEvents(ctx, "card:"+card.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if current.Channel != "beta" || !balanceInternalPoolPin(current, events) {
+					t.Fatalf("replacement channel = %q, internal pin = %v, want internal beta",
+						current.Channel, balanceInternalPoolPin(current, events))
+				}
+			})
+		}
+	}
+}

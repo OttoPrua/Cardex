@@ -3,7 +3,9 @@ package sched
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
@@ -85,11 +87,38 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	_, heldChannel, heldModel, held := loop.ReviewHold(card)
 	internal := internalPoolPin(card, events)
 	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
-	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
-	addRefusal := func(ch, name string) {
+	poolPolicy, err := r.simulationSubscriptionPolicy(ctx, db, channels, r.now(), cfg)
+	if err != nil {
+		return out, err
+	}
+	balancePolicy, _, err := r.strictBudgetBalanceBypass(ctx, db, card, poolPolicy)
+	if err != nil {
+		return out, err
+	}
+	var addRefusal func(string, string, bool, bool)
+	addRefusal = func(ch, name string, checkPool, manualPoolBypass bool) {
+		if ch == "" && name != "" {
+			for _, channel := range channels {
+				if slices.Contains(channel.Models, name) {
+					addRefusal(channel.ID, name, checkPool, manualPoolBypass)
+				}
+			}
+			return
+		}
 		name = pinnedAutomaticModel(channels, ch, name, poolPolicy)
-		if poolPolicy.PoolBlocked(ch, name) {
+		manual := balanceManualPin(ctx, db, card, model.Route{Channel: ch, Model: name}, true)
+		if checkPool && !(manualPoolBypass && manual) && poolPolicy.PoolBlocked(ch, name) {
 			out.PoolRefusals = append(out.PoolRefusals, poolRefusal(ch, name).Filtered...)
+		}
+		channel, ok := channelByID(channels, ch)
+		if !ok || name == "" || manual || !balanceAdmissionOn(balancePolicy) {
+			return
+		}
+		tier := pinnedCandidateTier(req, channel, name)
+		if balanceCardEligible(balancePolicy, card, tier) {
+			if why := balanceCandidateRefusal(balancePolicy, channel, name, tier, r.now()); why != "" {
+				out.PoolRefusals = append(out.PoolRefusals, model.FilteredCandidate{Channel: ch, Model: name, Reason: why})
+			}
 		}
 	}
 	switch {
@@ -101,11 +130,11 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		out.Path = "held_review"
 		if internal {
 			if heldChannel != "" {
-				addRefusal(heldChannel, heldModel)
+				addRefusal(heldChannel, heldModel, true, true)
 			} else {
 				for _, ch := range channels {
 					if slices.Contains(ch.Models, heldModel) {
-						addRefusal(ch.ID, heldModel)
+						addRefusal(ch.ID, heldModel, true, true)
 					}
 				}
 			}
@@ -120,11 +149,11 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			}
 			if saved {
 				out.Path = "saved_route"
-				addRefusal(savedRoute.Channel, savedRoute.Model)
+				addRefusal(savedRoute.Channel, savedRoute.Model, true, false)
 			}
 		}
 		if out.Path == "automatic" && internal {
-			addRefusal(pinCh, pinModel)
+			addRefusal(pinCh, pinModel, true, true)
 			if len(out.PoolRefusals) != 0 {
 				card.Channel, card.Model, obj.Channel, obj.Model = "", "", "", ""
 			} else {
@@ -132,6 +161,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			}
 		} else if out.Path == "automatic" && (pinCh != "" || pinModel != "") {
 			out.Path = "pinned"
+			addRefusal(pinCh, pinModel, pinCh == "" && pinModel != "", true)
 		}
 	}
 	if out.Path != "automatic" {
@@ -161,7 +191,11 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
 	}, card, now))
 	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {
-		req.SubscriptionPolicy = loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
+		var err error
+		req.SubscriptionPolicy, err = r.simulationSubscriptionPolicy(ctx, db, channels, now, cfg)
+		if err != nil {
+			return nil, err
+		}
 		picked, reason, err := route.Select(ctx, req)
 		result := &SimulatedRoute{Route: picked, Reason: reason}
 		if errors.Is(err, route.ErrNoCandidate) {
@@ -205,6 +239,24 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		out.Diverged = out.Current.Route != out.Full.Route
 	}
 	return out, err
+}
+
+func (r *Runner) simulationSubscriptionPolicy(ctx context.Context, db *store.Store, channels []model.Channel, now time.Time, cfg loop.SubscriptionRoutingConfig) (*route.SubscriptionPolicy, error) {
+	policy := loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
+	if !balanceAdmissionOn(policy) {
+		return policy, nil
+	}
+	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)
+	if err != nil {
+		return nil, err
+	}
+	cloned := *policy
+	cloned.PoolInFlight = maps.Clone(occ.PoolInFlight)
+	cloned.PoolReserved = make(map[string]map[string]float64, len(occ.PoolReserved))
+	for pool, windows := range occ.PoolReserved {
+		cloned.PoolReserved[pool] = maps.Clone(windows)
+	}
+	return &cloned, nil
 }
 
 func simulationOccupancy(ctx context.Context, db *store.Store, cardID string) (map[string]int, bool, error) {

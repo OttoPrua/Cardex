@@ -1,14 +1,17 @@
 package sched
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -152,5 +155,157 @@ func writeBalanceWindow(t *testing.T, home string, db *store.Store, id, window s
 	}
 	if _, err := quota.SaveMappingConfirmation(home, ch, s.Provider, now); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRouteSimulationAttachesLiveBalanceOccupancy(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		maxInflight  string
+		remaining    float64
+		wantReason   string
+		wantReserved float64
+	}{
+		{name: "pool concurrency", maxInflight: `"max_inflight":1,`, remaining: 0.80, wantReason: "pool_concurrency", wantReserved: 0.05},
+		{name: "window reservation", remaining: 0.30, wantReason: "in_flight", wantReserved: 0.05},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			writeBalanceFixture(t, r, db, obj, *now)
+			subscriptionConfig(t, r.Home, `{"balance":{"mode":"balanced","pools":[`+
+				`{"id":"alpha",`+tc.maxInflight+`"weight":4,"match":{"channels":["alpha"],"models":["workhorse"]},"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]},`+
+				`{"id":"beta","weight":1,"match":{"channels":["beta"],"models":["sidekick"]},"windows":[{"id":"beta-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}`)
+			writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", *now, tc.remaining)
+			holder := model.Card{ID: "holder", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+			if err := db.CreateCard(t.Context(), &holder); err != nil {
+				t.Fatal(err)
+			}
+			cost := tc.wantReserved
+			if err := db.CreateAttempt(t.Context(), &model.Attempt{
+				ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+				RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha", EstimatedCost: &cost}},
+				StartedAt:   *now, PID: os.Getpid(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			launches := 0
+			r.Launch = func(context.Context, string, string) (int, error) {
+				launches++
+				return 0, nil
+			}
+			got, err := r.SimulateRoute(t.Context(), db, "work", "current")
+			if err != nil || got.Current == nil || got.Current.Reason.Balance == nil {
+				t.Fatalf("simulation %+v: %v", got, err)
+			}
+			var alpha *model.BalancePoolCandidate
+			for i := range got.Current.Reason.Balance.Pools {
+				if got.Current.Reason.Balance.Pools[i].PoolID == "alpha" {
+					alpha = &got.Current.Reason.Balance.Pools[i]
+				}
+			}
+			if alpha == nil || alpha.State != "excluded" || alpha.ExcludeReason != tc.wantReason || alpha.InFlightCount != 1 ||
+				alpha.InFlightReserved == nil || *alpha.InFlightReserved != tc.wantReserved {
+				t.Fatalf("live alpha occupancy %+v", alpha)
+			}
+			attempts, err := db.ListAttempts(t.Context(), "")
+			if err != nil || len(attempts) != 1 || launches != 0 {
+				t.Fatalf("simulation side effects attempts=%d launches=%d err=%v", len(attempts), launches, err)
+			}
+		})
+	}
+}
+
+func TestRouteSimulationPinBypassesDoNotReportPoolRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wantPath     string
+		strictBudget bool
+		setup        func(*testing.T, *store.Store, string, time.Time) string
+	}{
+		{name: "strict comparison", wantPath: "strict_comparison", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "strict-comparison", Objective: obj, Kind: model.KindResearch, Status: model.CardReady,
+				Channel: "alpha", Model: "workhorse", Body: "synthetic", Requires: []string{model.RequireStrictComparison}}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "approved recovery pin", wantPath: "approved_recovery_pin", setup: func(t *testing.T, db *store.Store, obj string, now time.Time) string {
+			card := model.Card{ID: "recovery", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			auto := model.Event{TS: now, Entity: "card:" + card.ID, Type: "auto_route", Data: []byte(`{"channel":"alpha","model":"workhorse","pin":""}`)}
+			if err := db.AppendEvent(t.Context(), &auto); err != nil {
+				t.Fatal(err)
+			}
+			recovered, err := route.RecoveryPinEvent(card.ID, route.RecoveryAuthorization{
+				Route: model.Route{Channel: "alpha", Model: "workhorse"}, Question: "q", Attempt: "a", AutoRoute: auto.ID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recovered.TS = now.Add(time.Second)
+			if err := db.AppendEvent(t.Context(), &recovered); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "manual pinned", wantPath: "pinned", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "manual-pinned", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "manual held review", wantPath: "held_review", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "manual-held", Objective: obj, Kind: model.KindReview, Status: model.CardReady,
+				Channel: "beta", Model: "sidekick", Body: loop.AppendReviewHold("held", model.TierT2, "alpha", "workhorse")}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "manual saved route", wantPath: "saved_route", setup: func(t *testing.T, db *store.Store, obj string, _ time.Time) string {
+			card := model.Card{ID: "manual-saved", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(t.Context(), &model.Event{Entity: "card:" + card.ID, Type: model.EventLaunchFailed,
+				Data: []byte(`{"channel":"alpha","model":"workhorse"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+		{name: "strict attempt budget", wantPath: "pinned", strictBudget: true, setup: func(t *testing.T, db *store.Store, obj string, now time.Time) string {
+			card := model.Card{ID: "strict-budget-pin", Objective: obj, Kind: model.KindDev, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &card); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(t.Context(), &model.Event{TS: now, Entity: "card:" + card.ID, Type: "auto_route",
+				Data: []byte(`{"channel":"alpha","model":"workhorse","pin":""}`)}); err != nil {
+				t.Fatal(err)
+			}
+			return card.ID
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			writeBalanceFixture(t, r, db, obj, *now)
+			subscriptionConfig(t, r.Home, `{"balance":{"mode":"balanced","pools":[`+
+				`{"id":"alpha","match":{"channels":["alpha"],"models":["workhorse"]},"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]},`+
+				`{"id":"beta","match":{"channels":["beta"],"models":["sidekick"]},"windows":[{"id":"beta-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}`)
+			writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", *now, 0.12)
+			id := tc.setup(t, db, obj, *now)
+			if tc.strictBudget {
+				if err := db.ConfigureStrictAttemptBudget(t.Context(), obj, model.StrictAttemptBudget{AttemptTokens: 6, ObjectiveTokens: 20}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := r.SimulateRoute(t.Context(), db, id, "current")
+			if err != nil || got.Path != tc.wantPath || len(got.PoolRefusals) != 0 {
+				t.Fatalf("simulation path=%s refusals=%+v want=%s: %v", got.Path, got.PoolRefusals, tc.wantPath, err)
+			}
+		})
 	}
 }

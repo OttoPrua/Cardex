@@ -13,10 +13,9 @@ import (
 )
 
 const (
-	balanceRecordVersion  = "v1"
-	balanceHashPrefix     = "cardex-balance-v1:"
-	defaultInflightLambda = 0.2
-	defaultDemoteFactor   = 0.25
+	balanceRecordVersion = "v1"
+	balanceHashPrefix    = "cardex-balance-v1:"
+	defaultDemoteFactor  = 0.25
 )
 
 func applyBalance(req Request, kept []ranked, reason *model.RouteReason, now time.Time) ([]ranked, error) {
@@ -84,7 +83,7 @@ func trialBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Ti
 		filtered = append(filtered, fallbackFiltered...)
 		record.Pools = mergePoolRecords(record.Pools, fallbackPools)
 		if ok {
-			record.FallbackReason = "known_pools_unavailable"
+			record.FallbackReason = balanceFallbackReason(req, policy, winner, record.Pools, now)
 			fillChosen(req, policy, record, winner, record.Pools, now)
 			return record, winner, uniqueFiltered(filtered), false
 		}
@@ -161,6 +160,13 @@ func balanceGroup(req Request, policy *BalancePolicy, group []ranked, now time.T
 			continue
 		}
 		excluded := filteredKeys(bandFiltered)
+		if pool := poolByID(bandPools, winnerPool); pool != nil {
+			for _, item := range band {
+				if !excluded[rankedKey(item)] && rankedKey(item) == pool.TopCandidate {
+					return item, pools, uniqueFiltered(filtered), true
+				}
+			}
+		}
 		for _, item := range band {
 			if excluded[rankedKey(item)] {
 				continue
@@ -194,37 +200,108 @@ func fallbackBalance(req Request, policy *BalancePolicy, kept []ranked, now time
 		}
 	}
 	if found {
-		return fallback, pools, filtered, false, "known_pools_unavailable"
+		return fallback, pools, filtered, false, balanceFallbackReason(req, policy, fallback, pools, now)
 	}
 	for _, item := range kept {
 		if excluded[rankedKey(item)] {
 			continue
 		}
-		return item, pools, filtered, false, "known_pools_unavailable"
+		return item, pools, filtered, false, balanceFallbackReason(req, policy, item, pools, now)
 	}
 	if len(kept) > 0 {
-		return ranked{}, pools, filtered, false, exclusionFallbackReason(filtered)
+		return ranked{}, pools, filtered, false, exclusionFallbackReason(filtered, pools)
 	}
 	return ranked{}, pools, filtered, false, "known_pools_unavailable"
 }
 
-func exclusionFallbackReason(filtered []model.FilteredCandidate) string {
+func exclusionFallbackReason(filtered []model.FilteredCandidate, pools []model.BalancePoolCandidate) string {
 	if len(filtered) == 0 {
-		return ReasonBalanceReserve
+		return "reserve"
 	}
 	reason := filtered[0].Reason
 	for _, item := range filtered[1:] {
 		if item.Reason != reason {
 			if reason == ReasonBalanceReserve || item.Reason == ReasonBalanceReserve {
-				return ReasonBalanceReserve
+				return "reserve"
 			}
-			return reason
+			return normalizeBalanceReason(reason)
 		}
 	}
-	if reason == "" {
-		return ReasonBalanceReserve
+	if reason == ReasonBalanceReserve {
+		poolReason := ""
+		for _, pool := range pools {
+			if pool.State != "excluded" || (pool.ExcludeReason != ReasonBalanceReserve && pool.ExcludeReason != "in_flight") {
+				continue
+			}
+			if poolReason == "" {
+				poolReason = pool.ExcludeReason
+			} else if poolReason != pool.ExcludeReason {
+				return "reserve"
+			}
+		}
+		if poolReason != "" {
+			return normalizeBalanceReason(poolReason)
+		}
 	}
-	return reason
+	return normalizeBalanceReason(reason)
+}
+
+func balanceFallbackReason(req Request, policy *BalancePolicy, chosen ranked, pools []model.BalancePoolCandidate, now time.Time) string {
+	if chosen.ch.ID != "" {
+		if id := poolIDFor(req, policy, chosen); id != "" {
+			eval, reserved := evaluatePool(req, poolConfig(policy, id), chosen, now)
+			if eval.State != quota.SignalUsable {
+				return normalizeBalanceReason(eval.Reason)
+			}
+			if !eval.Eligible {
+				return reservationBalanceReason(eval, reserved)
+			}
+		}
+	}
+	for _, wanted := range []string{ReasonPoolConcurrency, "in_flight", ReasonBalanceReserve} {
+		for _, pool := range pools {
+			if pool.ExcludeReason == wanted {
+				return normalizeBalanceReason(wanted)
+			}
+		}
+	}
+	for _, pool := range pools {
+		if pool.State == "unknown" || pool.State == "excluded" {
+			if reason := normalizeBalanceReason(pool.ExcludeReason); reason != "" {
+				return reason
+			}
+		}
+	}
+	return "known_pools_unavailable"
+}
+
+func normalizeBalanceReason(reason string) string {
+	switch reason {
+	case "":
+		return ""
+	case ReasonBalanceReserve:
+		return "reserve"
+	case quota.ReasonWindowMissing, quota.ReasonAmbiguousWindow, quota.ReasonWindowResetUnknown,
+		quota.ReasonRemainingUnknown, quota.ReasonEstimatedCostMissing:
+		return "partial"
+	default:
+		return reason
+	}
+}
+
+func reservationBalanceReason(eval quota.PoolBalanceEval, reserved float64) string {
+	if reserved > 0 {
+		for _, window := range eval.Windows {
+			if window.ID != eval.Bottleneck && window.Period != eval.Bottleneck {
+				continue
+			}
+			if window.Remaining != nil && window.Available != nil &&
+				*window.Remaining-window.HardReserve >= window.EstimatedCost && *window.Available < window.EstimatedCost {
+				return "in_flight"
+			}
+		}
+	}
+	return "reserve"
 }
 
 func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time.Time, enforce bool) ([]model.BalancePoolCandidate, []model.FilteredCandidate) {
@@ -248,36 +325,69 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 	for _, id := range order {
 		pool := poolConfig(policy, id)
 		group := members[id]
-		top := group[0]
-		cand := model.BalancePoolCandidate{
-			PoolID: id, TopCandidate: rankedKey(top), InFlightCount: poolInFlight(req, id),
+		type memberEval struct {
+			item     ranked
+			eval     quota.PoolBalanceEval
+			reserved float64
 		}
-		eval, reserved := evaluatePool(req, pool, top, now)
-		fillPoolEval(&cand, eval, reserved)
+		evals := make([]memberEval, 0, len(group))
+		representative := 0
+		for i, item := range group {
+			eval, reserved := evaluatePool(req, pool, item, now)
+			evals = append(evals, memberEval{item: item, eval: eval, reserved: reserved})
+			if balanceRepresentativeRank(eval) > balanceRepresentativeRank(evals[representative].eval) {
+				representative = i
+			}
+		}
+		chosen := evals[representative]
+		cand := model.BalancePoolCandidate{
+			PoolID: id, TopCandidate: rankedKey(chosen.item), InFlightCount: poolInFlight(req, id),
+		}
+		fillPoolEval(&cand, chosen.eval, chosen.reserved)
+		concurrencyExcluded := pool.MaxInflight > 0 && cand.InFlightCount >= pool.MaxInflight
 		switch {
-		case pool.MaxInflight > 0 && cand.InFlightCount >= pool.MaxInflight:
+		case concurrencyExcluded:
 			cand.State = "excluded"
 			cand.ExcludeReason = ReasonPoolConcurrency
-		case eval.State != quota.SignalUsable || eval.Remaining == nil || eval.Available == nil:
+		case chosen.eval.State != quota.SignalUsable || chosen.eval.Remaining == nil || chosen.eval.Available == nil:
 			cand.State = "unknown"
+			cand.ExcludeReason = normalizeBalanceReason(chosen.eval.Reason)
+			if cand.ExcludeReason == "" {
+				cand.ExcludeReason = quota.ReasonMissing
+			}
 			cand.Remaining, cand.Available, cand.HardReserve = nil, nil, nil
 			if unknownPolicy(policy, id) == "exclude" && enforce {
 				cand.State = "excluded"
-				cand.ExcludeReason = eval.Reason
-				if cand.ExcludeReason == "" {
-					cand.ExcludeReason = ReasonUnknownQuota
-				}
 			}
-		case !eval.Eligible:
+		case !chosen.eval.Eligible:
 			cand.State = "excluded"
 			cand.ExcludeReason = ReasonBalanceReserve
+			if reservationBalanceReason(chosen.eval, chosen.reserved) == "in_flight" {
+				cand.ExcludeReason = "in_flight"
+			}
 		default:
 			cand.State = "known"
-			cand.Weight = poolWeight(policy, pool, eval, group, cand.InFlightCount)
+			cand.Weight = poolWeight(policy, pool, chosen.eval, chosen.item, cand.InFlightCount)
 		}
-		if cand.State == "excluded" && enforce {
-			for _, item := range group {
-				filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: cand.ExcludeReason})
+		if enforce {
+			for _, member := range evals {
+				reason := ""
+				switch {
+				case concurrencyExcluded:
+					reason = ReasonPoolConcurrency
+				case member.eval.State != quota.SignalUsable || member.eval.Remaining == nil || member.eval.Available == nil:
+					if unknownPolicy(policy, id) == "exclude" {
+						reason = normalizeBalanceReason(member.eval.Reason)
+						if reason == "" {
+							reason = quota.ReasonMissing
+						}
+					}
+				case !member.eval.Eligible:
+					reason = ReasonBalanceReserve
+				}
+				if reason != "" {
+					filtered = append(filtered, model.FilteredCandidate{Channel: member.item.ch.ID, Model: member.item.modelName, Reason: reason})
+				}
 			}
 		}
 		pools = append(pools, cand)
@@ -303,16 +413,28 @@ func evaluatePool(req Request, pool BalancePool, top ranked, now time.Time) (quo
 		redline = req.SubscriptionPolicy.DefaultRedline
 	}
 	reserved := poolReserved(req, pool.ID)
-	return quota.EvaluatePoolBalance(pool.ID, sig, redline, poolSpecs(pool), reserved, top.tier, now), bottleneckReserved(reserved, pool)
+	eval := quota.EvaluatePoolBalance(pool.ID, sig, redline, poolSpecs(pool), reserved, top.tier, now)
+	return eval, bottleneckReserved(reserved, eval)
 }
 
-func poolWeight(policy *BalancePolicy, pool BalancePool, eval quota.PoolBalanceEval, group []ranked, inflight int) float64 {
+func balanceRepresentativeRank(eval quota.PoolBalanceEval) int {
+	switch {
+	case eval.State == quota.SignalUsable && eval.Eligible:
+		return 3
+	case eval.State != quota.SignalUsable:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func poolWeight(policy *BalancePolicy, pool BalancePool, eval quota.PoolBalanceEval, representative ranked, inflight int) float64 {
 	base := pool.Weight
 	if base <= 0 {
 		base = 1
 	}
 	demote := 1.0
-	if groupDemoted(group) {
+	if representative.ruleAction == RuleDemote {
 		demote = policy.DemoteFactor
 		if demote <= 0 {
 			demote = defaultDemoteFactor
@@ -331,9 +453,6 @@ func poolWeight(policy *BalancePolicy, pool BalancePool, eval quota.PoolBalanceE
 		return 0
 	}
 	lambda := policy.InflightPenalty
-	if lambda == 0 {
-		lambda = defaultInflightLambda
-	}
 	return base * demote * minV * (1 / (1 + lambda*float64(inflight)))
 }
 
@@ -625,26 +744,24 @@ func poolReserved(req Request, poolID string) map[string]float64 {
 	return req.SubscriptionPolicy.PoolReserved[poolID]
 }
 
-func bottleneckReserved(reserved map[string]float64, pool BalancePool) float64 {
-	if len(reserved) == 0 {
+func bottleneckReserved(reserved map[string]float64, eval quota.PoolBalanceEval) float64 {
+	if len(reserved) == 0 || eval.Bottleneck == "" {
 		return 0
 	}
-	for _, window := range pool.Windows {
-		if v, ok := reserved[window.ID]; ok {
-			return v
+	for _, window := range eval.Windows {
+		if window.ID != eval.Bottleneck && window.Period != eval.Bottleneck {
+			continue
 		}
-		if v, ok := reserved[window.Period]; ok {
-			return v
+		for _, key := range []string{window.ID, window.Period} {
+			if key == "" {
+				continue
+			}
+			if v, ok := reserved[key]; ok {
+				return v
+			}
 		}
 	}
 	return 0
-}
-
-func groupDemoted(group []ranked) bool {
-	if len(group) == 0 {
-		return false
-	}
-	return group[0].ruleAction == RuleDemote
 }
 
 func balanceEligible(policy *BalancePolicy, card model.Card, tier model.Tier) bool {

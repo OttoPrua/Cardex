@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -59,7 +60,11 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 	var first error
 	for i := range attempts {
 		a := attempts[i]
-		if !LiveHost(a) || processAlive(a.PID) {
+		if !LiveHost(a) {
+			continue
+		}
+		dir := roots.AttemptDir(home, a.ID, a.PromptPath)
+		if hostAlive, _, _ := hostProcessAlive(dir, a.PID); hostAlive {
 			continue
 		}
 		// A saved disposition or lost claim since the scan invalidates
@@ -77,19 +82,33 @@ func reconcileSnapshot(ctx context.Context, db *store.Store, home string, attemp
 		// A dead host is not a finished executor. A group still inside its
 		// hard duration stays recorded as running. Once that duration has
 		// passed, reap the group and store the attempt only after it is gone.
-		dir := roots.AttemptDir(home, a.ID, a.PromptPath)
 		single, err := db.SingleShot(ctx, a.Card)
 		if err != nil {
 			return err
 		}
 		if !single.Enabled() {
-			if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); processGroupAlive(pgid) {
-				if !deadlineReached(dir, a.StartedAt, now) {
-					continue
-				}
-				killGroup(pgid)
-				if !waitGroupGone(pgid, 3*time.Second) {
-					continue
+			if pgid := readGroupFile(filepath.Join(dir, executorGroupName)); pgid > 1 {
+				execAlive, execRecycled, execDiag, execID := executorGroupAlive(dir, pgid)
+				if execRecycled {
+					appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
+						"pgid":       pgid,
+						"reason":     "pid_recycled",
+						"diagnostic": execDiag,
+					})
+				} else if execAlive {
+					if !deadlineReached(dir, a.StartedAt, now) {
+						continue
+					}
+					killed, refuseDiag := killGroupVerified(pgid, execID)
+					if !killed {
+						appendEvent(ctx, db, a.ID, "deadline_kill_refused", map[string]any{
+							"pgid":       pgid,
+							"reason":     "identity_mismatch",
+							"diagnostic": refuseDiag,
+						})
+					} else if !waitGroupGoneVerified(pgid, execID, 3*time.Second) {
+						continue
+					}
 				}
 			}
 			// The executor group is gone, so its browser is an orphan.
@@ -130,7 +149,12 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 		if err != nil {
 			return err
 		}
-		if !sameReconcileClaim(observed, current) || processAlive(current.PID) {
+		if !sameReconcileClaim(observed, current) {
+			return nil
+		}
+		dir := roots.AttemptDir(home, current.ID, current.PromptPath)
+		hostAlive, hostRecycled, hostDiag := hostProcessAlive(dir, current.PID)
+		if hostAlive {
 			return nil
 		}
 		claimed, budgetErr := db.StrictBudgetAttemptClaimed(ctx, current)
@@ -142,8 +166,16 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 			if err := recordStoppedStrictBudget(ctx, db, current, nil, 0, reason, now, claimed && budgetErr == nil); err != nil {
 				return err
 			}
-			return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + current.ID, Type: "host_lost", TS: now,
-				Data: json.RawMessage(`{"strict_token_budget":true,"usage":"unknown"}`)})
+			payload := map[string]any{"strict_token_budget": true, "usage": "unknown"}
+			if hostRecycled {
+				payload["pid_recycled"] = true
+				payload["identity_diagnostic"] = hostDiag
+			}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + current.ID, Type: "host_lost", TS: now, Data: raw})
 		}
 		recovered := recoverLostHostOutput(ctx, db, home, current)
 		captureFail, hasCaptureFail, err := ReadCaptureFailure(home, current.ID, current.PromptPath)
@@ -187,6 +219,10 @@ func persistLostHost(ctx context.Context, db *store.Store, home string, observed
 			"tokens":        current.Usage.Tokens,
 			"source":        current.Usage.Source,
 			"usage_receipt": recovered.receipt,
+		}
+		if hostRecycled {
+			payload["pid_recycled"] = true
+			payload["identity_diagnostic"] = hostDiag
 		}
 		if hasCaptureFail {
 			removeReceipt = true
@@ -266,6 +302,70 @@ func diagnosticExcerpt(output []byte) string {
 		return trimExcerpt(string(line))
 	}
 	return ""
+}
+
+// hostProcessAlive reports whether the host process recorded for an attempt is
+// still running. When host.identity is present for pid, the OS start identity
+// is verified before trusting liveness so a recycled PID is treated as exited
+// without signaling the unrelated process.
+//
+// Backward compatibility: legacy attempts without host.identity fall back to
+// raw processAlive(pid).
+func hostProcessAlive(attemptDir string, pid int) (alive bool, recycled bool, detail string) {
+	if pid <= 1 {
+		return false, false, ""
+	}
+	recorded, ok := loadRecordedIdentity(filepath.Join(attemptDir, hostIdentityName), pid)
+	if !ok {
+		// Documented legacy fallback: no recorded host start identity.
+		return processAlive(pid), false, ""
+	}
+	status, currentID, err := verifyProcessIdentity(*recorded)
+	switch status {
+	case identityMatch:
+		return processAlive(pid), false, ""
+	case identityMismatch:
+		return false, true, fmt.Sprintf("host pid %d recycled: recorded start_id %q != current start_id %q", pid, recorded.StartID, currentID)
+	case identityExited:
+		return false, false, ""
+	default:
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission) {
+			return false, true, fmt.Sprintf("host pid %d identity unverifiable (permission denied): %v", pid, err)
+		}
+		return processAlive(pid), false, ""
+	}
+}
+
+// executorGroupAlive reports whether the attempt's executor process group is
+// still running and returns its recorded start identity when present.
+//
+// Backward compatibility: legacy attempts without executor.identity fall back
+// to raw processGroupAlive(pgid) with recorded == nil.
+func executorGroupAlive(attemptDir string, pgid int) (alive bool, recycled bool, detail string, recorded *processIdentity) {
+	if pgid <= 1 {
+		return false, false, "", nil
+	}
+	rec, ok := loadRecordedIdentity(filepath.Join(attemptDir, executorIdentityName), pgid)
+	if !ok {
+		// Documented legacy fallback: no recorded executor start identity.
+		return processGroupAlive(pgid), false, "", nil
+	}
+	status, currentID, err := verifyProcessIdentity(*rec)
+	switch status {
+	case identityMatch:
+		return processGroupAlive(pgid), false, "", rec
+	case identityMismatch:
+		return false, true, fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, currentID), rec
+	case identityExited:
+		// Leader exited; the group is alive only while orphaned descendants
+		// remain in the reserved PGID (Unix) or Job Object (Windows).
+		return processGroupAlive(pgid), false, "", rec
+	default:
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission) {
+			return false, true, fmt.Sprintf("executor pgid %d identity unverifiable (permission denied): %v", pgid, err), rec
+		}
+		return processGroupAlive(pgid), false, "", rec
+	}
 }
 
 func processAlive(pid int) bool {

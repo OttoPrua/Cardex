@@ -2,7 +2,9 @@ package loop
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -144,33 +146,64 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 	var notices []Notice
 	receipt, _ := ctx.Value(disposeReceiptKey).(*DispositionReceipt)
 	atomicAttempt, _ := ctx.Value(disposeAtomicAttemptKey).(*model.Attempt)
-	err = db.WithWriteTx(ctx, func(ctx context.Context) error {
-		var n []Notice
-		var callErr error
-		n, callErr = disposeTx(ctx, db, home, card, res)
-		if callErr != nil {
-			return callErr
+	const maxDisposeGitPrepAttempts = 3
+	for prepAttempt := 0; prepAttempt < maxDisposeGitPrepAttempts; prepAttempt++ {
+		if receipt != nil {
+			*receipt = DispositionReceipt{}
 		}
-		notices = n
-		if atomicAttempt != nil && (receipt == nil || !receipt.HeldAttempt) {
-			atomicAttempt.Outcome = res.Outcome
-			if res.ErrorClass != "" {
-				atomicAttempt.ErrorClass = res.ErrorClass
-			}
-			if atomicAttempt.ErrorExcerpt == "" {
-				atomicAttempt.ErrorExcerpt = res.Excerpt
-			}
-			if err := db.UpdateAttempt(ctx, atomicAttempt); err != nil {
+		diffs, err := prepareDisposeAttemptDiffs(ctx, db, home, card, res)
+		if err != nil {
+			return err
+		}
+		candidates, err := prepareDisposeReviewCandidates(ctx, db, home, card, res)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !preparedReviewCandidatesCurrent(ctx, candidates) {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if receipt != nil {
-				receipt.PersistedAttempt = true
+			if prepAttempt+1 >= maxDisposeGitPrepAttempts {
+				return errReviewCandidateStale
 			}
+			continue
 		}
-		return nil
-	})
-	if err != nil {
-		return err
+		txCtx := withPreparedReviewCandidates(withPreparedAttemptDiffs(ctx, diffs), candidates)
+		err = db.WithWriteTx(txCtx, func(ctx context.Context) error {
+			var n []Notice
+			var callErr error
+			n, callErr = disposeTx(ctx, db, home, card, res)
+			if callErr != nil {
+				return callErr
+			}
+			notices = n
+			if atomicAttempt != nil && (receipt == nil || !receipt.HeldAttempt) {
+				atomicAttempt.Outcome = res.Outcome
+				if res.ErrorClass != "" {
+					atomicAttempt.ErrorClass = res.ErrorClass
+				}
+				if atomicAttempt.ErrorExcerpt == "" {
+					atomicAttempt.ErrorExcerpt = res.Excerpt
+				}
+				if err := db.UpdateAttempt(ctx, atomicAttempt); err != nil {
+					return err
+				}
+				if receipt != nil {
+					receipt.PersistedAttempt = true
+				}
+			}
+			return nil
+		})
+		if (errors.Is(err, errReviewCandidateStale) || errors.Is(err, errPreparedAttemptDiffStale)) && prepAttempt+1 < maxDisposeGitPrepAttempts {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	n := notifierFrom(ctx, home)
 	for _, notice := range notices {
@@ -181,6 +214,90 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 		}
 	}
 	return nil
+}
+
+func prepareDisposeAttemptDiffs(ctx context.Context, db *store.Store, home string, card *model.Card, res harvest.Result) (map[string]preparedAttemptDiff, error) {
+	if card.StrictComparison() || strings.TrimSpace(card.Objective) == "" {
+		return make(map[string]preparedAttemptDiff), nil
+	}
+	cfg := LoadConfig(home)
+	if Decide(*card, res.Outcome, res.Excerpt, cfg.ReworkLimit, cfg.TransportRetries, true, History{}).Action != ActionReview {
+		return make(map[string]preparedAttemptDiff), nil
+	}
+	attemptID, _ := ctx.Value(disposeAttemptKey).(string)
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		found, err := openHarvestAttempt(ctx, db, card.ID)
+		if err != nil {
+			return nil, err
+		}
+		attemptID = found
+	}
+	if attemptID == "" {
+		return make(map[string]preparedAttemptDiff), nil
+	}
+	s, err := loadSnap(ctx, db, card.Objective)
+	if errors.Is(err, sql.ErrNoRows) {
+		return make(map[string]preparedAttemptDiff), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, attempt := range s.attempts[card.ID] {
+		if attempt.ID != attemptID {
+			continue
+		}
+		attempt.Outcome = res.Outcome
+		attempt.ErrorClass = res.ErrorClass
+		attempt.ErrorExcerpt = res.Excerpt
+		putAttempt(s, attempt)
+		break
+	}
+	return prepareAttemptDiffs(ctx, s, home, cfg, attemptID), nil
+}
+
+func prepareDisposeReviewCandidates(ctx context.Context, db *store.Store, home string, card *model.Card, res harvest.Result) (map[string]preparedReviewCandidate, error) {
+	if card.StrictComparison() || strings.TrimSpace(card.Objective) == "" || card.Kind != model.KindReview {
+		return make(map[string]preparedReviewCandidate), nil
+	}
+	cfg := LoadConfig(home)
+	if Decide(*card, res.Outcome, res.Excerpt, cfg.ReworkLimit, cfg.TransportRetries, true, History{}).Action != ActionAbsorb {
+		return make(map[string]preparedReviewCandidate), nil
+	}
+	attemptID, _ := ctx.Value(disposeAttemptKey).(string)
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		found, err := openHarvestAttempt(ctx, db, card.ID)
+		if err != nil {
+			return nil, err
+		}
+		attemptID = found
+	}
+	if attemptID == "" {
+		return make(map[string]preparedReviewCandidate), nil
+	}
+	s, err := loadSnap(ctx, db, card.Objective)
+	if errors.Is(err, sql.ErrNoRows) {
+		return make(map[string]preparedReviewCandidate), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, attempt := range s.attempts[card.ID] {
+		if attempt.ID != attemptID {
+			continue
+		}
+		attempt.Outcome = res.Outcome
+		attempt.ErrorClass = res.ErrorClass
+		attempt.ErrorExcerpt = res.Excerpt
+		putAttempt(s, attempt)
+		break
+	}
+	coords, err := reviewCandidateCoordsForSnap(ctx, db, home, s, cfg, attemptID)
+	if err != nil {
+		return nil, err
+	}
+	return prepareReviewCandidates(ctx, coords), nil
 }
 
 func disposeStore(ctx context.Context, home string) (*store.Store, bool, error) {
@@ -559,7 +676,16 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 	if err != nil {
 		return nil, err
 	}
-	st := &step{ctx: ctx, db: db, home: home, cfg: cfg, snap: snap, now: time.Now().UTC()}
+	st := &step{
+		ctx:              ctx,
+		db:               db,
+		home:             home,
+		cfg:              cfg,
+		snap:             snap,
+		now:              time.Now().UTC(),
+		diffs:            preparedAttemptDiffsFrom(ctx),
+		reviewCandidates: preparedReviewCandidatesFrom(ctx),
+	}
 	// ResultText is this attempt's harvest payload. decideHarvest uses it for
 	// a design issue and does not read an older attempt's result file instead.
 	st.ctx = withBoundDesignIssue(st.ctx, res.ResultText)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -16,8 +17,8 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
-
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 // Review policy, docs/review-policy.md.
@@ -130,6 +131,351 @@ func attemptDiff(ctx context.Context, project model.Project, attempt model.Attem
 		return parseNumstat(string(out))
 	}
 	return nil
+}
+
+type preparedAttemptDiff struct {
+	base, head        string
+	repo, worktree    string
+	stat              *diffStat
+	admissionPrepared bool
+	admissionPrev     string
+	admissionRepo     string
+	observed          observedAdmissionRange
+	admissionErr      error
+}
+
+type preparedAttemptDiffsKey struct{}
+
+func withPreparedAttemptDiffs(ctx context.Context, diffs map[string]preparedAttemptDiff) context.Context {
+	return context.WithValue(ctx, preparedAttemptDiffsKey{}, diffs)
+}
+
+func preparedAttemptDiffsFrom(ctx context.Context) map[string]preparedAttemptDiff {
+	diffs, _ := ctx.Value(preparedAttemptDiffsKey{}).(map[string]preparedAttemptDiff)
+	return diffs
+}
+
+type reviewCandidateCoord struct {
+	repo             string
+	parentID         string
+	parentObjective  string
+	base             string
+	coordHead        string
+	autoDepPass      bool
+	parentAttemptID  string
+	parentLatestHead string
+}
+
+type preparedReviewCandidate struct {
+	coord     reviewCandidateCoord
+	reviewed  string
+	candidate string
+}
+
+type preparedReviewCandidatesKey struct{}
+
+var (
+	errReviewCandidateStale     = errors.New("loop: prepared review candidate coordinates changed")
+	errPreparedAttemptDiffStale = errors.New("loop: prepared attempt diff coordinates changed")
+)
+
+func withPreparedReviewCandidates(ctx context.Context, candidates map[string]preparedReviewCandidate) context.Context {
+	return context.WithValue(ctx, preparedReviewCandidatesKey{}, candidates)
+}
+
+func preparedReviewCandidatesFrom(ctx context.Context) map[string]preparedReviewCandidate {
+	candidates, _ := ctx.Value(preparedReviewCandidatesKey{}).(map[string]preparedReviewCandidate)
+	return candidates
+}
+
+func latestCardAttemptCoord(attempts []model.Attempt) (id, head string) {
+	var best model.Attempt
+	found := false
+	for _, attempt := range attempts {
+		if attempt.ID == "" {
+			continue
+		}
+		if !found || attempt.Index > best.Index || (attempt.Index == best.Index && attempt.ID > best.ID) {
+			best = attempt
+			found = true
+		}
+	}
+	if !found {
+		return "", ""
+	}
+	return best.ID, strings.TrimSpace(best.HeadCommit)
+}
+
+func (st *step) reviewCandidateCoord(parent model.Card, attempt model.Attempt, autoDepPass bool) reviewCandidateCoord {
+	obj := strings.TrimSpace(parent.Objective)
+	if obj == "" {
+		obj = st.snap.obj.ID
+	}
+	coord := reviewCandidateCoord{
+		repo:            strings.TrimSpace(st.snap.project.RepoPath),
+		parentID:        parent.ID,
+		parentObjective: obj,
+		base:            strings.TrimSpace(attempt.BaseCommit),
+		autoDepPass:     autoDepPass,
+	}
+	coord.parentAttemptID, coord.parentLatestHead = latestCardAttemptCoord(st.snap.attempts[parent.ID])
+	if autoDepPass {
+		if bound := st.boundVerdictCoordinate(parent, attempt); bound.Status == harvest.VerdictBound {
+			coord.coordHead = strings.TrimSpace(bound.Head)
+		}
+	}
+	return coord
+}
+
+func reviewCandidateNeedsGit(coord reviewCandidateCoord) bool {
+	return coord.repo != "" && coord.parentObjective != "" && coord.parentID != ""
+}
+
+func probeReviewCandidate(ctx context.Context, coord reviewCandidateCoord) preparedReviewCandidate {
+	res := preparedReviewCandidate{coord: coord}
+	if !reviewCandidateNeedsGit(coord) {
+		return res
+	}
+	res.candidate = store.CandidateHead(ctx, coord.repo, coord.parentObjective, coord.parentID)
+	if coord.base != "" {
+		res.reviewed = resolveRepoCommitIn(ctx, coord.repo, coord.base)
+	}
+	if coord.autoDepPass && res.reviewed == "" && coord.coordHead != "" {
+		res.reviewed = resolveRepoCommitIn(ctx, coord.repo, coord.coordHead)
+	}
+	return res
+}
+
+func reviewCandidateCoordsForSnap(ctx context.Context, db *store.Store, home string, s *snap, cfg Config, onlyAttempt string) (map[string]reviewCandidateCoord, error) {
+	coords := make(map[string]reviewCandidateCoord)
+	st := step{ctx: ctx, db: db, home: home, cfg: cfg, snap: s}
+	for _, card := range s.cards {
+		if card.StrictComparison() || terminalCard(card.Status) || card.Kind != model.KindReview {
+			continue
+		}
+		singleShotChecked := false
+		singleShotEnabled := false
+		for _, attempt := range s.attempts[card.ID] {
+			if onlyAttempt != "" && attempt.ID != onlyAttempt {
+				continue
+			}
+			if attempt.StrictComparison() || attempt.Outcome == "" || attempt.HistoricalCompatibleHoldQuarantine() || s.disposed(attempt.ID) {
+				continue
+			}
+			dec := Decide(card, attempt.Outcome, attempt.ErrorExcerpt, cfg.ReworkLimit, cfg.TransportRetries, st.budgetLeft(), historyBefore(s.attempts[card.ID], attempt))
+			if dec.Action != ActionAbsorb {
+				continue
+			}
+			if !singleShotChecked && db != nil {
+				singleShotChecked = true
+				shot, err := db.SingleShot(ctx, card.ID)
+				if err != nil {
+					return nil, err
+				}
+				singleShotEnabled = shot.Enabled()
+			}
+			if singleShotEnabled {
+				continue
+			}
+			verdict, _, parsed := ReviewOf(readResult(attempt))
+			if !parsed {
+				continue
+			}
+			parent, foreign, standalone, missing, err := st.reviewParent(card, attempt)
+			if err != nil {
+				return nil, err
+			}
+			if missing != "" || standalone || parent.Kind != model.KindDev {
+				continue
+			}
+			prefixReview := reviewNames(card, parent.ID)
+			autoDepPass := !prefixReview && !foreign && verdict == "pass" && hasDep(card, parent.ID)
+			if !prefixReview && !autoDepPass {
+				continue
+			}
+			coord := st.reviewCandidateCoord(parent, attempt, autoDepPass)
+			if reviewCandidateNeedsGit(coord) {
+				coords[attempt.ID] = coord
+			}
+		}
+	}
+	return coords, nil
+}
+
+func prepareReviewCandidates(ctx context.Context, coords map[string]reviewCandidateCoord) map[string]preparedReviewCandidate {
+	prepared := make(map[string]preparedReviewCandidate, len(coords))
+	for attemptID, coord := range coords {
+		if ctx.Err() != nil {
+			break
+		}
+		prepared[attemptID] = probeReviewCandidate(ctx, coord)
+	}
+	return prepared
+}
+
+func preparedReviewCandidatesCover(coords map[string]reviewCandidateCoord, prepared map[string]preparedReviewCandidate) bool {
+	for attemptID, coord := range coords {
+		got, ok := prepared[attemptID]
+		if !ok || got.coord != coord {
+			return false
+		}
+	}
+	return true
+}
+
+func preparedReviewCandidatesCurrent(ctx context.Context, prepared map[string]preparedReviewCandidate) bool {
+	for _, candidate := range prepared {
+		if !reviewCandidateNeedsGit(candidate.coord) {
+			continue
+		}
+		if current := store.CandidateHead(ctx, candidate.coord.repo, candidate.coord.parentObjective, candidate.coord.parentID); current != candidate.candidate {
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+func (st *step) reviewCandidateMatch(parent model.Card, attempt model.Attempt, autoDepPass bool) (reviewed, candidate string, ok bool) {
+	coord := st.reviewCandidateCoord(parent, attempt, autoDepPass)
+	if !reviewCandidateNeedsGit(coord) {
+		return "", "", true
+	}
+	prepared, exists := st.reviewCandidates[attempt.ID]
+	if !exists || prepared.coord != coord {
+		return "", "", false
+	}
+	return prepared.reviewed, prepared.candidate, true
+}
+
+func effectiveReviewMode(s *snap, card model.Card) model.ReviewMode {
+	mode := reviewModeFor(card, s.obj, s.project)
+	st := step{snap: s}
+	prior, hasPrior := st.priorReview(card.ID)
+	if !hasPrior {
+		return mode
+	}
+	return raiseReviewFloor(reviewPlan{Mode: mode}, prior).Mode
+}
+
+func reviewDiffAttempts(s *snap, cfg Config, onlyAttempt string) []model.Attempt {
+	var attempts []model.Attempt
+	st := step{snap: s, cfg: cfg}
+	for _, card := range s.cards {
+		if card.StrictComparison() || terminalCard(card.Status) || !mayNeedReviewDiff(s, card, onlyAttempt == "") {
+			continue
+		}
+		for _, attempt := range s.attempts[card.ID] {
+			if onlyAttempt != "" && attempt.ID != onlyAttempt {
+				continue
+			}
+			if attempt.StrictComparison() || attempt.Outcome == "" || attempt.HistoricalCompatibleHoldQuarantine() || s.disposed(attempt.ID) {
+				continue
+			}
+			dec := Decide(card, attempt.Outcome, attempt.ErrorExcerpt, cfg.ReworkLimit, cfg.TransportRetries, st.budgetLeft(), historyBefore(s.attempts[card.ID], attempt))
+			if dec.Action != ActionReview {
+				continue
+			}
+			attempts = append(attempts, attempt)
+		}
+	}
+	return attempts
+}
+
+// A covering review can finish earlier in disposeAll, so fresh review
+// evidence may be needed even when a review covers the card in this snapshot.
+func mayNeedReviewDiff(s *snap, card model.Card, batch bool) bool {
+	if effectiveReviewMode(s, card) == model.ReviewFull {
+		return true
+	}
+	if batch {
+		plan := reviewPlan{Mode: reviewModeFor(card, s.obj, s.project)}
+		for _, review := range s.cards {
+			if review.Kind == model.KindReview && !terminalCard(review.Status) && hasDep(review, card.ID) &&
+				raiseReviewFloor(plan, review).Mode == model.ReviewFull {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func reviewDiffsNeedGit(attempts []model.Attempt) bool {
+	for _, attempt := range attempts {
+		if strings.TrimSpace(attempt.BaseCommit) != "" && strings.TrimSpace(attempt.HeadCommit) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func preparedAttemptDiffsCover(project model.Project, attempts []model.Attempt, diffs map[string]preparedAttemptDiff) bool {
+	for _, attempt := range attempts {
+		base := strings.TrimSpace(attempt.BaseCommit)
+		head := strings.TrimSpace(attempt.HeadCommit)
+		if base == "" || head == "" {
+			continue
+		}
+		prepared, ok := diffs[attempt.ID]
+		if !ok || !prepared.matches(project, attempt) {
+			return false
+		}
+	}
+	return true
+}
+
+func prepareAttemptDiffs(ctx context.Context, s *snap, home string, cfg Config, onlyAttempt string) map[string]preparedAttemptDiff {
+	return probeAttemptDiffs(ctx, s, home, reviewDiffAttempts(s, cfg, onlyAttempt))
+}
+
+func probeAttemptDiffs(ctx context.Context, s *snap, home string, attempts []model.Attempt) map[string]preparedAttemptDiff {
+	diffs := make(map[string]preparedAttemptDiff, len(attempts))
+	admissionEnabled := incrementalReviewAdmissionEnabled(home)
+	for _, attempt := range attempts {
+		card, _ := s.card(attempt.Card)
+		base := strings.TrimSpace(attempt.BaseCommit)
+		head := strings.TrimSpace(attempt.HeadCommit)
+		if base == "" || head == "" {
+			continue
+		}
+		entry := preparedAttemptDiff{
+			base: base, head: head,
+			repo: s.project.RepoPath, worktree: attempt.Worktree,
+			stat: attemptDiff(ctx, s.project, attempt),
+		}
+		if admissionEnabled && card.ID != "" && attempt.Card == card.ID && card.Kind != model.KindRepair && card.Kind != model.KindRebase {
+			entry.admissionPrepared = true
+			entry.admissionPrev = base
+			repo := admissionRepo(ctx, admissionDirs(s.project, attempt), base, head)
+			if err := ctx.Err(); err != nil {
+				entry.admissionErr = err
+			} else if repo != "" {
+				observed, err := observeAdmissionRange(ctx, repo, base, head, base)
+				entry.admissionRepo = repo
+				entry.observed = observed
+				entry.admissionErr = err
+			}
+		}
+		diffs[attempt.ID] = entry
+	}
+	return diffs
+}
+
+func (prepared preparedAttemptDiff) matches(project model.Project, attempt model.Attempt) bool {
+	return prepared.base == strings.TrimSpace(attempt.BaseCommit) &&
+		prepared.head == strings.TrimSpace(attempt.HeadCommit) &&
+		prepared.repo == project.RepoPath && prepared.worktree == attempt.Worktree
+}
+
+func (st *step) reviewAttemptDiff(attempt model.Attempt) (*diffStat, error) {
+	if strings.TrimSpace(attempt.BaseCommit) == "" || strings.TrimSpace(attempt.HeadCommit) == "" {
+		return nil, nil
+	}
+	prepared, ok := st.diffs[attempt.ID]
+	card, cardOK := st.snap.card(attempt.Card)
+	if !ok || !cardOK || terminalCard(card.Status) || !prepared.matches(st.snap.project, attempt) {
+		return nil, errPreparedAttemptDiffStale
+	}
+	return prepared.stat, nil
 }
 
 func parseNumstat(out string) *diffStat {
@@ -538,17 +884,21 @@ func (st *step) reviewAdmissionFacts(card model.Card, attempt model.Attempt, pla
 		return facts, err
 	}
 	facts.DescriptionChanged = changed
-	repo := admissionRepo(st.ctx, admissionDirs(st.snap.project, attempt), facts.Previous, facts.Current)
-	if err := st.ctx.Err(); err != nil {
-		return facts, err
-	}
-	if repo == "" {
+	if !harvest.IsCommitID(facts.Previous) || !harvest.IsCommitID(facts.Current) {
 		return facts, nil
 	}
-	observed, err := observeAdmissionRange(st.ctx, repo, facts.Previous, facts.Current, strings.TrimSpace(attempt.BaseCommit))
-	if err != nil {
-		return facts, err
+	prepared, ok := st.diffs[attempt.ID]
+	if !ok || !prepared.admissionPrepared || terminalCard(card.Status) ||
+		!prepared.matches(st.snap.project, attempt) || prepared.admissionPrev != facts.Previous {
+		return facts, errPreparedAttemptDiffStale
 	}
+	if prepared.admissionErr != nil {
+		return facts, prepared.admissionErr
+	}
+	if prepared.admissionRepo == "" {
+		return facts, nil
+	}
+	observed := prepared.observed
 	facts.CoordinatesReliable = observed.reliable
 	facts.Ancestry = observed.ancestry
 	facts.LimitedScope = observed.limited

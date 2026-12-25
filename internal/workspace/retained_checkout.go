@@ -53,8 +53,8 @@ func (g Git) RetainedCheckoutTip(ctx context.Context, repo, branch, path, reposi
 }
 
 // VerifyPreparedRetainedRetry verifies the actual checkout and recorded mode
-// without writing Git. The native ownership transaction bounds the local
-// probe so an unavailable filesystem cannot indefinitely hold its writer.
+// without writing Git. The scheduler's launch preparation runs this bounded
+// probe before acquiring the SQLite writer.
 func (g Git) VerifyPreparedRetainedRetry(ctx context.Context, repo, path string, receipt model.RetainedCheckoutReceipt) bool {
 	if !receipt.Retry || (!optionalOID(receipt.Tip, 40) && !optionalOID(receipt.Tip, 64)) {
 		return false

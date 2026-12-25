@@ -1505,6 +1505,10 @@ func lessCard(a, b model.Card, objs map[string]model.Objective) bool {
 	return a.ID < b.ID
 }
 
+func preparedRetainedRetryMatches(verified string, prepared *model.RetainedCheckoutReceipt, attempt model.Attempt, retryBase string) bool {
+	return verified != "" && prepared != nil && prepared.Tip == verified && attempt.BaseCommit == verified && retryBase == verified
+}
+
 func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas) (string, error) {
 	if held, err := merge.HoldLegacyReadyTail(ctx, db, &card); err != nil || held {
 		return "", err
@@ -1927,6 +1931,16 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			scratch.prepared.Detached = true
 		}
 	}
+	verifiedRetainedTip := ""
+	if preservePrior {
+		if scratch.prepared == nil || !(workspace.Git{}).VerifyPreparedRetainedRetry(ctx, project.RepoPath, wt.Path, *scratch.prepared) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return "", r.parkRetainedCheckout(ctx, db, strictView.card, obj, project, prev, retry)
+		}
+		verifiedRetainedTip = scratch.prepared.Tip
+	}
 	dir := roots.AttemptDirFor(r.Home, attemptID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return r.failLaunch(ctx, db, &strictView.card, nil, launchStepPrompt, err, rt, scratch)
@@ -1992,9 +2006,14 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 					}
 					return errStrictAdmissionChanged
 				}
-				// The returned Worktree is not evidence of the actual
-				// registration, ref, HEAD or mode after preparation.
-				if !(workspace.Git{}).VerifyPreparedRetainedRetry(ctx, freshProject.RepoPath, attempt.Worktree, *scratch.prepared) {
+				freshAttempts, err := db.ListAttempts(ctx, before.ID)
+				if err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(freshAttempts, prev) {
+					return errStrictAdmissionChanged
+				}
+				if !preparedRetainedRetryMatches(verifiedRetainedTip, scratch.prepared, attempt, retry.base) {
 					if err := ctx.Err(); err != nil {
 						return err
 					}

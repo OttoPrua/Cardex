@@ -334,7 +334,13 @@ func makeGroupAliveCheck(recorded *processIdentity) func(int) bool {
 		if pgid <= 1 {
 			return false
 		}
-		if rec.PID != pgid || executorJobIdentityError(rec) != nil {
+		if rec.PID != pgid {
+			return true
+		}
+		if rec.JobName == "" && executorFromPreviousWindowsBoot(rec) {
+			return false
+		}
+		if executorJobIdentityError(rec) != nil {
 			return true
 		}
 		if executorFromPreviousWindowsBoot(rec) {
@@ -343,18 +349,13 @@ func makeGroupAliveCheck(recorded *processIdentity) func(int) bool {
 		if rec.JobName != "" {
 			jState, _ := queryOwnedJob(rec.JobName)
 			switch jState {
-			case ownedJobAlive, ownedJobUnverifiable, ownedJobNotApplicable:
-				return true
 			case ownedJobGone:
-				status, _, _ := verifyProcessIdentity(rec)
-				switch status {
-				case identityMatch:
-					return processAlive(pgid)
-				case identityMismatch, identityExited:
-					return false
-				default:
-					return true
-				}
+				// Verified owned Job Object reported ActiveProcesses == 0; do
+				// not re-query the numeric PID (avoids false EPERM liveliness
+				// if the PID was recycled by a protected process).
+				return false
+			default:
+				return true
 			}
 		}
 		status, _, _ := verifyProcessIdentity(rec)
@@ -492,6 +493,9 @@ func signalExecutorWithIdentity(pid int, recorded *processIdentity, allowLegacy,
 			reason:     "identity_invalid",
 			diagnostic: fmt.Sprintf("refused to kill pid %d: recorded identity belongs to pid %d", pid, rec.PID),
 		}
+	}
+	if rec.JobName == "" && executorFromPreviousWindowsBoot(rec) {
+		return killVerificationResult{outcome: killCompleted}
 	}
 	if err := executorJobIdentityError(rec); err != nil {
 		return killVerificationResult{

@@ -455,6 +455,9 @@ func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, lo
 	case identityFileInvalid:
 		return executorUnverifiable, "identity_invalid", loadDiag, false
 	}
+	if rec.JobName == "" && executorFromPreviousWindowsBoot(*rec) {
+		return executorGone, "", "", false
+	}
 	if err := executorJobIdentityError(*rec); err != nil {
 		return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor %d: %v", pgid, err), false
 	}
@@ -481,18 +484,17 @@ func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, lo
 		case ownedJobNotApplicable:
 			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d has windows job %q on non-windows host", pgid, rec.JobName), false
 		case ownedJobGone:
-			// Owned job has no active processes; fall through to verify leader.
+			// Verified owned Job Object reported ActiveProcesses == 0; do not
+			// re-query the numeric PID (which may have been recycled by a
+			// protected process returning EPERM).
+			return executorGone, "", "", false
+		default:
+			return executorUnverifiable, "job_unverifiable", fmt.Sprintf("executor pgid %d owned job %q unexpected state %d", pgid, rec.JobName, jState), false
 		}
 	}
 	status, currentID, err := verifyProcessIdentity(*rec)
 	switch status {
 	case identityMatch:
-		if rec.JobName != "" {
-			if processAlive(pgid) {
-				return executorAlive, "", "", false
-			}
-			return executorGone, "", "", false
-		}
 		if processGroupAlive(pgid) || processAlive(pgid) {
 			return executorAlive, "", "", false
 		}
@@ -500,10 +502,6 @@ func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, lo
 	case identityMismatch:
 		return executorRecycled, "pid_recycled", fmt.Sprintf("executor pgid %d recycled: recorded start_id %q != current start_id %q", pgid, rec.StartID, currentID), false
 	case identityExited:
-		if rec.JobName != "" {
-			// Owned job was already confirmed gone above, and leader exited.
-			return executorGone, "", "", false
-		}
 		// Unix: leader exited. If no processes remain in PGID, the group is gone.
 		if !processGroupAlive(pgid) {
 			return executorGone, "", "", false

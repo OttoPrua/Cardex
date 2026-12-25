@@ -11,6 +11,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// openWindowsProcess is used for identity-only OpenProcess calls; tests may
+// wrap it to assert least-privilege access masks even when the test runner
+// holds SeDebugPrivilege on Windows.
+var openWindowsProcess = windows.OpenProcess
+
 func osWindowsUptime() time.Duration { return windows.DurationSinceBoot() }
 
 func windowsStartIDFromHandle(h windows.Handle) (string, error) {
@@ -29,7 +34,7 @@ func osProcessStartID(pid int) (string, error) {
 	if pid <= 1 {
 		return "", errProcessNotFound
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	h, err := openWindowsProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return "", errProcessNotFound
@@ -65,7 +70,7 @@ func osBindVerifiedProcess(recorded processIdentity) (verifiedProcessHandle, ide
 	}
 	// The retained process handle is used for identity checks only. Windows
 	// executor termination uses the separately verified Job Object.
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(recorded.PID))
+	h, err := openWindowsProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(recorded.PID))
 	if err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return nil, identityExited, "", nil

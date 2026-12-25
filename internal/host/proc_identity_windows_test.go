@@ -36,7 +36,7 @@ func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	t.Cleanup(func() { _ = windows.CloseHandle(h) })
 	// Allow querying this process and explicitly deny PROCESS_TERMINATE.
 	// Cleanup still owns the handle obtained at process creation.
-	sd, err := windows.SecurityDescriptorFromString("D:(D;;0x0001;;;WD)(A;;0x1000;;;WD)")
+	sd, err := windows.SecurityDescriptorFromString("D:P(D;;0x0001;;;WD)(A;;0x1000;;;WD)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,15 +44,32 @@ func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := windows.SetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+	if err := windows.SetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		t.Fatal(err)
 	}
-	if terminate, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(child.pid)); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		if err == nil {
-			_ = windows.CloseHandle(terminate)
-		}
-		t.Fatalf("opening child for termination: want access denied, got %v", err)
+	// Under standard tokens the kernel denies PROCESS_TERMINATE on child.pid;
+	// elevated tokens with SeDebugPrivilege bypass process DACLs, so we also
+	// wrap openWindowsProcess below to enforce query-only access masks while
+	// still opening real OS process handles.
+	if terminate, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(child.pid)); err == nil {
+		_ = windows.CloseHandle(terminate)
+	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("probing PROCESS_TERMINATE on restricted child: unexpected error %v", err)
 	}
+
+	var observedAccess []uint32
+	prevOpen := openWindowsProcess
+	openWindowsProcess = func(desiredAccess uint32, inheritHandle bool, processID uint32) (windows.Handle, error) {
+		if processID == uint32(child.pid) {
+			observedAccess = append(observedAccess, desiredAccess)
+			if desiredAccess != windows.PROCESS_QUERY_LIMITED_INFORMATION {
+				return 0, windows.ERROR_ACCESS_DENIED
+			}
+		}
+		return prevOpen(desiredAccess, inheritHandle, processID)
+	}
+	t.Cleanup(func() { openWindowsProcess = prevOpen })
+
 	stale := current
 	stale.StartID = "windows:1"
 	bound, status, got, err := osBindVerifiedProcess(stale)
@@ -61,6 +78,46 @@ func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	}
 	if bound != nil || status != identityMismatch || got != current.StartID || err != nil {
 		t.Fatalf("checking stale identity: handle=%v status=%v identity=%q err=%v", bound, status, got, err)
+	}
+	if len(observedAccess) != 1 || observedAccess[0] != windows.PROCESS_QUERY_LIMITED_INFORMATION {
+		t.Fatalf("osBindVerifiedProcess(stale) requested access %#x, want [%#x]", observedAccess, uint32(windows.PROCESS_QUERY_LIMITED_INFORMATION))
+	}
+
+	// Verify matching identity also works with a real query-only handle
+	// (GetProcessTimes + GetExitCodeProcess).
+	liveBound, status, got, err := osBindVerifiedProcess(current)
+	if liveBound != nil {
+		defer liveBound.Close()
+	}
+	if liveBound == nil || status != identityMatch || got != current.StartID || err != nil {
+		t.Fatalf("checking live identity: handle=%v status=%v identity=%q err=%v", liveBound, status, got, err)
+	}
+	if len(observedAccess) != 2 || observedAccess[1] != windows.PROCESS_QUERY_LIMITED_INFORMATION {
+		t.Fatalf("osBindVerifiedProcess(current) requested access %#x, want second call %#x", observedAccess, uint32(windows.PROCESS_QUERY_LIMITED_INFORMATION))
+	}
+
+	// Verify osProcessStartID also requests only PROCESS_QUERY_LIMITED_INFORMATION.
+	gotStartID, err := osProcessStartID(child.pid)
+	if err != nil || gotStartID != current.StartID {
+		t.Fatalf("osProcessStartID(%d) = (%q, %v), want (%q, nil)", child.pid, gotStartID, err, current.StartID)
+	}
+	if len(observedAccess) != 3 || observedAccess[2] != windows.PROCESS_QUERY_LIMITED_INFORMATION {
+		t.Fatalf("osProcessStartID requested access %#x, want third call %#x", observedAccess, uint32(windows.PROCESS_QUERY_LIMITED_INFORMATION))
+	}
+
+	// Verify ERROR_ACCESS_DENIED on PROCESS_QUERY_LIMITED_INFORMATION maps to EPERM.
+	openWindowsProcess = func(desiredAccess uint32, inheritHandle bool, processID uint32) (windows.Handle, error) {
+		if processID == uint32(child.pid) {
+			return 0, windows.ERROR_ACCESS_DENIED
+		}
+		return prevOpen(desiredAccess, inheritHandle, processID)
+	}
+	deniedBound, status, got, err := osBindVerifiedProcess(stale)
+	if deniedBound != nil {
+		deniedBound.Close()
+	}
+	if deniedBound != nil || status != identityUnverifiable || got != "" || !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("denied query-only open: handle=%v status=%v identity=%q err=%v, want EPERM", deniedBound, status, got, err)
 	}
 }
 
@@ -479,6 +536,106 @@ func TestWindowsJobAttachFailureDoesNotConfirmGroupExit(t *testing.T) {
 		t.Fatalf("unattached descendant lost custody: attempt=%+v err=%v", attempt, err)
 	}
 	assertResourcesPreserved(t, markers)
+
+	// A tampered non-empty JobName must still be rejected even after reboot.
+	tampered := *recorded
+	tampered.WindowsUptime = osWindowsUptime() + time.Hour
+	tampered.JobName = `Local\cardex-exec-id-999999-windows-1`
+	if got := killGroupVerified(tampered.PID, &tampered, false); got.outcome != killRefusedUnverifiable || got.reason != "job_ownership_unverified" {
+		t.Fatalf("tampered JobName accepted after reboot: %+v", got)
+	}
+	if waitGroupGoneVerified(tampered.PID, &tampered, time.Millisecond) {
+		t.Fatal("tampered JobName reported gone after reboot")
+	}
+
+	// After a confirmed Windows reboot, an unattached prior-boot attempt
+	// (JobName == "") can settle cleanly without signaling a recycled PID.
+	other := startProcIdentitySleeper(t)
+	postReboot := *recorded
+	postReboot.PID = other.pid
+	postReboot.JobName = ""
+	postReboot.WindowsUptime = osWindowsUptime() + time.Hour
+	if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), postReboot); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistGroupFile(filepath.Join(dir, executorGroupName), other.pid); err != nil {
+		t.Fatal(err)
+	}
+	assertNoWindowsPIDTermination(t)
+	if got := killGroupVerified(other.pid, &postReboot, false); got.outcome != killCompleted {
+		t.Fatalf("post-reboot unattached attempt refused kill: %+v", got)
+	}
+	if !waitGroupGoneVerified(other.pid, &postReboot, time.Millisecond) {
+		t.Fatal("post-reboot unattached attempt blocked group wait")
+	}
+	if err := ReconcileWithStore(ctx, db, home); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err = db.GetAttempt(ctx, attemptID)
+	if err != nil || LiveHost(attempt) || attempt.EndedAt.IsZero() || !processAlive(other.pid) {
+		t.Fatalf("post-reboot unattached attempt not settled safely: attempt=%+v err=%v", attempt, err)
+	}
+	assertResourcesCleaned(t, markers)
+}
+
+func TestWindowsOwnedJobGoneDoesNotRequeryNumericPID(t *testing.T) {
+	ctx := context.Background()
+	const attemptID = "att-win-owned-job-gone-no-pid-requery"
+	other := startProcIdentitySleeper(t)
+	home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC().Add(-time.Minute))
+	markers := seedAttemptResources(t, home, attemptID, dir)
+	if err := os.WriteFile(filepath.Join(dir, attemptDurationName), []byte("2h\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	execID := processIdentity{
+		PID:           other.pid,
+		StartID:       "windows:100",
+		WindowsUptime: osWindowsUptime(),
+	}
+	execID.JobName = windowsExecutorJobName(execID)
+	if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), execID); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistGroupFile(filepath.Join(dir, executorGroupName), execID.PID); err != nil {
+		t.Fatal(err)
+	}
+
+	prevQuery := queryOwnedJobHook
+	queryOwnedJobHook = func(name string) (ownedJobState, error) {
+		if name != execID.JobName {
+			t.Fatalf("unexpected job query %q", name)
+		}
+		return ownedJobGone, nil
+	}
+	t.Cleanup(func() { queryOwnedJobHook = prevQuery })
+
+	var pidQueries int
+	prevRead := readProcessStartID
+	readProcessStartID = func(pid int) (string, error) {
+		pidQueries++
+		return "", syscall.EPERM
+	}
+	t.Cleanup(func() { readProcessStartID = prevRead })
+	assertNoWindowsPIDTermination(t)
+
+	state, _, _, legacy := executorGroupLiveness(dir, execID.PID, &execID, identityFileValid, "")
+	if state != executorGone || legacy {
+		t.Fatalf("executorGroupLiveness = (%v, legacy=%v), want (executorGone, false)", state, legacy)
+	}
+	if makeGroupAliveCheck(&execID)(execID.PID) {
+		t.Fatal("makeGroupAliveCheck treated ownedJobGone as alive")
+	}
+	if err := ReconcileWithStore(ctx, db, home); err != nil {
+		t.Fatal(err)
+	}
+	if pidQueries != 0 {
+		t.Fatalf("ownedJobGone re-queried numeric PID %d times", pidQueries)
+	}
+	attempt, err := db.GetAttempt(ctx, attemptID)
+	if err != nil || LiveHost(attempt) || attempt.EndedAt.IsZero() || !processAlive(other.pid) {
+		t.Fatalf("ownedJobGone attempt not settled cleanly: attempt=%+v err=%v", attempt, err)
+	}
+	assertResourcesCleaned(t, markers)
 }
 
 func TestWindowsPTYGoalStopsOwnedJobAfterLeaderExit(t *testing.T) {

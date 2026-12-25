@@ -126,7 +126,10 @@ func (v strictLaunchView) verify(ctx context.Context, db *store.Store) (model.Ca
 
 // prepareStrictAttempt installs the attempt, review pin, route release and
 // Running state atomically after checking the exact inputs to Git preparation.
-func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v strictLaunchView, history []model.Attempt, card *model.Card, attempt *model.Attempt, pin model.PinnedReviewSubject, rel pinRelease, rt model.Route, policy *route.SubscriptionPolicy, now time.Time) error {
+func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v strictLaunchView, history []model.Attempt, card *model.Card, attempt *model.Attempt, pin model.PinnedReviewSubject, rel pinRelease, rt model.Route, policy *route.SubscriptionPolicy, reserveMaxAge time.Duration, now time.Time) error {
+	if reserveMaxAge <= 0 && balanceAdmissionOn(policy) {
+		reserveMaxAge = r.reserveMaxAge(settleGraceOf(policy))
+	}
 	return db.WithWriteTx(ctx, func(ctx context.Context) error {
 		current, prior, err := v.verify(ctx, db)
 		if err != nil {
@@ -147,7 +150,7 @@ func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v st
 		if err != nil {
 			return err
 		}
-		if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, current, rt, attempt.RouteReason, now); err != nil {
+		if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, reserveMaxAge, current, rt, attempt.RouteReason, now); err != nil {
 			return err
 		}
 		if err := db.CreateAttempt(ctx, attempt); err != nil {

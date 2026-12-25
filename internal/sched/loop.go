@@ -1744,6 +1744,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	}
 	if err := r.precheckPoolAdmission(ctx, db, channels, card, rt, reason); err != nil {
 		if errors.Is(err, errPoolReservationChanged) {
+			r.balanceOccReady = false
 			r.noteBalanceAdmissionConflict(ctx, db, card, rt, reason, channels)
 			return "", nil
 		}
@@ -1946,10 +1947,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		PromptPath:  promptPath,
 		StartedAt:   r.now().UTC(),
 	}
-	policy := r.liveBalancePolicy(channels)
+	policy, reserveMaxAge := r.liveBalanceAdmissionConfig(channels)
 	admissionNow := r.now()
 	if card.StrictDeps {
-		if err := r.prepareStrictAttempt(ctx, db, strictView, prev, &card, &attempt, pin, rel, rt, policy, admissionNow); err != nil {
+		if err := r.prepareStrictAttempt(ctx, db, strictView, prev, &card, &attempt, pin, rel, rt, policy, reserveMaxAge, admissionNow); err != nil {
 			// Only discard our newly-created, uniquely named checkout.
 			// The shared branch may now belong to the winning preparation.
 			if ctx.Err() == nil {
@@ -1957,6 +1958,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 			_ = os.Remove(dir)
 			if errors.Is(err, errPoolReservationChanged) {
+				r.balanceOccReady = false
 				r.noteBalanceAdmissionConflict(ctx, db, card, rt, reason, channels)
 				return "", nil
 			}
@@ -2005,7 +2007,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if err := db.ReserveStrictBudget(ctx, current, attempt); err != nil {
 				return err
 			}
-			if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, current, rt, reason, admissionNow); err != nil {
+			if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, reserveMaxAge, current, rt, reason, admissionNow); err != nil {
 				return err
 			}
 			if err := db.CreateAttempt(ctx, &attempt); err != nil {
@@ -2032,6 +2034,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			return "", nil
 		}
 		if errors.Is(err, errPoolReservationChanged) {
+			r.balanceOccReady = false
 			if ctx.Err() == nil {
 				workspace.Git{}.DropLaunch(gitCheckCtx, scratch.repo, scratch.worktree, scratch.branch, scratch.base, scratch.dropWorktree, false)
 			}

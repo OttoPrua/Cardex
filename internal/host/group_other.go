@@ -2,9 +2,16 @@
 
 package host
 
-import "time"
+import (
+	"os/exec"
+	"time"
+)
 
 func osWindowsUptime() time.Duration { return 0 }
+
+func suspendExecutorStart(*exec.Cmd) {}
+
+func resumeExecutor(int) error { return nil }
 
 // joinGroup is a no-op on Unix: the executor leads its own process group.
 func joinGroup(int) (func(), error) { return func() {}, nil }

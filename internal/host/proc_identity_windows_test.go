@@ -17,11 +17,16 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/pty"
 	"github.com/OttoPrua/Cardex/internal/store"
 	"golang.org/x/sys/windows"
 )
 
-const windowsJobParentEnv = "CARDEX_TEST_JOB_PARENT"
+const (
+	windowsJobParentEnv    = "CARDEX_TEST_JOB_PARENT"
+	windowsJobImmediateEnv = "CARDEX_TEST_JOB_PARENT_IMMEDIATE"
+	windowsJobPIDFileEnv   = "CARDEX_TEST_JOB_PARENT_PID_FILE"
+)
 
 func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	child := startProcIdentitySleeper(t)
@@ -120,18 +125,32 @@ func TestWindowsJobParentHelper(t *testing.T) {
 	if os.Getenv(windowsJobParentEnv) != "1" {
 		return
 	}
+	immediate := os.Getenv(windowsJobImmediateEnv) == "1"
 	// Let the test decide whether to attach the parent before it spawns.
-	if _, err := io.ReadFull(os.Stdin, make([]byte, 1)); err != nil {
-		t.Fatal(err)
+	if !immediate {
+		if _, err := io.ReadFull(os.Stdin, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	child := exec.Command(os.Args[0], "-test.run=^TestProcIdentitySleepHelper$")
 	child.Env = append(os.Environ(), procIdentitySleepEnv+"=1")
+	proc.Detach(child)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintln(os.Stdout, child.Process.Pid)
+	if path := os.Getenv(windowsJobPIDFileEnv); path != "" {
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("%d\n", child.Process.Pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		fmt.Fprintln(os.Stdout, child.Process.Pid)
+	}
 	if err := child.Process.Release(); err != nil {
 		t.Fatal(err)
+	}
+	if immediate {
+		_, _ = io.ReadFull(os.Stdin, make([]byte, 1))
+		return
 	}
 	_, _ = io.Copy(io.Discard, os.Stdin)
 }
@@ -173,6 +192,26 @@ func spawnWindowsJobChild(t *testing.T, input io.Writer, output io.Reader) int {
 	}
 	ownWindowsJobTestChild(t, pid)
 	return pid
+}
+
+func readWindowsJobPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			var pid int
+			if _, scanErr := fmt.Sscan(string(data), &pid); scanErr == nil && pid > 1 {
+				return pid
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for immediate grandchild PID file %q", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func ownWindowsJobTestChild(t *testing.T, pid int) {
@@ -676,6 +715,143 @@ func TestWindowsExecutorStartAbortTerminatesAndReleasesOwnedJob(t *testing.T) {
 			assertWindowsJobReleased(t, executor.identity.JobName)
 		})
 	}
+}
+
+func TestWindowsExecutorAttachBeforeResumeCapturesImmediateGrandchild(t *testing.T) {
+	for _, usePTY := range []bool{false, true} {
+		name := "pipe"
+		if usePTY {
+			name = "conpty"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := exec.Command(os.Args[0], "-test.run=^TestWindowsJobParentHelper$")
+			root.Env = append(os.Environ(), windowsJobParentEnv+"=1", windowsJobImmediateEnv+"=1")
+			if !usePTY {
+				proc.NewGroup(root)
+			}
+			suspendExecutorStart(root)
+
+			var input io.WriteCloser
+			var output io.Reader
+			var session *pty.PTY
+			var rootWait func() error
+			var outputDrained chan struct{}
+			var pidFile string
+			if usePTY {
+				pidFile = filepath.Join(t.TempDir(), "immediate-grandchild.pid")
+				root.Env = append(root.Env, windowsJobPIDFileEnv+"="+pidFile)
+				var err error
+				session, err = pty.Start(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input, output, rootWait = session.Master, session.Master, session.Wait
+				outputDrained = make(chan struct{})
+				go func() {
+					defer close(outputDrained)
+					_, _ = io.Copy(io.Discard, output)
+				}()
+			} else {
+				stdin, err := root.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				stdout, err := root.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := root.Start(); err != nil {
+					t.Fatal(err)
+				}
+				input, output, rootWait = stdin, stdout, root.Wait
+			}
+			pid := root.Process.Pid
+			var executor trackedExecutor
+			t.Cleanup(func() {
+				if executor.identity != nil {
+					_, _ = terminateOwnedJob(executor.identity.JobName)
+					if executor.release != nil {
+						executor.release()
+					}
+				}
+				_ = input.Close()
+				if session != nil {
+					_ = session.Master.Close()
+				}
+				if outputDrained != nil {
+					<-outputDrained
+				}
+				_ = stopDirectProcess(root.Process)
+				_ = rootWait()
+			})
+
+			var err error
+			executor, err = persistExecutorGroup(t.TempDir(), pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := resumeExecutor(pid); err != nil {
+				t.Fatal(err)
+			}
+			var childPID int
+			if usePTY {
+				childPID = readWindowsJobPIDFile(t, pidFile)
+			} else if _, err := fmt.Fscan(bufio.NewReader(output), &childPID); err != nil || childPID <= 1 {
+				t.Fatalf("could not read immediate grandchild PID: %d, %v", childPID, err)
+			}
+			ownWindowsJobTestChild(t, childPID)
+			if _, err := input.Write([]byte("x\r\n")); err != nil {
+				t.Fatal(err)
+			}
+			if err := rootWait(); err != nil {
+				t.Fatal(err)
+			}
+			if outputDrained != nil {
+				<-outputDrained
+			}
+			if state, err := queryOwnedJob(executor.identity.JobName); state != ownedJobAlive || err != nil {
+				t.Fatalf("immediate grandchild escaped the Job before parent exit: state=%v err=%v", state, err)
+			}
+
+			stop, killed, fired := executor.arm(context.Background(), pid, time.Hour, nil)
+			executor.stopPTYGoal(pid)
+			result := executor.waitCopy(nil, stop, killed, pid)
+			if fired.Load() || result.unreapedGroup || processAlive(childPID) {
+				t.Fatalf("owned Job did not terminate the immediate grandchild: %+v", result)
+			}
+			assertWindowsJobReleased(t, executor.identity.JobName)
+		})
+	}
+}
+
+func TestWindowsOwnedJobReleasedAfterCleanExit(t *testing.T) {
+	cmd := exec.Command("cmd", "/C", "exit", "0")
+	proc.NewGroup(cmd)
+	suspendExecutorStart(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	executor, err := persistExecutorGroup(t.TempDir(), pid)
+	if err != nil {
+		_ = stopDirectProcess(cmd.Process)
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = terminateOwnedJob(executor.identity.JobName)
+		executor.release()
+	})
+	if err := resumeExecutor(pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if result := executor.waitCopy(nil, nil, nil, pid); result.unreapedGroup {
+		t.Fatalf("clean executor exit left an unreaped Job: %+v", result)
+	}
+	assertWindowsJobReleased(t, executor.identity.JobName)
 }
 
 func assertNoWindowsPIDTermination(t *testing.T) {

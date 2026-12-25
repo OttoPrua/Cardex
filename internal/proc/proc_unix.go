@@ -7,7 +7,9 @@ import (
 	"syscall"
 )
 
-func shellArgv(line string) (string, []string) { return "/bin/sh", []string{"-c", line} }
+func shellArgv(line string) (string, []string, error) {
+	return "/bin/sh", []string{"-c", line}, nil
+}
 
 // NewGroup starts cmd as the leader of its own process group, so a group
 // signal reaches the whole tree.

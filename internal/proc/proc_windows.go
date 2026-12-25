@@ -3,6 +3,7 @@
 package proc
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,11 +100,11 @@ func findSh() string {
 	return ""
 }
 
-func shellArgv(line string) (string, []string) {
+func shellArgv(line string) (string, []string, error) {
 	if sh := gitSh(); sh != "" {
-		return sh, []string{"-c", shPrelude + line}
+		return sh, []string{"-c", shPrelude + line}, nil
 	}
-	return "cmd", []string{"/C", line}
+	return "sh", []string{"-c", line}, errors.New(`POSIX shell "sh" not found; refusing cmd /C fallback because command semantics differ; install Git for Windows or set CARDEX_SH to the full path of sh.exe`)
 }
 
 // NewGroup puts cmd in a new console process group, so Ctrl-C to cardex does

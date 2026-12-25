@@ -145,6 +145,7 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 	}
 	defer stdout.Close()
 	proc.NewGroup(cmd)
+	suspendExecutorStart(cmd)
 	if err := cmd.Start(); err != nil {
 		return stop("strict synthetic executor did not start", true)
 	}
@@ -157,6 +158,14 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 			return err
 		}
 		return stop("strict synthetic executor group could not be recorded", true)
+	}
+	if err := resumeExecutor(pid); err != nil {
+		groupUnconfirmed := executor.abortStart(cmd.Process, err)
+		_ = cmd.Wait()
+		if groupUnconfirmed {
+			return err
+		}
+		return stop("strict synthetic executor could not resume: "+err.Error(), true)
 	}
 	execCtx, cancelExec := context.WithCancel(ctx)
 	defer cancelExec()

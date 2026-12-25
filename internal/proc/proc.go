@@ -8,12 +8,15 @@ import (
 	"os/exec"
 )
 
-// Shell returns a command that runs line through the platform shell:
-// /bin/sh -c on Unix; on Windows, Git for Windows' sh.exe when found
-// (so acceptance commands written for sh keep working), else cmd /C.
+// Shell returns a command that runs line through a POSIX shell. On Windows,
+// Git for Windows' sh.exe is required so acceptance command semantics stay POSIX.
 func Shell(ctx context.Context, line string) *exec.Cmd {
-	name, args := shellArgv(line)
-	return exec.CommandContext(ctx, name, args...)
+	name, args, err := shellArgv(line)
+	cmd := exec.CommandContext(ctx, name, args...)
+	if err != nil {
+		cmd.Err = err
+	}
+	return cmd
 }
 
 // UserHome is $HOME when set, else os.UserHomeDir. On Unix the two agree; on

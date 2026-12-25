@@ -19,6 +19,36 @@ func ConfirmedSubscriptionExhaustion(class model.ErrorClass, excerpt string, out
 		(subscriptionEmptyRe.MatchString(excerpt) || subscriptionEmptyRe.MatchString(errorScan(output, "")))
 }
 
+func ModelSubscriptionExhaustion(class model.ErrorClass, excerpt string, output []byte, prompt string) bool {
+	if class != model.ErrorQuotaHit {
+		return false
+	}
+	fromExcerpt := len(output) == 0
+	if fromExcerpt {
+		output = []byte(excerpt)
+	}
+	diag := CursorUsageExhaustion(output, prompt)
+	if fromExcerpt && promptContainsLine(prompt, diag) {
+		return false
+	}
+	// An instruction to use another model supplies evidence that this usage
+	// limit is narrower than the account.
+	return strings.Contains(strings.ToLower(diag), "switch to ")
+}
+
+func promptContainsLine(prompt, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == target {
+			return true
+		}
+	}
+	return false
+}
+
 func SuspectedSubscriptionExhaustion(output []byte, prompt string) bool {
 	text := errorScan(output, prompt)
 	if text == "" && prompt == "" {

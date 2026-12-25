@@ -215,10 +215,8 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		if dec.Action == ActionVoid {
 			if attempt.ErrorClass == model.ErrorQuotaHit {
 				if ch, ok := st.snap.channel(attempt.Route.Channel); ok && st.matchesDispatchQuotaTarget(attempt, ch) {
-					if ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "" {
-						if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
-							return err
-						}
+					if err := st.blockQuota(ch, attempt); err != nil {
+						return err
 					}
 				}
 			}
@@ -246,9 +244,8 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		if !ok {
 			return fmt.Errorf("quota_hit channel %s missing", attempt.Route.Channel)
 		}
-		if st.matchesDispatchQuotaTarget(attempt, ch) &&
-			(ch.Runner != model.RunnerCursor || runner.CursorUsageExhaustion([]byte(attempt.ErrorExcerpt), "") == "") {
-			if err := st.blockQuota(ch, attempt.ErrorExcerpt); err != nil {
+		if st.matchesDispatchQuotaTarget(attempt, ch) {
+			if err := st.blockQuota(ch, attempt); err != nil {
 				return err
 			}
 		}
@@ -915,17 +912,53 @@ func (st *step) matchesDispatchQuotaTarget(attempt model.Attempt, ch model.Chann
 	return true
 }
 
-func (st *step) blockQuota(ch model.Channel, excerpt string) error {
+func QuotaAttemptScope(ch model.Channel, attempt model.Attempt) string {
+	return QuotaAttemptScopeWithEvidence(ch, attempt, nil, "")
+}
+
+func QuotaAttemptScopeWithEvidence(_ model.Channel, attempt model.Attempt, output []byte, prompt string) string {
+	name := strings.TrimSpace(attempt.Route.Model)
+	if attempt.ErrorClass != model.ErrorQuotaHit || name == "" {
+		return "*"
+	}
+	if runner.ModelSubscriptionExhaustion(attempt.ErrorClass, attempt.ErrorExcerpt, output, prompt) {
+		return "model:" + strings.ToLower(name)
+	}
+	return "*"
+}
+
+func (st *step) blockQuota(ch model.Channel, attempt model.Attempt) error {
+	home := st.home
+	if strings.TrimSpace(home) == "" {
+		home = HomeFrom(st.ctx)
+	}
+	var output, prompt []byte
+	if home != "" || attempt.PromptPath != "" {
+		output, _ = os.ReadFile(filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), "output.log"))
+	}
+	if attempt.PromptPath != "" {
+		prompt, _ = os.ReadFile(roots.ResolveStored(home, attempt.PromptPath))
+	}
+	scope := QuotaAttemptScopeWithEvidence(ch, attempt, output, string(prompt))
+	if scope != "*" {
+		return nil
+	}
+	observedAt := attempt.EndedAt
+	if observedAt.IsZero() {
+		observedAt = st.now
+	}
 	payload := map[string]string{
 		"channel":     ch.ID,
-		"observed_at": st.now.UTC().Format(time.RFC3339Nano),
+		"attempt_id":  attempt.ID,
+		"observed_at": observedAt.UTC().Format(time.RFC3339Nano),
+		"scope":       scope,
 	}
-	if reset, ok := quota.FindReset(excerpt); ok && reset.UTC().After(st.now.UTC()) {
+	if reset, ok := quota.FindResetAt(attempt.ErrorExcerpt, attempt.EndedAt); ok && reset.UTC().After(observedAt.UTC()) {
 		resetUTC := reset.UTC()
 		payload["reset"] = resetUTC.Format(time.RFC3339Nano)
 		payload["source"] = "runner_error"
 	} else {
-		retryAfter := st.now.UTC().Add(5 * time.Minute)
+		retryAfter := observedAt.UTC().Add(quota.ExhaustionRecheckCooldown)
 		payload["reset"] = ""
 		payload["retry_after"] = retryAfter.Format(time.RFC3339Nano)
 		payload["source"] = "unknown_reset"
@@ -934,7 +967,7 @@ func (st *step) blockQuota(ch model.Channel, excerpt string) error {
 }
 
 func resetTime(excerpt string, ch model.Channel, now time.Time) time.Time {
-	if reset, ok := quota.FindReset(excerpt); ok {
+	if reset, ok := quota.FindResetAt(excerpt, now); ok {
 		return reset.UTC()
 	}
 	for _, window := range ch.QuotaWindows {

@@ -87,7 +87,10 @@ func TestExhaustionPoolScopesAndRecovery(t *testing.T) {
 	positive := .4
 	zero := 0.
 	snapshot := Subscription{Provider: "antigravity", Source: "cli", CapturedAt: now.Add(-time.Minute),
-		Windows: []SubscriptionWindow{{ID: "primary", Remaining: &positive}, {ID: "secondary", Remaining: &positive}}}
+		Windows: []SubscriptionWindow{
+			{ID: "primary", Name: "Gemini Models", Remaining: &positive, ResetAt: now.Add(time.Hour)},
+			{ID: "secondary", Name: "Claude and GPT", Remaining: &positive},
+		}}
 	save := func() {
 		t.Helper()
 		if err := ObserveSnapshotExhaustion(home, a, snapshot, now.Add(time.Minute), time.Hour); err != nil {

@@ -23,14 +23,17 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 	if (a.ErrorClass != model.ErrorQuotaHit && a.ErrorClass != model.ErrorSubscriptionExhausted) || a.EndedAt.IsZero() {
 		return nil
 	}
-	output, _ := os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
-	cursorExhausted := false
-	if a.ErrorClass == model.ErrorQuotaHit && runner.CursorUsageExhaustion([]byte(a.ErrorExcerpt), "") != "" {
-		prompt, err := os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
-		cursorExhausted = err == nil && runner.CursorUsageExhaustion(output, string(prompt)) != ""
+	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
+	var output, prompt []byte
+	if r.Home != "" || a.PromptPath != "" {
+		output, _ = os.ReadFile(filepath.Join(roots.AttemptDir(r.Home, a.ID, a.PromptPath), "output.log"))
 	}
+	if a.PromptPath != "" {
+		prompt, _ = os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+	}
+	modelExhausted := strings.TrimSpace(a.Route.Model) != "" && runner.ModelSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output, string(prompt))
 	confirmed := runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output)
-	if !cursorExhausted && !confirmed {
+	if !modelExhausted && !confirmed {
 		return nil
 	}
 	reset, ok := quotaReset(r.Home, a)
@@ -55,20 +58,14 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 				return nil
 			}
 		}
-		if ch.Runner == model.RunnerCursor && cursorExhausted {
-			if name := strings.TrimSpace(a.Route.Model); name == "" || strings.EqualFold(name, "auto") {
-				return nil
-			}
+		if modelExhausted {
 			if reset.IsZero() {
-				interval := loop.LoadConfig(r.Home).SubscriptionRouting.SuspectedRecheck
+				interval := cfg.SuspectedRecheck
 				return quota.ObserveModelExhaustionForRecheck(r.Home, pool, a.Route.Model, a.ID, a.EndedAt, interval)
 			}
 			return quota.ObserveModelExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
 		}
-		if !confirmed {
-			return nil
-		}
-		return quota.ObserveRuntimeExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
+		return quota.ObserveRuntimeExhaustion(r.Home, pool, "", a.EndedAt, reset)
 	})
 	if err == nil {
 		loop.InvalidateSubscriptionTick(ctx)
@@ -229,10 +226,15 @@ func (r *Runner) observeSuspectedPoolResult(ctx context.Context, db *store.Store
 		name := route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
 		suspect := false
 		if (a.Outcome == model.OutcomeQuotaHit || a.Outcome == model.OutcomeViolation) && a.ErrorClass == model.ErrorQuotaHit {
-			dir := roots.AttemptDir(r.Home, a.ID, a.PromptPath)
-			output, _ := os.ReadFile(filepath.Join(dir, "output.log"))
-			prompt, _ := os.ReadFile(a.PromptPath)
-			suspect = !(ch.Runner == model.RunnerCursor && runner.CursorUsageExhaustion(output, string(prompt)) != "") &&
+			var output, prompt []byte
+			if r.Home != "" || a.PromptPath != "" {
+				dir := roots.AttemptDir(r.Home, a.ID, a.PromptPath)
+				output, _ = os.ReadFile(filepath.Join(dir, "output.log"))
+			}
+			if a.PromptPath != "" {
+				prompt, _ = os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
+			}
+			suspect = !runner.ModelSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output, string(prompt)) &&
 				!runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output) &&
 				runner.SuspectedSubscriptionExhaustion(output, string(prompt))
 		}
@@ -253,6 +255,7 @@ func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.
 func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, func(), error) {
 	allowed := false
 	var release func()
+	cfg := loop.LoadConfig(r.Home)
 	err := db.WithWriteTx(ctx, func(tx context.Context) error {
 		ch, err := db.GetChannel(tx, a.Route.Channel)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -271,9 +274,8 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 		if err != nil || allowed {
 			return err
 		}
-		cfg := loop.LoadConfig(r.Home)
 		native := false
-		if ch.Runner != model.RunnerCursor && cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
+		if cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
 			channels, err := db.ListChannels(tx)
 			if err != nil {
 				return err

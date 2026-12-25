@@ -186,9 +186,10 @@ func RestoreQuota(ctx context.Context, led *quota.Ledger, events []model.Event) 
 		}
 		var data struct {
 			Channel string `json:"channel"`
+			Scope   string `json:"scope"`
 			Reset   string `json:"reset"`
 		}
-		if err := json.Unmarshal(event.Data, &data); err != nil {
+		if err := json.Unmarshal(event.Data, &data); err != nil || data.Scope != "" && data.Scope != "*" {
 			continue
 		}
 		reset, err := time.Parse(time.RFC3339Nano, data.Reset)

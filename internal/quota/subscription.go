@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
 
 const subscriptionMaxBytes = 1 << 20
@@ -172,6 +174,19 @@ func IsSubscriptionProvider(provider string) bool {
 		return true
 	}
 	return false
+}
+
+// Usage source aliases preserve the provider namespace of channel-local pools.
+// Confirmed mappings supply their own provider and bypass these defaults.
+var channelUsageSourceAliases = map[model.RunnerName]string{
+	model.RunnerAGY: "antigravity",
+}
+
+func channelUsageSource(runner model.RunnerName) string {
+	if source := channelUsageSourceAliases[runner]; source != "" {
+		return source
+	}
+	return string(runner)
 }
 
 func subscriptionSource(provider, source string) bool {

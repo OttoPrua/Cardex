@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -211,6 +212,116 @@ func TestBalanceSameTickDispatchHonorsReserveAndInflight(t *testing.T) {
 	_ = now
 }
 
+func TestBalanceShadowSameTickTracksOccupancyWithoutChangingDispatch(t *testing.T) {
+	r, db, obj, _ := occupancyFixture(t)
+	writeOccupancyConfigForMode(t, r.Home, true, "shadow")
+	subscriptionCard(t, db, obj, "one", model.TierT2, model.KindDev, "")
+	subscriptionCard(t, db, obj, "two", model.TierT2, model.KindDev, "")
+	if err := r.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first := subscriptionAttempt(t, db, "one")
+	second := subscriptionAttempt(t, db, "two")
+	if first.Route.Channel != "alpha" || second.Route.Channel != "alpha" {
+		t.Fatalf("shadow changed baseline dispatch: %+v %+v", first.Route, second.Route)
+	}
+	if first.Outcome == model.OutcomeLaunchFailed || second.Outcome == model.OutcomeLaunchFailed {
+		t.Fatalf("shadow occupancy became a launch refusal: %+v %+v", first, second)
+	}
+	balance := second.RouteReason.Balance
+	if balance == nil || balance.Applied || balance.ChosenPool != "beta" || balance.Chosen != "beta/sidekick" {
+		t.Fatalf("second shadow trial ignored same-tick occupancy: %+v", balance)
+	}
+	alpha := poolByIDForTest(balance.Pools, "alpha")
+	if alpha == nil || alpha.InFlightCount != 1 || alpha.ExcludeReason != route.ReasonPoolConcurrency {
+		t.Fatalf("second shadow pool occupancy %+v", alpha)
+	}
+}
+
+func TestBalanceShadowOccupancyQueryErrorContinuesBaselineDispatch(t *testing.T) {
+	r, db, obj, _ := occupancyFixture(t)
+	ctx := t.Context()
+	writeOccupancyConfigForMode(t, r.Home, true, "shadow")
+	subscriptionCard(t, db, obj, "one", model.TierT2, model.KindDev, "")
+	subscriptionCard(t, db, obj, "two", model.TierT2, model.KindDev, "")
+
+	injected := errors.New("injected shadow balance occupancy failure")
+	orig := listBalanceAttempts
+	fail := true
+	listBalanceAttempts = func(ctx context.Context, db *store.Store, since time.Time) ([]store.BalanceAttemptRow, error) {
+		if fail {
+			return nil, injected
+		}
+		return orig(ctx, db, since)
+	}
+	t.Cleanup(func() { listBalanceAttempts = orig })
+
+	if err := r.Tick(ctx); err != nil {
+		t.Fatalf("shadow tick aborted on occupancy query error: %v", err)
+	}
+	for _, id := range []string{"one", "two"} {
+		att := subscriptionAttempt(t, db, id)
+		if att.Route.Channel != "alpha" || att.Route.Model != "workhorse" {
+			t.Fatalf("card %s did not follow baseline route: %+v", id, att.Route)
+		}
+		if att.Outcome == model.OutcomeLaunchFailed {
+			t.Fatalf("card %s failed launch: %+v", id, att)
+		}
+		bal := att.RouteReason.Balance
+		if bal == nil || bal.Mode != "shadow" || bal.Applied || bal.Baseline != "alpha/workhorse" ||
+			bal.Chosen != "" || bal.FallbackReason != "occupancy_unavailable" || bal.Confidence != "unknown" || len(bal.Pools) != 0 {
+			t.Fatalf("card %s balance record %+v", id, bal)
+		}
+	}
+
+	events, err := db.ListEvents(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawTickErr := false
+	for _, ev := range events {
+		if ev.Type == "route_balance_shadow_diverged" {
+			t.Fatalf("unexpected shadow divergence event when occupancy unavailable: %+v", ev)
+		}
+		if ev.Type == model.EventTickError && strings.Contains(string(ev.Data), "shadow balance occupancy unavailable") &&
+			strings.Contains(string(ev.Data), injected.Error()) {
+			sawTickErr = true
+		}
+	}
+	if !sawTickErr {
+		t.Fatalf("missing tick_error recording shadow occupancy unavailability; events=%+v", events)
+	}
+
+	// Active balanced mode must still fail closed on the same occupancy query error.
+	writeOccupancyConfigForMode(t, r.Home, true, "balanced")
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); !errors.Is(err, injected) {
+		t.Fatalf("balanced ensureBalanceOccupancy err=%v want %v", err, injected)
+	}
+
+	// Once the query recovers, shadow mode resumes projecting live occupancy.
+	fail = false
+	writeOccupancyConfigForMode(t, r.Home, true, "shadow")
+	if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
+		t.Fatalf("recovered shadow ensureBalanceOccupancy: %v", err)
+	}
+	if !r.balanceOccReady || r.balanceOcc.Unavailable || r.balanceOcc.PoolInFlight["alpha"] != 2 {
+		t.Fatalf("recovered shadow occupancy state ready=%v occ=%+v", r.balanceOccReady, r.balanceOcc)
+	}
+}
+
+func poolByIDForTest(pools []model.BalancePoolCandidate, id string) *model.BalancePoolCandidate {
+	for i := range pools {
+		if pools[i].PoolID == id {
+			return &pools[i]
+		}
+	}
+	return nil
+}
+
 func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
 	r, db, obj, now := occupancyFixture(t)
 	ctx := t.Context()
@@ -345,6 +456,11 @@ func occupancyFixture(t *testing.T) (*Runner, *store.Store, string, time.Time) {
 
 func writeOccupancyConfig(t *testing.T, home string, inflightLimit bool) {
 	t.Helper()
+	writeOccupancyConfigForMode(t, home, inflightLimit, "balanced")
+}
+
+func writeOccupancyConfigForMode(t *testing.T, home string, inflightLimit bool, mode string) {
+	t.Helper()
 	max := 0
 	if inflightLimit {
 		max = 1
@@ -353,7 +469,7 @@ func writeOccupancyConfig(t *testing.T, home string, inflightLimit bool) {
 		"schedules": []any{},
 		"subscription_routing": map[string]any{
 			"balance": map[string]any{
-				"mode": "balanced",
+				"mode": mode,
 				"pools": []any{
 					map[string]any{"id": "alpha", "weight": 4, "max_inflight": max, "match": map[string]any{"channels": []string{"alpha", "cursor"}, "models": []string{"workhorse"}},
 						"windows": []any{map[string]any{"id": "alpha-week", "period": "weekly", "reserve": 0.2, "estimated_cost": 0.05}}},
@@ -371,6 +487,47 @@ func writeOccupancyConfig(t *testing.T, home string, inflightLimit bool) {
 	}
 	if err := os.WriteFile(filepath.Join(home, "config.json"), raw, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBalanceShadowProjectsAndAttachesLiveOccupancy(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	ctx := t.Context()
+	holder := model.Card{ID: "shadow-holder", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+	if err := db.CreateCard(ctx, &holder); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &model.Attempt{
+		ID: "shadow-holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		RouteReason: model.RouteReason{ActualTier: model.TierT2}, StartedAt: now, PID: os.Getpid(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := db.ListAttempts(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	activePolicy := r.liveBalancePolicy(channels)
+	want, err := r.projectBalanceOccupancy(ctx, db, channels, attempts, activePolicy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOccupancyConfigForMode(t, r.Home, true, "shadow")
+	shadowPolicy := r.liveBalancePolicy(channels)
+	if err := r.ensureBalanceOccupancy(ctx, db, channels, attempts); err != nil {
+		t.Fatal(err)
+	}
+	attached := r.attachBalanceOccupancy(shadowPolicy)
+	if !r.balanceOccReady || attached == shadowPolicy || attached.PoolInFlight["alpha"] != want.PoolInFlight["alpha"] ||
+		attached.PoolReserved["alpha"]["alpha-week"] != want.PoolReserved["alpha"]["alpha-week"] {
+		t.Fatalf("shadow occupancy active=%+v shadow=%+v attached=%+v", want, r.balanceOcc, attached)
+	}
+	if attached.PoolInFlight["alpha"] != 1 || attached.PoolReserved["alpha"]["alpha-week"] != 0.05 {
+		t.Fatalf("shadow live occupancy %+v", attached)
 	}
 }
 

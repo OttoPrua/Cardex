@@ -678,6 +678,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		"prompt_path": promptPath,
 		"argv":        argv,
 	})
+	suspendExecutorStart(wrapped)
 
 	var (
 		waitErr    error
@@ -707,6 +708,15 @@ func run(ctx context.Context, home, attemptID string) error {
 				return err
 			}
 			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
+		}
+		if err := resumeExecutor(pid); err != nil {
+			groupUnconfirmed = executor.abortStart(session.Cmd.Process, err)
+			_ = session.Master.Close()
+			_ = session.Wait()
+			if groupUnconfirmed {
+				return err
+			}
+			return failStartWithState(ctx, db, &attempt, err, true, "resume_executor")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		pr, pw := io.Pipe()
@@ -785,6 +795,15 @@ func run(ctx context.Context, home, attemptID string) error {
 				return err
 			}
 			return failStartWithState(ctx, db, &attempt, err, true, "persist_executor_group")
+		}
+		if err := resumeExecutor(pid); err != nil {
+			groupUnconfirmed = executor.abortStart(wrapped.Process, err)
+			_ = wrapped.Wait()
+			closePipe(logWrite, logRead)
+			if groupUnconfirmed {
+				return err
+			}
+			return failStartWithState(ctx, db, &attempt, err, true, "resume_executor")
 		}
 		appendEvent(ctx, db, attempt.ID, "executor_pgid", map[string]any{"pgid": pid})
 		if logWrite != nil {

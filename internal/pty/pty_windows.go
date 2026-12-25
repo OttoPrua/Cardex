@@ -55,6 +55,10 @@ func Start(cmd *exec.Cmd) (*PTY, error) {
 	proc, err := os.FindProcess(int(pi.ProcessId))
 	closeAll(pi.Thread)
 	if err != nil {
+		if terminateErr := windows.TerminateProcess(pi.Process, 1); terminateErr != nil {
+			err = errors.Join(err, terminateErr)
+		}
+		_, _ = windows.WaitForSingleObject(pi.Process, 1000)
 		closeAll(pi.Process)
 		windows.ClosePseudoConsole(hpc)
 		closeAll(inWrite, outRead)

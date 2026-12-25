@@ -192,7 +192,12 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	}
 	_, pinModel := route.EffectivePin(req)
 	pinned := pinModel != "" && pinModel == rt.Model
-	tier := model.TierNone
+	balancePolicy, _, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	balanceRequired := balanceAdmissionOn(balancePolicy) && !balanceManualPin(ctx, db, card, rt)
+	tier := effectiveRequestTier(card, classified)
 	if card.Kind == model.KindReview {
 		// Recover the tier of the retained model, including a borrowed tier.
 		tier = dispatchExpectation(card, obj, classified, channels, pos).Tier
@@ -202,28 +207,16 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		if err == nil && proof.SelectedTier(rt) != model.TierNone {
 			tier = proof.SelectedTier(rt)
 		}
-	} else if pinned {
-		tier = effectiveRequestTier(card, classified)
-	} else {
-		// Recover the actual tier of an automatic saved route (including a
-		// borrowed tier). If it can no longer be resolved, re-select cleanly.
-		chCopy := ch
-		if modelName != "" {
-			chCopy.Models = []string{modelName}
-		}
-		_, proof, err := route.Select(ctx, attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, []model.Channel{chCopy}, pos, nil, nil, classified, r.now())))
-		if err == nil {
-			tier = proof.SelectedTier(rt)
-		}
-		if tier == model.TierNone {
+	} else if !pinned || balanceRequired {
+		if actual := automaticCandidateTier(ctx, req, ch, rt); actual != model.TierNone {
+			tier = actual
+		} else if balanceRequired && attemptBalancePool(balancePolicy, model.Attempt{Route: rt}, nil) != "" &&
+			(len(balancePolicy.Balance.EligibleKinds) == 0 || slices.Contains(balancePolicy.Balance.EligibleKinds, string(card.Kind))) {
+			// A managed automatic retry needs its actual tier for admission.
 			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 		}
 	}
-	balancePolicy, _, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
-	if err != nil {
-		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-	}
-	if balanceAdmissionOn(balancePolicy) && !balanceManualPin(ctx, db, card, rt) && balanceCardEligible(balancePolicy, card, tier) {
+	if balanceRequired && balanceCardEligible(balancePolicy, card, tier) {
 		if why := balanceCandidateRefusal(balancePolicy, ch, rt.Model, tier, r.now()); why != "" {
 			chosen, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 			refused := model.FilteredCandidate{Channel: rt.Channel, Model: rt.Model, Reason: why}
@@ -788,44 +781,53 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			}
 		}
 	}
+	var internalTarget model.Route
+	var internalTier model.Tier
 	if balanceAdmissionOn(req.SubscriptionPolicy) {
 		reqTier := effectiveRequestTier(probe, classified)
-		if balanceCardEligible(req.SubscriptionPolicy, probe, reqTier) {
-			if req.Card.Channel != "" {
-				events := spikePinEvents
-				if events == nil && db != nil {
-					var err error
-					events, err = db.ListEvents(ctx, "card:"+card.ID)
-					if err != nil {
-						return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-					}
+		if req.Card.Channel != "" {
+			events := spikePinEvents
+			if events == nil && db != nil {
+				var err error
+				events, err = db.ListEvents(ctx, "card:"+card.ID)
+				if err != nil {
+					return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 				}
-				if internalPoolPin(card, events) {
-					if ch, found := channelByID(req.Channels, req.Card.Channel); found {
-						if spikeChannelPin {
-							admissible, refused := filterChannelBalanceModels(req, ch, reqTier, r.now())
-							if len(refused) > 0 {
-								poolFiltered = append(poolFiltered, refused...)
-								if len(admissible) > 0 {
-									req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
-								} else if err := releasePoolPin(events); err != nil {
-									return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-								}
+			}
+			if ch, found := channelByID(req.Channels, req.Card.Channel); found && internalPoolPin(card, events) {
+				if spikeChannelPin {
+					if balanceCardEligible(req.SubscriptionPolicy, probe, reqTier) {
+						admissible, refused := filterChannelBalanceModels(req, ch, reqTier, r.now())
+						poolFiltered = append(poolFiltered, refused...)
+						if len(refused) > 0 {
+							if len(admissible) > 0 {
+								req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
+							} else if err := releasePoolPin(events); err != nil {
+								return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 							}
-						} else {
-							targetModel := pinnedAutomaticModel(req.Channels, req.Card.Channel, req.Card.Model, req.SubscriptionPolicy)
-							if targetModel != "" {
-								if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, targetModel, reqTier, r.now()); why != "" {
-									poolFiltered = append(poolFiltered, model.FilteredCandidate{Channel: ch.ID, Model: targetModel, Reason: why})
-									if err := releasePoolPin(events); err != nil {
-										return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
-									}
-								}
+						}
+					}
+				} else {
+					targetModel := pinnedAutomaticModel(req.Channels, ch.ID, req.Card.Model, req.SubscriptionPolicy)
+					internalTarget = model.Route{Channel: ch.ID, Model: targetModel}
+					internalTier = automaticCandidateTier(ctx, req, ch, internalTarget)
+					tier := internalTier
+					if tier == model.TierNone {
+						tier = reqTier
+					}
+					if balanceCardEligible(req.SubscriptionPolicy, probe, tier) {
+						if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, targetModel, tier, r.now()); why != "" {
+							poolFiltered = append(poolFiltered, model.FilteredCandidate{Channel: ch.ID, Model: targetModel, Reason: why})
+							internalTier = model.TierNone
+							if err := releasePoolPin(events); err != nil {
+								return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 							}
 						}
 					}
 				}
 			}
+		}
+		if balanceCardEligible(req.SubscriptionPolicy, probe, reqTier) {
 			if pinCh, pinModel := route.EffectivePin(req); pinCh != "" && pinModel == "" {
 				if ch, found := channelByID(req.Channels, pinCh); found {
 					if len(ch.Models) > 0 {
@@ -855,6 +857,15 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		}
 	}
 	rt, reason, err := chooseRoute(ctx, req)
+	if err == nil && rt == internalTarget && internalTier != model.TierNone {
+		for i := range reason.Candidates {
+			candidate := &reason.Candidates[i]
+			if candidate.Channel == rt.Channel && candidate.Model == rt.Model {
+				candidate.Tier = internalTier
+				break
+			}
+		}
+	}
 	if bypass {
 		bypassStrictBudgetBalance(&reason, balanceModeName)
 	}
@@ -944,6 +955,24 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
 	return model.Route{}, model.RouteReason{}, pinRelease{}, true, nil
+}
+
+// automaticCandidateTier resolves a retained route without letting its stored
+// channel/model pin make the selector report the requested tier.
+func automaticCandidateTier(ctx context.Context, req route.Request, ch model.Channel, target model.Route) model.Tier {
+	req.Card.Channel, req.Card.Model = "", ""
+	req.Objective.Channel, req.Objective.Model = "", ""
+	if target.Model != "" {
+		ch.Models = []string{target.Model}
+	}
+	req.Channels = []model.Channel{ch}
+	req.InUse, req.Quota, req.SubscriptionPolicy = nil, nil, nil
+	req.UnknownQuota = ""
+	_, proof, err := route.Select(ctx, req)
+	if err != nil {
+		return model.TierNone
+	}
+	return proof.SelectedTier(target)
 }
 
 func filterChannelBalanceModels(req route.Request, ch model.Channel, tier model.Tier, now time.Time) (admissible []string, refused []model.FilteredCandidate) {

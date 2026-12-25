@@ -205,10 +205,10 @@ func TestFailoverBalanceOccupancySkipsReservedAndFullPool(t *testing.T) {
 
 func TestFailoverBalanceOccupancyWaitsAndRecovers(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		maxInflight  int
-		betaRemain   float64
-		releaseMode  string
+		name        string
+		maxInflight int
+		betaRemain  float64
+		releaseMode string
 	}{
 		{
 			name:        "waits when only alternate pool is at max_inflight and recovers on release",
@@ -329,6 +329,85 @@ func TestFailoverBalanceOccupancyWaitsAndRecovers(t *testing.T) {
 			}
 			if len(f.questions()) != 0 || len(f.events("auto_route")) != 1 {
 				t.Fatalf("expected 0 questions and 1 auto_route event, got questions=%d auto_route=%d", len(f.questions()), len(f.events("auto_route")))
+			}
+		})
+	}
+}
+
+func TestFailoverBorrowedTierReserveRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                                     string
+		channelRedline, defaultRedline, baseCost float64
+		wantWait                                 bool
+	}{
+		{name: "borrowed T1 cost can fit at full quota", baseCost: 0.85, wantWait: true},
+		{name: "channel redline prevents recovery", channelRedline: 0.95, baseCost: 0.10},
+		{name: "default redline prevents recovery", defaultRedline: 0.95, baseCost: 0.10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFx(t, model.ModeManual)
+			now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+			first := f.channel("first", "first", "m-first")
+			beta := f.channel("beta", "beta", "m-beta")
+			beta.Redline = tc.channelRedline
+			if err := f.db.UpdateChannel(f.ctx, &beta); err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range []model.Positioning{
+				{Model: "m-first", Family: first.Family, Tiers: []model.Tier{model.TierT2}},
+				{Model: "m-beta", Family: beta.Family, Tiers: []model.Tier{model.TierT1}},
+			} {
+				if err := f.db.CreatePositioning(f.ctx, &row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := map[string]any{
+				"schedules": []any{},
+				"subscription_routing": map[string]any{
+					"default_redline": tc.defaultRedline,
+					"redline_mode":    "shadow",
+					"balance": map[string]any{
+						"mode": "balanced", "eligible_tiers": []string{"T1"},
+						"pools": []any{map[string]any{
+							"id": "beta", "weight": 1,
+							"match": map[string]any{"channels": []string{"beta"}},
+							"windows": []any{map[string]any{"id": "beta-week", "period": "weekly", "reserve": 0.20,
+								"estimated_cost": tc.baseCost, "cost_by_tier": map[string]float64{"T1": 0.10}}},
+						}},
+					},
+				},
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.home, "config.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeLoopBalanceWindow(t, f.home, beta, "beta-week", now, 0.25)
+			card := f.card(model.Card{ID: "work", Kind: model.KindDev, Tier: model.TierT2, Channel: first.ID, Status: model.CardHarvesting})
+			f.attempt(card, 0, model.OutcomeNoOutput, first.ID, "")
+			f.stepAt(now)
+
+			got := f.mustCard(card.ID)
+			if !tc.wantWait {
+				if got.Status != model.CardNeedsInput || len(f.questions()) != 1 {
+					t.Fatalf("impossible reserve should use no-candidate handling, got %+v, questions=%d", got, len(f.questions()))
+				}
+				return
+			}
+			if got.Status != model.CardWaiting || !strings.HasPrefix(got.WaitReason, subscriptionRetryPrefix) || len(f.questions()) != 0 {
+				t.Fatalf("recoverable borrowed T1 should wait, got %+v, questions=%d", got, len(f.questions()))
+			}
+			resumeAt := now.Add(time.Minute)
+			writeLoopBalanceWindow(t, f.home, beta, "beta-week", resumeAt, 0.80)
+			if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, got, resumeAt); err != nil {
+				t.Fatal(err)
+			}
+			got = f.mustCard(card.ID)
+			if got.Status != model.CardReady || got.Channel != beta.ID || got.Model != "m-beta" ||
+				len(f.questions()) != 0 || len(f.events("auto_route")) != 1 {
+				t.Fatalf("refreshed quota should resume on borrowed T1, got %+v, questions=%d auto_route=%d", got, len(f.questions()), len(f.events("auto_route")))
 			}
 		})
 	}

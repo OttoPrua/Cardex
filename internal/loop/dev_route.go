@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,6 +143,39 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		req.ReviewRouting, err = cfg.ReviewModelSelection.Routing(ctx, db, home, card)
 	}
 	return req, err
+}
+
+// fullFailoverBalancePolicy represents capacity that a future quota refresh
+// could make available. The caller has already released transient occupancy
+// in the probe. Retain the lowest floor attainable during a configured ramp.
+func fullFailoverBalancePolicy(policy *route.SubscriptionPolicy) *route.SubscriptionPolicy {
+	probe := *policy
+	balance := *policy.Balance
+	balance.Pools = slices.Clone(balance.Pools)
+	for i := range balance.Pools {
+		pool := &balance.Pools[i]
+		pool.Windows = slices.Clone(pool.Windows)
+		for j := range pool.Windows {
+			window := &pool.Windows[j]
+			if window.TailRampStart > 0 && window.TailReserve != nil {
+				window.Reserve = min(window.Reserve, *window.TailReserve)
+				window.TailRampStart = 0
+			}
+		}
+	}
+	probe.Balance = &balance
+	probe.Signals = make(map[string]quota.SubscriptionSignal, len(policy.Signals))
+	full := 1.0
+	for channel, signal := range policy.Signals {
+		signal.Windows = slices.Clone(signal.Windows)
+		for i := range signal.Windows {
+			if signal.Windows[i].Remaining != nil {
+				signal.Windows[i].Remaining = &full
+			}
+		}
+		probe.Signals[channel] = signal
+	}
+	return &probe
 }
 
 const (

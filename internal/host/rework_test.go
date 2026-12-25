@@ -657,7 +657,8 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 			_ = host.SignalGroup(pgid, syscall.SIGKILL)
 		}
 		if !waited && cmd.Process != nil {
-			_ = cmd.Process.Kill()
+			// Until Wait reaps the test host, its PID still belongs to this child.
+			_ = host.SignalProcess(hostPID, syscall.SIGKILL)
 			_ = cmd.Wait()
 		}
 	})

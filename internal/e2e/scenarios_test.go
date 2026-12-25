@@ -583,7 +583,9 @@ func TestS08(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if blocked.Health != model.HealthOK || len(blocked.QuotaWindows) != 1 || blocked.QuotaWindows[0].Remaining != 0 || !blocked.QuotaWindows[0].ResetAt.Equal(reset) {
+	// CX-06 keeps quota exhaustion in quota_block observations; channel health
+	// and the last provider snapshot remain unchanged.
+	if blocked.Health != model.HealthOK || len(blocked.QuotaWindows) != 1 || blocked.QuotaWindows[0].Remaining != a.QuotaWindows[0].Remaining || !blocked.QuotaWindows[0].ResetAt.Equal(a.QuotaWindows[0].ResetAt) {
 		t.Fatalf("channel %+v", blocked)
 	}
 	led := quota.New()

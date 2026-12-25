@@ -394,14 +394,14 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 			if !shot.Enabled() {
-				missing, checkErr := worktreeMissing(attempt.Worktree)
+				pending, checkErr := uncapturedCandidate(ctx, attempt)
 				if checkErr != nil {
 					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, checkErr, &first); err != nil {
 						return err
 					}
 					continue
 				}
-				if !missing {
+				if pending {
 					captureFailed = true
 					captureDetail = "host exited without a capture receipt"
 				}
@@ -807,6 +807,28 @@ func worktreeMissing(path string) (bool, error) {
 		return false, err
 	}
 	return !info.IsDir(), nil
+}
+
+func uncapturedCandidate(ctx context.Context, attempt model.Attempt) (bool, error) {
+	missing, err := worktreeMissing(attempt.Worktree)
+	if err != nil || missing {
+		return false, err
+	}
+	status, err := stageGitOutput(ctx, attempt.Worktree, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return false, err
+	}
+	if status != "" {
+		return true, nil
+	}
+	if attempt.BaseCommit == "" {
+		return false, nil
+	}
+	head, err := stageGitOutput(ctx, attempt.Worktree, "rev-parse", "HEAD")
+	if err != nil {
+		return false, err
+	}
+	return head != attempt.BaseCommit, nil
 }
 
 // commitCaptureFailure reports the latest workspace_commit or recovered

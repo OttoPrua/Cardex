@@ -502,6 +502,22 @@ func findDeadPID(t *testing.T) int {
 	return 0
 }
 
+func simulateDeadHost(t *testing.T, ctx context.Context, db *store.Store, home string, attempt model.Attempt) {
+	t.Helper()
+	attempt.PID = findDeadPID(t)
+	if err := db.UpdateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{"pid": attempt.PID, "start_id": "simulated-dead-host:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
+	if err := os.WriteFile(filepath.Join(dir, "host.identity"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCaptureFailureCommitWriteRollbackReconcileAndHarvest(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -614,10 +630,7 @@ func TestCaptureFailureCommitWriteRollbackReconcileAndHarvest(t *testing.T) {
 			if afterRun.Exit != nil || !afterRun.EndedAt.IsZero() || afterRun.HeadCommit != "" || afterRun.Outcome != "" {
 				t.Fatalf("attempt finish was not rolled back: %+v", afterRun)
 			}
-			afterRun.PID = findDeadPID(t)
-			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
-				t.Fatal(err)
-			}
+			simulateDeadHost(t, ctx, db, home, afterRun)
 
 			r := New(home)
 			launches := 0
@@ -957,14 +970,15 @@ func TestCaptureFailureUnreadableReceiptDefersUntilReadable(t *testing.T) {
 			}
 
 			afterRun := mustAttempt(t, db, attemptID)
-			afterRun.PID = findDeadPID(t)
 			if tc.directEnd {
 				exitZero := 0
 				afterRun.Exit = &exitZero
 				afterRun.EndedAt = time.Now().UTC()
-			}
-			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
-				t.Fatal(err)
+				if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				simulateDeadHost(t, ctx, db, home, afterRun)
 			}
 
 			receiptPath := filepath.Join(dir, "capture-failure.json")
@@ -1205,11 +1219,11 @@ func TestCaptureSuccessWithEventInsertFailurePreservesCandidateForReview(t *test
 
 func TestCaptureFailureQuotaHitAfterChannelRebindDoesNotBlockNewAccount(t *testing.T) {
 	cases := []struct {
-		name        string
-		rebind      func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time)
-		output      string
-		excerpt     string
-		expectSus   bool
+		name      string
+		rebind    func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time)
+		output    string
+		excerpt   string
+		expectSus bool
 	}{
 		{
 			name:    "rebound account pool confirmed quota hit",
@@ -1617,7 +1631,8 @@ func TestCaptureFailureSubscriptionExhaustedAfterChannelRebindDoesNotBlockNewAcc
 		{
 			name:           "same bound account still records exhaustion",
 			wantExhaustion: true,
-			rebind:         func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {},
+			rebind: func(t *testing.T, ctx context.Context, home string, db *store.Store, ch *model.Channel, now time.Time) {
+			},
 		},
 	}
 	for _, tc := range cases {
@@ -2204,10 +2219,7 @@ func TestCaptureFailureReceiptAndSQLiteWriteFailureSkipsAcceptanceOnLostHostReco
 			if !afterRun.EndedAt.IsZero() || afterRun.Exit != nil || afterRun.HeadCommit != "" || afterRun.Outcome != "" {
 				t.Fatalf("attempt finish did not roll back: %+v", afterRun)
 			}
-			afterRun.PID = findDeadPID(t)
-			if err := db.UpdateAttempt(ctx, &afterRun); err != nil {
-				t.Fatal(err)
-			}
+			simulateDeadHost(t, ctx, db, home, afterRun)
 
 			r := New(home)
 			launches := 0

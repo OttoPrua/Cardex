@@ -11,16 +11,16 @@ import (
 )
 
 const (
-	designDispatched = "loop.design_dispatched"
-	designRound      = "loop.design_round"
-	designResumed    = "loop.design_resumed"
-	designHeld       = "loop.design_held"
-	designRate       = "design_rate_limit"
-	designLimit      = "design_round_limit"
-	designStagnant   = "design_stagnant"
+	designDispatched        = "loop.design_dispatched"
+	designRound             = "loop.design_round"
+	designResumed           = "loop.design_resumed"
+	designHeld              = "loop.design_held"
+	designRate              = "design_rate_limit"
+	designLimit             = "design_round_limit"
+	designStagnant          = "design_stagnant"
 	designQuestionsOverflow = "open_questions_overflow"
 	designNodesLimit        = "design_max_nodes"
-	designWindow     = 10 * time.Minute
+	designWindow            = 10 * time.Minute
 )
 
 type designRoundRecord struct {
@@ -124,7 +124,7 @@ func (d Deps) designDispatchAllowedExcluding(ctx context.Context, obj model.Obje
 	if rounds >= 6 {
 		return false, d.holdDesign(ctx, &node, designLimit)
 	}
-	if recentDesignDispatches(events, now) >= 3 {
+	if !boundedResearchRecheck(node, kind) && recentDesignDispatches(events, now) >= 3 {
 		return false, d.holdDesign(ctx, &node, designRate)
 	}
 	s := &snap{attempts: map[string][]model.Attempt{}}
@@ -149,6 +149,23 @@ func (d Deps) designDispatchAllowedExcluding(ctx context.Context, obj model.Obje
 	st := step{snap: s, now: now, cfg: LoadConfig(HomeFrom(ctx))}
 	_, tripped := EvaluateBreaker(st.breakerInput(node.ID))
 	return !tripped, nil
+}
+
+func boundedResearchRecheck(node model.DesignNode, kind model.CardKind) bool {
+	if kind != model.KindResearch {
+		return false
+	}
+	found := false
+	for _, q := range node.OpenQuestions {
+		if q.Type != model.OQFact || q.Status != model.OQOpen {
+			continue
+		}
+		if q.Asks == 0 {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func designGeneration(events []model.Event) int {

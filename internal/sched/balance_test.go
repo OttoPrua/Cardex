@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,7 +101,9 @@ func TestProjectBalanceOccupancyCoversReserveWindows(t *testing.T) {
 	if occ.PoolInFlight["alpha"] != 1 {
 		t.Fatalf("only running attempt should occupy alpha inflight, got %+v", occ)
 	}
-	if occ.PoolReserved["alpha"]["alpha-week"] != 0.10 {
+	// CX-14 fails closed for launch_failed without durable started:false proof:
+	// the running and uncertain launch attempts each retain their reserve.
+	if got := occ.PoolReserved["alpha"]["alpha-week"]; math.Abs(got-0.15) > 1e-12 {
 		t.Fatalf("reserved cost %+v", occ.PoolReserved)
 	}
 

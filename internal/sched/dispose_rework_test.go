@@ -71,6 +71,23 @@ func transportPriors(n int) []model.Attempt {
 	return out
 }
 
+func requireQuotaBlock(t *testing.T, db *store.Store, channelID string) {
+	t.Helper()
+	events, err := db.ListEvents(t.Context(), "channel:"+channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, event := range events {
+		if event.Type == "quota_block" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("quota_block count = %d, want 1; events %+v", count, events)
+	}
+}
+
 func assertDesignFailure(t *testing.T, kind model.CardKind, accept bool, class model.ErrorClass, output string, rework int, priors []model.Attempt, want, question string, same, branch, batch bool) {
 	t.Helper()
 	ctx, home, db, repo, obj := dispositionHome(t)
@@ -221,9 +238,10 @@ func assertDesignFailure(t *testing.T, kind model.CardKind, accept bool, class m
 	}
 	if want == "switch" && class == model.ErrorQuotaHit {
 		ch, err := db.GetChannel(ctx, "cha")
-		if err != nil || !strings.Contains(ch.LastError, "quota blocked") {
+		if err != nil || ch.Health != model.HealthOK {
 			t.Fatalf("channel %+v %v", ch, err)
 		}
+		requireQuotaBlock(t, db, "cha")
 	}
 	cards, err := db.ListCards(ctx, obj)
 	if err != nil {

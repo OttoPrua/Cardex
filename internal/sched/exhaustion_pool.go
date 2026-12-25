@@ -216,10 +216,10 @@ func (r *Runner) adoptedModelPinPoolPolicy(ctx context.Context, policy *route.Su
 	cloned := *policy
 	cloned.PoolBlocks = make(map[string]route.PoolBlock, len(policy.PoolBlocks))
 	for channel, block := range policy.PoolBlocks {
-		suspected := quota.SuspectedExhaustionBlocks(r.Home, block.Pool, now, true)
+		block.Scopes = maps.Clone(block.Scopes)
+		suspected := quota.UnconfirmedSuspectedExhaustionBlocks(r.Home, block.Pool, now, true)
 		if len(suspected) > 0 {
 			active := quota.ActiveExhaustion(r.Home, block.Pool, now)
-			block.Scopes = maps.Clone(block.Scopes)
 			for scope := range suspected {
 				if !active[scope] {
 					delete(block.Scopes, scope)

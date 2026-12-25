@@ -64,10 +64,18 @@ func SuspectedExhaustions(home string, pool ExhaustionPool) []SuspectedExhaustio
 }
 
 func SuspectedExhaustionBlocks(home string, pool ExhaustionPool, now time.Time, allowDue bool) ExhaustionScopes {
+	return suspectedExhaustionBlocks(home, pool, now, allowDue, false)
+}
+
+func UnconfirmedSuspectedExhaustionBlocks(home string, pool ExhaustionPool, now time.Time, allowDue bool) ExhaustionScopes {
+	return suspectedExhaustionBlocks(home, pool, now, allowDue, true)
+}
+
+func suspectedExhaustionBlocks(home string, pool ExhaustionPool, now time.Time, allowDue, unconfirmedOnly bool) ExhaustionScopes {
 	records, _ := readPool(home, pool)
 	out := ExhaustionScopes{}
 	for _, o := range records {
-		if s := o.Suspect; s != nil && !s.Due.IsZero() &&
+		if s := o.Suspect; s != nil && !s.Due.IsZero() && (!unconfirmedOnly || !s.Confirmed) &&
 			(!allowDue || now.Before(s.Due) || now.Before(s.Lease)) {
 			out[modelScope(s.Model)] = true
 		}

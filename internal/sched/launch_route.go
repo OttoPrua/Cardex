@@ -687,6 +687,23 @@ func (r *Runner) settleHeldReview(ctx context.Context, db *store.Store, card mod
 	return r.settleNoChannel(ctx, db, card, obj, text)
 }
 
+func (r *Runner) chooseRouteWithModelPinRecheck(ctx context.Context, req *route.Request) (model.Route, model.RouteReason, error) {
+	rt, reason, err := chooseRoute(ctx, *req)
+	pinChannel, pinModel := route.EffectivePin(*req)
+	if pinChannel != "" || pinModel == "" || !errors.Is(err, route.ErrNoCandidate) {
+		return rt, reason, err
+	}
+	original := reason
+	req.SubscriptionPolicy = r.adoptedModelPinPoolPolicy(ctx, req.SubscriptionPolicy)
+	rt, reason, err = chooseRoute(ctx, *req)
+	for _, candidate := range original.Filtered {
+		if !slices.Contains(reason.Filtered, candidate) {
+			reason.Filtered = append(reason.Filtered, candidate)
+		}
+	}
+	return rt, reason, err
+}
+
 // chooseLaunchRoute selects the attempt route.
 // Backlog fill keeps today's route errors so a single-channel probe can move on.
 // Any other card whose stored pin cannot be launched is routed without that pin,
@@ -854,10 +871,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			}
 		}
 	}
-	if pinChannel, pinModel := route.EffectivePin(req); pinChannel == "" && pinModel != "" {
-		req.SubscriptionPolicy = r.adoptedModelPinPoolPolicy(ctx, req.SubscriptionPolicy)
-	}
-	rt, reason, err := chooseRoute(ctx, req)
+	rt, reason, err := r.chooseRouteWithModelPinRecheck(ctx, &req)
 	if err == nil {
 		recordPinnedCandidateTier(req, rt, &reason)
 	}
@@ -932,10 +946,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			}
 			req.SubscriptionPolicy = cloned
 		}
-		if pinChannel, pinModel := route.EffectivePin(req); pinChannel == "" && pinModel != "" {
-			req.SubscriptionPolicy = r.adoptedModelPinPoolPolicy(ctx, req.SubscriptionPolicy)
-		}
-		rt, reason, err2 = chooseRoute(ctx, req)
+		rt, reason, err2 = r.chooseRouteWithModelPinRecheck(ctx, &req)
 		if err2 == nil {
 			recordPinnedCandidateTier(req, rt, &reason)
 		}

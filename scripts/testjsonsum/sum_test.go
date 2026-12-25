@@ -223,7 +223,7 @@ func TestTopLevelParallelOverlap(t *testing.T) {
 func TestFailureIsNotPass(t *testing.T) {
 	sum := mustSum(t, 20,
 		Event{Time: at(0), Action: "run", Package: "p", Test: "TestBad"},
-		Event{Time: at(10), Action: "output", Package: "p", Test: "TestBad", OutputType: "error", Output: "p_test.go:1: marker-fail\n"},
+		Event{Time: at(10), Action: "output", Package: "p", Test: "TestBad", Output: "p_test.go:1: marker-fail\n"},
 		Event{Time: at(40), Action: "fail", Package: "p", Test: "TestBad", Elapsed: el(0.04)},
 		Event{Time: at(50), Action: "fail", Package: "p", Elapsed: el(0.05), FailedBuild: ""},
 	)
@@ -240,6 +240,38 @@ func TestFailureIsNotPass(t *testing.T) {
 	g := group(t, p, "TestBad")
 	if g.Result != "fail" || g.ElapsedMS != 40 {
 		t.Fatalf("row %+v", g.Row)
+	}
+}
+
+func TestFailureDiagnosticsPrecedeOrdinaryOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		output     string
+		outputType string
+	}{
+		{name: "error output", output: "p_test.go:1: marker-diagnostic\n", outputType: "error"},
+		{name: "panic", output: "panic: marker-diagnostic\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sum := mustSum(t, 20,
+				Event{Time: at(0), Action: "run", Package: "p", Test: "TestBad"},
+				Event{Time: at(10), Action: "output", Package: "p", Test: "TestBad", Output: strings.Repeat("ordinary log\n", 400)},
+				Event{Time: at(20), Action: "output", Package: "p", Test: "TestBad", Output: tc.output, OutputType: tc.outputType},
+				Event{Time: at(40), Action: "fail", Package: "p", Test: "TestBad", Elapsed: el(0.04)},
+				Event{Time: at(50), Action: "fail", Package: "p", Elapsed: el(0.05)},
+			)
+			p := pkg(t, sum)
+			if len(p.Failures) != 1 {
+				t.Fatalf("failures %+v", p.Failures)
+			}
+			excerpt := p.Failures[0].Excerpt
+			if !strings.HasPrefix(excerpt, strings.TrimSpace(tc.output)) {
+				t.Fatalf("diagnostic did not precede ordinary output: %q", excerpt)
+			}
+			if !strings.Contains(excerpt, "ordinary log") {
+				t.Fatalf("ordinary failure output missing: %q", excerpt)
+			}
+		})
 	}
 }
 

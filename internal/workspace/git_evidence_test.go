@@ -14,7 +14,11 @@ import (
 func TestM3WorkspaceGitEvidence(t *testing.T) {
 	ctx := context.Background()
 	repo := initRepo(t)
-	root := filepath.Join(t.TempDir(), "wt")
+	physical, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(physical, "wt")
 	req := CreateRequest{CardID: "c-m3", AttemptID: "a-m3", ObjectiveID: "o", RepoPath: repo, WorktreeRoot: root, IntegrationBranch: "main"}
 
 	t.Run("missing repository", func(t *testing.T) {

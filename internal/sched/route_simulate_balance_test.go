@@ -215,6 +215,85 @@ func TestRouteSimulationAttachesLiveBalanceOccupancy(t *testing.T) {
 	}
 }
 
+func TestShadowRouteSimulationAttachesLiveBalanceOccupancy(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		maxInflight  string
+		remaining    float64
+		wantReason   string
+		wantReserved float64
+	}{
+		{name: "pool concurrency", maxInflight: `"max_inflight":1,`, remaining: 0.80, wantReason: "pool_concurrency", wantReserved: 0.05},
+		{name: "window reservation", remaining: 0.30, wantReason: "in_flight", wantReserved: 0.05},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			writeBalanceFixture(t, r, db, obj, *now)
+			writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", *now, tc.remaining)
+			holder := model.Card{ID: "holder", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+			if err := db.CreateCard(t.Context(), &holder); err != nil {
+				t.Fatal(err)
+			}
+			cost := tc.wantReserved
+			if err := db.CreateAttempt(t.Context(), &model.Attempt{
+				ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+				RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha", EstimatedCost: &cost}},
+				StartedAt:   *now, PID: os.Getpid(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			offSim, err := r.SimulateRoute(t.Context(), db, "work", "current")
+			if err != nil || offSim.Current == nil {
+				t.Fatalf("off simulation %+v: %v", offSim, err)
+			}
+
+			subscriptionConfig(t, r.Home, `{"balance":{"mode":"shadow","pools":[`+
+				`{"id":"alpha",`+tc.maxInflight+`"weight":4,"match":{"channels":["alpha"],"models":["workhorse"]},"windows":[{"id":"alpha-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]},`+
+				`{"id":"beta","weight":1,"match":{"channels":["beta"],"models":["sidekick"]},"windows":[{"id":"beta-week","period":"weekly","reserve":0.2,"estimated_cost":0.05}]}]}}`)
+
+			got, err := r.SimulateRoute(t.Context(), db, "work", "current")
+			if err != nil || got.Current == nil || got.Current.Reason.Balance == nil {
+				t.Fatalf("shadow simulation %+v: %v", got, err)
+			}
+			if len(got.PoolRefusals) != 0 {
+				t.Fatalf("shadow simulation produced pool refusals: %+v", got.PoolRefusals)
+			}
+			if got.Current.Route != offSim.Current.Route || got.Current.Route.Channel != "alpha" {
+				t.Fatalf("shadow simulation changed live route got=%+v off=%+v", got.Current.Route, offSim.Current.Route)
+			}
+			bal := got.Current.Reason.Balance
+			if bal.Mode != "shadow" || bal.Applied || bal.Chosen != "beta/sidekick" || bal.ChosenPool != "beta" {
+				t.Fatalf("shadow balance record %+v", bal)
+			}
+			var alpha *model.BalancePoolCandidate
+			for i := range bal.Pools {
+				if bal.Pools[i].PoolID == "alpha" {
+					alpha = &bal.Pools[i]
+				}
+			}
+			if alpha == nil || alpha.State != "excluded" || alpha.ExcludeReason != tc.wantReason || alpha.InFlightCount != 1 ||
+				alpha.InFlightReserved == nil || *alpha.InFlightReserved != tc.wantReserved {
+				t.Fatalf("shadow live alpha occupancy %+v", alpha)
+			}
+
+			// Internal-pinned cards must not emit balance PoolRefusals or unpin in shadow mode.
+			pinned := model.Card{ID: "internal-pin", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, Channel: "alpha", Model: "workhorse"}
+			if err := db.CreateCard(t.Context(), &pinned); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(t.Context(), &model.Event{TS: *now, Entity: "card:" + pinned.ID, Type: "auto_route",
+				Data: []byte(`{"channel":"alpha","model":"workhorse","pin":""}`)}); err != nil {
+				t.Fatal(err)
+			}
+			pinnedSim, err := r.SimulateRoute(t.Context(), db, pinned.ID, "current")
+			if err != nil || pinnedSim.Path != "pinned" || len(pinnedSim.PoolRefusals) != 0 {
+				t.Fatalf("shadow pinned simulation path=%s refusals=%+v err=%v", pinnedSim.Path, pinnedSim.PoolRefusals, err)
+			}
+		})
+	}
+}
+
 func TestRouteSimulationPinBypassesDoNotReportPoolRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

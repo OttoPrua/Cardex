@@ -243,7 +243,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 
 func (r *Runner) simulationSubscriptionPolicy(ctx context.Context, db *store.Store, channels []model.Channel, now time.Time, cfg loop.SubscriptionRoutingConfig) (*route.SubscriptionPolicy, error) {
 	policy := loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
-	if !balanceAdmissionOn(policy) {
+	if !balanceOccupancyOn(policy) {
 		return policy, nil
 	}
 	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)

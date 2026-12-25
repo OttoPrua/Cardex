@@ -38,7 +38,11 @@ func applyBalance(req Request, kept []ranked, reason *model.RouteReason, now tim
 	}
 	if policy.Mode == "shadow" {
 		record.Applied = false
-		record.Chosen = rankedKey(chosen)
+		if chosen.ch.ID == "" {
+			record.Chosen = ""
+		} else {
+			record.Chosen = rankedKey(chosen)
+		}
 		reason.Balance = record
 		return baseline, nil
 	}

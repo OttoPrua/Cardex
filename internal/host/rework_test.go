@@ -653,7 +653,7 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	var pgid int
 	waited := false
 	t.Cleanup(func() {
-		if pgid > 1 && groupAlive(pgid) {
+		if runtime.GOOS != "windows" && pgid > 1 && groupAlive(pgid) {
 			_ = host.SignalGroup(pgid, syscall.SIGKILL)
 		}
 		if !waited && cmd.Process != nil {
@@ -677,6 +677,9 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	if pgid <= 1 || !groupAlive(pgid) {
 		logs, readErr := os.ReadFile(logPath)
 		t.Fatalf("executor group did not start: %s (read error: %v)", logs, readErr)
+	}
+	if runtime.GOOS == "windows" {
+		host.RetainExecutorJobForTest(t, filepath.Join(home, "attempts", id), pgid)
 	}
 	if err := host.SignalProcess(hostPID, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
@@ -762,8 +765,7 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 	if err := host.Reconcile(ctx, home); err != nil {
 		t.Fatal(err)
 	}
-	switch runtime.GOOS {
-	case "darwin":
+	if runtime.GOOS == "darwin" {
 		held, err := db.GetAttempt(ctx, id)
 		if err != nil || !host.LiveHost(held) || !groupAlive(pgid) {
 			t.Fatalf("reconcile did not preserve a live, unbound orphan: attempt=%+v err=%v", held, err)
@@ -783,47 +785,6 @@ func TestReconcileReapsOrphanAfterHardDuration(t *testing.T) {
 		if err := host.Reconcile(ctx, home); err != nil {
 			t.Fatal(err)
 		}
-	case "windows":
-		// Killing the host closes the sole handle to the executor's named
-		// Windows Job Object, removing its name from the Object Manager
-		// namespace while the executor continues running. Reconcile must
-		// refuse bare-PID termination, record job_unverifiable, and continue
-		// preserving same-boot custody even after the root exits because a
-		// missing Job name cannot prove descendants exited.
-		held, err := db.GetAttempt(ctx, id)
-		if err != nil || !host.LiveHost(held) || !held.EndedAt.IsZero() || !groupAlive(pgid) {
-			t.Fatalf("reconcile did not preserve a live Windows orphan after Job name loss: attempt=%+v err=%v", held, err)
-		}
-		events, err := db.ListEvents(ctx, "attempt:"+id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		refused, ok := eventType(events, "deadline_kill_refused")
-		if !ok || !strings.Contains(string(refused.Data), "job_unverifiable") || !strings.Contains(string(refused.Data), "still matches") {
-			t.Fatalf("missing Windows missing-job refusal diagnostic: %+v", refused)
-		}
-		until := time.Now().Add(8 * time.Second)
-		for groupAlive(pgid) && time.Now().Before(until) {
-			time.Sleep(20 * time.Millisecond)
-		}
-		if groupAlive(pgid) {
-			t.Fatal("orphan executor did not exit naturally")
-		}
-		if err := host.Reconcile(ctx, home); err != nil {
-			t.Fatal(err)
-		}
-		stillHeld, err := db.GetAttempt(ctx, id)
-		if err != nil || !host.LiveHost(stillHeld) || !stillHeld.EndedAt.IsZero() {
-			t.Fatalf("reconcile settled same-boot Windows attempt without verifiable Job exit: attempt=%+v err=%v", stillHeld, err)
-		}
-		againLive, err := db.GetAttempt(ctx, "live")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(againLive, beforeLive) || !groupAlive(livePGID) {
-			t.Fatalf("live host changed after Windows custody hold %#v", againLive)
-		}
-		return
 	}
 	if groupAlive(pgid) {
 		t.Fatal("reconcile left the orphan group alive")

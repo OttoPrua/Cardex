@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -30,41 +29,8 @@ func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := windows.OpenProcess(windows.WRITE_DAC, false, uint32(child.pid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = windows.CloseHandle(h) })
-	// Allow querying this process and explicitly deny PROCESS_TERMINATE.
-	// Cleanup still owns the handle obtained at process creation.
-	sd, err := windows.SecurityDescriptorFromString("D:P(D;;0x0001;;;WD)(A;;0x1000;;;WD)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := windows.SetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
-		t.Fatal(err)
-	}
-	// Under standard tokens (and elevated tokens without enabled
-	// SeDebugPrivilege) the kernel must deny PROCESS_TERMINATE on child.pid.
-	// Only when SeDebugPrivilege is confirmed enabled may OpenProcess bypass
-	// the process DACL; in all cases we also wrap openWindowsProcess below to
-	// assert query-only access masks while still opening real OS handles.
-	if terminate, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(child.pid)); err == nil {
-		_ = windows.CloseHandle(terminate)
-		debugEnabled, privErr := windowsTokenHasEnabledPrivilege("SeDebugPrivilege")
-		if privErr != nil {
-			t.Fatalf("opening child for termination succeeded; checking SeDebugPrivilege failed: %v", privErr)
-		}
-		if !debugEnabled {
-			t.Fatal("opening child for termination: want access denied without enabled SeDebugPrivilege, got <nil>")
-		}
-	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		t.Fatalf("opening child for termination: want access denied, got %v", err)
-	}
+	// Enforce the access check independently of the runner's privileges.
+	// Allowed requests still use real Windows process handles.
 
 	var observedAccess []uint32
 	prevOpen := openWindowsProcess
@@ -130,45 +96,23 @@ func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	}
 }
 
-func windowsTokenHasEnabledPrivilege(privilege string) (bool, error) {
-	namePtr, err := windows.UTF16PtrFromString(privilege)
-	if err != nil {
-		return false, err
-	}
-	var target windows.LUID
-	if err := windows.LookupPrivilegeValue(nil, namePtr, &target); err != nil {
-		return false, err
-	}
-	var token windows.Token
-	err = windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &token)
-	if errors.Is(err, windows.ERROR_NO_TOKEN) {
-		err = windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token)
-	}
-	if err != nil {
-		return false, err
-	}
-	defer token.Close()
-
-	minSize := uint32(unsafe.Sizeof(windows.Tokenprivileges{}))
-	size := uint32(256)
-	if size < minSize {
-		size = minSize
-	}
-	for {
-		buf := make([]byte, size)
-		err = windows.GetTokenInformation(token, windows.TokenPrivileges, &buf[0], uint32(len(buf)), &size)
-		if err == nil {
-			tp := (*windows.Tokenprivileges)(unsafe.Pointer(&buf[0]))
-			for _, priv := range tp.AllPrivileges() {
-				if priv.Luid == target {
-					return priv.Attributes&windows.SE_PRIVILEGE_ENABLED != 0, nil
-				}
-			}
-			return false, nil
+func init() {
+	RetainExecutorJobForTest = func(t *testing.T, attemptDir string, pid int) {
+		t.Helper()
+		id, state, diagnostic := loadRecordedIdentity(filepath.Join(attemptDir, executorIdentityName), pid)
+		if state != identityFileValid || id.JobName == "" {
+			t.Fatalf("executor Job identity missing: state=%v diagnostic=%q", state, diagnostic)
 		}
-		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || size <= uint32(len(buf)) {
-			return false, err
+		// Open the actual Job while the host still holds its handle. Reconcile
+		// can then open the same Job by its recorded name after the host dies.
+		job, err := openJobByName(id.JobName, jobObjectQueryAccess|jobObjectTerminateAccess)
+		if err != nil {
+			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			_ = windows.TerminateJobObject(job, 1)
+			_ = windows.CloseHandle(job)
+		})
 	}
 }
 

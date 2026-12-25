@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -47,14 +48,22 @@ func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	if err := windows.SetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		t.Fatal(err)
 	}
-	// Under standard tokens the kernel denies PROCESS_TERMINATE on child.pid;
-	// elevated tokens with SeDebugPrivilege bypass process DACLs, so we also
-	// wrap openWindowsProcess below to enforce query-only access masks while
-	// still opening real OS process handles.
+	// Under standard tokens (and elevated tokens without enabled
+	// SeDebugPrivilege) the kernel must deny PROCESS_TERMINATE on child.pid.
+	// Only when SeDebugPrivilege is confirmed enabled may OpenProcess bypass
+	// the process DACL; in all cases we also wrap openWindowsProcess below to
+	// assert query-only access masks while still opening real OS handles.
 	if terminate, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(child.pid)); err == nil {
 		_ = windows.CloseHandle(terminate)
+		debugEnabled, privErr := windowsTokenHasEnabledPrivilege("SeDebugPrivilege")
+		if privErr != nil {
+			t.Fatalf("opening child for termination succeeded; checking SeDebugPrivilege failed: %v", privErr)
+		}
+		if !debugEnabled {
+			t.Fatal("opening child for termination: want access denied without enabled SeDebugPrivilege, got <nil>")
+		}
 	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		t.Fatalf("probing PROCESS_TERMINATE on restricted child: unexpected error %v", err)
+		t.Fatalf("opening child for termination: want access denied, got %v", err)
 	}
 
 	var observedAccess []uint32
@@ -118,6 +127,48 @@ func TestWindowsRecycledPIDWithQueryOnlyAccess(t *testing.T) {
 	}
 	if deniedBound != nil || status != identityUnverifiable || got != "" || !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("denied query-only open: handle=%v status=%v identity=%q err=%v, want EPERM", deniedBound, status, got, err)
+	}
+}
+
+func windowsTokenHasEnabledPrivilege(privilege string) (bool, error) {
+	namePtr, err := windows.UTF16PtrFromString(privilege)
+	if err != nil {
+		return false, err
+	}
+	var target windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, namePtr, &target); err != nil {
+		return false, err
+	}
+	var token windows.Token
+	err = windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &token)
+	if errors.Is(err, windows.ERROR_NO_TOKEN) {
+		err = windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token)
+	}
+	if err != nil {
+		return false, err
+	}
+	defer token.Close()
+
+	minSize := uint32(unsafe.Sizeof(windows.Tokenprivileges{}))
+	size := uint32(256)
+	if size < minSize {
+		size = minSize
+	}
+	for {
+		buf := make([]byte, size)
+		err = windows.GetTokenInformation(token, windows.TokenPrivileges, &buf[0], uint32(len(buf)), &size)
+		if err == nil {
+			tp := (*windows.Tokenprivileges)(unsafe.Pointer(&buf[0]))
+			for _, priv := range tp.AllPrivileges() {
+				if priv.Luid == target {
+					return priv.Attributes&windows.SE_PRIVILEGE_ENABLED != 0, nil
+				}
+			}
+			return false, nil
+		}
+		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || size <= uint32(len(buf)) {
+			return false, err
+		}
 	}
 }
 
@@ -536,46 +587,6 @@ func TestWindowsJobAttachFailureDoesNotConfirmGroupExit(t *testing.T) {
 		t.Fatalf("unattached descendant lost custody: attempt=%+v err=%v", attempt, err)
 	}
 	assertResourcesPreserved(t, markers)
-
-	// A tampered non-empty JobName must still be rejected even after reboot.
-	tampered := *recorded
-	tampered.WindowsUptime = osWindowsUptime() + time.Hour
-	tampered.JobName = `Local\cardex-exec-id-999999-windows-1`
-	if got := killGroupVerified(tampered.PID, &tampered, false); got.outcome != killRefusedUnverifiable || got.reason != "job_ownership_unverified" {
-		t.Fatalf("tampered JobName accepted after reboot: %+v", got)
-	}
-	if waitGroupGoneVerified(tampered.PID, &tampered, time.Millisecond) {
-		t.Fatal("tampered JobName reported gone after reboot")
-	}
-
-	// After a confirmed Windows reboot, an unattached prior-boot attempt
-	// (JobName == "") can settle cleanly without signaling a recycled PID.
-	other := startProcIdentitySleeper(t)
-	postReboot := *recorded
-	postReboot.PID = other.pid
-	postReboot.JobName = ""
-	postReboot.WindowsUptime = osWindowsUptime() + time.Hour
-	if err := persistProcessIdentityFile(filepath.Join(dir, executorIdentityName), postReboot); err != nil {
-		t.Fatal(err)
-	}
-	if err := persistGroupFile(filepath.Join(dir, executorGroupName), other.pid); err != nil {
-		t.Fatal(err)
-	}
-	assertNoWindowsPIDTermination(t)
-	if got := killGroupVerified(other.pid, &postReboot, false); got.outcome != killCompleted {
-		t.Fatalf("post-reboot unattached attempt refused kill: %+v", got)
-	}
-	if !waitGroupGoneVerified(other.pid, &postReboot, time.Millisecond) {
-		t.Fatal("post-reboot unattached attempt blocked group wait")
-	}
-	if err := ReconcileWithStore(ctx, db, home); err != nil {
-		t.Fatal(err)
-	}
-	attempt, err = db.GetAttempt(ctx, attemptID)
-	if err != nil || LiveHost(attempt) || attempt.EndedAt.IsZero() || !processAlive(other.pid) {
-		t.Fatalf("post-reboot unattached attempt not settled safely: attempt=%+v err=%v", attempt, err)
-	}
-	assertResourcesCleaned(t, markers)
 }
 
 func TestWindowsOwnedJobGoneDoesNotRequeryNumericPID(t *testing.T) {

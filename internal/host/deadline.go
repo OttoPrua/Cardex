@@ -334,13 +334,7 @@ func makeGroupAliveCheck(recorded *processIdentity) func(int) bool {
 		if pgid <= 1 {
 			return false
 		}
-		if rec.PID != pgid {
-			return true
-		}
-		if rec.JobName == "" && executorFromPreviousWindowsBoot(rec) {
-			return false
-		}
-		if executorJobIdentityError(rec) != nil {
+		if rec.PID != pgid || executorJobIdentityError(rec) != nil {
 			return true
 		}
 		if executorFromPreviousWindowsBoot(rec) {
@@ -493,9 +487,6 @@ func signalExecutorWithIdentity(pid int, recorded *processIdentity, allowLegacy,
 			reason:     "identity_invalid",
 			diagnostic: fmt.Sprintf("refused to kill pid %d: recorded identity belongs to pid %d", pid, rec.PID),
 		}
-	}
-	if rec.JobName == "" && executorFromPreviousWindowsBoot(rec) {
-		return killVerificationResult{outcome: killCompleted}
 	}
 	if err := executorJobIdentityError(rec); err != nil {
 		return killVerificationResult{

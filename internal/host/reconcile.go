@@ -455,9 +455,6 @@ func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, lo
 	case identityFileInvalid:
 		return executorUnverifiable, "identity_invalid", loadDiag, false
 	}
-	if rec.JobName == "" && executorFromPreviousWindowsBoot(*rec) {
-		return executorGone, "", "", false
-	}
 	if err := executorJobIdentityError(*rec); err != nil {
 		return executorUnverifiable, "job_ownership_unverified", fmt.Sprintf("executor %d: %v", pgid, err), false
 	}

@@ -419,11 +419,32 @@ func TestHeldReviewBalanceAdmissionRespectsReserveAndMaxInflight(t *testing.T) {
 
 func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		internal bool
+		name       string
+		pin        string
+		requires   []string
+		sameFamily bool
+		poolBlock  bool
+		single     bool
+		fullFirst  bool
+		wantModel  string
 	}{
-		{name: "user channel-only pin picks eligible sibling pool", internal: false},
-		{name: "internal channel-only pin picks eligible sibling pool", internal: true},
+		{name: "card channel switches at reserve", wantModel: "model-b"},
+		{name: "internal channel switches at reserve", pin: "internal", wantModel: "model-b"},
+		{name: "manual channel without exec switches at max inflight", pin: "manual", requires: []string{"exec"}, fullFirst: true, wantModel: "model-b"},
+		{name: "manual channel without exec keeps first model", pin: "manual", requires: []string{"exec"}, wantModel: "model-a"},
+		{name: "manual channel without exec refuses at reserve", pin: "manual", requires: []string{"exec"}, single: true},
+		{name: "manual same-family review switches at reserve", pin: "manual", sameFamily: true, wantModel: "model-b"},
+		{name: "manual same-family review keeps first model", pin: "manual", sameFamily: true, wantModel: "model-a"},
+		{name: "manual same-family review refuses at max inflight", pin: "manual", sameFamily: true, single: true, fullFirst: true},
+		{name: "manual channel with pool block switches at reserve", pin: "manual", poolBlock: true, wantModel: "model-b"},
+		{name: "manual channel with pool block keeps first model", pin: "manual", poolBlock: true, wantModel: "model-a"},
+		{name: "manual channel with pool block refuses at reserve", pin: "manual", poolBlock: true, single: true},
+		{name: "card channel with pool block switches at max inflight", poolBlock: true, fullFirst: true, wantModel: "model-b"},
+		{name: "card channel with pool block keeps first model", poolBlock: true, wantModel: "model-a"},
+		{name: "card channel with pool block refuses at max inflight", poolBlock: true, single: true, fullFirst: true},
+		{name: "objective channel with pool block switches at reserve", pin: "objective", poolBlock: true, wantModel: "model-b"},
+		{name: "objective channel with pool block keeps first model", pin: "objective", poolBlock: true, wantModel: "model-a"},
+		{name: "objective channel with pool block refuses at reserve", pin: "objective", poolBlock: true, single: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, db, objID, nowPtr := subscriptionDispatch(t)
@@ -435,22 +456,45 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 				ID: "shared", Runner: model.RunnerFake, Family: "shared", SourceGroup: "shared",
 				Models: []string{"model-a", "model-b"}, Health: model.HealthOK, Concurrency: 2, Tier: model.TierT2,
 			}
+			if tc.single {
+				shared.Models = shared.Models[:1]
+			}
 			if err := db.CreateChannel(ctx, &shared); err != nil {
 				t.Fatal(err)
 			}
 			for i, name := range shared.Models {
-				if err := db.CreatePositioning(ctx, &model.Positioning{
-					ID: "pos-" + name, Model: name, Family: "shared", Tiers: []model.Tier{model.TierT2}, Preference: i + 1,
-				}); err != nil {
+				row := model.Positioning{
+					ID: "pos-" + name, Model: name, Family: shared.Family, Tiers: []model.Tier{model.TierT2}, Preference: i + 1,
+				}
+				if name == "model-b" {
+					row.Family = "sibling"
+					row.Capabilities = []string{"exec"}
+				}
+				if err := db.CreatePositioning(ctx, &row); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			lowRemain := 0.22
-			highRemain := 0.80
+			firstRemain, secondRemain := 0.22, 0.80
+			if tc.wantModel == "model-a" {
+				firstRemain, secondRemain = secondRemain, firstRemain
+			}
+			if tc.fullFirst {
+				firstRemain = 0.80
+				holder := model.Card{ID: "holder", Objective: objID, Kind: model.KindDev, Status: model.CardRunning}
+				if err := db.CreateCard(ctx, &holder); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.CreateAttempt(ctx, &model.Attempt{
+					ID: "holder-attempt", Card: holder.ID, Route: model.Route{Channel: shared.ID, Model: "model-a"},
+					StartedAt: now, PID: os.Getpid(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			writeBalanceWindows(t, r.Home, db, "shared", now, []quota.SubscriptionWindow{
-				{ID: "win-a", Period: "weekly", Name: "win-a", Remaining: &lowRemain, ResetAt: now.Add(48 * time.Hour), WindowMinutes: 10080},
-				{ID: "win-b", Period: "weekly", Name: "win-b", Remaining: &highRemain, ResetAt: now.Add(48 * time.Hour), WindowMinutes: 10080},
+				{ID: "win-a", Period: "weekly", Name: "win-a", Remaining: &firstRemain, ResetAt: now.Add(48 * time.Hour), WindowMinutes: 10080},
+				{ID: "win-b", Period: "weekly", Name: "win-b", Remaining: &secondRemain, ResetAt: now.Add(48 * time.Hour), WindowMinutes: 10080},
 			})
 
 			cfg := map[string]any{
@@ -460,12 +504,12 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 						"mode": "balanced",
 						"pools": []any{
 							map[string]any{
-								"id": "pool-a", "weight": 4, "max_inflight": 2,
+								"id": "pool-a", "weight": 4, "max_inflight": 1,
 								"match":   map[string]any{"channels": []string{"shared"}, "models": []string{"model-a"}},
 								"windows": []any{map[string]any{"id": "win-a", "period": "weekly", "reserve": 0.20, "estimated_cost": 0.05}},
 							},
 							map[string]any{
-								"id": "pool-b", "weight": 1, "max_inflight": 2,
+								"id": "pool-b", "weight": 1, "max_inflight": 1,
 								"match":   map[string]any{"channels": []string{"shared"}, "models": []string{"model-b"}},
 								"windows": []any{map[string]any{"id": "win-b", "period": "weekly", "reserve": 0.20, "estimated_cost": 0.05}},
 							},
@@ -485,10 +529,39 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 				ID: "ch-only", Objective: objID, Kind: model.KindDev, Tier: model.TierT2,
 				Status: model.CardReady, Channel: "shared", Model: "",
 			}
+			obj, err := db.GetObjective(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.pin {
+			case "manual":
+				card.ManualChannel = shared.ID
+			case "objective":
+				card.Channel = ""
+				obj.Channel = shared.ID
+				if err := db.UpdateObjective(ctx, &obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+			card.Requires = tc.requires
+			if tc.sameFamily {
+				card.Kind, card.AuthorFamily = model.KindReview, shared.Family
+				ctx = context.WithValue(ctx, reviewRoutingKey{}, route.ReviewRouting{Mode: route.RequireDifferent})
+			}
+			if tc.poolBlock {
+				pool := quota.PoolForChannel(r.Home, shared)
+				if err := quota.ObserveModelExhaustion(r.Home, pool, "model-a", now, now.Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				policy := r.poolPolicy(ctx, []model.Channel{shared})
+				if !policy.PoolBlocked(shared.ID, "model-a") {
+					t.Fatal("fixture did not block the first model")
+				}
+			}
 			if err := db.CreateCard(ctx, &card); err != nil {
 				t.Fatal(err)
 			}
-			if tc.internal {
+			if tc.pin == "internal" {
 				if err := db.AppendEvent(ctx, &model.Event{
 					TS: now.Add(-time.Second), Entity: "card:" + card.ID, Type: "retry_backoff",
 					Data: []byte(`{"channel":"shared","pin":""}`),
@@ -497,12 +570,37 @@ func TestBalanceChannelOnlyPinAcrossSiblingPools(t *testing.T) {
 				}
 			}
 
+			if tc.single {
+				pos, err := db.ListPositioning(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, reason, _, settled, err := r.resolveLaunchRoute(ctx, db, card, obj, []model.Channel{shared}, pos, nil, nil, "")
+				wantReason := route.ReasonBalanceReserve
+				if tc.fullFirst {
+					wantReason = route.ReasonPoolConcurrency
+				}
+				if settled || !errors.Is(err, route.ErrNoCandidate) ||
+					len(reason.Filtered) != 1 || reason.Filtered[0].Reason != wantReason {
+					t.Errorf("route selection: settled=%t, filters=%+v, err=%v, want ErrNoCandidate with %s", settled, reason.Filtered, err, wantReason)
+				}
+			}
 			if err := r.Tick(ctx); err != nil {
 				t.Fatal(err)
 			}
-			got := subscriptionAttempt(t, db, card.ID)
-			if got.Route.Channel != "shared" || got.Route.Model != "model-b" {
-				t.Fatalf("channel-only pin dispatched %+v, want shared/model-b (eligible sibling pool)", got.Route)
+			if tc.single {
+				attempts, err := db.ListAttempts(ctx, card.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(attempts) != 0 {
+					t.Errorf("full channel pin created %d attempts, want zero", len(attempts))
+				}
+			} else {
+				got := subscriptionAttempt(t, db, card.ID)
+				if got.Route.Channel != shared.ID || got.Route.Model != tc.wantModel {
+					t.Errorf("channel-only pin dispatched %+v, want %s/%s", got.Route, shared.ID, tc.wantModel)
+				}
 			}
 			if conflicts := countEventsByType(t, db, "card:"+card.ID, "route_balance_admission_conflict"); conflicts != 0 {
 				t.Fatalf("expected 0 conflict events, got %d", conflicts)

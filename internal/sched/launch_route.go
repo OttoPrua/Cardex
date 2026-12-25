@@ -789,7 +789,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			internal := req.Card.Channel != "" && internalPoolPin(card, events)
 			pinBlocked := false
 			if pinModel == "" && len(ch.Models) > 0 {
-				admissible, refused := filterChannelBalanceModels(req, ch, r.now())
+				admissible, refused := filterChannelBalanceModels(req, ch, internal, r.now())
 				poolFiltered = append(poolFiltered, refused...)
 				if len(refused) > 0 {
 					pinBlocked = len(admissible) == 0
@@ -992,7 +992,9 @@ func recordPinnedCandidateTier(req route.Request, rt model.Route, reason *model.
 	}
 }
 
-func filterChannelBalanceModels(req route.Request, ch model.Channel, now time.Time) (admissible []string, refused []model.FilteredCandidate) {
+func filterChannelBalanceModels(req route.Request, ch model.Channel, internal bool, now time.Time) (admissible []string, refused []model.FilteredCandidate) {
+	manual := hasManualCardPin(req.Card)
+	checkPool := internal || req.CheckPinnedPool || req.Card.Kind == model.KindSpike
 	for _, name := range ch.Models {
 		if ch.HealthBlocksModel(name) {
 			continue
@@ -1000,15 +1002,18 @@ func filterChannelBalanceModels(req route.Request, ch model.Channel, now time.Ti
 		if req.SubscriptionPolicy.ManualOnly(route.SubscriptionModelName(name, ch.ID)) {
 			continue
 		}
-		if req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
-			continue
-		}
-		if !route.PinnedRequirementsMet(req, name) {
-			continue
-		}
-		if req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == route.RequireDifferent &&
-			route.ReviewAuthorConflict(req, ch, name) != "" {
-			continue
+		// Manual channel pins bypass these route filters but still need
+		// balance admission for the model's pool.
+		if !manual {
+			if checkPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+				continue
+			}
+			if !route.PinnedRequirementsMet(req, name) {
+				continue
+			}
+			if req.ReviewRouting.Mode == route.RequireDifferent && route.ReviewAuthorConflict(req, ch, name) != "" {
+				continue
+			}
 		}
 		tier := pinnedCandidateTier(req, ch, name)
 		if balanceCardEligible(req.SubscriptionPolicy, req.Card, tier) {

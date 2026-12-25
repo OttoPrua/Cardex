@@ -2006,6 +2006,13 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 					}
 					return errStrictAdmissionChanged
 				}
+				freshAttempts, err := db.ListAttempts(ctx, before.ID)
+				if err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(freshAttempts, prev) {
+					return errStrictAdmissionChanged
+				}
 				if !preparedRetainedRetryMatches(verifiedRetainedTip, scratch.prepared, attempt, retry.base) {
 					if err := ctx.Err(); err != nil {
 						return err

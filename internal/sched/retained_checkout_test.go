@@ -515,6 +515,8 @@ func TestRetainedReviewPreparationRecordsObservedDetachedCheckout(t *testing.T) 
 }
 
 func TestRetainedRetryRechecksVerifiedCandidateSHA(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
 	receipt := &model.RetainedCheckoutReceipt{Tip: "verified-tip"}
 	attempt := model.Attempt{BaseCommit: "verified-tip"}
 	if !preparedRetainedRetryMatches(receipt.Tip, receipt, attempt, receipt.Tip) {
@@ -534,11 +536,19 @@ func TestRetainedRetryRechecksVerifiedCandidateSHA(t *testing.T) {
 }
 
 func TestRetainedRetryVerifiesCheckoutBeforeWriter(t *testing.T) {
+	t.Run("unchanged predecessor", func(t *testing.T) { testRetainedRetryCheckoutBeforeWriter(t, false) })
+	t.Run("changed predecessor SHA", func(t *testing.T) { testRetainedRetryCheckoutBeforeWriter(t, true) })
+}
+
+func testRetainedRetryCheckoutBeforeWriter(t *testing.T, changeSHA bool) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
 	ctx := t.Context()
 	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
 	writeEmptySchedules(t, home)
 	_, obj := seedRepo(t, db, repo, "true")
 	seedRoutes(t, db)
@@ -626,6 +636,10 @@ exec %q "$@"
 	writeCtx, cancelWrite := context.WithTimeout(ctx, 2*time.Second)
 	defer cancelWrite()
 	writeErr := blocker.WithWriteTx(writeCtx, func(tx context.Context) error {
+		if changeSHA {
+			first.BaseCommit = strings.Repeat("1", len(first.BaseCommit))
+			return blocker.UpdateAttempt(tx, &first)
+		}
 		return blocker.AppendEvent(tx, &model.Event{
 			Entity: "probe:cx12",
 			Type:   "writer_free_during_verify",
@@ -640,6 +654,13 @@ exec %q "$@"
 	}
 	if err := <-dispatchDone; err != nil {
 		t.Fatalf("dispatch retained retry: %v", err)
+	}
+	if changeSHA {
+		attempts, err := db.ListAttempts(ctx, card.ID)
+		if err != nil || len(attempts) != 1 || launches != 0 {
+			t.Fatalf("stale predecessor authorized launch: attempts=%+v launches=%d err=%v", attempts, launches, err)
+		}
+		return
 	}
 	second := startedAttempt(t, db, card.ID)
 	receipt, guarded, err := db.AttemptCheckoutReceipt(ctx, second)

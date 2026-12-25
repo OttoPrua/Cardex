@@ -226,15 +226,14 @@ func devStep(ctx context.Context, objectiveID string) error {
 	var notices []Notice
 	runOrdinary := func(ctx context.Context, s *snap, diffs map[string]preparedAttemptDiff, candidates map[string]preparedReviewCandidate) error {
 		st := &step{
-			ctx:               ctx,
-			db:                db,
-			home:              home,
-			cfg:               cfg,
-			snap:              s,
-			now:               clockFrom(ctx),
-			diffs:             diffs,
-			reviewCandidates:  candidates,
-			initialCardStatus: snapshotCardStatuses(s.cards),
+			ctx:              ctx,
+			db:               db,
+			home:             home,
+			cfg:              cfg,
+			snap:             s,
+			now:              clockFrom(ctx),
+			diffs:            diffs,
+			reviewCandidates: candidates,
 		}
 		if err := st.warn(); err != nil {
 			return err
@@ -313,6 +312,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 	}
 	const maxGitPrepAttempts = 3
 	for attempt := 0; planned != nil; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if attempt >= maxGitPrepAttempts {
 			return errReviewCandidateStale
 		}
@@ -322,6 +324,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 			return err
 		}
 		if !preparedReviewCandidatesCurrent(ctx, candidates) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			continue
 		}
 		planned = nil
@@ -338,7 +343,7 @@ func devStep(ctx context.Context, objectiveID string) error {
 				return err
 			}
 			curDiffs := reviewDiffAttempts(s, cfg, "")
-			if !preparedReviewCandidatesCover(curCoords, candidates) || !preparedAttemptDiffsCover(curDiffs, diffs) {
+			if !preparedReviewCandidatesCover(curCoords, candidates) || !preparedAttemptDiffsCover(s.project, curDiffs, diffs) {
 				planned = s
 				candCoords = curCoords
 				return nil
@@ -1034,7 +1039,6 @@ type step struct {
 	pendingComparisonTest **pendingComparisonRequalification
 	diffs                 map[string]preparedAttemptDiff
 	reviewCandidates      map[string]preparedReviewCandidate
-	initialCardStatus     map[string]model.CardStatus
 }
 
 type pendingComparisonRequalification struct {

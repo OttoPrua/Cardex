@@ -20,6 +20,7 @@ import (
 )
 
 func TestCX12ARC2DevStepCancelUsesWriteSnapshot(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -91,6 +92,7 @@ func TestCX12ARC2DevStepCancelUsesWriteSnapshot(t *testing.T) {
 }
 
 func TestCX12ARC2DevStepConcurrentCancelNoBusySnapshot(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	f := newFx(t, model.ModeManual)
 	card := f.card(model.Card{ID: "dev-arc2-wal", Status: model.CardHarvesting})
 	f.attempt(card, 0, model.OutcomePassed, "", "")
@@ -156,6 +158,7 @@ func (n *orderNotifier) Deliver(_ context.Context, notice Notice) error {
 }
 
 func TestCX12ARC3NoticeFailureStillEvaluatesCompletion(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	f := newFx(t, model.ModeManual)
 	f.card(model.Card{ID: "dev-arc3", Status: model.CardDone})
 	raw, err := json.Marshal(map[string]string{
@@ -204,6 +207,7 @@ func TestCX12ARC3NoticeFailureStillEvaluatesCompletion(t *testing.T) {
 }
 
 func TestCX12ARC4DisposeComputesDiffBeforeWriter(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -268,6 +272,7 @@ func TestCX12ARC4DisposeComputesDiffBeforeWriter(t *testing.T) {
 }
 
 func TestCX12ARC4DisposeIncrementalAdmissionBeforeWriter(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -354,13 +359,15 @@ exec %q "$@"
 }
 
 func TestCX12ARC4PreparedAttemptDiffRechecksHead(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
+	t.Setenv("CARDEX_HOME", t.TempDir())
 	card := model.Card{ID: "dev", Status: model.CardRunning}
 	attempt := model.Attempt{ID: "attempt", Card: card.ID, BaseCommit: "base", HeadCommit: "new-head"}
 	stat := &diffStat{Files: 1, Lines: 2}
 	st := step{
 		snap: &snap{cards: []model.Card{card}},
 		diffs: map[string]preparedAttemptDiff{
-			attempt.ID: {base: "base", head: "old-head", status: card.Status, stat: stat},
+			attempt.ID: {base: "base", head: "old-head", stat: stat},
 		},
 	}
 	if got, err := st.reviewAttemptDiff(attempt); got != nil || !errors.Is(err, errPreparedAttemptDiffStale) {
@@ -374,9 +381,14 @@ func TestCX12ARC4PreparedAttemptDiffRechecksHead(t *testing.T) {
 	if got, err := st.reviewAttemptDiff(attempt); got != nil || !errors.Is(err, errPreparedAttemptDiffStale) {
 		t.Fatalf("canceled card diff = (%+v, %v), want stale retry", got, err)
 	}
+	attempt.HeadCommit = ""
+	if got, err := st.reviewAttemptDiff(attempt); got != nil || err != nil {
+		t.Fatalf("empty head diff = (%+v, %v), want unavailable without retry", got, err)
+	}
 }
 
 func TestCX12ARC4AutoDepReviewCandidateProbeOutsideWriter(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -497,6 +509,7 @@ func TestCX12ARC4AutoDepReviewCandidateProbeOutsideWriter(t *testing.T) {
 }
 
 func TestCX12ARC4AutoDepReviewCandidateRechecksCoordinates(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -612,6 +625,7 @@ func TestCX12ARC4AutoDepReviewCandidateRechecksCoordinates(t *testing.T) {
 }
 
 func TestCX12ARC4AutoDepReviewCandidateRechecksBranchHead(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -715,6 +729,7 @@ exec %q "$@"
 }
 
 func TestCX12ARC4DisposeRepreparesChangedAttemptDiff(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -811,6 +826,7 @@ exec %q "$@"
 }
 
 func TestCX12TargetedReviewForPromotedCheckAndExpiredBackoff(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	t.Run("promoted check keeps targeted review", func(t *testing.T) {
 		scene := newAdmissionScene(t, admissionSceneOpt{
 			config:  `{"incremental_review_admission":"on"}`,
@@ -891,6 +907,183 @@ func TestCX12TargetedReviewForPromotedCheckAndExpiredBackoff(t *testing.T) {
 			t.Fatalf("review body missing targeted admission block:\n%s", review.Body)
 		}
 	})
+}
+
+func TestCX12ARC4ReviewFinishesBeforeDevelopmentDisposition(t *testing.T) {
+	for _, mode := range []model.ReviewMode{model.ReviewFull, model.ReviewCheck, model.ReviewOff} {
+		t.Run(string(mode), func(t *testing.T) {
+			t.Setenv("GOCACHE", t.TempDir())
+			scene := newAdmissionScene(t, admissionSceneOpt{
+				config: `{"incremental_review_admission":"on"}`, verdict: "rework",
+			})
+			f := scene.f
+			dev := cx12UpdateCard(t, f, "dev", func(card *model.Card) { card.Review = string(mode) })
+			rev := cx12UpdateCard(t, f, "rev", func(card *model.Card) {
+				card.Status = model.CardHarvesting
+				card.Tier = model.TierT3
+				card.Review = string(model.ReviewFull)
+			})
+			attempt := f.attempt(rev, 0, model.OutcomePassed, "", "")
+			attempt.BaseCommit = scene.previous
+			attempt.Worktree = writeResult(t, "## 复核结论\nrework\nfix the note\n")
+			if err := f.db.UpdateAttempt(f.ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+
+			cx12WhileDiffBlocked(t, f, func(ctx context.Context) error {
+				return DevStep(ctx, f.obj.ID)
+			}, func(writer *store.Store) error {
+				return writer.WithWriteTx(t.Context(), func(context.Context) error { return nil })
+			})
+
+			old, err := f.db.GetCard(f.ctx, rev.ID)
+			if err != nil || old.Status != model.CardDone {
+				t.Fatalf("original review status = %s, err = %v", old.Status, err)
+			}
+			review := readyReview(t, f, dev.ID)
+			if review.Review != string(model.ReviewFull) || review.ID == rev.ID {
+				t.Fatalf("expected a new full review, got %+v", review)
+			}
+			cx12RequireIncremental(t, scene)
+		})
+	}
+}
+
+func TestCX12ARC4ConcurrentBackoffReleaseKeepsIncremental(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
+	scene := newAdmissionScene(t, admissionSceneOpt{
+		config: `{"incremental_review_admission":"on"}`, verdict: "rework",
+	})
+	f := scene.f
+	dev := cx12UpdateCard(t, f, "dev", func(card *model.Card) {
+		card.Status = model.CardWaiting
+		card.WaitReason = "backoff:" + time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
+	})
+	cx12WhileDiffBlocked(t, f, func(ctx context.Context) error {
+		return DevStep(ctx, f.obj.ID)
+	}, func(writer *store.Store) error {
+		dev.Status, dev.WaitReason = model.CardReady, ""
+		return writer.UpdateCard(t.Context(), &dev)
+	})
+	cx12RequireIncremental(t, scene)
+}
+
+func TestCX12ARC4DisposePromotedCheckRepreparesIncremental(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
+	scene := newAdmissionScene(t, admissionSceneOpt{
+		config: `{"incremental_review_admission":"on"}`, verdict: "rework",
+	})
+	f := scene.f
+	dev := cx12UpdateCard(t, f, "dev", func(card *model.Card) { card.Review = string(model.ReviewCheck) })
+	cx12UpdateCard(t, f, "rev", func(card *model.Card) {
+		card.Review = string(model.ReviewFull)
+		card.Tier = model.TierT3
+	})
+	attempt, err := f.db.GetAttempt(f.ctx, "dev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scene.repo, "note.txt"), []byte("base\nnext\nupdated fix\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cx12Git(t, scene.repo, "commit", "-am", "updated fix")
+	newHead := cx12Git(t, scene.repo, "rev-parse", "HEAD")
+	attemptID := attempt.ID
+	cx12WhileDiffBlocked(t, f, func(ctx context.Context) error {
+		return Dispose(WithAttempt(ctx, attemptID), &dev, harvest.Result{Outcome: model.OutcomePassed})
+	}, func(writer *store.Store) error {
+		attempt.HeadCommit = newHead
+		return writer.UpdateAttempt(t.Context(), &attempt)
+	})
+	cx12RequireIncremental(t, scene)
+	review := readyReview(t, f, dev.ID)
+	if review.Review != string(model.ReviewFull) || !strings.Contains(review.Body, newHead) {
+		t.Fatalf("expected targeted full review of %s, got %s\n%s", newHead, review.Review, review.Body)
+	}
+}
+
+func cx12RequireIncremental(t *testing.T, scene admissionScene) {
+	t.Helper()
+	mode, reason := scene.admission(t)
+	if mode != reviewAdmissionIncremental || reason != admissionReasonIncremental {
+		t.Fatalf("admission = (%q, %q), want (%q, %q)", mode, reason, reviewAdmissionIncremental, admissionReasonIncremental)
+	}
+}
+
+func cx12UpdateCard(t *testing.T, f *fx, id string, update func(*model.Card)) model.Card {
+	t.Helper()
+	card, err := f.db.GetCard(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update(&card)
+	if err := f.db.UpdateCard(f.ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	return card
+}
+
+func cx12WhileDiffBlocked(t *testing.T, f *fx, run func(context.Context) error, concurrentWrite func(*store.Store) error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Git probe is a shell script")
+	}
+	writer, err := store.Open(filepath.Join(f.home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	started, release := filepath.Join(bin, "started"), filepath.Join(bin, "release")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"diff --numstat"*)
+    if [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; then
+      : > "$CARDEX_TEST_GIT_STARTED"
+      while [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; do sleep 0.01; done
+    fi
+    ;;
+esac
+exec %q "$@"
+`, realGit)
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CARDEX_TEST_GIT_STARTED", started)
+	t.Setenv("CARDEX_TEST_GIT_RELEASE", release)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(WithStore(WithHome(t.Context(), f.home), f.db), 25*time.Second)
+	defer cancel()
+	defer func() { _ = os.WriteFile(release, nil, 0o644) }()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx) }()
+	if !cx12WaitForFile(started, 5*time.Second) {
+		select {
+		case err := <-done:
+			t.Fatalf("operation ended before preparing Git diff: %v", err)
+		default:
+			t.Fatal("Git diff did not start")
+		}
+	}
+	if err := concurrentWrite(writer); err != nil {
+		t.Fatalf("second writer while Git is blocked: %v", err)
+	}
+	if err := os.WriteFile(release, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }
 
 func cx12Git(t *testing.T, repo string, args ...string) string {

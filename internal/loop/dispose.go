@@ -163,6 +163,9 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 			return err
 		}
 		if !preparedReviewCandidatesCurrent(ctx, candidates) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if prepAttempt+1 >= maxDisposeGitPrepAttempts {
 				return errReviewCandidateStale
 			}
@@ -674,15 +677,14 @@ func disposeDev(ctx context.Context, db *store.Store, home string, card *model.C
 		return nil, err
 	}
 	st := &step{
-		ctx:               ctx,
-		db:                db,
-		home:              home,
-		cfg:               cfg,
-		snap:              snap,
-		now:               time.Now().UTC(),
-		diffs:             preparedAttemptDiffsFrom(ctx),
-		reviewCandidates:  preparedReviewCandidatesFrom(ctx),
-		initialCardStatus: snapshotCardStatuses(snap.cards),
+		ctx:              ctx,
+		db:               db,
+		home:             home,
+		cfg:              cfg,
+		snap:             snap,
+		now:              time.Now().UTC(),
+		diffs:            preparedAttemptDiffsFrom(ctx),
+		reviewCandidates: preparedReviewCandidatesFrom(ctx),
 	}
 	// ResultText is this attempt's harvest payload. decideHarvest uses it for
 	// a design issue and does not read an older attempt's result file instead.

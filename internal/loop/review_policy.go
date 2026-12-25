@@ -135,7 +135,7 @@ func attemptDiff(ctx context.Context, project model.Project, attempt model.Attem
 
 type preparedAttemptDiff struct {
 	base, head        string
-	status            model.CardStatus
+	repo, worktree    string
 	stat              *diffStat
 	admissionPrepared bool
 	admissionPrev     string
@@ -340,10 +340,6 @@ func (st *step) reviewCandidateMatch(parent model.Card, attempt model.Attempt, a
 	if !reviewCandidateNeedsGit(coord) {
 		return "", "", true
 	}
-	if st.reviewCandidates == nil {
-		res := probeReviewCandidate(st.ctx, coord)
-		return res.reviewed, res.candidate, true
-	}
 	prepared, exists := st.reviewCandidates[attempt.ID]
 	if !exists || prepared.coord != coord {
 		return "", "", false
@@ -365,7 +361,7 @@ func reviewDiffAttempts(s *snap, cfg Config, onlyAttempt string) []model.Attempt
 	var attempts []model.Attempt
 	st := step{snap: s, cfg: cfg}
 	for _, card := range s.cards {
-		if card.StrictComparison() || terminalCard(card.Status) || effectiveReviewMode(s, card) != model.ReviewFull {
+		if card.StrictComparison() || terminalCard(card.Status) || !mayNeedReviewDiff(s, card, onlyAttempt == "") {
 			continue
 		}
 		for _, attempt := range s.attempts[card.ID] {
@@ -379,19 +375,28 @@ func reviewDiffAttempts(s *snap, cfg Config, onlyAttempt string) []model.Attempt
 			if dec.Action != ActionReview {
 				continue
 			}
-			reused := false
-			for _, other := range s.cards {
-				if reviewCovers(s, other, card.ID) {
-					reused = true
-					break
-				}
-			}
-			if !reused {
-				attempts = append(attempts, attempt)
-			}
+			attempts = append(attempts, attempt)
 		}
 	}
 	return attempts
+}
+
+// A covering review can finish earlier in disposeAll, so fresh review
+// evidence may be needed even when a review covers the card in this snapshot.
+func mayNeedReviewDiff(s *snap, card model.Card, batch bool) bool {
+	if effectiveReviewMode(s, card) == model.ReviewFull {
+		return true
+	}
+	if batch {
+		plan := reviewPlan{Mode: reviewModeFor(card, s.obj, s.project)}
+		for _, review := range s.cards {
+			if review.Kind == model.KindReview && !terminalCard(review.Status) && hasDep(review, card.ID) &&
+				raiseReviewFloor(plan, review).Mode == model.ReviewFull {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func reviewDiffsNeedGit(attempts []model.Attempt) bool {
@@ -403,7 +408,7 @@ func reviewDiffsNeedGit(attempts []model.Attempt) bool {
 	return false
 }
 
-func preparedAttemptDiffsCover(attempts []model.Attempt, diffs map[string]preparedAttemptDiff) bool {
+func preparedAttemptDiffsCover(project model.Project, attempts []model.Attempt, diffs map[string]preparedAttemptDiff) bool {
 	for _, attempt := range attempts {
 		base := strings.TrimSpace(attempt.BaseCommit)
 		head := strings.TrimSpace(attempt.HeadCommit)
@@ -411,7 +416,7 @@ func preparedAttemptDiffsCover(attempts []model.Attempt, diffs map[string]prepar
 			continue
 		}
 		prepared, ok := diffs[attempt.ID]
-		if !ok || prepared.base != base || prepared.head != head {
+		if !ok || !prepared.matches(project, attempt) {
 			return false
 		}
 	}
@@ -426,11 +431,13 @@ func prepareAttemptDiffs(ctx context.Context, s *snap, home string, cfg Config, 
 		card, _ := s.card(attempt.Card)
 		base := strings.TrimSpace(attempt.BaseCommit)
 		head := strings.TrimSpace(attempt.HeadCommit)
+		if base == "" || head == "" {
+			continue
+		}
 		entry := preparedAttemptDiff{
-			base:   base,
-			head:   head,
-			status: card.Status,
-			stat:   attemptDiff(ctx, s.project, attempt),
+			base: base, head: head,
+			repo: s.project.RepoPath, worktree: attempt.Worktree,
+			stat: attemptDiff(ctx, s.project, attempt),
 		}
 		if admissionEnabled && card.ID != "" && attempt.Card == card.ID && card.Kind != model.KindRepair && card.Kind != model.KindRebase {
 			entry.admissionPrepared = true
@@ -450,37 +457,19 @@ func prepareAttemptDiffs(ctx context.Context, s *snap, home string, cfg Config, 
 	return diffs
 }
 
-func snapshotCardStatuses(cards []model.Card) map[string]model.CardStatus {
-	statuses := make(map[string]model.CardStatus, len(cards))
-	for _, card := range cards {
-		statuses[card.ID] = card.Status
-	}
-	return statuses
-}
-
-func (st *step) preparedDiffValid(card model.Card, attempt model.Attempt, prepared preparedAttemptDiff) bool {
-	if terminalCard(card.Status) {
-		return false
-	}
-	if prepared.base != strings.TrimSpace(attempt.BaseCommit) || prepared.head != strings.TrimSpace(attempt.HeadCommit) {
-		return false
-	}
-	if card.Status == prepared.status {
-		return true
-	}
-	if initial, ok := st.initialCardStatus[card.ID]; ok && initial == prepared.status {
-		return true
-	}
-	return prepared.status == model.CardWaiting && card.Status == model.CardReady
+func (prepared preparedAttemptDiff) matches(project model.Project, attempt model.Attempt) bool {
+	return prepared.base == strings.TrimSpace(attempt.BaseCommit) &&
+		prepared.head == strings.TrimSpace(attempt.HeadCommit) &&
+		prepared.repo == project.RepoPath && prepared.worktree == attempt.Worktree
 }
 
 func (st *step) reviewAttemptDiff(attempt model.Attempt) (*diffStat, error) {
-	if st.diffs == nil {
-		return attemptDiff(st.ctx, st.snap.project, attempt), nil
+	if strings.TrimSpace(attempt.BaseCommit) == "" || strings.TrimSpace(attempt.HeadCommit) == "" {
+		return nil, nil
 	}
 	prepared, ok := st.diffs[attempt.ID]
 	card, cardOK := st.snap.card(attempt.Card)
-	if !ok || !cardOK || !st.preparedDiffValid(card, attempt, prepared) {
+	if !ok || !cardOK || terminalCard(card.Status) || !prepared.matches(st.snap.project, attempt) {
 		return nil, errPreparedAttemptDiffStale
 	}
 	return prepared.stat, nil
@@ -892,37 +881,21 @@ func (st *step) reviewAdmissionFacts(card model.Card, attempt model.Attempt, pla
 		return facts, err
 	}
 	facts.DescriptionChanged = changed
-	var repo string
-	var observed observedAdmissionRange
-	if st.diffs != nil {
-		prepared, ok := st.diffs[attempt.ID]
-		if !ok || !prepared.admissionPrepared ||
-			!st.preparedDiffValid(card, attempt, prepared) ||
-			prepared.admissionPrev != facts.Previous {
-			return facts, nil
-		}
-		if prepared.admissionErr != nil {
-			return facts, prepared.admissionErr
-		}
-		repo = prepared.admissionRepo
-		if repo == "" {
-			return facts, nil
-		}
-		observed = prepared.observed
-	} else {
-		repo = admissionRepo(st.ctx, admissionDirs(st.snap.project, attempt), facts.Previous, facts.Current)
-		if err := st.ctx.Err(); err != nil {
-			return facts, err
-		}
-		if repo == "" {
-			return facts, nil
-		}
-		var err error
-		observed, err = observeAdmissionRange(st.ctx, repo, facts.Previous, facts.Current, strings.TrimSpace(attempt.BaseCommit))
-		if err != nil {
-			return facts, err
-		}
+	if !harvest.IsCommitID(facts.Previous) || !harvest.IsCommitID(facts.Current) {
+		return facts, nil
 	}
+	prepared, ok := st.diffs[attempt.ID]
+	if !ok || !prepared.admissionPrepared || terminalCard(card.Status) ||
+		!prepared.matches(st.snap.project, attempt) || prepared.admissionPrev != facts.Previous {
+		return facts, errPreparedAttemptDiffStale
+	}
+	if prepared.admissionErr != nil {
+		return facts, prepared.admissionErr
+	}
+	if prepared.admissionRepo == "" {
+		return facts, nil
+	}
+	observed := prepared.observed
 	facts.CoordinatesReliable = observed.reliable
 	facts.Ancestry = observed.ancestry
 	facts.LimitedScope = observed.limited

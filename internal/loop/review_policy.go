@@ -174,7 +174,10 @@ type preparedReviewCandidate struct {
 
 type preparedReviewCandidatesKey struct{}
 
-var errReviewCandidateStale = errors.New("loop: prepared review candidate coordinates changed")
+var (
+	errReviewCandidateStale     = errors.New("loop: prepared review candidate coordinates changed")
+	errPreparedAttemptDiffStale = errors.New("loop: prepared attempt diff coordinates changed")
+)
 
 func withPreparedReviewCandidates(ctx context.Context, candidates map[string]preparedReviewCandidate) context.Context {
 	return context.WithValue(ctx, preparedReviewCandidatesKey{}, candidates)
@@ -320,6 +323,18 @@ func preparedReviewCandidatesCover(coords map[string]reviewCandidateCoord, prepa
 	return true
 }
 
+func preparedReviewCandidatesCurrent(ctx context.Context, prepared map[string]preparedReviewCandidate) bool {
+	for _, candidate := range prepared {
+		if !reviewCandidateNeedsGit(candidate.coord) {
+			continue
+		}
+		if current := store.CandidateHead(ctx, candidate.coord.repo, candidate.coord.parentObjective, candidate.coord.parentID); current != candidate.candidate {
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
 func (st *step) reviewCandidateMatch(parent model.Card, attempt model.Attempt, autoDepPass bool) (reviewed, candidate string, ok bool) {
 	coord := st.reviewCandidateCoord(parent, attempt, autoDepPass)
 	if !reviewCandidateNeedsGit(coord) {
@@ -459,16 +474,16 @@ func (st *step) preparedDiffValid(card model.Card, attempt model.Attempt, prepar
 	return prepared.status == model.CardWaiting && card.Status == model.CardReady
 }
 
-func (st *step) reviewAttemptDiff(attempt model.Attempt) *diffStat {
+func (st *step) reviewAttemptDiff(attempt model.Attempt) (*diffStat, error) {
 	if st.diffs == nil {
-		return attemptDiff(st.ctx, st.snap.project, attempt)
+		return attemptDiff(st.ctx, st.snap.project, attempt), nil
 	}
 	prepared, ok := st.diffs[attempt.ID]
 	card, cardOK := st.snap.card(attempt.Card)
 	if !ok || !cardOK || !st.preparedDiffValid(card, attempt, prepared) {
-		return nil
+		return nil, errPreparedAttemptDiffStale
 	}
-	return prepared.stat
+	return prepared.stat, nil
 }
 
 func parseNumstat(out string) *diffStat {

@@ -388,7 +388,11 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 	}
 	var stat *diffStat
 	if reviewModeFor(card, st.snap.obj, st.snap.project) == model.ReviewFull {
-		stat = st.reviewAttemptDiff(attempt)
+		var err error
+		stat, err = st.reviewAttemptDiff(attempt)
+		if err != nil {
+			return err
+		}
 	}
 	plan := planReview(card, st.snap.obj, st.snap.project, stat)
 	prior, hasPrior := st.priorReview(card.ID)

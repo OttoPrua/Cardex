@@ -162,6 +162,12 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if !preparedReviewCandidatesCurrent(ctx, candidates) {
+			if prepAttempt+1 >= maxDisposeGitPrepAttempts {
+				return errReviewCandidateStale
+			}
+			continue
+		}
 		txCtx := withPreparedReviewCandidates(withPreparedAttemptDiffs(ctx, diffs), candidates)
 		err = db.WithWriteTx(txCtx, func(ctx context.Context) error {
 			var n []Notice
@@ -188,7 +194,7 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 			}
 			return nil
 		})
-		if errors.Is(err, errReviewCandidateStale) && prepAttempt+1 < maxDisposeGitPrepAttempts {
+		if (errors.Is(err, errReviewCandidateStale) || errors.Is(err, errPreparedAttemptDiffStale)) && prepAttempt+1 < maxDisposeGitPrepAttempts {
 			continue
 		}
 		if err != nil {

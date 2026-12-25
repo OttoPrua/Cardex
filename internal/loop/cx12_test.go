@@ -363,16 +363,16 @@ func TestCX12ARC4PreparedAttemptDiffRechecksHead(t *testing.T) {
 			attempt.ID: {base: "base", head: "old-head", status: card.Status, stat: stat},
 		},
 	}
-	if got := st.reviewAttemptDiff(attempt); got != nil {
-		t.Fatalf("changed head reused diff: %+v", got)
+	if got, err := st.reviewAttemptDiff(attempt); got != nil || !errors.Is(err, errPreparedAttemptDiffStale) {
+		t.Fatalf("changed head diff = (%+v, %v), want stale retry", got, err)
 	}
 	attempt.HeadCommit = "old-head"
-	if got := st.reviewAttemptDiff(attempt); got != stat {
-		t.Fatalf("matching head lost prepared diff: %+v", got)
+	if got, err := st.reviewAttemptDiff(attempt); err != nil || got != stat {
+		t.Fatalf("matching head diff = (%+v, %v), want prepared diff", got, err)
 	}
 	st.snap.putCard(model.Card{ID: "dev", Status: model.CardCanceled})
-	if got := st.reviewAttemptDiff(attempt); got != nil {
-		t.Fatalf("canceled card reused diff: %+v", got)
+	if got, err := st.reviewAttemptDiff(attempt); got != nil || !errors.Is(err, errPreparedAttemptDiffStale) {
+		t.Fatalf("canceled card diff = (%+v, %v), want stale retry", got, err)
 	}
 }
 
@@ -608,6 +608,205 @@ func TestCX12ARC4AutoDepReviewCandidateRechecksCoordinates(t *testing.T) {
 	}
 	if gotRev.Status != model.CardReady {
 		t.Fatalf("review status = %s, want ready (requeued on mismatch)", gotRev.Status)
+	}
+}
+
+func TestCX12ARC4AutoDepReviewCandidateRechecksBranchHead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Git probe is a shell script")
+	}
+	f := newFx(t, model.ModeManual)
+	repo, _, head1 := cx12Repo(t)
+	cx12UseRepo(t, f, repo)
+	cx12Git(t, repo, "update-ref", "refs/heads/cardex/"+f.obj.ID+"/c/dev", head1)
+
+	dev := f.card(model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing})
+	rev := f.card(model.Card{
+		ID: "auto-rev", Kind: model.KindReview, Tier: model.TierT2,
+		Status: model.CardHarvesting, Deps: []string{dev.ID},
+	})
+	revWT := t.TempDir()
+	if err := os.WriteFile(filepath.Join(revWT, ".cardex-result.md"), []byte("## 结论\nok\n\n## 复核结论\npass\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	attempt := f.attempt(rev, 0, model.OutcomePassed, "", "")
+	attempt.Worktree = revWT
+	attempt.BaseCommit = head1
+	if err := f.db.UpdateAttempt(f.ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+
+	worker, err := store.Open(filepath.Join(f.home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = worker.Close() })
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := t.TempDir()
+	started := filepath.Join(probe, "started")
+	release := filepath.Join(probe, "release")
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"refs/heads/cardex/"*)
+    if [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; then
+      out="$CARDEX_TEST_GIT_PROBE/out.$$"
+      %q "$@" > "$out"
+      status=$?
+      : > "$CARDEX_TEST_GIT_STARTED"
+      while [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; do sleep 0.01; done
+      cat "$out"
+      rm -f "$out"
+      exit "$status"
+    fi
+    ;;
+esac
+exec %q "$@"
+`, realGit, realGit)
+	t.Setenv("CARDEX_TEST_GIT_PROBE", probe)
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CARDEX_TEST_GIT_STARTED", started)
+	t.Setenv("CARDEX_TEST_GIT_RELEASE", release)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	defer func() { _ = os.WriteFile(release, nil, 0o644) }()
+
+	devDone := make(chan error, 1)
+	go func() {
+		ctx := WithStore(WithHome(context.Background(), f.home), worker)
+		devDone <- DevStep(ctx, f.obj.ID)
+	}()
+	if !cx12WaitForFile(started, 5*time.Second) {
+		t.Fatal("devStep did not reach auto-dep review candidate Git probe")
+	}
+	cx12GitBin(t, realGit, repo, "commit", "--allow-empty", "-m", "head2")
+	head2 := cx12GitBin(t, realGit, repo, "rev-parse", "HEAD")
+	cx12GitBin(t, realGit, repo, "update-ref", "refs/heads/cardex/"+f.obj.ID+"/c/dev", head2)
+	if err := os.WriteFile(release, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-devDone:
+		if err != nil {
+			t.Fatalf("devStep after candidate branch advance: %v", err)
+		}
+	case <-time.After(25 * time.Second):
+		t.Fatal("devStep did not finish after candidate branch advance")
+	}
+
+	gotDev, err := f.db.GetCard(f.ctx, dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDev.Status != model.CardReviewing {
+		t.Fatalf("dev status = %s, want reviewing (stale pass must not enqueue merge)", gotDev.Status)
+	}
+	gotRev, err := f.db.GetCard(f.ctx, rev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRev.Status != model.CardReady {
+		t.Fatalf("review status = %s, want ready (requeued on mismatch)", gotRev.Status)
+	}
+}
+
+func TestCX12ARC4DisposeRepreparesChangedAttemptDiff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Git probe is a shell script")
+	}
+	f := newFx(t, model.ModeManual)
+	repo, base, head1 := cx12Repo(t)
+	cx12UseRepo(t, f, repo)
+	card := f.card(model.Card{ID: "dev-reprepare", Status: model.CardRunning})
+	exit := 0
+	attempt := model.Attempt{
+		ID: "attempt-reprepare", Card: card.ID, Worktree: repo,
+		BaseCommit: base, HeadCommit: head1, Exit: &exit, EndedAt: time.Now().UTC(),
+	}
+	if err := f.db.CreateAttempt(f.ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := t.TempDir()
+	started := filepath.Join(probe, "started")
+	release := filepath.Join(probe, "release")
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"diff --numstat"*)
+    if [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; then
+      out="$CARDEX_TEST_GIT_STARTED.$$"
+      %q "$@" > "$out"
+      status=$?
+      : > "$CARDEX_TEST_GIT_STARTED"
+      while [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; do sleep 0.01; done
+      cat "$out"
+      rm -f "$out"
+      exit "$status"
+    fi
+    ;;
+esac
+exec %q "$@"
+`, realGit, realGit)
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CARDEX_TEST_GIT_STARTED", started)
+	t.Setenv("CARDEX_TEST_GIT_RELEASE", release)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	defer func() { _ = os.WriteFile(release, nil, 0o644) }()
+
+	disposeDone := make(chan error, 1)
+	go func() {
+		ctx := WithStore(WithAttempt(WithHome(context.Background(), f.home), attempt.ID), f.db)
+		disposeDone <- Dispose(ctx, &card, harvest.Result{Outcome: model.OutcomePassed})
+	}()
+	if !cx12WaitForFile(started, 5*time.Second) {
+		t.Fatal("Dispose did not reach attempt diff")
+	}
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n\nfunc A() {}\n\nfunc B() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cx12GitBin(t, realGit, repo, "commit", "-am", "head2")
+	attempt.HeadCommit = cx12GitBin(t, realGit, repo, "rev-parse", "HEAD")
+	if err := f.db.UpdateAttempt(f.ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(release, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-disposeDone:
+		if err != nil {
+			t.Fatalf("Dispose after attempt head advance: %v", err)
+		}
+	case <-time.After(25 * time.Second):
+		t.Fatal("Dispose did not finish after attempt head advance")
+	}
+
+	review := readyReview(t, f, card.ID)
+	if review.Tier != model.TierT3 {
+		t.Fatalf("review tier = %s, want T3 from the new small diff", review.Tier)
+	}
+	events, err := f.db.ListEvents(f.ctx, "attempt:"+attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disposed := 0
+	for _, event := range events {
+		if event.Type == "dev_disposed" {
+			disposed++
+		}
+	}
+	if disposed != 1 {
+		t.Fatalf("dev_disposed events = %d, want 1", disposed)
 	}
 }
 

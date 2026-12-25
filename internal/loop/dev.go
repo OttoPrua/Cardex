@@ -298,7 +298,7 @@ func devStep(ctx context.Context, objectiveID string) error {
 			candCoords = coords
 			return nil
 		}
-		return runOrdinary(ctx, s, make(map[string]preparedAttemptDiff), make(map[string]preparedReviewCandidate))
+		return runOrdinary(ctx, s, nil, nil)
 	})
 	if err != nil {
 		return err
@@ -321,6 +321,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if !preparedReviewCandidatesCurrent(ctx, candidates) {
+			continue
+		}
 		planned = nil
 		candCoords = nil
 		candidate, diagnostic = model.Objective{}, model.Objective{}
@@ -342,7 +345,7 @@ func devStep(ctx context.Context, objectiveID string) error {
 			}
 			return runOrdinary(ctx, s, diffs, candidates)
 		})
-		if errors.Is(err, errReviewCandidateStale) {
+		if errors.Is(err, errReviewCandidateStale) || errors.Is(err, errPreparedAttemptDiffStale) {
 			if attempt+1 >= maxGitPrepAttempts {
 				return err
 			}

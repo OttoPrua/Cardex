@@ -854,6 +854,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			}
 		}
 	}
+	if pinChannel, pinModel := route.EffectivePin(req); pinChannel == "" && pinModel != "" {
+		req.SubscriptionPolicy = r.adoptedModelPinPoolPolicy(ctx, req.SubscriptionPolicy)
+	}
 	rt, reason, err := chooseRoute(ctx, req)
 	if err == nil {
 		recordPinnedCandidateTier(req, rt, &reason)
@@ -928,6 +931,9 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 				return model.Route{}, model.RouteReason{}, pinRelease{}, false, bypassErr
 			}
 			req.SubscriptionPolicy = cloned
+		}
+		if pinChannel, pinModel := route.EffectivePin(req); pinChannel == "" && pinModel != "" {
+			req.SubscriptionPolicy = r.adoptedModelPinPoolPolicy(ctx, req.SubscriptionPolicy)
 		}
 		rt, reason, err2 = chooseRoute(ctx, req)
 		if err2 == nil {

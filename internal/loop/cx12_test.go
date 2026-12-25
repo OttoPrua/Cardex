@@ -1002,6 +1002,101 @@ func TestCX12ARC4DisposePromotedCheckRepreparesIncremental(t *testing.T) {
 	}
 }
 
+func TestCX12AbsorbPassedPreparesReviewOutsideWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		incremental bool
+		cancel      bool
+	}{
+		{name: "default-full"},
+		{name: "historical-full-incremental", incremental: true},
+		{name: "operator-cancel", incremental: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var f *fx
+			var scene admissionScene
+			var card model.Card
+			var attempt model.Attempt
+			gitArgs := "diff --numstat"
+			if tc.incremental {
+				scene = newAdmissionScene(t, admissionSceneOpt{
+					config: `{"incremental_review_admission":"on"}`, verdict: "rework",
+				})
+				f = scene.f
+				card = cx12UpdateCard(t, f, "dev", func(card *model.Card) {
+					card.Status = model.CardRunning
+					card.Review = string(model.ReviewCheck)
+				})
+				cx12UpdateCard(t, f, "rev", func(card *model.Card) {
+					card.Review = string(model.ReviewFull)
+					card.Tier = model.TierT3
+				})
+				var err error
+				attempt, err = f.db.GetAttempt(f.ctx, "dev-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				gitArgs = "diff --no-ext-diff"
+			} else {
+				f = newFx(t, model.ModeManual)
+				repo, base, head := cx12Repo(t)
+				cx12UseRepo(t, f, repo)
+				card = f.card(model.Card{ID: "dev", Status: model.CardRunning})
+				attempt = f.attempt(card, 0, model.OutcomePassed, "", "")
+				attempt.Worktree, attempt.BaseCommit, attempt.HeadCommit = repo, base, head
+				if err := f.db.UpdateAttempt(f.ctx, &attempt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.db.AppendEvent(f.ctx, &model.Event{
+				Entity: "attempt:" + attempt.ID, Type: "dev_disposed", Data: []byte(`{}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var result AbsorbResult
+			var absorbErr error
+			cx12WhileGitBlocked(t, f, gitArgs, func(ctx context.Context) error {
+				result, absorbErr = AbsorbPassed(ctx, f.db, f.home, card.ID)
+				return nil
+			}, func(writer *store.Store) error {
+				return writer.WithWriteTx(t.Context(), func(ctx context.Context) error {
+					if tc.cancel {
+						canceled := card
+						canceled.Status = model.CardCanceled
+						return writer.UpdateCard(ctx, &canceled)
+					}
+					return nil
+				})
+			})
+			events := f.events("card_absorbed")
+			if tc.cancel {
+				if absorbErr == nil || !strings.Contains(absorbErr.Error(), "canceled, not running") {
+					t.Fatalf("absorb after operator cancel = %v", absorbErr)
+				}
+				if rvCardStatus(t, f, card.ID) != model.CardCanceled || len(events) != 0 || len(f.events("review_planned")) != 0 {
+					t.Fatal("absorb wrote a review or changed the canceled card")
+				}
+				return
+			}
+			if absorbErr != nil {
+				t.Fatal(absorbErr)
+			}
+			review := readyReview(t, f, card.ID)
+			if result.Attempt != attempt.ID || result.Review != review.ID || result.Status != model.CardReviewing ||
+				review.Review != string(model.ReviewFull) || len(events) != 1 {
+				t.Fatalf("absorb result %+v, review %+v, events %d", result, review, len(events))
+			}
+			if tc.incremental {
+				cx12RequireIncremental(t, scene)
+				if !strings.Contains(review.Body, attempt.HeadCommit) {
+					t.Fatalf("review is missing the admitted head %s", attempt.HeadCommit)
+				}
+			}
+		})
+	}
+}
+
 func cx12RequireIncremental(t *testing.T, scene admissionScene) {
 	t.Helper()
 	mode, reason := scene.admission(t)
@@ -1025,6 +1120,11 @@ func cx12UpdateCard(t *testing.T, f *fx, id string, update func(*model.Card)) mo
 
 func cx12WhileDiffBlocked(t *testing.T, f *fx, run func(context.Context) error, concurrentWrite func(*store.Store) error) {
 	t.Helper()
+	cx12WhileGitBlocked(t, f, "diff --numstat", run, concurrentWrite)
+}
+
+func cx12WhileGitBlocked(t *testing.T, f *fx, gitArgs string, run func(context.Context) error, concurrentWrite func(*store.Store) error) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("Git probe is a shell script")
 	}
@@ -1041,7 +1141,7 @@ func cx12WhileDiffBlocked(t *testing.T, f *fx, run func(context.Context) error, 
 	started, release := filepath.Join(bin, "started"), filepath.Join(bin, "release")
 	script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
-  *"diff --numstat"*)
+  *"$CARDEX_TEST_GIT_ARGS"*)
     if [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; then
       : > "$CARDEX_TEST_GIT_STARTED"
       while [ ! -f "$CARDEX_TEST_GIT_RELEASE" ]; do sleep 0.01; done
@@ -1055,6 +1155,7 @@ exec %q "$@"
 	}
 	t.Setenv("CARDEX_TEST_GIT_STARTED", started)
 	t.Setenv("CARDEX_TEST_GIT_RELEASE", release)
+	t.Setenv("CARDEX_TEST_GIT_ARGS", gitArgs)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	ctx, cancel := context.WithTimeout(WithStore(WithHome(t.Context(), f.home), f.db), 25*time.Second)
@@ -1065,9 +1166,9 @@ exec %q "$@"
 	if !cx12WaitForFile(started, 5*time.Second) {
 		select {
 		case err := <-done:
-			t.Fatalf("operation ended before preparing Git diff: %v", err)
+			t.Fatalf("operation ended before Git %s: %v", gitArgs, err)
 		default:
-			t.Fatal("Git diff did not start")
+			t.Fatalf("Git %s did not start", gitArgs)
 		}
 	}
 	if err := concurrentWrite(writer); err != nil {

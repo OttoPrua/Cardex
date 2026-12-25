@@ -310,6 +310,15 @@ func devStep(ctx context.Context, objectiveID string) error {
 	if diagnostic.ID != "" {
 		return comparisonResumeDiagnostic(diagnostic)
 	}
+	reloadPlan := func() error {
+		var err error
+		planned, err = loadSnap(ctx, db, objectiveID)
+		if err != nil {
+			return err
+		}
+		candCoords, err = reviewCandidateCoordsForSnap(ctx, db, home, planned, cfg, "")
+		return err
+	}
 	const maxGitPrepAttempts = 3
 	for attempt := 0; planned != nil; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -325,6 +334,12 @@ func devStep(ctx context.Context, objectiveID string) error {
 		}
 		if !preparedReviewCandidatesCurrent(ctx, candidates) {
 			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if attempt+1 >= maxGitPrepAttempts {
+				return errReviewCandidateStale
+			}
+			if err := reloadPlan(); err != nil {
 				return err
 			}
 			continue
@@ -354,14 +369,8 @@ func devStep(ctx context.Context, objectiveID string) error {
 			if attempt+1 >= maxGitPrepAttempts {
 				return err
 			}
-			var reloadErr error
-			planned, reloadErr = loadSnap(ctx, db, objectiveID)
-			if reloadErr != nil {
-				return reloadErr
-			}
-			candCoords, reloadErr = reviewCandidateCoordsForSnap(ctx, db, home, planned, cfg, "")
-			if reloadErr != nil {
-				return reloadErr
+			if err := reloadPlan(); err != nil {
+				return err
 			}
 			continue
 		}

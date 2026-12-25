@@ -424,7 +424,10 @@ func preparedAttemptDiffsCover(project model.Project, attempts []model.Attempt, 
 }
 
 func prepareAttemptDiffs(ctx context.Context, s *snap, home string, cfg Config, onlyAttempt string) map[string]preparedAttemptDiff {
-	attempts := reviewDiffAttempts(s, cfg, onlyAttempt)
+	return probeAttemptDiffs(ctx, s, home, reviewDiffAttempts(s, cfg, onlyAttempt))
+}
+
+func probeAttemptDiffs(ctx context.Context, s *snap, home string, attempts []model.Attempt) map[string]preparedAttemptDiff {
 	diffs := make(map[string]preparedAttemptDiff, len(attempts))
 	admissionEnabled := incrementalReviewAdmissionEnabled(home)
 	for _, attempt := range attempts {

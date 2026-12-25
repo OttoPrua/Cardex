@@ -117,11 +117,18 @@ func reserveMaxAgeOf(grace, configured time.Duration) time.Duration {
 	return base
 }
 
-func (r *Runner) liveBalancePolicy(channels []model.Channel) *route.SubscriptionPolicy {
+func (r *Runner) liveBalanceAdmissionConfig(channels []model.Channel) (*route.SubscriptionPolicy, time.Duration) {
 	if r == nil || r.Home == "" {
-		return nil
+		return nil, defaultReserveMaxAge
 	}
-	return loop.SubscriptionPolicyFor(r.Home, channels, r.now(), loop.LoadConfig(r.Home).SubscriptionRouting)
+	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
+	policy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
+	return policy, reserveMaxAgeOf(settleGraceOf(policy), cfg.MaxAge)
+}
+
+func (r *Runner) liveBalancePolicy(channels []model.Channel) *route.SubscriptionPolicy {
+	policy, _ := r.liveBalanceAdmissionConfig(channels)
+	return policy
 }
 
 func (r *Runner) ensureBalanceOccupancy(ctx context.Context, db *store.Store, channels []model.Channel, attempts []model.Attempt) error {
@@ -163,12 +170,24 @@ func (r *Runner) attachBalanceOccupancy(policy *route.SubscriptionPolicy) *route
 }
 
 func (r *Runner) projectBalanceOccupancyLive(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, now time.Time) (BalanceOccupancy, error) {
+	if !balanceAdmissionOn(policy) {
+		return BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}, nil
+	}
+	grace := settleGraceOf(policy)
+	maxAge := r.reserveMaxAge(grace)
+	return r.projectBalanceOccupancyLiveWithMaxAge(ctx, db, channels, policy, maxAge, now)
+}
+
+// projectBalanceOccupancyLiveWithMaxAge projects live occupancy without reading
+// config from disk, making it safe to call inside SQLite write transactions.
+func (r *Runner) projectBalanceOccupancyLiveWithMaxAge(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, maxAge time.Duration, now time.Time) (BalanceOccupancy, error) {
 	occ := BalanceOccupancy{PoolInFlight: map[string]int{}, PoolReserved: map[string]map[string]float64{}}
 	if !balanceAdmissionOn(policy) {
 		return occ, nil
 	}
-	grace := settleGraceOf(policy)
-	maxAge := r.reserveMaxAge(grace)
+	if maxAge <= 0 {
+		maxAge = reserveMaxAgeOf(settleGraceOf(policy), 0)
+	}
 	rows, err := db.ListBalanceAttempts(ctx, now.Add(-maxAge))
 	if err != nil {
 		return occ, err
@@ -394,11 +413,14 @@ func attemptBalancePool(policy *route.SubscriptionPolicy, attempt model.Attempt,
 }
 
 func attemptBalanceCosts(policy *route.SubscriptionPolicy, poolID string, card model.Card, attempt model.Attempt, shot model.SingleShot) (map[string]float64, bool) {
+	return attemptBalanceCostsForTier(policy, poolID, attemptBalanceTier(card, attempt, shot))
+}
+
+func attemptBalanceCostsForTier(policy *route.SubscriptionPolicy, poolID string, tier model.Tier) (map[string]float64, bool) {
 	pool, ok := balancePoolByID(policy, poolID)
 	if !ok {
 		return nil, false
 	}
-	tier := attemptBalanceTier(card, attempt, shot)
 	out := map[string]float64{}
 	known := false
 	for _, window := range pool.Windows {
@@ -418,22 +440,50 @@ func attemptBalanceCosts(policy *route.SubscriptionPolicy, poolID string, card m
 }
 
 func attemptBalanceTier(card model.Card, attempt model.Attempt, shot model.SingleShot) model.Tier {
+	return effectiveBalanceTier(card, attempt.Route, attempt.RouteReason, shot)
+}
+
+func effectiveBalanceTier(card model.Card, rt model.Route, reason model.RouteReason, shot model.SingleShot) model.Tier {
 	if shot.Enabled() {
 		if card.Tier.Valid() && card.Tier != model.TierNone {
 			return card.Tier
 		}
 		return model.DefaultTier(model.KindSpike)
 	}
-	if attempt.RouteReason.ActualTier.Valid() && attempt.RouteReason.ActualTier != model.TierNone {
-		return attempt.RouteReason.ActualTier
+	if selected := reason.SelectedTier(rt); selected.Valid() && selected != model.TierNone {
+		return selected
 	}
-	if attempt.RouteReason.Dispatch != nil && attempt.RouteReason.Dispatch.ActualTier.Valid() && attempt.RouteReason.Dispatch.ActualTier != model.TierNone {
-		return attempt.RouteReason.Dispatch.ActualTier
+	if reason.ActualTier.Valid() && reason.ActualTier != model.TierNone {
+		return reason.ActualTier
 	}
+	if dispatch := reason.Dispatch; dispatch != nil {
+		if dispatch.ActualTier.Rank() > 0 {
+			return dispatch.ActualTier
+		}
+		// The review floor can be unverified even when selection recorded
+		// the model's tier. Prefer that tier over the requested dispatch tier.
+		reason.Dispatch = nil
+		if selected := reason.SelectedTier(rt); selected.Rank() > 0 {
+			return selected
+		}
+		if dispatch.Tier.Rank() > 0 {
+			return dispatch.Tier
+		}
+	}
+	return effectiveRequestTier(card, model.TierNone)
+}
+
+func effectiveRequestTier(card model.Card, classified model.Tier) model.Tier {
+	tier := model.DefaultTier(card.Kind)
 	if card.Tier.Valid() && card.Tier != model.TierNone {
-		return card.Tier
+		tier = card.Tier
+	} else if classified.Valid() && classified != model.TierNone {
+		tier = classified
 	}
-	return model.DefaultTier(card.Kind)
+	if card.Kind == model.KindResearch && tier == model.TierT1 && !card.StrictComparison() {
+		return model.TierT2
+	}
+	return tier
 }
 
 func windowBalanceCost(window route.BalanceWindow, tier model.Tier) float64 {
@@ -457,7 +507,7 @@ func balancePoolByID(policy *route.SubscriptionPolicy, id string) (route.Balance
 	return route.BalancePool{}, false
 }
 
-func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, card model.Card, rt model.Route, reason model.RouteReason, now time.Time) error {
+func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, reserveMaxAge time.Duration, card model.Card, rt model.Route, reason model.RouteReason, now time.Time) error {
 	if !balanceAdmissionOn(policy) {
 		return nil
 	}
@@ -477,7 +527,7 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	if !ok {
 		return nil
 	}
-	occ, err := r.projectBalanceOccupancyLive(ctx, db, channels, policy, now)
+	occ, err := r.projectBalanceOccupancyLiveWithMaxAge(ctx, db, channels, policy, reserveMaxAge, now)
 	if err != nil {
 		return err
 	}
@@ -488,10 +538,7 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	if err != nil {
 		return err
 	}
-	costs, known := attemptBalanceCosts(policy, poolID, card, model.Attempt{Route: rt, RouteReason: reason}, shot)
-	if !known {
-		return errPoolReservationChanged
-	}
+	tier := effectiveBalanceTier(card, rt, reason, shot)
 	ch, _ := channelByID(channels, rt.Channel)
 	redline := ch.Redline
 	if redline == 0 {
@@ -499,12 +546,16 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	}
 	sig := policy.Signals[rt.Channel]
 	reserved := occ.PoolReserved[poolID]
-	eval := quota.EvaluatePoolBalance(poolID, sig, redline, poolWindowSpecs(pool), reserved, attemptBalanceTier(card, model.Attempt{RouteReason: reason}, shot), now)
+	eval := quota.EvaluatePoolBalance(poolID, sig, redline, poolWindowSpecs(pool), reserved, tier, now)
 	if eval.State != quota.SignalUsable {
 		if pool.UnknownPolicy == "exclude" {
 			return errPoolReservationChanged
 		}
 		return nil
+	}
+	costs, known := attemptBalanceCostsForTier(policy, poolID, tier)
+	if !known {
+		return errPoolReservationChanged
 	}
 	for _, window := range eval.Windows {
 		if window.State != quota.WindowKnown || window.Remaining == nil {
@@ -528,6 +579,60 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 		available := *window.Remaining - window.HardReserve - inFlight
 		if available < cost {
 			return errPoolReservationChanged
+		}
+	}
+	return nil
+}
+
+func balanceCandidateRefusal(policy *route.SubscriptionPolicy, ch model.Channel, modelName string, tier model.Tier, now time.Time) string {
+	if !balanceAdmissionOn(policy) {
+		return ""
+	}
+	poolID := attemptBalancePool(policy, model.Attempt{Route: model.Route{Channel: ch.ID, Model: modelName}}, map[string]model.Channel{ch.ID: ch})
+	if poolID == "" || poolID == "unmanaged" {
+		return ""
+	}
+	pool, ok := balancePoolByID(policy, poolID)
+	if !ok {
+		return ""
+	}
+	if pool.MaxInflight > 0 && policy.PoolInFlight != nil && policy.PoolInFlight[poolID] >= pool.MaxInflight {
+		return route.ReasonPoolConcurrency
+	}
+	redline := ch.Redline
+	if redline == 0 {
+		redline = policy.DefaultRedline
+	}
+	sig := quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonMissing}
+	if policy.Signals != nil {
+		if got, ok := policy.Signals[ch.ID]; ok {
+			sig = got
+		}
+	}
+	var reserved map[string]float64
+	if policy.PoolReserved != nil {
+		reserved = policy.PoolReserved[poolID]
+	}
+	eval := quota.EvaluatePoolBalance(poolID, sig, redline, poolWindowSpecs(pool), reserved, tier, now)
+	if eval.State != quota.SignalUsable {
+		if pool.UnknownPolicy == "exclude" {
+			if eval.Reason != "" {
+				return eval.Reason
+			}
+			return route.ReasonUnknownQuota
+		}
+		return ""
+	}
+	if !eval.Eligible {
+		return route.ReasonBalanceReserve
+	}
+	return ""
+}
+
+func balanceRefusal(reason model.RouteReason, card model.Card, classified model.Tier) error {
+	for _, f := range reason.Filtered {
+		if f.Reason == route.ReasonBalanceReserve || f.Reason == route.ReasonPoolConcurrency {
+			return newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
 		}
 	}
 	return nil
@@ -613,23 +718,15 @@ func skipBalanceAdmission(ctx context.Context, db *store.Store, policy *route.Su
 	if policy == nil || policy.Balance == nil {
 		return true
 	}
-	if balanceManualPin(ctx, db, card, reason) {
+	pinSelected := reason.PinSelected != nil && *reason.PinSelected
+	if balanceManualPin(ctx, db, card, rt, pinSelected) {
 		return true
 	}
 	if reason.Balance != nil && reason.Balance.FallbackReason == "ineligible" {
 		return true
 	}
-	tier := card.Tier
-	if reason.ActualTier.Valid() && reason.ActualTier != model.TierNone {
-		tier = reason.ActualTier
-	}
+	tier := effectiveBalanceTier(card, rt, reason, model.SingleShot{})
 	if !balanceCardEligible(policy, card, tier) {
-		return true
-	}
-	if reason.Balance == nil || !reason.Balance.Applied {
-		return true
-	}
-	if reason.Balance.ChosenPool == "" || reason.Balance.ChosenPool == "unmanaged" {
 		return true
 	}
 	return false
@@ -648,38 +745,134 @@ func balanceCardEligible(policy *route.SubscriptionPolicy, card model.Card, tier
 	return true
 }
 
-func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, reason model.RouteReason) bool {
-	if reason.PinSelected != nil && *reason.PinSelected {
+func hasManualCardPin(card model.Card) bool {
+	if card.StrictComparison() {
+		return false
+	}
+	if card.ManualChannel == "" && card.ManualModel == "" {
+		return false
+	}
+	if card.Channel == "" && card.Model == "" {
+		return false
+	}
+	if card.ManualChannel != "" && card.Channel != card.ManualChannel {
+		return false
+	}
+	if card.ManualModel != "" && card.Model != card.ManualModel {
+		return false
+	}
+	return true
+}
+
+func routeMatchesModelPin(rt model.Route, pinModel string) bool {
+	if pinModel == "" {
 		return true
 	}
-	if card.ManualChannel != "" || card.ManualModel != "" {
-		return true
+	if rt.Model == "" {
+		return false
+	}
+	return rt.Model == pinModel || route.SubscriptionModelName(rt.Model, rt.Channel) == route.SubscriptionModelName(pinModel, rt.Channel)
+}
+
+func routeMatchesPin(rt model.Route, pinChannel, pinModel string) bool {
+	if pinChannel != "" && rt.Channel != pinChannel {
+		return false
+	}
+	return routeMatchesModelPin(rt, pinModel)
+}
+
+// releasedModelPoolPin identifies an automatic replacement after a model-only
+// pin was released or after a model pin was released on the same channel.
+func releasedModelPoolPin(card model.Card, events []model.Event) (model.Route, bool) {
+	if card.Channel == "" {
+		return model.Route{}, false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event.Type != eventPinReleased || event.Entity != "card:"+card.ID {
+			continue
+		}
+		var data struct {
+			PinChannel string `json:"pin_channel"`
+			PinModel   string `json:"pin_model"`
+			model.Route
+		}
+		if json.Unmarshal(event.Data, &data) != nil {
+			continue
+		}
+		if data.PinModel != "" && data.Route == (model.Route{Channel: card.Channel, Model: card.Model}) &&
+			(data.PinChannel == "" || (data.PinChannel == data.Channel && !routeMatchesModelPin(data.Route, data.PinModel))) {
+			return model.Route{Channel: data.PinChannel, Model: data.PinModel}, true
+		}
+		break
+	}
+	return model.Route{}, false
+}
+
+func balanceInternalPoolPin(card model.Card, events []model.Event) bool {
+	if _, released := releasedModelPoolPin(card, events); released && !hasManualCardPin(card) {
+		_, approved := route.RecoveryPin(card, events)
+		return !approved
+	}
+	return internalPoolPin(card, events)
+}
+
+func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt model.Route, pinSelected bool) bool {
+	if hasManualCardPin(card) {
+		if card.ManualModel == "" {
+			return false
+		}
+		return routeMatchesPin(rt, card.ManualChannel, card.ManualModel)
 	}
 	if db == nil {
-		return card.Channel != "" || card.Model != ""
+		if card.Model == "" {
+			return false
+		}
+		return (card.Channel != "" || card.Model != "") && routeMatchesPin(rt, card.Channel, card.Model)
 	}
 	events, err := db.ListEvents(ctx, "card:"+card.ID)
 	if err != nil {
-		return card.Channel != "" || card.Model != ""
+		if card.Model == "" {
+			return false
+		}
+		return (card.Channel != "" || card.Model != "") && routeMatchesPin(rt, card.Channel, card.Model)
 	}
-	if route.CardUserChannel(card, events) != "" {
-		return true
+	if rec, approved := route.RecoveryPin(card, events); approved {
+		if rec.Model == "" {
+			return false
+		}
+		return routeMatchesPin(rt, rec.Channel, rec.Model)
 	}
-	if card.Model != "" && route.CardAutomaticModel(card, events) == "" {
-		return true
+	if balanceInternalPoolPin(card, events) {
+		return false
 	}
-	if card.Channel == "" && card.Model == "" && card.Objective != "" {
-		obj, err := db.GetObjective(ctx, card.Objective)
-		if err == nil && (obj.Channel != "" || obj.Model != "") {
+	if _, replaced := route.ReleasedPinForReplacement(card, events); replaced {
+		return false
+	}
+	userCh := route.CardUserChannel(card, events)
+	autoModel := route.CardAutomaticModel(card, events)
+	if userCh != "" {
+		return card.Model != "" && autoModel == "" && routeMatchesPin(rt, userCh, card.Model)
+	}
+	if card.Model != "" && autoModel == "" {
+		if routeMatchesModelPin(rt, card.Model) {
 			return true
+		}
+	}
+	// A matching objective model is evidence only on the pin path. Review
+	// policy or requirements can discard it before the same model is chosen.
+	if pinSelected && (card.Model == "" || autoModel != "") && card.Objective != "" {
+		obj, err := db.GetObjective(ctx, card.Objective)
+		if err == nil && obj.Model != "" {
+			return routeMatchesPin(rt, obj.Channel, obj.Model)
 		}
 	}
 	return false
 }
 
 func (r *Runner) precheckPoolAdmission(ctx context.Context, db *store.Store, channels []model.Channel, card model.Card, rt model.Route, reason model.RouteReason) error {
-	policy := r.liveBalancePolicy(channels)
-	return r.verifyPoolAdmissionTx(ctx, db, channels, policy, card, rt, reason, r.now())
+	policy, reserveMaxAge := r.liveBalanceAdmissionConfig(channels)
+	return r.verifyPoolAdmissionTx(ctx, db, channels, policy, reserveMaxAge, card, rt, reason, r.now())
 }
 
 func (r *Runner) noteBalanceAdmissionConflict(ctx context.Context, db *store.Store, card model.Card, rt model.Route, reason model.RouteReason, channels []model.Channel) {

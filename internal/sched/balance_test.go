@@ -228,7 +228,7 @@ func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
 	}
 	rt := model.Route{Channel: "alpha", Model: "workhorse"}
 	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}}
-	policy := r.liveBalancePolicy(channels)
+	policy, reserveMaxAge := r.liveBalanceAdmissionConfig(channels)
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	started := make([]bool, 2)
@@ -237,7 +237,7 @@ func TestVerifyPoolAdmissionTxSerializesConcurrentWriters(t *testing.T) {
 		go func(i int, card model.Card) {
 			defer wg.Done()
 			errs[i] = db.WithWriteTx(ctx, func(tx context.Context) error {
-				if err := r.verifyPoolAdmissionTx(tx, db, channels, policy, card, rt, reason, now); err != nil {
+				if err := r.verifyPoolAdmissionTx(tx, db, channels, policy, reserveMaxAge, card, rt, reason, now); err != nil {
 					return err
 				}
 				attempt := model.Attempt{ID: "att-" + card.ID, Card: card.ID, Route: rt, RouteReason: reason, StartedAt: now}
@@ -389,7 +389,7 @@ func TestBalanceOffSkipsOccupancyProjection(t *testing.T) {
 	if len(occ.PoolInFlight) != 0 || len(occ.PoolReserved) != 0 {
 		t.Fatalf("off mode projected occupancy: %+v", occ)
 	}
-	if err := r.verifyPoolAdmissionTx(t.Context(), db, channels, policy, model.Card{ID: "x"}, model.Route{Channel: "alpha", Model: "workhorse"}, model.RouteReason{}, now); err != nil {
+	if err := r.verifyPoolAdmissionTx(t.Context(), db, channels, policy, 0, model.Card{ID: "x"}, model.Route{Channel: "alpha", Model: "workhorse"}, model.RouteReason{}, now); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -545,7 +545,7 @@ func TestBalanceIneligibleOccupancyUsesActualRoute(t *testing.T) {
 	reason := model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{
 		Mode: "balanced", Applied: false, FallbackReason: "ineligible", ChosenPool: "beta",
 	}}
-	if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, card, model.Route{Channel: "beta", Model: "sidekick"}, reason, now); err != nil {
+	if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, r.reserveMaxAge(settleGraceOf(policy)), card, model.Route{Channel: "beta", Model: "sidekick"}, reason, now); err != nil {
 		t.Fatalf("ineligible admission used trial pool: %v", err)
 	}
 }
@@ -598,7 +598,7 @@ func TestManualPinBypassesBalanceAdmission(t *testing.T) {
 	if err := db.CreateAttempt(ctx, &model.Attempt{
 		ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
 		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
-		StartedAt: now, PID: 9,
+		StartedAt:   now, PID: 9,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +668,7 @@ func TestBalanceAdmissionConflictDoesNotThrashWorktree(t *testing.T) {
 	if err := db.CreateAttempt(ctx, &model.Attempt{
 		ID: "full-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
 		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
-		StartedAt: now, PID: 3,
+		StartedAt:   now, PID: 3,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -777,7 +777,7 @@ func TestFinishedAttemptWithoutSnapshotReleasesAfterSettleGrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, next, model.Route{Channel: "nosnap", Model: "workhorse"}, reason, now); err != nil {
+	if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, r.reserveMaxAge(settleGraceOf(policy)), next, model.Route{Channel: "nosnap", Model: "workhorse"}, reason, now); err != nil {
 		t.Fatalf("new card blocked by pool_concurrency after settle_grace: %v", err)
 	}
 	if err := r.Tick(ctx); err != nil {
@@ -915,7 +915,7 @@ func TestPR5ConcurrentAdmissionTwoStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := r.liveBalancePolicy(channels)
+	policy, reserveMaxAge := r.liveBalanceAdmissionConfig(channels)
 	cardA := model.Card{ID: "c2-a", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
 	cardB := model.Card{ID: "c2-b", Objective: obj, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
 	if err := db.CreateCard(ctx, &cardA); err != nil {
@@ -937,7 +937,7 @@ func TestPR5ConcurrentAdmissionTwoStores(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			errs[i] = stores[i].WithWriteTx(ctx, func(tx context.Context) error {
-				if err := r.verifyPoolAdmissionTx(tx, stores[i], channels, policy, cards[i], rt, reason, now); err != nil {
+				if err := r.verifyPoolAdmissionTx(tx, stores[i], channels, policy, reserveMaxAge, cards[i], rt, reason, now); err != nil {
 					return err
 				}
 				attempt := model.Attempt{ID: "att2-" + cards[i].ID, Card: cards[i].ID, Route: rt, RouteReason: reason, StartedAt: now}

@@ -278,8 +278,16 @@ func TestStrictNeverSpawnRetryReleasesExactPriorCheckout(t *testing.T) {
 	// Config homes are redirected before any checkout or host work, so a
 	// mistaken lookup cannot read the operator's executor configuration.
 	isolateExecutorConfig(t)
-	home, db, card, _ := seedStrictAdmission(t)
+	home, db, card, obj := seedStrictAdmission(t)
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"schedules":[],"channel_billing":{"cha":"subscription"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project, err := db.GetProject(ctx, obj.Project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project.Sandbox = "off"
+	if err := db.UpdateProject(ctx, &project); err != nil {
 		t.Fatal(err)
 	}
 	fixture, executorDirs, sentinelLog := installIsolatedCodexFixture(t)
@@ -430,16 +438,21 @@ func installIsolatedCodexFixture(t *testing.T) (fixture string, executorDirs []s
 	if err := os.WriteFile(filepath.Join(sentinelDir, "codex"), []byte(sentinel), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	gitBin, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gitBin, err = filepath.Abs(gitBin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(gitBin, filepath.Join(toolDir, "git")); err != nil {
-		t.Fatal(err)
+	for _, tool := range []string{"git", "env"} {
+		bin, err := exec.LookPath(tool)
+		if err != nil {
+			if tool == "env" {
+				continue
+			}
+			t.Fatal(err)
+		}
+		bin, err = filepath.Abs(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(bin, filepath.Join(toolDir, tool)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	executorDirs = []string{fixtureDir, sentinelDir}
 	search, err := isolatedExecutorSearchPath(append(append([]string{}, executorDirs...), toolDir))

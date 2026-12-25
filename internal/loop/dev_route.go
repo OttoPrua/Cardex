@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,9 +32,10 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	if err != nil {
 		return route.Request{}, err
 	}
+	cfg := LoadConfig(rankingDir(ctx))
 	rows = rowsWithModel(rows)
 	if len(rows) == 0 {
-		channels, rows = candidatesFromChannels(channels, LoadConfig(rankingDir(ctx)).SubscriptionRouting)
+		channels, rows = candidatesFromChannels(channels, cfg.SubscriptionRouting)
 	}
 	inUse, attempts, err := globalOccupancy(ctx, db, channels, card.ID, now)
 	if err != nil {
@@ -60,6 +62,10 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	laterModel := laterPinnedModel(card, objective, auto)
 	excluded := autoExcludedSince(events, card.ID, after)
 	policy := LoadSubscriptionPolicy(ctx, channels, now)
+	policy, err = attachFailoverBalanceOccupancy(ctx, db, policy, cfg.SubscriptionRouting.MaxAge, now)
+	if err != nil {
+		return route.Request{}, err
+	}
 	if deciding {
 		restoreSubscriptionCarriers(excluded, card, channels, attempts, events, policy, after)
 		probe.Channel = ""
@@ -127,7 +133,6 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 			omit = ""
 		}
 	}
-	cfg := LoadConfig(rankingDir(ctx))
 	req := BuildRouteRequest(RouteInputs{
 		Objective: obj, Channels: withoutChannel(channels, omit), Positioning: rows, InUse: inUse,
 		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: policy,
@@ -138,6 +143,261 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		req.ReviewRouting, err = cfg.ReviewModelSelection.Routing(ctx, db, home, card)
 	}
 	return req, err
+}
+
+// fullFailoverBalancePolicy represents capacity that a future quota refresh
+// could make available. The caller has already released transient occupancy
+// in the probe. Retain the lowest floor attainable during a configured ramp.
+func fullFailoverBalancePolicy(policy *route.SubscriptionPolicy) *route.SubscriptionPolicy {
+	probe := *policy
+	balance := *policy.Balance
+	balance.Pools = slices.Clone(balance.Pools)
+	for i := range balance.Pools {
+		pool := &balance.Pools[i]
+		pool.Windows = slices.Clone(pool.Windows)
+		for j := range pool.Windows {
+			window := &pool.Windows[j]
+			if window.TailRampStart > 0 && window.TailReserve != nil {
+				window.Reserve = min(window.Reserve, *window.TailReserve)
+				window.TailRampStart = 0
+			}
+		}
+	}
+	probe.Balance = &balance
+	probe.Signals = make(map[string]quota.SubscriptionSignal, len(policy.Signals))
+	full := 1.0
+	for channel, signal := range policy.Signals {
+		signal.Windows = slices.Clone(signal.Windows)
+		for i := range signal.Windows {
+			if signal.Windows[i].Remaining != nil {
+				signal.Windows[i].Remaining = &full
+			}
+		}
+		probe.Signals[channel] = signal
+	}
+	return &probe
+}
+
+const (
+	failoverDefaultSettleGrace   = 2 * time.Minute
+	failoverDefaultReserveMaxAge = 10 * time.Minute
+	failoverMaxReserveMaxAge     = 15 * time.Minute
+)
+
+func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, policy *route.SubscriptionPolicy, configuredMaxAge time.Duration, now time.Time) (*route.SubscriptionPolicy, error) {
+	if policy == nil || policy.Balance == nil || policy.Balance.Mode != "balanced" || db == nil {
+		return policy, nil
+	}
+	grace := failoverDefaultSettleGrace
+	if policy.Balance.SettleGrace > 0 {
+		grace = policy.Balance.SettleGrace
+	}
+	maxAge := failoverDefaultReserveMaxAge
+	if configuredMaxAge > 0 {
+		maxAge = configuredMaxAge
+	}
+	if grace > maxAge {
+		maxAge = grace
+	}
+	if maxAge > failoverMaxReserveMaxAge {
+		maxAge = failoverMaxReserveMaxAge
+	}
+	rows, err := db.ListBalanceAttempts(ctx, now.Add(-maxAge))
+	if err != nil {
+		return nil, err
+	}
+	inFlight := map[string]int{}
+	reserved := map[string]map[string]float64{}
+	for _, row := range rows {
+		if row.UsageSource == "strict_budget_no_send" {
+			continue
+		}
+		if row.Outcome == model.OutcomeLaunchFailed && failoverAttemptExplicitlyUnsent(ctx, db, row.AttemptID) {
+			continue
+		}
+		if !row.CardFound {
+			continue
+		}
+		if row.SingleShotEnabled && row.SingleShotStopped && !row.SingleShotHostClaimed {
+			continue
+		}
+		poolID := failoverBalancePool(policy, row)
+		if poolID == "" || poolID == "unmanaged" {
+			continue
+		}
+		var sig quota.SubscriptionSignal
+		if policy.Signals != nil {
+			sig = policy.Signals[row.Channel]
+		}
+		open, holdReserve := failoverBalanceHold(row, sig, grace, maxAge, now)
+		if !open && !holdReserve {
+			continue
+		}
+		if open {
+			inFlight[poolID]++
+		}
+		if holdReserve {
+			costs, ok := failoverBalanceCosts(policy, poolID, row)
+			if ok {
+				if reserved[poolID] == nil {
+					reserved[poolID] = map[string]float64{}
+				}
+				for key, cost := range costs {
+					if key != "" && cost > 0 {
+						reserved[poolID][key] += cost
+					}
+				}
+			}
+		}
+	}
+	cloned := *policy
+	cloned.PoolInFlight = inFlight
+	cloned.PoolReserved = reserved
+	return &cloned, nil
+}
+
+func failoverAttemptExplicitlyUnsent(ctx context.Context, db *store.Store, attemptID string) bool {
+	if db == nil || attemptID == "" {
+		return false
+	}
+	events, err := db.ListEvents(ctx, "attempt:"+attemptID)
+	if err != nil {
+		return false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type != "host_finish" {
+			continue
+		}
+		var payload struct {
+			Started *bool `json:"started"`
+		}
+		if err := json.Unmarshal(events[i].Data, &payload); err != nil {
+			return false
+		}
+		return payload.Started != nil && !*payload.Started
+	}
+	return false
+}
+
+func failoverBalancePool(policy *route.SubscriptionPolicy, row store.BalanceAttemptRow) string {
+	if policy == nil || policy.Balance == nil {
+		return ""
+	}
+	if rec := row.RouteReason.Balance; rec != nil && rec.Applied && rec.ChosenPool != "" && rec.ChosenPool != "unmanaged" {
+		return rec.ChosenPool
+	}
+	provider := ""
+	if policy.Signals != nil {
+		provider = policy.Signals[row.Channel].Provider
+	}
+	name := route.SubscriptionModelName(row.Model, row.Channel)
+	for _, pool := range policy.Balance.Pools {
+		if quota.MatchBalancePool(quota.BalancePoolMatch{
+			Channels: pool.Match.Channels, Provider: pool.Match.Provider, Models: pool.Match.Models,
+		}, row.Channel, provider, name) {
+			return pool.ID
+		}
+	}
+	return ""
+}
+
+func failoverBalanceHold(row store.BalanceAttemptRow, sig quota.SubscriptionSignal, grace, maxAge time.Duration, now time.Time) (open, reserve bool) {
+	if row.Outcome == "" && row.EndedAt.IsZero() && !row.Exited {
+		return true, true
+	}
+	if row.EndedAt.IsZero() {
+		return false, false
+	}
+	if maxAge > 0 && !now.Before(row.EndedAt.Add(maxAge)) {
+		return false, false
+	}
+	if sig.State != quota.SignalUsable && sig.UnknownWhy == quota.ReasonStale {
+		return false, false
+	}
+	if sig.CapturedAt.IsZero() {
+		return false, now.Before(row.EndedAt.Add(grace))
+	}
+	if sig.State == quota.SignalUsable && sig.CapturedAt.After(row.EndedAt.Add(grace)) {
+		return false, false
+	}
+	return false, true
+}
+
+func failoverBalanceTier(row store.BalanceAttemptRow) model.Tier {
+	if row.SingleShotEnabled {
+		if row.Tier.Valid() && row.Tier != model.TierNone {
+			return row.Tier
+		}
+		return model.DefaultTier(model.KindSpike)
+	}
+	rt := model.Route{Channel: row.Channel, Model: row.Model}
+	if selected := row.RouteReason.SelectedTier(rt); selected.Valid() && selected != model.TierNone {
+		return selected
+	}
+	if row.RouteReason.ActualTier.Valid() && row.RouteReason.ActualTier != model.TierNone {
+		return row.RouteReason.ActualTier
+	}
+	if dispatch := row.RouteReason.Dispatch; dispatch != nil {
+		if dispatch.ActualTier.Rank() > 0 {
+			return dispatch.ActualTier
+		}
+		reason := row.RouteReason
+		reason.Dispatch = nil
+		if selected := reason.SelectedTier(rt); selected.Rank() > 0 {
+			return selected
+		}
+		if dispatch.Tier.Rank() > 0 {
+			return dispatch.Tier
+		}
+	}
+	tier := row.Tier
+	if !tier.Valid() || tier == model.TierNone {
+		tier = model.DefaultTier(row.Kind)
+	}
+	if row.Kind == model.KindResearch && tier == model.TierT1 {
+		return model.TierT2
+	}
+	return tier
+}
+
+func failoverBalanceCosts(policy *route.SubscriptionPolicy, poolID string, row store.BalanceAttemptRow) (map[string]float64, bool) {
+	if policy == nil || policy.Balance == nil {
+		return nil, false
+	}
+	var pool route.BalancePool
+	found := false
+	for _, p := range policy.Balance.Pools {
+		if p.ID == poolID {
+			pool = p
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	tier := failoverBalanceTier(row)
+	out := map[string]float64{}
+	known := false
+	for _, window := range pool.Windows {
+		cost := window.EstimatedCost
+		if window.CostByTier != nil {
+			if c, ok := window.CostByTier[string(tier)]; ok && c > 0 {
+				cost = c
+			}
+		}
+		if cost <= 0 {
+			continue
+		}
+		known = true
+		if window.ID != "" {
+			out[window.ID] = cost
+		}
+		if window.Period != "" {
+			out[window.Period] = cost
+		}
+	}
+	return out, known
 }
 
 func unsentAttempts(ctx context.Context, db *store.Store, attempts []model.Attempt) map[string]bool {

@@ -88,7 +88,7 @@ func TestExhaustionPoolScopesAndRecovery(t *testing.T) {
 	zero := 0.
 	snapshot := Subscription{Provider: "antigravity", Source: "cli", CapturedAt: now.Add(-time.Minute),
 		Windows: []SubscriptionWindow{
-			{ID: "primary", Name: "Gemini Models", Remaining: &positive},
+			{ID: "primary", Name: "Gemini Models", Remaining: &positive, ResetAt: now.Add(time.Hour)},
 			{ID: "secondary", Name: "Claude and GPT", Remaining: &positive},
 		}}
 	save := func() {

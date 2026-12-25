@@ -31,7 +31,7 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 	if a.PromptPath != "" {
 		prompt, _ = os.ReadFile(roots.ResolveStored(r.Home, a.PromptPath))
 	}
-	modelExhausted := runner.ModelSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output, string(prompt))
+	modelExhausted := strings.TrimSpace(a.Route.Model) != "" && runner.ModelSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output, string(prompt))
 	confirmed := runner.ConfirmedSubscriptionExhaustion(a.ErrorClass, a.ErrorExcerpt, output)
 	if !modelExhausted && !confirmed {
 		return nil
@@ -58,18 +58,14 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 				return nil
 			}
 		}
-		if modelExhausted && strings.TrimSpace(a.Route.Model) != "" {
+		if modelExhausted {
 			if reset.IsZero() {
 				interval := cfg.SuspectedRecheck
 				return quota.ObserveModelExhaustionForRecheck(r.Home, pool, a.Route.Model, a.ID, a.EndedAt, interval)
 			}
 			return quota.ObserveModelExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
 		}
-		name := a.Route.Model
-		if loop.QuotaAttemptScopeWithEvidence(ch, a, output, string(prompt)) == "*" {
-			name = ""
-		}
-		return quota.ObserveRuntimeExhaustion(r.Home, pool, name, a.EndedAt, reset)
+		return quota.ObserveRuntimeExhaustion(r.Home, pool, "", a.EndedAt, reset)
 	})
 	if err == nil {
 		loop.InvalidateSubscriptionTick(ctx)

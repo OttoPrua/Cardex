@@ -23,17 +23,17 @@ func ModelSubscriptionExhaustion(class model.ErrorClass, excerpt string, output 
 	if class != model.ErrorQuotaHit {
 		return false
 	}
-	if len(output) > 0 {
-		return CursorUsageExhaustion(output, prompt) != ""
+	fromExcerpt := len(output) == 0
+	if fromExcerpt {
+		output = []byte(excerpt)
 	}
-	diag := CursorUsageExhaustion([]byte(excerpt), prompt)
-	if diag == "" {
+	diag := CursorUsageExhaustion(output, prompt)
+	if fromExcerpt && promptContainsLine(prompt, diag) {
 		return false
 	}
-	if prompt != "" && promptContainsLine(prompt, diag) {
-		return false
-	}
-	return true
+	// An instruction to use another model supplies evidence that this usage
+	// limit is narrower than the account.
+	return strings.Contains(strings.ToLower(diag), "switch to ")
 }
 
 func promptContainsLine(prompt, target string) bool {

@@ -45,21 +45,24 @@ func TestPR4HistoricalQuotaBlockReplayScope(t *testing.T) {
 }
 
 func TestPR4DevApplyScopesRelativeReset(t *testing.T) {
+	const modelDiag = "ActionRequiredError: You're out of usage. Switch to another model for more requests."
 	for _, tc := range []struct {
 		name      string
-		models    []string
+		excerpt   string
 		wantScope string
 	}{
-		{name: "sub-pool stays out of channel ledger", models: []string{"pool-a", "pool-b"}},
-		{name: "single-model channel", models: []string{"pool-a"}, wantScope: "*"},
+		{name: "sub-pool stays out of channel ledger", excerpt: modelDiag},
+		{name: "account quota hits whole channel", excerpt: "quota exhausted", wantScope: "*"},
+		{name: "account balance hits whole channel", excerpt: "insufficient credits", wantScope: "*"},
+		{name: "generic action required hits whole channel", excerpt: "ActionRequiredError: You're out of usage.", wantScope: "*"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFx(t, model.ModeManual)
 			t.Setenv("GOCACHE", filepath.Join(f.home, "go-build"))
-			ch := f.channel("shared", "family", tc.models...)
+			ch := f.channel("shared", "family", "pool-a", "pool-b")
 			card := f.card(model.Card{ID: "dev", Channel: ch.ID, Base: "main"})
-			attempt := f.attempt(card, 0, model.OutcomeQuotaHit, ch.ID, "usage limit reached; Resets in 3h58m17s")
-			attempt.Route.Model = tc.models[0]
+			attempt := f.attempt(card, 0, model.OutcomeQuotaHit, ch.ID, tc.excerpt+" Resets in 3h58m17s")
+			attempt.Route.Model = "pool-a"
 			if err := f.db.UpdateAttempt(f.ctx, &attempt); err != nil {
 				t.Fatal(err)
 			}

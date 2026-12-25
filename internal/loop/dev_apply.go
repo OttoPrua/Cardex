@@ -916,13 +916,12 @@ func QuotaAttemptScope(ch model.Channel, attempt model.Attempt) string {
 	return QuotaAttemptScopeWithEvidence(ch, attempt, nil, "")
 }
 
-func QuotaAttemptScopeWithEvidence(ch model.Channel, attempt model.Attempt, output []byte, prompt string) string {
+func QuotaAttemptScopeWithEvidence(_ model.Channel, attempt model.Attempt, output []byte, prompt string) string {
 	name := strings.TrimSpace(attempt.Route.Model)
 	if attempt.ErrorClass != model.ErrorQuotaHit || name == "" {
 		return "*"
 	}
-	if runner.ModelSubscriptionExhaustion(attempt.ErrorClass, attempt.ErrorExcerpt, output, prompt) ||
-		len(ch.Models) > 1 && runner.ConfirmedSubscriptionExhaustion(attempt.ErrorClass, attempt.ErrorExcerpt, output) {
+	if runner.ModelSubscriptionExhaustion(attempt.ErrorClass, attempt.ErrorExcerpt, output, prompt) {
 		return "model:" + strings.ToLower(name)
 	}
 	return "*"

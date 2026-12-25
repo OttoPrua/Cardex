@@ -1,6 +1,8 @@
 package quota
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -44,6 +46,8 @@ func TestPR4RelativeResetAnchoredToAttemptEnd(t *testing.T) {
 		"Resets in 2MONTHS",
 		"Resets in 1h2months",
 		"Resets in 2minutes",
+		"Resets in -2h",
+		"try again in: '-45m'",
 	} {
 		if got, ok := FindResetAt(invalid, ended); ok {
 			t.Fatalf("FindResetAt(%q) unexpectedly parsed %v", invalid, got)
@@ -51,6 +55,40 @@ func TestPR4RelativeResetAnchoredToAttemptEnd(t *testing.T) {
 	}
 	if _, ok := FindReset("Resets in 3h58m17s"); ok {
 		t.Fatal("relative reset used a floating wall clock")
+	}
+}
+
+func TestPR4PartialSnapshotPreservesMissingWindow(t *testing.T) {
+	home := cx06QuotaHome(t)
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "partial", Runner: model.RunnerCodex}
+	if _, err := SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	zero, positive := 0.0, 0.5
+	reset := now.Add(time.Hour)
+	secondary := SubscriptionWindow{ID: "secondary", Name: "Weekly", Remaining: &zero, ResetAt: reset}
+	snapshot := Subscription{Provider: "codex", Source: "codex-cli", CapturedAt: now, Windows: []SubscriptionWindow{secondary}}
+	if err := ObserveSnapshotExhaustion(home, ch, snapshot, now, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.CapturedAt = now.Add(time.Second)
+	snapshot.Windows = []SubscriptionWindow{{ID: "primary", Name: "Session", Remaining: &positive, ResetAt: reset}}
+	if err := ObserveSnapshotExhaustion(home, ch, snapshot, snapshot.CapturedAt, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	pool := PoolForChannel(home, ch)
+	if !ActiveExhaustion(home, pool, reset.Add(-time.Second))["*"] {
+		t.Fatal("healthy primary cleared a still-empty secondary")
+	}
+	snapshot.CapturedAt = now.Add(2 * time.Second)
+	secondary.Remaining = &positive
+	snapshot.Windows = append(snapshot.Windows, secondary)
+	if err := ObserveSnapshotExhaustion(home, ch, snapshot, snapshot.CapturedAt, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if ActiveExhaustion(home, pool, snapshot.CapturedAt)["*"] {
+		t.Fatal("healthy secondary did not clear its own block")
 	}
 }
 
@@ -199,6 +237,17 @@ func TestPR4UnknownResetHasBoundedRetryWithoutForgingReset(t *testing.T) {
 	if !observation.Reset.IsZero() {
 		t.Fatalf("unknown reset became %v", observation.Reset)
 	}
+	data, err := os.ReadFile(exhaustionPoolPath(home, pool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stored["runtime:model:pool-a"]["reset"]; ok {
+		t.Fatal("unknown reset was serialized as a timestamp")
+	}
 	wantRetry := ended.Add(ExhaustionRecheckCooldown)
 	if !observation.RetryAfter.Equal(wantRetry) {
 		t.Fatalf("retry_after = %v, want %v", observation.RetryAfter, wantRetry)
@@ -208,6 +257,30 @@ func TestPR4UnknownResetHasBoundedRetryWithoutForgingReset(t *testing.T) {
 	}
 	if ActiveExhaustion(home, pool, wantRetry).Blocks(pool, "pool-a") {
 		t.Fatal("unknown reset remained active after retry_after")
+	}
+}
+
+func TestPR4NamedWindowCannotClearAccountExhaustion(t *testing.T) {
+	home := cx06QuotaHome(t)
+	now := time.Now().UTC()
+	ch := model.Channel{ID: "shared", Runner: model.RunnerCodex}
+	if _, err := SaveMappingConfirmation(home, ch, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	pool := PoolForChannel(home, ch)
+	reset := now.Add(time.Hour)
+	if err := ObserveRuntimeExhaustion(home, pool, "", now, reset); err != nil {
+		t.Fatal(err)
+	}
+	positive := 0.5
+	captured := now.Add(time.Second)
+	snapshot := Subscription{Provider: "codex", Source: "codex-cli", CapturedAt: captured,
+		Windows: []SubscriptionWindow{{ID: "primary", Name: "Beta Models", Remaining: &positive, ResetAt: reset}}}
+	if err := ObserveSnapshotExhaustion(home, ch, snapshot, captured, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if !ActiveExhaustion(home, pool, captured)["*"] {
+		t.Fatal("healthy model window cleared the account block")
 	}
 }
 

@@ -24,8 +24,8 @@ type ExhaustionPool struct {
 type exhaustionObservation struct {
 	Scope      string               `json:"scope"`
 	At         time.Time            `json:"at"`
-	Reset      time.Time            `json:"reset,omitempty"`
-	RetryAfter time.Time            `json:"retry_after,omitempty"`
+	Reset      time.Time            `json:"reset,omitzero"`
+	RetryAfter time.Time            `json:"retry_after,omitzero"`
 	Empty      bool                 `json:"empty"`
 	Suspect    *suspectedExhaustion `json:"suspect,omitempty"`
 }
@@ -40,7 +40,7 @@ func PoolForChannel(home string, ch model.Channel) ExhaustionPool {
 }
 
 func ChannelExhaustionPool(ch model.Channel) ExhaustionPool {
-	return ExhaustionPool{string(ch.Runner), SubscriptionKey("", ch.ID), ""}
+	return ExhaustionPool{channelUsageSource(ch.Runner), SubscriptionKey("", ch.ID), ""}
 }
 
 func (p ExhaustionPool) Identity() string {
@@ -198,7 +198,10 @@ func tokensSubset(sub, sup []string) bool {
 }
 
 func runtimeMatchesWindow(provider, scope string, w SubscriptionWindow) bool {
-	if scope == "*" || scope == "window:"+w.ID {
+	if scope == "*" {
+		return isWholePoolWindow(provider, w)
+	}
+	if scope == "window:"+w.ID {
 		return true
 	}
 	if strings.HasPrefix(scope, "model:") {
@@ -328,7 +331,6 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		if stale {
 			continue
 		}
-		appliedWindows = append(appliedWindows, w)
 		winKey := "window:" + w.ID
 		updatedWindows[winKey] = true
 		empty := *w.Remaining == 0
@@ -338,6 +340,7 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		}
 		if putPoolObservation(records, winKey, observation) {
 			changed = true
+			appliedWindows = append(appliedWindows, w)
 		}
 		for id, runtime := range records {
 			if !strings.HasPrefix(id, "runtime:") || !runtimeMatchesWindow(pool.Provider, runtime.Scope, w) ||
@@ -359,23 +362,23 @@ func applyPoolSnapshot(records map[string]exhaustionObservation, pool Exhaustion
 		}
 	}
 	for id, observation := range records {
-		if !strings.HasPrefix(id, "window:") || updatedWindows[id] || !observation.Empty || !snapshot.CapturedAt.After(observation.At) {
+		// A named window can replace a summary slot only with evidence they
+		// describe the same model group and reset cycle.
+		if !strings.HasPrefix(id, "window:") || !genericWindow(strings.TrimPrefix(id, "window:")) ||
+			updatedWindows[id] || !observation.Empty || observation.Reset.IsZero() ||
+			!strings.HasPrefix(observation.Scope, "group:") || !snapshot.CapturedAt.After(observation.At) {
 			continue
 		}
-		matched, healthy, datedEmpty := false, true, false
+		matched, healthy := false, true
 		for _, w := range appliedWindows {
-			if !runtimeMatchesWindow(pool.Provider, observation.Scope, w) {
+			scope, _ := windowExhaustionScope(pool, w)
+			if genericWindow(w.ID) || scope != observation.Scope || !w.ResetAt.Equal(observation.Reset) {
 				continue
 			}
 			matched = true
-			if *w.Remaining == 0 {
-				healthy = false
-				if !w.ResetAt.IsZero() {
-					datedEmpty = true
-				}
-			}
+			healthy = healthy && *w.Remaining > 0
 		}
-		if matched && (healthy || (datedEmpty && observation.Reset.IsZero())) {
+		if matched && healthy {
 			changed = putPoolObservation(records, id, exhaustionObservation{Scope: observation.Scope, At: snapshot.CapturedAt}) || changed
 		}
 	}

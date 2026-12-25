@@ -25,7 +25,8 @@ func TestPR4ExhaustionScopeIsolation(t *testing.T) {
 	}
 	attempt := model.Attempt{
 		ID: "scoped", Route: model.Route{Channel: ch.ID, Model: "pool-a"}, EndedAt: *now,
-		ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "usage limit reached; Resets in 3h58m17s",
+		ErrorClass:   model.ErrorQuotaHit,
+		ErrorExcerpt: "ActionRequiredError: You're out of usage. Switch to another model. Resets in 3h58m17s",
 	}
 	if err := db.CreateAttempt(ctx, &attempt); err != nil {
 		t.Fatal(err)
@@ -58,15 +59,67 @@ func TestPR4ExhaustionScopeIsolation(t *testing.T) {
 		t.Fatalf("model-scoped replay blocked the whole channel: %+v, %v", estimate, err)
 	}
 
-	attempt.ID = "whole"
-	attempt.EndedAt = now.Add(time.Second)
-	attempt.ErrorClass = model.ErrorSubscriptionExhausted
+	for i, excerpt := range []string{"quota exhausted", "insufficient credits"} {
+		if err := quota.ClearExhaustionPool(r.Home, pool, *now); err != nil {
+			t.Fatal(err)
+		}
+		attempt.ID = excerpt
+		*now = now.Add(time.Duration(i+1) * time.Second)
+		attempt.EndedAt = *now
+		attempt.ErrorExcerpt = excerpt + "; Resets in 45m"
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.observePoolFailure(ctx, db, attempt); err != nil {
+			t.Fatal(err)
+		}
+		policy = r.poolPolicy(ctx, []model.Channel{ch})
+		if !policy.PoolBlocked(ch.ID, "pool-a") || !policy.PoolBlocked(ch.ID, "pool-b") {
+			t.Fatalf("%q did not block every sub-pool", excerpt)
+		}
+		ledger, err := r.quotaView(ctx, db, []model.Channel{ch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		estimate, err := ledger.Remaining(ctx, ch.ID)
+		if err != nil || !estimate.Blocked || !estimate.Reset.Equal(now.Add(45*time.Minute)) {
+			t.Fatalf("%q channel ledger = %+v, %v", excerpt, estimate, err)
+		}
+	}
+}
+
+func TestPR4LegacyPoolIdentitySurvivesUpgrade(t *testing.T) {
+	r, db, _, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "legacy-usage", Runner: model.RunnerAGY, SourceGroup: "unconfirmed", Models: []string{"gemini-3", "pool-b"}, Health: model.HealthOK}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	legacy := quota.ExhaustionPool{Provider: "antigravity", Key: "channel:" + ch.ID}
+	dir := filepath.Join(r.Home, "subscription-usage")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "pool-"+legacy.Identity()+".json")
+	data := `{"runtime:gemini":{"scope":"gemini","at":"` + now.Format(time.RFC3339) +
+		`","reset":"` + now.Add(time.Hour).Format(time.RFC3339) + `","empty":true}}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := r.poolPolicy(ctx, []model.Channel{ch})
+	if !policy.PoolBlocked(ch.ID, "gemini-3") || policy.PoolBlocked(ch.ID, "pool-b") {
+		t.Fatal("legacy pool file did not preserve the scoped block")
+	}
+	attempt := model.Attempt{
+		ID: "in-flight", Route: model.Route{Channel: ch.ID, Model: "pool-b"}, EndedAt: now.Add(time.Second),
+		ErrorClass: model.ErrorQuotaHit, ErrorExcerpt: "quota exhausted; try again in 45m",
+		RouteReason: model.RouteReason{Dispatch: &model.RouteDispatch{Runner: ch.Runner, ExhaustionPoolID: legacy.Identity()}},
+	}
 	if err := r.observePoolFailure(ctx, db, attempt); err != nil {
 		t.Fatal(err)
 	}
-	policy = r.poolPolicy(ctx, []model.Channel{ch})
-	if !policy.PoolBlocked(ch.ID, "pool-a") || !policy.PoolBlocked(ch.ID, "pool-b") {
-		t.Fatal("whole-subscription exhaustion did not block every sub-pool")
+	if active := quota.ActiveExhaustion(r.Home, legacy, attempt.EndedAt); !active["*"] || !active["gemini"] {
+		t.Fatalf("in-flight attempt did not update the legacy pool: %v", active)
 	}
 }
 

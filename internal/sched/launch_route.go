@@ -202,8 +202,22 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		if err == nil && proof.SelectedTier(rt) != model.TierNone {
 			tier = proof.SelectedTier(rt)
 		}
-	} else {
+	} else if pinned {
 		tier = effectiveRequestTier(card, classified)
+	} else {
+		// Recover the actual tier of an automatic saved route (including a
+		// borrowed tier). If it can no longer be resolved, re-select cleanly.
+		chCopy := ch
+		if modelName != "" {
+			chCopy.Models = []string{modelName}
+		}
+		_, proof, err := route.Select(ctx, attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, []model.Channel{chCopy}, pos, nil, nil, classified, r.now())))
+		if err == nil {
+			tier = proof.SelectedTier(rt)
+		}
+		if tier == model.TierNone {
+			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+		}
 	}
 	balancePolicy, _, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
 	if err != nil {
@@ -813,11 +827,28 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 				}
 			}
 			if pinCh, pinModel := route.EffectivePin(req); pinCh != "" && pinModel == "" {
-				if ch, found := channelByID(req.Channels, pinCh); found && len(ch.Models) > 1 {
-					admissible, refused := filterChannelBalanceModels(req, ch, reqTier, r.now())
-					if len(refused) > 0 && len(admissible) > 0 {
-						req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
-						poolFiltered = append(poolFiltered, refused...)
+				if ch, found := channelByID(req.Channels, pinCh); found {
+					if len(ch.Models) > 0 {
+						admissible, refused := filterChannelBalanceModels(req, ch, reqTier, r.now())
+						if len(refused) > 0 {
+							poolFiltered = append(poolFiltered, refused...)
+							if len(admissible) > 0 {
+								req.Channels = replaceChannelModels(req.Channels, ch.ID, admissible)
+							} else {
+								reason := model.RouteReason{Filtered: poolFiltered}
+								if blocked := balanceRefusal(reason, card, classified); blocked != nil {
+									return model.Route{}, reason, pinRelease{}, false, blocked
+								}
+								return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
+							}
+						}
+					} else if why := balanceCandidateRefusal(req.SubscriptionPolicy, ch, "", reqTier, r.now()); why != "" {
+						poolFiltered = append(poolFiltered, model.FilteredCandidate{Channel: ch.ID, Reason: why})
+						reason := model.RouteReason{Filtered: poolFiltered}
+						if blocked := balanceRefusal(reason, card, classified); blocked != nil {
+							return model.Route{}, reason, pinRelease{}, false, blocked
+						}
+						return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
 					}
 				}
 			}

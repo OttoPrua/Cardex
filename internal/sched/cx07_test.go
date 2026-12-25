@@ -878,3 +878,315 @@ func TestBalanceAdmissionNoLoadConfigInsideWriteTx(t *testing.T) {
 		t.Fatalf("verifyPoolAdmissionTx after removing config.json = %v, want errPoolReservationChanged", err)
 	}
 }
+
+func TestSavedNonReviewBorrowedT1EnforcesT1OnlyBalanceAdmission(t *testing.T) {
+	r, db, objID, now := occupancyFixture(t)
+	isolateCX07Env(t, r.Home)
+	ctx := t.Context()
+
+	// Replace positioning so alpha offers ONLY a T1 model and beta offers ONLY a T1 model,
+	// forcing a T2 dev card to borrow T1.
+	t1Alpha := model.Channel{
+		ID: "t1-alpha", Runner: model.RunnerFake, Family: "t1-alpha", SourceGroup: "t1-alpha",
+		Models: []string{"m-t1-a"}, Health: model.HealthOK, Concurrency: 2, Tier: model.TierT1,
+	}
+	t1Beta := model.Channel{
+		ID: "t1-beta", Runner: model.RunnerFake, Family: "t1-beta", SourceGroup: "t1-beta",
+		Models: []string{"m-t1-b"}, Health: model.HealthOK, Concurrency: 2, Tier: model.TierT1,
+	}
+	for _, ch := range []model.Channel{t1Alpha, t1Beta} {
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{
+			ID: "pos-" + ch.ID, Model: ch.Models[0], Family: ch.Family, Tiers: []model.Tier{model.TierT1}, Preference: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Only T1 enables balance! A T2 request that borrowed T1 MUST NOT bypass admission.
+	cfg := map[string]any{
+		"schedules": []any{},
+		"subscription_routing": map[string]any{
+			"balance": map[string]any{
+				"mode":           "balanced",
+				"eligible_tiers": []string{"T1"},
+				"pools": []any{
+					map[string]any{
+						"id": "pool-t1-alpha", "weight": 4, "max_inflight": 1,
+						"match":   map[string]any{"channels": []string{"t1-alpha"}, "models": []string{"m-t1-a"}},
+						"windows": []any{map[string]any{"id": "t1a-week", "period": "weekly", "reserve": 0.20, "estimated_cost": 0.05}},
+					},
+					map[string]any{
+						"id": "pool-t1-beta", "weight": 1, "max_inflight": 2,
+						"match":   map[string]any{"channels": []string{"t1-beta"}, "models": []string{"m-t1-b"}},
+						"windows": []any{map[string]any{"id": "t1b-week", "period": "weekly", "reserve": 0.20, "estimated_cost": 0.05}},
+					},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.Home, "config.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// t1-alpha is at reserve floor (0.22 - 0.20 = 0.02 < 0.05); t1-beta is healthy.
+	writeBalanceWindow(t, r.Home, db, "t1-alpha", "t1a-week", now, 0.22)
+	writeBalanceWindow(t, r.Home, db, "t1-beta", "t1b-week", now, 0.80)
+
+	t.Run("saved borrowed T1 route at reserve floor refuses single-pool and reroutes when alternate exists", func(t *testing.T) {
+		card := model.Card{ID: "dev-t2-saved", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{
+			TS: now.Add(-time.Second), Entity: "card:" + card.ID, Type: model.EventLaunchFailed,
+			Data: []byte(`{"channel":"t1-alpha","model":"m-t1-a"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		obj, err := db.GetObjective(ctx, objID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos, err := db.ListPositioning(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// With only t1-alpha in the candidate set, reuseSavedRoute must refuse (ErrNoCandidate), NOT launch!
+		if _, _, _, settled, err := r.reuseSavedRoute(ctx, db, card, obj, model.Route{Channel: "t1-alpha", Model: "m-t1-a"}, []model.Channel{t1Alpha}, pos, nil, nil, ""); settled || !errors.Is(err, route.ErrNoCandidate) {
+			t.Fatalf("reuseSavedRoute single full T1 pool: settled=%v err=%v, want settled=false ErrNoCandidate", settled, err)
+		}
+
+		// With t1-beta also available, reuseSavedRoute reroutes to t1-beta.
+		rt, reason, _, settled, err := r.reuseSavedRoute(ctx, db, card, obj, model.Route{Channel: "t1-alpha", Model: "m-t1-a"}, []model.Channel{t1Alpha, t1Beta}, pos, nil, nil, "")
+		if err != nil || settled || rt.Channel != "t1-beta" {
+			t.Fatalf("reuseSavedRoute with healthy alternate: rt=%+v settled=%v err=%v reason=%+v", rt, settled, err, reason)
+		}
+
+		// Even if t1-alpha has quota headroom during selection, its returned Reason must carry Tier=T1
+		// so verifyPoolAdmissionTx enforces T1 admission inside the write transaction.
+		writeBalanceWindow(t, r.Home, db, "t1-alpha", "t1a-week", now, 0.80)
+		r.balanceOccReady = false
+		rt, reason, _, settled, err = r.reuseSavedRoute(ctx, db, card, obj, model.Route{Channel: "t1-alpha", Model: "m-t1-a"}, []model.Channel{t1Alpha}, pos, nil, nil, "")
+		if err != nil || settled || rt != (model.Route{Channel: "t1-alpha", Model: "m-t1-a"}) {
+			t.Fatalf("reuseSavedRoute healthy: rt=%+v settled=%v err=%v", rt, settled, err)
+		}
+		if gotTier := reason.SelectedTier(rt); gotTier != model.TierT1 {
+			t.Fatalf("reuseSavedRoute returned SelectedTier=%s, want T1", gotTier)
+		}
+		// Now drop t1-alpha to reserve floor right before tx admission.
+		writeBalanceWindow(t, r.Home, db, "t1-alpha", "t1a-week", now, 0.22)
+		policy, reserveMaxAge := r.liveBalanceAdmissionConfig([]model.Channel{t1Alpha})
+		if err := r.verifyPoolAdmissionTx(ctx, db, []model.Channel{t1Alpha}, policy, reserveMaxAge, card, rt, reason, now); !errors.Is(err, errPoolReservationChanged) {
+			t.Fatalf("verifyPoolAdmissionTx on borrowed T1 saved route = %v, want errPoolReservationChanged", err)
+		}
+	})
+
+	t.Run("unrecoverable saved non-review route re-selects cleanly", func(t *testing.T) {
+		card := model.Card{ID: "dev-t2-stale", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		// Add a T2 model on beta; saved route points to t1-alpha with a model absent from positioning.
+		t2Beta := model.Channel{
+			ID: "t2-beta", Runner: model.RunnerFake, Family: "t2-beta", SourceGroup: "t2-beta",
+			Models: []string{"m-t2-b"}, Health: model.HealthOK, Concurrency: 2, Tier: model.TierT2,
+		}
+		if err := db.CreateChannel(ctx, &t2Beta); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreatePositioning(ctx, &model.Positioning{
+			ID: "pos-t2-beta", Model: "m-t2-b", Family: "t2-beta", Tiers: []model.Tier{model.TierT2}, Preference: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		unlisted := t1Alpha
+		unlisted.Models = []string{"removed-from-pos"}
+		if err := db.UpdateChannel(ctx, &unlisted); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := db.GetObjective(ctx, objID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos, err := db.ListPositioning(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, _, _, settled, err := r.reuseSavedRoute(ctx, db, card, obj, model.Route{Channel: "t1-alpha", Model: "removed-from-pos"}, []model.Channel{unlisted, t2Beta}, pos, nil, nil, "")
+		if err != nil || settled || rt.Channel != "t2-beta" || rt.Model != "m-t2-b" {
+			t.Fatalf("unrecoverable saved route should re-select t2-beta/m-t2-b, got rt=%+v settled=%v err=%v", rt, settled, err)
+		}
+	})
+}
+
+func TestUserChannelOnlyPinEnforcesPoolAdmissionAndPreservesChannelLimit(t *testing.T) {
+	t.Run("full single-model user channel-only pin refuses launch and preserves channel limit", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			objChannel  string
+			cardChannel string
+			manualCh    string
+		}{
+			{name: "card channel pin", cardChannel: "alpha"},
+			{name: "manual card channel pin", cardChannel: "alpha", manualCh: "alpha"},
+			{name: "objective channel pin", objChannel: "alpha"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r, db, objID, now := occupancyFixture(t)
+				isolateCX07Env(t, r.Home)
+				ctx := t.Context()
+
+				// alpha is at max_inflight=1; beta is healthy and free.
+				writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", now, 0.80)
+				writeBalanceWindow(t, r.Home, db, "beta", "beta-week", now, 0.80)
+
+				holder := model.Card{ID: "holder", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning}
+				if err := db.CreateCard(ctx, &holder); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.CreateAttempt(ctx, &model.Attempt{
+					ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "alpha", Model: "workhorse"},
+					RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "alpha"}},
+					StartedAt:   now, PID: os.Getpid(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				if tc.objChannel != "" {
+					obj, err := db.GetObjective(ctx, objID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					obj.Channel = tc.objChannel
+					if err := db.UpdateObjective(ctx, &obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				card := model.Card{
+					ID: "user-ch-only", Objective: objID, Kind: model.KindDev, Tier: model.TierT2,
+					Status: model.CardReady, Channel: tc.cardChannel, ManualChannel: tc.manualCh,
+				}
+				if err := db.CreateCard(ctx, &card); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := r.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+
+				// Must NOT launch on full alpha AND must NOT escape channel limit to beta.
+				attempts, err := db.ListAttempts(ctx, card.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(attempts) != 0 {
+					t.Fatalf("full channel-only pin created attempts %+v, want 0", attempts)
+				}
+				stored, err := db.GetCard(ctx, card.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stored.Channel != tc.cardChannel || stored.Status != model.CardReady {
+					t.Fatalf("channel-only pin mutated card=%+v, want Channel=%q Status=ready", stored, tc.cardChannel)
+				}
+
+				// Direct transactional check must also refuse channel-only pin when pool is full.
+				channels, err := db.ListChannels(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				policy, reserveMaxAge := r.liveBalanceAdmissionConfig(channels)
+				pinnedTrue := true
+				if err := r.verifyPoolAdmissionTx(ctx, db, channels, policy, reserveMaxAge, card,
+					model.Route{Channel: "alpha", Model: "workhorse"},
+					model.RouteReason{PinSelected: &pinnedTrue, Candidates: []model.RouteCandidate{{Channel: "alpha", Model: "workhorse", Tier: model.TierT2}}}, now); !errors.Is(err, errPoolReservationChanged) {
+					t.Fatalf("verifyPoolAdmissionTx on channel-only pin = %v, want errPoolReservationChanged", err)
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent dispatch into same pool rejects second channel-only pin in tx", func(t *testing.T) {
+		r, db, objID, now := occupancyFixture(t)
+		isolateCX07Env(t, r.Home)
+		ctx := t.Context()
+
+		writeBalanceWindow(t, r.Home, db, "alpha", "alpha-week", now, 0.80)
+		writeBalanceWindow(t, r.Home, db, "beta", "beta-week", now, 0.80)
+
+		db2, err := store.Open(filepath.Join(r.Home, "cardex.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+
+		cardA := model.Card{ID: "ch-pin-a", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, Channel: "alpha", ManualChannel: "alpha"}
+		cardB := model.Card{ID: "ch-pin-b", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, Channel: "alpha", ManualChannel: "alpha"}
+		if err := db.CreateCard(ctx, &cardA); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateCard(ctx, &cardB); err != nil {
+			t.Fatal(err)
+		}
+
+		channels, err := db.ListChannels(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, reserveMaxAge := r.liveBalanceAdmissionConfig(channels)
+		pinnedTrue := true
+		rt := model.Route{Channel: "alpha", Model: "workhorse"}
+		reason := model.RouteReason{
+			PinSelected: &pinnedTrue,
+			Candidates:  []model.RouteCandidate{{Channel: "alpha", Model: "workhorse", Tier: model.TierT2}},
+		}
+
+		stores := []*store.Store{db, db2}
+		cards := []model.Card{cardA, cardB}
+		errs := make([]error, 2)
+		started := make([]bool, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for i := range 2 {
+			go func(i int) {
+				defer wg.Done()
+				errs[i] = stores[i].WithWriteTx(ctx, func(tx context.Context) error {
+					if err := r.verifyPoolAdmissionTx(tx, stores[i], channels, policy, reserveMaxAge, cards[i], rt, reason, now); err != nil {
+						return err
+					}
+					attempt := model.Attempt{ID: "att-" + cards[i].ID, Card: cards[i].ID, Route: rt, RouteReason: reason, StartedAt: now}
+					if err := stores[i].CreateAttempt(tx, &attempt); err != nil {
+						return err
+					}
+					started[i] = true
+					return nil
+				})
+			}(i)
+		}
+		wg.Wait()
+
+		okCount, refusedCount := 0, 0
+		for i := range 2 {
+			if errs[i] == nil && started[i] {
+				okCount++
+			} else if errors.Is(errs[i], errPoolReservationChanged) {
+				refusedCount++
+			} else {
+				t.Fatalf("writer %d: started=%v err=%v", i, started[i], errs[i])
+			}
+		}
+		if okCount != 1 || refusedCount != 1 {
+			t.Fatalf("concurrent channel-only pin admission: want 1 admit and 1 refuse, got ok=%d refused=%d errs=%v", okCount, refusedCount, errs)
+		}
+	})
+}

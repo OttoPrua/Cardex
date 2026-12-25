@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,4 +201,135 @@ func TestFailoverBalanceOccupancySkipsReservedAndFullPool(t *testing.T) {
 			t.Fatalf("failover chose %+v, want beta (alpha is at max_inflight=1)", picked)
 		}
 	})
+}
+
+func TestFailoverBalanceOccupancyWaitsAndRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		maxInflight  int
+		betaRemain   float64
+		releaseMode  string
+	}{
+		{
+			name:        "waits when only alternate pool is at max_inflight and recovers on release",
+			maxInflight: 1,
+			betaRemain:  0.80,
+			releaseMode: "finish",
+		},
+		{
+			name:        "waits when only alternate pool is at reserve floor due to occupancy and recovers after settle",
+			maxInflight: 2,
+			betaRemain:  0.26,
+			releaseMode: "settle",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFx(t, model.ModeManual)
+			t.Setenv("CARDEX_HOME", f.home)
+			t.Setenv("GOCACHE", filepath.Join(f.home, "go-build"))
+
+			now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+			first := f.channel("first", "first", "m-first")
+			beta := f.channel("beta", "beta", "sidekick")
+			for i, ch := range []model.Channel{first, beta} {
+				row := model.Positioning{Model: ch.Models[0], Family: ch.Family, Tiers: []model.Tier{model.TierT2}, Preference: i + 1, Version: 1}
+				if err := f.db.CreatePositioning(f.ctx, &row); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeLoopBalanceWindow(t, f.home, first, "first-week", now, 0.80)
+			writeLoopBalanceWindow(t, f.home, beta, "beta-week", now, tc.betaRemain)
+
+			cfg := map[string]any{
+				"schedules": []any{},
+				"subscription_routing": map[string]any{
+					"balance": map[string]any{
+						"mode":         "balanced",
+						"settle_grace": "2m",
+						"pools": []any{
+							map[string]any{
+								"id": "first", "weight": 1, "max_inflight": 2,
+								"match":   map[string]any{"channels": []string{"first"}, "models": []string{"m-first"}},
+								"windows": []any{map[string]any{"id": "first-week", "period": "weekly", "reserve": 0.20, "estimated_cost": 0.05}},
+							},
+							map[string]any{
+								"id": "beta", "weight": 1, "max_inflight": tc.maxInflight,
+								"match":   map[string]any{"channels": []string{"beta"}, "models": []string{"sidekick"}},
+								"windows": []any{map[string]any{"id": "beta-week", "period": "weekly", "reserve": 0.20, "estimated_cost": 0.05}},
+							},
+						},
+					},
+				},
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.home, "config.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			holder := f.card(model.Card{ID: "holder", Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning})
+			holderAttempt := model.Attempt{
+				ID: "holder-a", Card: holder.ID, Route: model.Route{Channel: "beta", Model: "sidekick"},
+				RouteReason: model.RouteReason{ActualTier: model.TierT2, Balance: &model.BalanceRecord{Applied: true, ChosenPool: "beta"}},
+				StartedAt:   now.Add(-time.Minute),
+			}
+			if err := f.db.CreateAttempt(f.ctx, &holderAttempt); err != nil {
+				t.Fatal(err)
+			}
+
+			card := f.card(model.Card{ID: "work", Kind: model.KindDev, Tier: model.TierT2, Channel: first.ID, Status: model.CardHarvesting})
+			f.attempt(card, 0, model.OutcomeNoOutput, first.ID, "")
+
+			// Trigger actual failover via DevStep while beta is full/at reserve.
+			f.stepAt(now)
+			got := f.mustCard(card.ID)
+			if got.Status != model.CardWaiting || !strings.HasPrefix(got.WaitReason, subscriptionRetryPrefix) {
+				t.Fatalf("expected CardWaiting (%s*) when only alternate pool is occupied, got %+v", subscriptionRetryPrefix, got)
+			}
+			if qs := f.questions(); len(qs) != 0 {
+				t.Fatalf("expected 0 human questions while waiting for pool capacity, got %+v", qs)
+			}
+
+			// Re-running while occupancy is still held stays waiting without raising a question.
+			if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, got, now.Add(30*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			got = f.mustCard(card.ID)
+			if got.Status != model.CardWaiting || !strings.HasPrefix(got.WaitReason, subscriptionRetryPrefix) || len(f.questions()) != 0 {
+				t.Fatalf("still-full pool must remain waiting without question, got %+v questions=%d", got, len(f.questions()))
+			}
+
+			// Release the holder's occupancy.
+			holderAttempt.Outcome = model.OutcomePassed
+			holderAttempt.EndedAt = now.Add(30 * time.Second)
+			if err := f.db.UpdateAttempt(f.ctx, &holderAttempt); err != nil {
+				t.Fatal(err)
+			}
+			holder.Status = model.CardDone
+			if err := f.db.UpdateCard(f.ctx, &holder); err != nil {
+				t.Fatal(err)
+			}
+
+			resumeAt := now.Add(45 * time.Second)
+			if tc.releaseMode == "settle" {
+				// Advance past settle_grace and refresh beta's snapshot to release reserve occupancy.
+				resumeAt = holderAttempt.EndedAt.Add(3 * time.Minute)
+				writeLoopBalanceWindow(t, f.home, beta, "beta-week", resumeAt, tc.betaRemain)
+			}
+
+			if err := ResumeSubscriptionRetry(WithSubscriptionTick(f.ctx, f.home), f.db, f.home, got, resumeAt); err != nil {
+				t.Fatal(err)
+			}
+			recovered := f.mustCard(card.ID)
+			if recovered.Status != model.CardReady || recovered.Channel != "beta" || recovered.Model != "sidekick" {
+				t.Fatalf("expected automatic recovery to beta/sidekick, got %+v", recovered)
+			}
+			if len(f.questions()) != 0 || len(f.events("auto_route")) != 1 {
+				t.Fatalf("expected 0 questions and 1 auto_route event, got questions=%d auto_route=%d", len(f.questions()), len(f.events("auto_route")))
+			}
+		})
+	}
 }

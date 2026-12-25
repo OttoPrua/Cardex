@@ -771,16 +771,28 @@ func routeMatchesPin(rt model.Route, pinChannel, pinModel string) bool {
 
 func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt model.Route) bool {
 	if hasManualCardPin(card) {
+		if card.ManualModel == "" {
+			return false
+		}
 		return routeMatchesPin(rt, card.ManualChannel, card.ManualModel)
 	}
 	if db == nil {
+		if card.Model == "" {
+			return false
+		}
 		return (card.Channel != "" || card.Model != "") && routeMatchesPin(rt, card.Channel, card.Model)
 	}
 	events, err := db.ListEvents(ctx, "card:"+card.ID)
 	if err != nil {
+		if card.Model == "" {
+			return false
+		}
 		return (card.Channel != "" || card.Model != "") && routeMatchesPin(rt, card.Channel, card.Model)
 	}
 	if rec, approved := route.RecoveryPin(card, events); approved {
+		if rec.Model == "" {
+			return false
+		}
 		return routeMatchesPin(rt, rec.Channel, rec.Model)
 	}
 	if internalPoolPin(card, events) {
@@ -790,10 +802,10 @@ func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt 
 		return false
 	}
 	userCh := route.CardUserChannel(card, events)
-	if userCh != "" && rt.Channel == userCh {
-		return true
-	}
 	autoModel := route.CardAutomaticModel(card, events)
+	if userCh != "" && rt.Channel == userCh {
+		return card.Model != "" && autoModel == "" && routeMatchesModelPin(rt, card.Model)
+	}
 	if card.Model != "" && autoModel == "" {
 		if routeMatchesModelPin(rt, card.Model) {
 			return true
@@ -801,7 +813,7 @@ func balanceManualPin(ctx context.Context, db *store.Store, card model.Card, rt 
 	}
 	if userCh == "" && (card.Model == "" || autoModel != "") && card.Objective != "" {
 		obj, err := db.GetObjective(ctx, card.Objective)
-		if err == nil && (obj.Channel != "" || obj.Model != "") {
+		if err == nil && obj.Model != "" {
 			return routeMatchesPin(rt, obj.Channel, obj.Model)
 		}
 	}

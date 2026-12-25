@@ -857,24 +857,94 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 			return "", "", poolRetryPrefix, nil
 		}
 	}
-	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions())
+	hasBalanceCapacity := req.SubscriptionPolicy != nil &&
+		req.SubscriptionPolicy.Balance != nil &&
+		req.SubscriptionPolicy.Balance.Mode == "balanced" &&
+		slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
+			return f.Reason == route.ReasonPoolConcurrency || f.Reason == route.ReasonBalanceReserve
+		})
+	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions() || hasBalanceCapacity)
 	if !errors.Is(err, route.ErrNoCandidate) || (!enforcing && !alreadyWaiting) {
 		return "", "", "", nil
 	}
-	// Probe reachability without either transient gate. A free slot on one
-	// channel or a reset on another can make the next real selection succeed.
+	// Probe reachability without transient gates. A free slot on one channel,
+	// released pool occupancy, or a reset on another can make the next real selection succeed.
 	req.InUse = nil
-	if enforcing {
+	if req.SubscriptionPolicy != nil {
 		probe := *req.SubscriptionPolicy
 		probe.EnforceRedline = false
 		probe.IgnoreRuleExclusions = true
+		probe.PoolInFlight = nil
+		probe.PoolReserved = nil
 		req.SubscriptionPolicy = &probe
 	}
 	otherwise, _, probeErr := route.Select(st.ctx, req)
+	if !usableFallback(otherwise, failed, probeErr) && hasBalanceCapacity && reason.Balance != nil &&
+		req.SubscriptionPolicy != nil && req.SubscriptionPolicy.Balance != nil {
+		reservePools := map[string]bool{}
+		for _, p := range reason.Balance.Pools {
+			if p.ExcludeReason == route.ReasonBalanceReserve {
+				reservePools[p.PoolID] = true
+			}
+		}
+		if len(reservePools) > 0 {
+			probe := *req.SubscriptionPolicy
+			balCopy := *probe.Balance
+			keptPools := make([]route.BalancePool, 0, len(balCopy.Pools))
+			tier := probeRequestTier(req.Card)
+			removed := false
+			for _, p := range balCopy.Pools {
+				if reservePools[p.ID] && balancePoolRecoverable(p, tier) {
+					removed = true
+					continue
+				}
+				keptPools = append(keptPools, p)
+			}
+			if removed {
+				balCopy.Pools = keptPools
+				probe.Balance = &balCopy
+				req.SubscriptionPolicy = &probe
+				otherwise, _, probeErr = route.Select(st.ctx, req)
+			}
+		}
+	}
 	if usableFallback(otherwise, failed, probeErr) {
+		if waitingForPool {
+			return "", "", poolRetryPrefix, nil
+		}
 		return "", "", subscriptionRetryPrefix, nil
 	}
 	return "", "", "", nil
+}
+
+func probeRequestTier(card model.Card) model.Tier {
+	tier := model.DefaultTier(card.Kind)
+	if card.Tier.Valid() && card.Tier != model.TierNone {
+		tier = card.Tier
+	}
+	if card.Kind == model.KindResearch && tier == model.TierT1 && !card.StrictComparison() {
+		return model.TierT2
+	}
+	return tier
+}
+
+func balancePoolRecoverable(pool route.BalancePool, tier model.Tier) bool {
+	for _, w := range pool.Windows {
+		reserve := w.Reserve
+		if w.TailReserve != nil && w.TailRampStart > 0 && *w.TailReserve < reserve {
+			reserve = *w.TailReserve
+		}
+		cost := w.EstimatedCost
+		if w.CostByTier != nil {
+			if tierCost, ok := w.CostByTier[string(tier)]; ok && tierCost > 0 {
+				cost = tierCost
+			}
+		}
+		if cost <= 0 || reserve+cost > 1.0 {
+			return false
+		}
+	}
+	return len(pool.Windows) > 0
 }
 
 func usableFallback(picked model.Route, failed string, err error) bool {

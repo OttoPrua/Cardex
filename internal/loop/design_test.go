@@ -267,8 +267,18 @@ func TestAdvanceNodesSharesListUntilReviewCreated(t *testing.T) {
 	if err := d.noteFreezable(t.Context(), first.ID, design.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	advance(2) // Initial list and a refresh after the first node creates a review.
+	advance(2) // Initial list and the writer's duplicate check before creation.
 	advance(1) // The bound review needs no further writes or refreshes.
+
+	// A second scheduler still holding the pre-review list must pick up
+	// the existing review from the writer's snapshot.
+	stale := []model.Card{design}
+	if err := d.advanceNode(t.Context(), obj, first.ID, &stale); err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 2 || !hasKind(stale, first.ID, model.KindReview) {
+		t.Fatalf("refreshed cards = %+v", stale)
+	}
 	if got := readyCount(t, db, obj.ID, first.ID, model.KindReview); got != 1 {
 		t.Fatalf("ready reviews = %d, want 1", got)
 	}

@@ -204,6 +204,24 @@ func balanceFallbackReason(req Request, policy *BalancePolicy, chosen ranked, po
 	return "known_pools_unavailable"
 }
 
+// HasBalanceRefusal reports whether a slot release or quota refresh may
+// reopen a pool. Pinned checks report raw window failures, while automatic
+// selection groups them as partial. Check each member, not just the winner.
+func HasBalanceRefusal(reason model.RouteReason) bool {
+	for _, f := range reason.Filtered {
+		switch f.Reason {
+		case ReasonBalanceReserve, ReasonPoolConcurrency,
+			quota.ReasonMissing, quota.ReasonStale, quota.ReasonUnavailable, quota.ReasonReadFailed,
+			quota.ReasonUnsupportedSource, quota.ReasonUnconfirmed, quota.ReasonMappingChanged,
+			quota.ReasonProviderMismatch, quota.ReasonNoKnownWindow, quota.ReasonResetElapsedAwaitingSnapshot,
+			quota.ReasonWindowMissing, quota.ReasonAmbiguousWindow, quota.ReasonWindowResetUnknown,
+			quota.ReasonRemainingUnknown, quota.ReasonEstimatedCostMissing, "partial":
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeBalanceReason(reason string) string {
 	switch reason {
 	case "":
@@ -608,21 +626,28 @@ func clearChosenBottleneck(record *model.BalanceRecord) {
 	record.Confidence = "unknown"
 }
 
+// BalanceProvider keeps pool membership stable across quota refresh probes.
+// An unknown signal may carry a snapshot provider before mapping validation.
+func (p *SubscriptionPolicy) BalanceProvider(ch model.Channel) string {
+	if p == nil {
+		return ""
+	}
+	if sig := p.Signals[ch.ID]; sig.State == quota.SignalUsable {
+		return sig.Provider
+	}
+	mapping := p.Confirmations[quota.SubscriptionKey(ch.SourceGroup, ch.ID)]
+	if quota.ValidMappingConfirmation(mapping, ch, "") {
+		return mapping.Provider
+	}
+	return ""
+}
+
 // BalancePoolID uses the same allowlist for selection and scheduler admission.
-// A missing snapshot does not erase a confirmed provider binding or prove quota.
 func (p *SubscriptionPolicy) BalancePoolID(ch model.Channel, modelName string) string {
 	if p == nil || p.Balance == nil {
 		return ""
 	}
-	sig := p.Signals[ch.ID]
-	provider := sig.Provider
-	if provider == "" && sig.State != quota.SignalUsable &&
-		sig.UnknownWhy != quota.ReasonMappingChanged && sig.UnknownWhy != quota.ReasonProviderMismatch {
-		mapping := p.Confirmations[quota.SubscriptionKey(ch.SourceGroup, ch.ID)]
-		if quota.ValidMappingConfirmation(mapping, ch, "") {
-			provider = mapping.Provider
-		}
-	}
+	provider := p.BalanceProvider(ch)
 	name := SubscriptionModelName(modelName, ch.ID)
 	for _, pool := range p.Balance.Pools {
 		if quota.MatchBalancePool(quota.BalancePoolMatch{

@@ -655,18 +655,8 @@ func balanceCandidateRefusal(policy *route.SubscriptionPolicy, ch model.Channel,
 }
 
 func balanceRefusal(reason model.RouteReason, card model.Card, classified model.Tier) error {
-	for _, f := range reason.Filtered {
-		// A refresh can reopen an excluded pool. Pinned checks report raw
-		// window failures, while automatic selection groups them as partial.
-		switch f.Reason {
-		case route.ReasonBalanceReserve, route.ReasonPoolConcurrency,
-			quota.ReasonMissing, quota.ReasonStale, quota.ReasonUnavailable, quota.ReasonReadFailed,
-			quota.ReasonUnsupportedSource, quota.ReasonUnconfirmed, quota.ReasonMappingChanged,
-			quota.ReasonProviderMismatch, quota.ReasonNoKnownWindow, quota.ReasonResetElapsedAwaitingSnapshot,
-			quota.ReasonWindowMissing, quota.ReasonAmbiguousWindow, quota.ReasonWindowResetUnknown,
-			quota.ReasonRemainingUnknown, quota.ReasonEstimatedCostMissing, "partial":
-			return newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
-		}
+	if route.HasBalanceRefusal(reason) {
+		return newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
 	}
 	return nil
 }

@@ -883,6 +883,65 @@ func TestBalanceCrossBandStaysInSelectedTier(t *testing.T) {
 	}
 }
 
+func TestBalancePoolIDUnknownSnapshotProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, reason, wantPool string
+		changeProfile, stale             bool
+	}{
+		{"mismatch", "claude", quota.ReasonProviderMismatch, "alpha", false, false},
+		{"changed", "codex", quota.ReasonMappingChanged, "", true, false},
+		{"unconfirmed", "codex", quota.ReasonUnconfirmed, "", false, false},
+		{"stale after profile change", "codex", quota.ReasonStale, "", true, true},
+		{"stale before provider check", "claude", quota.ReasonStale, "alpha", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("CARDEX_HOME", home)
+			t.Setenv("GOCACHE", t.TempDir())
+			now := time.Now().UTC()
+			req := twoPoolRequest(now, "balanced")
+			req.Channels = req.Channels[:1]
+			ch := &req.Channels[0]
+			ch.Runner = model.RunnerFake
+			if tc.reason != quota.ReasonUnconfirmed {
+				if _, err := quota.SaveMappingConfirmation(home, *ch, "codex", now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.changeProfile {
+				ch.EngineProfile = "changed"
+			}
+			snap := quota.Subscription{Provider: tc.provider, Source: "oauth", CapturedAt: now,
+				Windows: knownSignal(now, "alpha-week", 0.8).Windows}
+			if tc.stale {
+				snap.CapturedAt = now.Add(-time.Hour)
+			}
+			if err := quota.SaveSubscription(home, ch.SourceGroup, ch.ID, snap); err != nil {
+				t.Fatal(err)
+			}
+			p := req.SubscriptionPolicy
+			p.Balance.Pools = p.Balance.Pools[:1]
+			p.Balance.Pools[0].Match = BalancePoolMatch{Provider: "codex"}
+			p.Balance.Pools[0].UnknownPolicy = ""
+			p.Signals, p.Confirmations = quota.LoadSignalsWithConfirmations(home, req.Channels, now, 0)
+			if sig := p.Signals[ch.ID]; sig.UnknownWhy != tc.reason || sig.Provider != tc.provider {
+				t.Fatalf("unexpected snapshot signal: %+v", sig)
+			}
+			if got := p.BalancePoolID(*ch, ch.Models[0]); got != tc.wantPool {
+				t.Fatalf("pool = %q, want %q", got, tc.wantPool)
+			}
+			rt, why, err := Select(t.Context(), req)
+			if tc.wantPool != "" {
+				if !errors.Is(err, ErrNoCandidate) || !filteredHas(why, ch.ID, tc.reason) {
+					t.Fatalf("unproven reserve admitted: route=%+v filtered=%+v err=%v", rt, why.Filtered, err)
+				}
+			} else if err != nil || rt.Channel != ch.ID || why.Balance.ChosenPool != "unmanaged" {
+				t.Fatalf("unexpected provider binding: route=%+v balance=%+v err=%v", rt, why.Balance, err)
+			}
+		})
+	}
+}
+
 func TestBalanceUnknownQuotaReserve(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy, reason string

@@ -52,8 +52,12 @@ type reviewPlan struct {
 	Why  string
 }
 
-// reviewModeFor resolves card, then objective, then project.
+// reviewModeFor resolves card, then objective, then project. Batch
+// objectives permit only check and review to opt back into a per-card gate.
 func reviewModeFor(card model.Card, obj model.Objective, project model.Project) model.ReviewMode {
+	if obj.Review == string(model.ReviewBatch) && card.Review != string(model.ReviewFull) && card.Review != string(model.ReviewCheck) {
+		return model.ReviewBatch
+	}
 	for _, v := range []string{card.Review, obj.Review, project.Review} {
 		if m := model.ReviewMode(strings.TrimSpace(v)); m != model.ReviewInherit {
 			if m == model.ReviewAuto {
@@ -75,6 +79,8 @@ type diffStat struct {
 func planReview(card model.Card, obj model.Objective, project model.Project, stat *diffStat) reviewPlan {
 	mode := reviewModeFor(card, obj, project)
 	switch mode {
+	case model.ReviewBatch:
+		return reviewPlan{Mode: mode, Why: "objective batch review"}
 	case model.ReviewOff:
 		return reviewPlan{Mode: mode, Why: "review off"}
 	case model.ReviewCheck:
@@ -545,7 +551,7 @@ func ReviewHold(card model.Card) (tier model.Tier, channel, modelName string, ok
 }
 
 func raiseReviewFloor(plan reviewPlan, prior model.Card) reviewPlan {
-	if plan.Mode == model.ReviewOff {
+	if plan.Mode == model.ReviewOff || plan.Mode == model.ReviewBatch {
 		plan.Mode = model.ReviewFull
 		if prior.Review == string(model.ReviewCheck) {
 			plan.Mode = model.ReviewCheck

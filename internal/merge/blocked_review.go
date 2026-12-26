@@ -346,6 +346,9 @@ func (q *Service) appendCardEvent(ctx context.Context, cardID, eventType string,
 
 func latestReviewVerdict(events []model.Event) (mergeVerdictReceipt, bool) {
 	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type == model.EventBatchReviewDeferred {
+			return mergeVerdictReceipt{}, false
+		}
 		if events[i].Type != "review_verdict" {
 			continue
 		}

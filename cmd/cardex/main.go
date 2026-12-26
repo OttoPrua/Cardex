@@ -30,7 +30,7 @@ commands:
   setup [--yes]          first run: find CLIs, check sign-in, add channels
   serve
   project add|list|show|set
-  objective add|list|show|brief|budget|set|pause|resume|cancel
+  objective add|list|show|brief|budget|set|review-batch|pause|resume|cancel
   node list|show|freeze|reopen|similar-questions
   card add|import|list|show|usage|update|cancel|retry|pause|resume|revive|absorb|recover|merged
   wait <card-id|objective-id> --until <statuses> --timeout <duration>

@@ -47,6 +47,7 @@ type stageHandoff struct {
 	TargetBase string                `json:"target_base"`
 	Source     harvest.StageEvidence `json:"source"`
 	FrozenDiff *stageDiff            `json:"diff,omitempty"`
+	Members    []string              `json:"members,omitempty"`
 	// ReviewScope is the optional range from the previous candidate to this
 	// one. It stays off unless that ancestry is proven, and it never replaces
 	// the cumulative FrozenDiff.
@@ -568,6 +569,41 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	}
 	if strictScope && !verifyStageObjectScope(ctx, repo, dest.Worktree, dest.BaseCommit) {
 		return fallback(unsafeObjects)
+	}
+	if link.Mode == "independent_review" && link.Card == "" {
+		bind, err := db.BatchReviewBinding(ctx, card)
+		if err != nil {
+			return nil, false, err
+		}
+		if bind != nil {
+			ctx = proc.WithExactGitObjects(ctx)
+			if dest.BaseCommit != bind.BatchHead || !stageAncestor(ctx, repo, bind.BatchBase, bind.BatchHead) {
+				return nil, false, errors.New("batch review checkout or ancestry does not match binding")
+			}
+			paths, err := harvest.FrozenStagePaths(ctx, repo, bind.BatchBase, bind.BatchHead)
+			if err != nil {
+				return nil, false, err
+			}
+			record := stageHandoff{Version: 1, Stage: link.Mode, TargetCard: card.ID, TargetBase: dest.BaseCommit,
+				Members: bind.Members, FrozenDiff: &stageDiff{Base: bind.BatchBase, Candidate: bind.BatchHead, Paths: paths}}
+			data, err := json.Marshal(record)
+			if err != nil {
+				return nil, false, err
+			}
+			if err := harvest.WriteStageJSON(dir, stageHandoffName, append(slices.Clone(data), '\n')); err != nil {
+				return nil, false, err
+			}
+			// Preserve the complete artifact. A large path list can be
+			// reproduced directly from the two frozen commits.
+			if len(data) > stagePromptLimit {
+				record.FrozenDiff.Paths = nil
+				data, err = json.Marshal(record)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+			return &prompt.StageContext{Data: data, Review: true, ReviewAcceptanceUnavailable: true, StrictReviewObjects: strictScope}, false, nil
+		}
 	}
 	sourceAttempt, err := stageSourceAttempt(ctx, db, link, dest)
 	if err != nil {

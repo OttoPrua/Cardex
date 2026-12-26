@@ -820,6 +820,9 @@ func manifestDecodeError(err error) error {
 	msg := err.Error()
 	if i := strings.Index(msg, marker); i >= 0 {
 		field := strings.Trim(msg[i+len(marker):], " \"")
+		if field == "review" {
+			return errors.New(`unsupported field "review" on imported cards; --review batch is only valid on objectives`)
+		}
 		if field != "" {
 			return fmt.Errorf("unsupported field %q", field)
 		}

@@ -44,6 +44,15 @@ func (c ReviewModelSelectionConfig) Routing(ctx context.Context, db *store.Store
 	if card.Kind != model.KindReview {
 		return route.ReviewRouting{}, nil
 	}
+	bind, err := db.BatchReviewBinding(ctx, card)
+	if err != nil {
+		return route.ReviewRouting{}, err
+	}
+	if bind != nil {
+		// PreferDifferent removes all author families when any independent
+		// route qualifies. Otherwise the normal stable ranking breaks ties.
+		return route.ReviewRouting{Mode: route.PreferDifferent, ExcludeFamilies: bind.AuthorFamilies}, nil
+	}
 	kind, subject := model.KindReview, ""
 	id, _ := model.ReviewSubject(card)
 	if id != card.ID {

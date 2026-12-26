@@ -402,11 +402,16 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 		holdChannel = strings.TrimSpace(prior.Channel)
 		holdModel = strings.TrimSpace(prior.Model)
 	}
-	if plan.Mode == model.ReviewOff {
+	if plan.Mode == model.ReviewOff || plan.Mode == model.ReviewBatch {
 		card.Status = model.CardMergeQueued
 		card.WaitReason = ""
 		if err := st.saveCard(card); err != nil {
 			return err
+		}
+		if plan.Mode == model.ReviewBatch {
+			return st.event("card:"+card.ID, model.EventBatchReviewDeferred, map[string]string{
+				"card": card.ID, "attempt_id": attempt.ID, "mode": string(plan.Mode), "reason": plan.Why,
+			})
 		}
 		return st.event("card:"+card.ID, "review_skipped", map[string]string{"card": card.ID, "reason": plan.Why})
 	}
@@ -1574,6 +1579,12 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		}
 		return st.event("card:"+card.ID, "review_unparsable", map[string]string{"card": card.ID, "attempt": attempt.ID})
 	}
+	if !standalone && st.snap.hasEvent("card:"+card.ID, evReviewBind) {
+		// A freeze proposal can also come from a replan after reopening.
+		// designStep owns its verdict and any decision to reopen the node.
+		card.Status = model.CardDone
+		return st.saveCard(card)
+	}
 	if !standalone && parent.Kind == model.KindDev {
 		prefixReview := reviewNames(card, parent.ID)
 		autoDepPass := !prefixReview && !foreign && verdict == "pass" && hasDep(card, parent.ID)
@@ -1609,6 +1620,13 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		}
 	}
 	if standalone {
+		bind, err := st.db.BatchReviewBinding(st.ctx, card)
+		if err != nil {
+			return err
+		}
+		if bind != nil {
+			return st.absorbBatchReview(card, attempt, *bind, verdict, opinion)
+		}
 		// A standalone review has no parent to merge or rework: keep the
 		// verdict on the review card itself and finish it.
 		if err := st.noteReviewVerdict(card, card, attempt, verdict, stored, false); err != nil {
@@ -1617,8 +1635,9 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		card.Status = model.CardDone
 		return st.saveCard(card)
 	}
-	if parent.Status == model.CardCanceled {
-		// Keep the verdict on record but leave the canceled card alone.
+	if parent.Status == model.CardCanceled || parent.Kind == model.KindDesign {
+		// A manual design review has no freeze binding. Keep its verdict
+		// without sending the design through dev merge or rework.
 		if err := st.noteReviewVerdict(parent, card, attempt, verdict, stored, false); err != nil {
 			return err
 		}

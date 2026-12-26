@@ -39,7 +39,7 @@ func prepareCard(c *model.Card) error {
 	default:
 		return invalid("card sandbox", c.Sandbox)
 	}
-	if err := normReview("card review", &c.Review); err != nil {
+	if err := normReview("card review", &c.Review, false); err != nil {
 		return err
 	}
 	c.Requires = normStrings(c.Requires)

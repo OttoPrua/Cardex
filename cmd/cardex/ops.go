@@ -107,6 +107,7 @@ parameters:
   brief   <id> [--pending | --node-tree] --json
   budget  <id> --json
   set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin --profile <name|clear>
+  review-batch <id> --json   review current integration changes for a batch objective
   pause   <id>
   resume  <id>
   cancel  <id> [--cascade] --json
@@ -134,7 +135,7 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	fs.Var(soft, "soft-tokens", "soft token budget")
 	fs.Var(hard, "hard-tokens", "hard token budget")
 	fs.Var(priority, "priority", "priority")
-	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
+	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, batch, or inherit (see docs/review-policy.md)")
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (empty inherits the project; default off)")
 	digestMode := fs.String("lifecycle-digest", "", "batch merged events and remind on unresolved failures: 30m or off (default off)")
 	profile := fs.String("profile", "", "dispatch profile name, or clear to inherit the global setting")

@@ -275,6 +275,56 @@ func TestProfileReviewExcludesMultipleFamiliesWithAuthorModel(t *testing.T) {
 	}
 }
 
+func TestBatchReviewCrossTierProfile(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	for _, tc := range []struct {
+		name, reason string
+		remaining    float64
+		inflight     int
+	}{
+		{"reserve", ReasonBalanceReserve, .20, 0},
+		{"inflight", ReasonPoolConcurrency, .80, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := crossTierProfileRequest(model.TierT1)
+			req.Objective.Review = string(model.ReviewBatch)
+			req.Card.Kind = model.KindReview
+			req.ReviewRouting = ReviewRouting{Mode: PreferDifferent, ExcludeFamilies: []string{"fam-a"}}
+			req.Profile.Kinds[model.KindReview] = req.Profile.Kinds[model.KindDev]
+			req.Positioning[1].Tiers = []model.Tier{model.TierT2}
+			req.Positioning[1].Kinds = []model.CardKind{model.KindReview}
+			req.Channels[1].Family = "fam-a"
+			req.Positioning[1].Family = "fam-b"
+			setRemain(req, "beta", tc.remaining)
+			req.SubscriptionPolicy.PoolInFlight = map[string]int{"beta": tc.inflight}
+
+			rt, why, err := Select(t.Context(), req)
+			if !errors.Is(err, ErrNoCandidate) || rt != (model.Route{}) || why.Profile == nil ||
+				why.Profile.FallbackReason != tc.reason || !filteredHas(why, "beta", tc.reason) || !filteredHas(why, "alpha", ReasonFamily) {
+				t.Fatalf("route=%+v profile=%+v filtered=%+v err=%v", rt, why.Profile, why.Filtered, err)
+			}
+		})
+	}
+}
+
+func TestBatchReviewUnhealthyAlternative(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	req := crossTierProfileRequest(model.TierT1)
+	req.Objective.Review = string(model.ReviewBatch)
+	req.Card.Kind = model.KindReview
+	req.ReviewRouting = ReviewRouting{Mode: PreferDifferent, ExcludeFamilies: []string{"fam-a"}}
+	req.Positioning[1].Kinds = []model.CardKind{model.KindReview}
+	req.Channels[1].Health = model.HealthAuthFailed
+	// The failed channel is visible both in T1 positioning and in the profile.
+	req.Profile.Kinds[model.KindReview] = req.Profile.Kinds[model.KindDev]
+	rt, why, err := Select(t.Context(), req)
+	if err != nil || rt != (model.Route{Channel: "alpha", Model: "workhorse"}) || !filteredHas(why, "beta", ReasonHealth) {
+		t.Fatalf("route=%+v filtered=%+v err=%v", rt, why.Filtered, err)
+	}
+}
+
 func TestProfileCrossTierReviewConflicts(t *testing.T) {
 	t.Setenv("CARDEX_HOME", t.TempDir())
 	t.Setenv("GOCACHE", t.TempDir())

@@ -87,7 +87,7 @@ func (st *step) batchHistory() (batchHistory, error) {
 				return h, fmt.Errorf("invalid batch review binding on %s", e.Entity)
 			}
 			binds[card.ID] = checkpoint{b, len(h.members)}
-			if !TerminalCard(card.Status) || card.Status == model.CardNeedsInput {
+			if !terminalCard(card.Status) {
 				h.open = card.ID
 			}
 		case model.EventBatchReviewVerdict:
@@ -97,6 +97,10 @@ func (st *step) batchHistory() (batchHistory, error) {
 			}
 			b, ok := binds[v.ReviewCard]
 			if !ok || v.BatchBase != b.BatchBase || v.BatchHead != b.BatchHead {
+				continue
+			}
+			// A retried review cannot reopen or hold an already covered range.
+			if b.BatchBase != h.base || b.offset < start {
 				continue
 			}
 			a := st.attempt(v.ReviewCard, v.AttemptID)

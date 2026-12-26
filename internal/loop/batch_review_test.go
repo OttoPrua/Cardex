@@ -358,6 +358,48 @@ func TestBatchOptionalComparisonCompletion(t *testing.T) {
 	pendingComparisonApproval(t, f, head, "")
 }
 
+func TestBatchHistoryIgnoresOlderPassRetry(t *testing.T) {
+	f := batchFixture(t)
+	repo, a := integrationRepo(t)
+	f.pointRepo(repo)
+	f.setNodeStatus(f.node.ID, model.NodeDrafting)
+	pass := func(id, base, head string) model.Card {
+		t.Helper()
+		f.card(model.Card{ID: id, Status: model.CardMerged})
+		batchMergeEvent(t, f, id, base, head)
+		reviewID, err := ReviewBatch(f.ctx, f.db, f.obj.ID)
+		if err != nil || reviewID == "" {
+			t.Fatalf("review %s..%s: %q %v", base, head, reviewID, err)
+		}
+		review := f.mustCard(reviewID)
+		batchResult(t, f, review, head, "pass")
+		return review
+	}
+	b := gitSHA(t, repo, "integration")
+	first := pass("dev1", a, b)
+	gitRun(t, repo, "checkout", "integration")
+	gitRun(t, repo, "commit", "--allow-empty", "-m", "next")
+	c := gitSHA(t, repo, "integration")
+	pass("dev2", b, c)
+	batchResult(t, f, f.mustCard(first.ID), b, "pass")
+	if got := len(f.events(model.EventBatchReviewVerdict)); got != 3 {
+		t.Fatalf("expected two passes and a retry verdict, got %d", got)
+	}
+
+	s, err := loadSnap(f.ctx, f.db, f.obj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &step{ctx: f.ctx, db: f.db, snap: s}
+	h, err := st.batchHistory()
+	if err != nil || h.base != c || h.passed != c || len(h.members) != 0 {
+		t.Fatalf("want checkpoint %s, got base=%s passed=%s members=%v err=%v", c, h.base, h.passed, h.members, err)
+	}
+	if ok, err := st.batchCovered(c); err != nil || !ok {
+		t.Fatalf("batchCovered(%s) = %v, %v", c, ok, err)
+	}
+}
+
 func TestBatchRepairRangeAndManualRetry(t *testing.T) {
 	f := batchFixture(t)
 	repo, base := integrationRepo(t)

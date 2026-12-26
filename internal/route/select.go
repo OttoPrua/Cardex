@@ -25,13 +25,10 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	if req.Card.StrictComparison() {
 		return selectStrictComparison(ctx, req, tier, now)
 	}
-	// Batch authors may be used only if every configured reviewer belongs
-	// to the batch. Temporary saturation of an independent route must wait.
-	if req.Objective.Review == string(model.ReviewBatch) && len(req.ReviewRouting.ExcludeFamilies) > 0 && req.ReviewRouting.Mode == PreferDifferent {
-		configured, _ := collect(req, tier)
-		if slices.ContainsFunc(configured, func(c cand) bool { return c.authorConflict == "" }) {
-			req.ReviewRouting.Mode = RequireDifferent
-		}
+	// Wait for a healthy independent reviewer even when its pool is temporarily full.
+	if req.Objective.Review == string(model.ReviewBatch) && len(req.ReviewRouting.ExcludeFamilies) > 0 &&
+		req.ReviewRouting.Mode == PreferDifferent && hasIndependentBatchReviewer(req, tier, now) {
+		req.ReviewRouting.Mode = RequireDifferent
 	}
 	if filtered := ExplicitCompatibleHold(req); len(filtered) > 0 {
 		reason := emptyReason()
@@ -214,6 +211,23 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
 }
 
+func hasIndependentBatchReviewer(req Request, tier model.Tier, now time.Time) bool {
+	independent := func(c cand) bool {
+		return c.authorConflict == "" && !c.ch.HealthBlocksModel(c.modelName)
+	}
+	configured, _ := collect(req, tier)
+	if slices.ContainsFunc(configured, independent) {
+		return true
+	}
+	// An active profile can supply the only independent model outside this tier.
+	p := req.Profile.Record(req.Card.Kind, now)
+	if p == nil || p.FallbackReason != "" {
+		return false
+	}
+	c, why := resolveProfileCandidate(req, p.Preferred)
+	return why == "" && independent(c)
+}
+
 func applyProfile(ctx context.Context, req Request, requestedTier model.Tier, kept []ranked, reason *model.RouteReason, now time.Time, sub *subscriptionSelection) []ranked {
 	p := req.Profile.Record(req.Card.Kind, now)
 	reason.Profile = p
@@ -276,9 +290,8 @@ func applyProfile(ctx context.Context, req Request, requestedTier model.Tier, ke
 	return kept
 }
 
-// A profile can choose outside normal positioning, but it is still automatic.
-// Return the catalog identity on refusal so the caller can record the filter.
-func buildProfileCandidate(ctx context.Context, req Request, preferred model.Route, requestedTier model.Tier, now time.Time, sub *subscriptionSelection, kept []ranked) (ranked, string, bool) {
+// Resolve the automatic profile target before quota and concurrency admission.
+func resolveProfileCandidate(req Request, preferred model.Route) (cand, string) {
 	var c cand
 	for _, ch := range req.Channels {
 		if ch.ID != preferred.Channel {
@@ -293,13 +306,13 @@ func buildProfileCandidate(ctx context.Context, req Request, preferred model.Rou
 		break
 	}
 	if c.modelName == "" {
-		return ranked{}, "not_eligible", false
+		return c, "not_eligible"
 	}
 	if manualOnlyBlocked(req, routeSurface(c.modelName, c.ch.ID)) {
-		return ranked{cand: c}, ReasonManualOnly, false
+		return c, ReasonManualOnly
 	}
 	if c.ch.CompatibleRuntimeHeld() {
-		return ranked{cand: c}, ReasonCompatibleRuntime, false
+		return c, ReasonCompatibleRuntime
 	}
 	capsOK := hasCardCaps(nil, req.Card)
 	for _, row := range req.Positioning {
@@ -312,12 +325,20 @@ func buildProfileCandidate(ctx context.Context, req Request, preferred model.Rou
 		}
 	}
 	if !capsOK {
-		return ranked{cand: c}, ReasonCapability, false
+		return c, ReasonCapability
 	}
 	if c.family == "" {
 		c.family = c.ch.Family
 	}
 	c.authorConflict = reviewAuthorReason(req, c.ch, c.modelName, c.family)
+	return c, ""
+}
+
+func buildProfileCandidate(ctx context.Context, req Request, preferred model.Route, requestedTier model.Tier, now time.Time, sub *subscriptionSelection, kept []ranked) (ranked, string, bool) {
+	c, why := resolveProfileCandidate(req, preferred)
+	if why != "" {
+		return ranked{cand: c}, why, false
+	}
 	rejectConflict := reviewConflictFilter(req.ReviewRouting.Mode, kept)
 	if rejectConflict(c.authorConflict) {
 		return ranked{cand: c}, c.authorConflict, false

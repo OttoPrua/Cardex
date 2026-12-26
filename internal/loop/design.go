@@ -723,14 +723,12 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 			// Keep creation and binding atomic. Another scheduler can have
 			// created a checkpoint since advanceNodes loaded the shared list.
 			err = d.Store.WithWriteTx(ctx, func(tx context.Context) error {
-				if obj.Review == string(model.ReviewBatch) {
-					current, err := d.Store.ListCards(tx, obj.ID)
-					if err != nil {
-						return err
-					}
-					if _, found, err := d.boundReview(tx, current, node.ID, designID); err != nil || found {
-						return err
-					}
+				current, err := d.Store.ListCards(tx, obj.ID)
+				if err != nil {
+					return err
+				}
+				if _, found, err := d.boundReview(tx, current, node.ID, designID); err != nil || found {
+					return err
 				}
 				if err := d.addCard(tx, obj, created); err != nil {
 					return err

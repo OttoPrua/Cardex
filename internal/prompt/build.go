@@ -528,8 +528,7 @@ func renderFacts(questions []model.OpenQuestion) string {
 
 // NormalizeReviewFocus keeps profile guidance inside the card segment.
 func NormalizeReviewFocus(s string) string {
-	s = strings.ReplaceAll(strings.TrimSpace(s), "<!-- cardex-", "&lt;!-- cardex-")
-	s = strings.ReplaceAll(s, "<!-- /cardex-", "&lt;!-- /cardex-")
+	s = strings.ReplaceAll(strings.TrimSpace(s), "<!--", "&lt;!--")
 	return strings.TrimSpace(textclip.TruncateHead(s, 2*1024))
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/roots"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/workspace"
 
 	"github.com/OttoPrua/Cardex/internal/runner"
@@ -269,7 +270,19 @@ func routeMatches(in Input, channel, modelName string) bool {
 	if want.Rank() == 0 {
 		return true
 	}
-	return in.Attempt.RouteReason.SelectedTier(model.Route{Channel: channel, Model: modelName}).Rank() >= want.Rank()
+	reason := in.Attempt.RouteReason
+	selected := reason.SelectedTier(model.Route{Channel: channel, Model: modelName})
+	if selected.Rank() >= want.Rank() {
+		return true
+	}
+	// A profile can deliberately cross the review floor. Only the recorded
+	// automatic decision for this request and route permits a lower tier.
+	p := reason.Profile
+	return in.Card.Kind == model.KindReview && p != nil && p.Applied &&
+		(reason.PinSelected == nil || !*reason.PinSelected) &&
+		reason.RequestedTier == want && reason.ActualTier == selected && selected.Rank() > 0 &&
+		p.Preferred.Channel == channel &&
+		(p.Preferred.Model == modelName || p.Preferred.Model == route.SubscriptionModelName(modelName, channel))
 }
 
 func acceptanceResults(ctx context.Context, home, dir, base string, runs []commandRun, env []string, scratchRoot string, compare bool) []AcceptanceResult {

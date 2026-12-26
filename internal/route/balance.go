@@ -75,23 +75,27 @@ func applyBalance(req Request, kept []ranked, reason *model.RouteReason, now tim
 
 // balanceGroup stops at the first winning band. A later preference (or a
 // sibling of the pool representative) needs its own admission before promotion.
-func profileBalanceRefusal(req Request, item ranked, reason *model.RouteReason, now time.Time) string {
+func profileBalanceRefusal(req Request, item ranked, requestedTier model.Tier, reason *model.RouteReason, now time.Time) string {
 	policy := balancePolicy(req)
 	if policy == nil || policy.Mode != "balanced" {
 		return ""
 	}
 	rec := reason.Balance
-	if !balanceEligible(policy, req.Card, item.tier) {
+	if rec == nil {
+		rec = &model.BalanceRecord{Version: balanceRecordVersion, Mode: policy.Mode, AttemptIndex: req.AttemptIndex, Confidence: "unknown"}
+		reason.Balance = rec
+	}
+	if !balanceEligible(policy, req.Card, item.tier) && !balanceEligible(policy, req.Card, requestedTier) {
 		alignChosenToRoute(req, policy, rec, nil, item, now)
 		return ""
 	}
 	pools, filtered := aggregatePools(req, policy, []ranked{item}, now, true)
 	if len(filtered) > 0 {
-		reason.Filtered = append(reason.Filtered, filtered...)
+		reason.Filtered = uniqueFiltered(append(reason.Filtered, filtered...))
 		rec.Pools = mergePoolRecords(rec.Pools, pools)
 		return filtered[0].Reason
 	}
-	if pools[0].State != "known" && rec.Applied {
+	if pools[0].State == "unknown" && rec.Applied {
 		reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: "fallback_only"})
 		return "fallback_only"
 	}

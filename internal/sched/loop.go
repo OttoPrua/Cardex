@@ -1677,6 +1677,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	var rt model.Route
 	var reason model.RouteReason
 	var rel pinRelease
+	dispatchCard, dispatchObj := card, obj
 	var releaseRecheck func()
 	recheckExclusions := map[model.Route]bool{}
 	resolveCtx := context.WithValue(ctx, recheckExclusionsKey{}, recheckExclusions)
@@ -1709,6 +1710,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if recheckExclusions[rt] {
 				return "", subscriptionRefusal(poolRefusal(rt.Channel, rt.Model), card, classified)
 			}
+			automatic := reason.PinSelected == nil || !*reason.PinSelected
 			pinned := false
 			if reason.PinSelected != nil && *reason.PinSelected {
 				events, err := db.ListEvents(ctx, "card:"+card.ID)
@@ -1728,6 +1730,13 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 				return "", err
 			}
 			if allowed {
+				// A scheduler retry target must not become a constraint on
+				// harvest or the next review. Keep released user pins as evidence.
+				if automatic && !rel.released && card.Channel != "" {
+					dispatchCard.Channel, dispatchCard.Model = "", ""
+					// The automatic selection had no effective objective pin either.
+					dispatchObj.Channel, dispatchObj.Model = "", ""
+				}
 				break
 			}
 			recheckExclusions[rt] = true
@@ -1746,7 +1755,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		}
 		return "", err
 	}
-	d := dispatchExpectationFor(reviewRequest(resolveCtx, routingRequest(card, obj, channels, pos)), classified)
+	d := dispatchExpectationFor(reviewRequest(resolveCtx, routingRequest(dispatchCard, dispatchObj, channels, pos)), classified)
 	if ch, ok := channelByID(channels, rt.Channel); ok {
 		d.Runner = ch.Runner
 		d.CompatibleBindingID = runner.CompatibleBindingID(ch.EngineProfile)
@@ -1756,7 +1765,8 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	}
 	if d.Tier != model.TierNone {
 		selected := reason.SelectedTier(rt)
-		if selected != model.TierNone && loop.ReviewFloorMet(channels, pos, rt.Channel, rt.Model, selected) {
+		profileApplied := reason.Profile != nil && reason.Profile.Applied
+		if selected != model.TierNone && (profileApplied || loop.ReviewFloorMet(channels, pos, rt.Channel, rt.Model, selected)) {
 			d.ActualTier = selected
 		}
 	}
@@ -1786,6 +1796,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if rel.released && !card.StrictDeps {
 		card.Channel = rt.Channel
 		card.Model = rt.Model
+	} else if card.Channel != "" && dispatchCard.Channel == "" {
+		// Consume the entire retry suggestion with the Running revision.
+		// DevStep may later write just the new channel for a same-channel retry.
+		card.Channel, card.Model = "", ""
 	}
 	if shot.Enabled() {
 		ok, err := db.ReserveSingleShot(ctx, card, attemptID, r.now())

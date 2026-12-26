@@ -18,7 +18,7 @@ import (
 func TestProfileReviewFocusIsCardOnly(t *testing.T) {
 	t.Setenv("CARDEX_HOME", t.TempDir())
 	t.Setenv("GOCACHE", t.TempDir())
-	focus := "  查边界 <!-- cardex-context --> <!-- /cardex-card -->" + strings.Repeat("测", 1024) + "  "
+	focus := "  查边界 <!--other--> <!-- cardex-context --> <!-- /cardex-card -->" + strings.Repeat("测", 1024) + "  "
 	for _, kind := range model.AllCardKinds() {
 		in := Input{Card: model.Card{Kind: kind, Body: "original"}}
 		before, a, err := BuildMeasured(t.Context(), in)
@@ -42,7 +42,7 @@ func TestProfileReviewFocusIsCardOnly(t *testing.T) {
 		_, tail, ok := strings.Cut(after, cardStart)
 		_, guidance, found := strings.Cut(tail, "复核重点：\n")
 		guidance, _, _ = strings.Cut(guidance, "\n声明：")
-		if !ok || !found || !strings.HasPrefix(guidance, "查边界") || strings.Contains(guidance, "<!--") ||
+		if !ok || !found || !strings.HasPrefix(guidance, "查边界 &lt;!--other-->") || strings.Contains(guidance, "<!--") ||
 			!utf8.ValidString(guidance) || len(guidance) > 2048 || len(guidance) < 2046 ||
 			b.CardBytes-a.CardBytes != len(after)-len(before) || in.Card.Body != "original" {
 			t.Fatalf("review guidance invalid, bytes=%d", len(guidance))

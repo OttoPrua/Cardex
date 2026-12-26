@@ -76,6 +76,7 @@ func TestDesignHoldBlocksAutomaticReopenReplan(t *testing.T) {
 
 func TestDesignBreakerRunsBeforeCardCreation(t *testing.T) {
 	st := openLoop(t)
+	t.Setenv("CARDEX_HOME", st.Home()) // Use the default three-failure threshold.
 	obj := seedObjective(t, st, "", model.ModeAuto, model.FreezeSafe)
 	node := seedNode(t, st, obj.ID, "", model.LayerDirection)
 	card := seedCard(t, st, obj.ID, node.ID, model.KindDesign, model.CardFailed, "")

@@ -179,9 +179,14 @@ func TestBalanceFailoverWaitsForSnapshotRefresh(t *testing.T) {
 			ctx := WithSubscriptionTick(f.ctx, f.home)
 			if why == quota.ReasonNoKnownWindow {
 				// The disk reader marks an entirely expired snapshot unavailable.
-				// Signal also accepts a known snapshot whose last reset just elapsed.
+				// Derive the quota signal directly from the last known snapshot.
 				p := LoadSubscriptionPolicy(ctx, []model.Channel{first, alt}, reset)
-				p.Signals[alt.ID] = quota.Signal(&snap, nil, &mapping, alt, reset, 0)
+				deriveQuotaSignal := quota.Signal
+				sig := deriveQuotaSignal(&snap, nil, &mapping, alt, reset, 0)
+				if sig.UnknownWhy != why {
+					t.Fatalf("snapshot reason = %q, want %q", sig.UnknownWhy, why)
+				}
+				p.Signals[alt.ID] = sig
 			}
 			if err := ResumeSubscriptionRetry(ctx, f.db, f.home, waiting, reset); err != nil {
 				t.Fatal(err)

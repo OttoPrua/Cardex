@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
@@ -722,11 +724,13 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 			}
 			// Keep creation and binding atomic. Another scheduler can have
 			// created a checkpoint since advanceNodes loaded the shared list.
+			var snapshot []model.Card
 			err = d.Store.WithWriteTx(ctx, func(tx context.Context) error {
 				current, err := d.Store.ListCards(tx, obj.ID)
 				if err != nil {
 					return err
 				}
+				snapshot = current
 				if _, found, err := d.boundReview(tx, current, node.ID, designID); err != nil || found {
 					return err
 				}
@@ -737,12 +741,14 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 				if err != nil {
 					return err
 				}
+				// Preserve ListCards' ID order without another full read.
+				i := sort.Search(len(current), func(i int) bool { return current[i].ID >= created.ID })
+				snapshot = slices.Insert(current, i, *created)
 				return d.Store.AppendEvent(tx, &model.Event{Entity: "card:" + created.ID, Type: evReviewBind, Data: raw})
 			})
-			if err != nil {
-				return err
+			if err == nil {
+				*cards = snapshot
 			}
-			*cards, err = d.Store.ListCards(ctx, obj.ID)
 			return err
 		}
 		passed, err := d.hasEvent(ctx, "card:"+review.ID, evReviewPass)

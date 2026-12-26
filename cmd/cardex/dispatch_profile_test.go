@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,8 +38,20 @@ func TestRouteProfileConfigOnly(t *testing.T) {
 	if err := os.WriteFile(path, []byte(profileConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0640); err != nil {
-		t.Fatal(err)
+	// On Windows os.Stat can defer looking up the file ID until SameFile.
+	// Capture it from a handle and close the handle before the next rename.
+	statConfig := func() os.FileInfo {
+		t.Helper()
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
 	}
 	// Compare every other value without rounding unknown large integers.
 	otherKeys := func(raw []byte) string {
@@ -56,21 +69,28 @@ func TestRouteProfileConfigOnly(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, status string
+		perm         os.FileMode
 	}{
-		{"burst", "active"}, {"past", "expired"}, {"", "unset"},
+		{"local", "active", 0o600}, {"", "unset", 0o600},
+		{"burst", "active", 0o640}, {"past", "expired", 0o640}, {"", "unset", 0o640},
 	} {
-		before, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(path, tc.perm); err != nil {
+				t.Fatal(err)
+			}
 		}
+		before := statConfig()
 		if tc.name == "" {
 			mustHome(t, home, "route", "profile", "clear")
 		} else {
 			mustHome(t, home, "route", "profile", "set", tc.name)
 		}
-		after, err := os.Stat(path)
-		if err != nil || os.SameFile(before, after) || after.Mode().Perm() != 0640 {
-			t.Fatalf("config was not atomically replaced with original permissions: %v %v", after, err)
+		after := statConfig()
+		if os.SameFile(before, after) {
+			t.Fatal("config was not replaced")
+		}
+		if runtime.GOOS != "windows" && after.Mode().Perm() != tc.perm {
+			t.Fatalf("config permissions = %o, want %o", after.Mode().Perm(), tc.perm)
 		}
 		raw := mustHome(t, home, "route", "profile", "show", "--json")
 		var show struct {
@@ -89,8 +109,7 @@ func TestRouteProfileConfigOnly(t *testing.T) {
 		if code, _, _ := callCLI(t, []string{"--home", home, "route", "profile", "set", "undefined"}); code == 0 {
 			t.Fatal("undefined profile accepted")
 		}
-		untouched, err := os.Stat(path)
-		if err != nil || !os.SameFile(after, untouched) {
+		if !os.SameFile(after, statConfig()) {
 			t.Fatal("show or invalid set rewrote config")
 		}
 	}

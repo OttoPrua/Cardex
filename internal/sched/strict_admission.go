@@ -162,6 +162,8 @@ func (r *Runner) prepareStrictAttempt(ctx context.Context, db *store.Store, v st
 		current.Status, current.WaitReason = model.CardRunning, ""
 		if rel.released {
 			current.Channel, current.Model = rt.Channel, rt.Model
+		} else if current.Channel != "" && card.Channel == "" {
+			current.Channel, current.Model = "", ""
 		}
 		if err := db.UpdateCard(ctx, &current); err != nil {
 			return err

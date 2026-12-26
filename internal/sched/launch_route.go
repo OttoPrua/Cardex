@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -84,12 +85,17 @@ func (r *Runner) resolveLaunchRoute(ctx context.Context, db *store.Store, card m
 	if _, _, _, held := loop.ReviewHold(card); held {
 		return r.chooseHeldReviewRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
-	channel, modelName := route.EffectivePin(reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now())))
+	req, err := r.retryRequest(ctx, db, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	channel, modelName := route.EffectivePin(req)
 	if card.Channel == "" && card.Model == "" {
 		obj.Channel, obj.Model = channel, modelName
+		req.Objective = obj
 	}
-	if channel == "" {
-		saved, ok, err := savedLaunchRoute(ctx, db, card.ID)
+	if channel == "" && !profileSelectsRetry(req) {
+		saved, ok, err := savedLaunchRoute(ctx, db, req)
 		if err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
@@ -97,10 +103,78 @@ func (r *Runner) resolveLaunchRoute(ctx context.Context, db *store.Store, card m
 			return r.reuseSavedRoute(ctx, db, card, obj, saved, channels, pos, inUse, quotas, classified)
 		}
 	}
-	return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+	return r.choosePreparedRoute(ctx, db, card, obj, req)
+}
+
+// Without an active preference, an automatic saved review must qualify
+// for its kind and tier on its own. Explicit pins keep their retry rules.
+func savedReviewNeedsSelection(req route.Request, saved model.Route) bool {
+	if req.Card.Kind != model.KindReview {
+		return false
+	}
+	channel, name := route.EffectivePin(req)
+	return channel == "" && name == "" && !loop.ReviewFloorMet(req.Channels, req.Positioning,
+		saved.Channel, saved.Model, effectiveRequestTier(req.Card, req.Classified))
+}
+
+// Resolve the same concrete model and eligibility in simulation and launch.
+func savedRouteTarget(req route.Request, ch model.Channel, saved model.Route) (model.Route, bool) {
+	rt := saved
+	if rt.Model == "" {
+		rt.Model = req.Card.Model
+	}
+	if rt.Model == "" && len(ch.Models) > 0 {
+		rt.Model = pinnedAutomaticModel([]model.Channel{ch}, ch.ID, "", req.SubscriptionPolicy)
+		if rt.Model == "" {
+			return model.Route{}, false
+		}
+	}
+	if req.SubscriptionPolicy.ManualOnly(route.SubscriptionModelName(rt.Model, rt.Channel)) &&
+		!(req.Card.ManualModel != "" && req.Card.Model == rt.Model) {
+		return model.Route{}, false
+	}
+	if savedReviewNeedsSelection(req, rt) || !route.PinnedRequirementsMet(req, rt.Model) {
+		return model.Route{}, false
+	}
+	if route.ReviewAuthorConflict(req, ch, rt.Model) != "" {
+		_, pinModel := route.EffectivePin(req)
+		if req.ReviewRouting.Mode == route.RequireDifferent || req.ReviewRouting.AuthorModel != "" && pinModel == "" {
+			return model.Route{}, false
+		}
+	}
+	return rt, true
+}
+
+// TierNone requires reselection. A managed retry must establish its actual
+// tier before it can be checked against tier-specific limits.
+func savedRouteTier(ctx context.Context, db *store.Store, req route.Request, ch model.Channel, rt model.Route, policy *route.SubscriptionPolicy) (tier model.Tier, pinned, balanceRequired bool) {
+	pinChannel, pinModel := route.EffectivePin(req)
+	pinned = pinModel != "" && routeMatchesPin(rt, pinChannel, pinModel)
+	balanceRequired = balanceAdmissionOn(policy) && !balanceManualPin(ctx, db, req.Card, rt, pinned)
+	if req.Card.Kind == model.KindReview || !pinned || balanceRequired {
+		actual := automaticCandidateTier(ctx, req, ch, rt)
+		if req.Card.Kind == model.KindReview && actual == model.TierNone {
+			// A retained review can be more than one tier above its request.
+			actual = positionedPinTier(req, rt.Model)
+		}
+		if actual != model.TierNone || balanceRequired && policy.BalancePoolID(ch, rt.Model) != "" &&
+			(len(policy.Balance.EligibleKinds) == 0 || slices.Contains(policy.Balance.EligibleKinds, string(req.Card.Kind))) {
+			return actual, pinned, balanceRequired
+		}
+	}
+	return effectiveRequestTier(req.Card, req.Classified), pinned, balanceRequired
 }
 
 func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, saved model.Route, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
+	req, err := r.retryRequest(ctx, db, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	// Revalidate an automatic retry through all current filters. A matching
+	// preference still wins if admitted. Explicit pins keep their retry path.
+	if profileSelectsRetry(req) || req.AvoidChannels[saved.Channel] {
+		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+	}
 	if r != nil && !r.balanceOccReady && db != nil {
 		if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
@@ -112,9 +186,9 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	}
 	ch, found := channelByID(configured, saved.Channel)
 	if found && ch.CompatibleRuntimeHeld() {
-		if card.Channel != "" || obj.Channel != "" {
+		if req.Card.Channel != "" || req.Objective.Channel != "" {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, true, r.holdCompatibleCard(ctx, db, card, obj, func(tx context.Context) (bool, error) {
-				current, ok, err := savedLaunchRoute(tx, db, card.ID)
+				current, ok, err := savedLaunchRoute(tx, db, req)
 				if err != nil || !ok || current != saved {
 					return false, err
 				}
@@ -140,33 +214,12 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if _, inSet := channelByID(channels, saved.Channel); !inSet {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
-	req := r.attachQuotaPolicy(reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now())))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
-	modelName := saved.Model
-	if modelName == "" && card.Model != "" {
-		modelName = card.Model
-	}
-	if modelName == "" && len(ch.Models) > 0 {
-		modelName = pinnedAutomaticModel([]model.Channel{ch}, ch.ID, "", req.SubscriptionPolicy)
-		if modelName == "" {
-			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
-		}
-	}
-	if modelName != "" && req.SubscriptionPolicy.ManualOnly(route.SubscriptionModelName(modelName, ch.ID)) &&
-		!(card.ManualModel != "" && card.Model == modelName) {
+	rt, usable := savedRouteTarget(req, ch, saved)
+	if !usable {
 		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
-	rt := model.Route{Channel: ch.ID, Model: modelName}
-	if !route.PinnedRequirementsMet(req, rt.Model) {
-		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
-	}
-	if conflict := route.ReviewAuthorConflict(req, ch, modelName); conflict != "" {
-		_, pinModel := route.EffectivePin(req)
-		if req.ReviewRouting.Mode == route.RequireDifferent || conflict == route.ReasonAuthorModel && pinModel == "" {
-			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
-		}
-	}
-	if r.poolPolicy(ctx, channels).PoolBlocked(rt.Channel, rt.Model) {
+	if req.SubscriptionPolicy.PoolBlocked(rt.Channel, rt.Model) {
 		chosen, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 		reason.Filtered = append(reason.Filtered, poolRefusal(rt.Channel, rt.Model).Filtered...)
 		if errors.Is(err, route.ErrNoCandidate) {
@@ -190,27 +243,13 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 			return chosen, reason, rel, settled, err
 		}
 	}
-	pinChannel, pinModel := route.EffectivePin(req)
-	pinned := pinModel != "" && routeMatchesPin(rt, pinChannel, pinModel)
 	balancePolicy, _, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
 	if err != nil {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
-	balanceRequired := balanceAdmissionOn(balancePolicy) && !balanceManualPin(ctx, db, card, rt, pinned)
-	tier := effectiveRequestTier(card, classified)
-	if card.Kind == model.KindReview || !pinned || balanceRequired {
-		actual := automaticCandidateTier(ctx, req, ch, rt)
-		if card.Kind == model.KindReview && actual == model.TierNone {
-			// A retained review can be more than one tier above its request.
-			actual = positionedPinTier(req, rt.Model)
-		}
-		if actual != model.TierNone {
-			tier = actual
-		} else if balanceRequired && balancePolicy.BalancePoolID(ch, rt.Model) != "" &&
-			(len(balancePolicy.Balance.EligibleKinds) == 0 || slices.Contains(balancePolicy.Balance.EligibleKinds, string(card.Kind))) {
-			// Reselect managed retries whose actual tier can no longer be established.
-			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
-		}
+	tier, pinned, balanceRequired := savedRouteTier(ctx, db, req, ch, rt, balancePolicy)
+	if tier == model.TierNone {
+		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
 	if balanceRequired && balanceCardEligible(balancePolicy, card, tier) {
 		if why := balanceCandidateRefusal(balancePolicy, ch, rt.Model, tier, r.now()); why != "" {
@@ -227,7 +266,12 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 			return chosen, reason, rel, settled, err
 		}
 	}
+	profile := req.Profile.Record(card.Kind, req.Now)
+	if profile != nil && profile.FallbackReason == "" {
+		profile.FallbackReason = "explicit_pin"
+	}
 	return rt, model.RouteReason{
+		Profile:     profile,
 		PinSelected: &pinned,
 		Candidates: []model.RouteCandidate{{
 			Channel: rt.Channel, Model: rt.Model, Family: ch.Family, Tier: tier,
@@ -303,7 +347,8 @@ func channelByID(channels []model.Channel, id string) (model.Channel, bool) {
 
 // savedLaunchRoute is the latest launch_failed route since the last start
 // that got past launch. An event with no channel does not count.
-func savedLaunchRoute(ctx context.Context, db *store.Store, cardID string) (model.Route, bool, error) {
+func savedLaunchRoute(ctx context.Context, db *store.Store, req route.Request) (model.Route, bool, error) {
+	cardID := req.Card.ID
 	attempts, err := db.ListAttempts(ctx, cardID)
 	if err != nil {
 		return model.Route{}, false, err
@@ -323,8 +368,12 @@ func savedLaunchRoute(ctx context.Context, db *store.Store, cardID string) (mode
 	if err != nil {
 		return model.Route{}, false, err
 	}
-	var found model.Route
-	ok := false
+	type failure struct {
+		model.Route
+		Attempt string `json:"attempt"`
+		Step    string `json:"step"`
+	}
+	var found failure
 	for _, ev := range events {
 		if ev.Type != model.EventLaunchFailed {
 			continue
@@ -332,17 +381,29 @@ func savedLaunchRoute(ctx context.Context, db *store.Store, cardID string) (mode
 		if !success.IsZero() && !ev.TS.After(success) {
 			continue
 		}
-		var payload struct {
-			Channel string `json:"channel"`
-			Model   string `json:"model"`
-		}
+		var payload failure
 		if json.Unmarshal(ev.Data, &payload) != nil || payload.Channel == "" {
 			continue
 		}
-		found = model.Route{Channel: payload.Channel, Model: payload.Model}
-		ok = true
+		found = payload
 	}
-	return found, ok, nil
+	if found.Channel == "" || req.AvoidChannels[found.Channel] {
+		return model.Route{}, false, nil
+	}
+	// A failed profile launch may have bypassed normal positioning. Match
+	// the event to its own attempt, never an older failure on the same route.
+	// Worktree preparation can fail before there is an attempt to consult.
+	recheck := found.Attempt == "" && found.Step != ""
+	for _, a := range attempts {
+		if a.ID == found.Attempt && a.Outcome == model.OutcomeLaunchFailed && a.Route == found.Route {
+			recheck = a.RouteReason.Profile != nil && a.RouteReason.Profile.Applied
+			break
+		}
+	}
+	if recheck && retryNeedsSelection(ctx, req, found.Route) {
+		return model.Route{}, false, nil
+	}
+	return found.Route, true, nil
 }
 
 func (r *Runner) writeRouteDropped(ctx context.Context, db *store.Store, cardID string, saved model.Route, why, health string) error {
@@ -371,6 +432,149 @@ func (r *Runner) writeRouteDropped(ctx context.Context, db *store.Store, cardID 
 	})
 }
 
+// Check membership, not the winner. A replayable target may still borrow
+// a tier, but a single-channel probe cannot tell if borrowing is needed.
+func retryNeedsSelection(ctx context.Context, req route.Request, rt model.Route) bool {
+	// Leave missing and unhealthy carriers to the ordinary drop/release
+	// path, even when they would also fail the review floor.
+	if ch, ok := channelByID(req.Channels, rt.Channel); !ok || ch.HealthBlocksModel(rt.Model) {
+		return false
+	}
+	if req.Card.Kind == model.KindReview {
+		return savedReviewNeedsSelection(req, rt)
+	}
+	if channel, name := route.EffectivePin(req); channel != "" || name != "" {
+		return false
+	}
+	req.Profile, req.InUse, req.Quota, req.SubscriptionPolicy = nil, nil, nil, nil
+	req.UnknownQuota = ""
+	_, why, err := route.Select(ctx, req)
+	return err != nil || !slices.ContainsFunc(why.Candidates, func(c model.RouteCandidate) bool {
+		return c.Channel == rt.Channel && c.Model == rt.Model
+	})
+}
+
+func (r *Runner) retryRequest(ctx context.Context, db *store.Store, req route.Request) (route.Request, error) {
+	req, err := r.launchPolicy(ctx, db, req)
+	if err != nil {
+		return req, err
+	}
+	err = prepareProfileRetry(ctx, db, &req, nil)
+	return req, err
+}
+
+// DevStep can copy the attempted channel without writing retry_backoff.
+// Channel-only user pins can have a nil PinSelected, so check the original
+// dispatch constraints as well.
+func automaticRetryAttempt(a model.Attempt) bool {
+	why := a.RouteReason
+	if a.EndedAt.IsZero() || why.PinSelected != nil && *why.PinSelected {
+		return false
+	}
+	if d := why.Dispatch; d != nil && (d.Channel != "" || d.Model != "") {
+		return false
+	}
+	switch a.Outcome {
+	case model.OutcomeTestsFailed, model.OutcomeBudgetLimited, model.OutcomeQuotaHit, model.OutcomeLaunchFailed,
+		model.OutcomeTransport, model.OutcomeTimeout:
+		return true
+	case model.OutcomePassed:
+		return why.Dispatch != nil
+	}
+	return false
+}
+
+// A launch failure or a pass followed by rework leaves the previous
+// DevStep suggestion in place. Never trace through a user-pinned dispatch.
+func keepsRetryChannel(a model.Attempt) bool {
+	return (a.Outcome == model.OutcomePassed || a.Outcome == model.OutcomeLaunchFailed) &&
+		a.RouteReason.Dispatch != nil && automaticRetryAttempt(a)
+}
+
+// Recheck automatic profile targets, including when the preference changed
+// or expired. Other automatic review retries must still meet the floor.
+func prepareProfileRetry(ctx context.Context, db *store.Store, req *route.Request, events []model.Event) error {
+	card := req.Card
+	if card.Channel == "" || db == nil || card.StrictComparison() || hasManualCardPin(card) {
+		return nil
+	}
+	var err error
+	if events == nil {
+		events, err = db.ListEvents(ctx, "card:"+card.ID)
+		if err != nil {
+			return err
+		}
+	}
+	if _, approved := route.RecoveryPin(card, events); approved {
+		return nil
+	}
+	internal := internalPoolPin(card, events)
+	if card.Model != "" && (!internal || route.CardAutomaticModel(card, events) != card.Model) {
+		return nil
+	}
+	reselect := false
+	name := card.Model
+	attempts, err := db.ListAttempts(ctx, card.ID)
+	if err != nil {
+		return err
+	}
+	last, ok := latestRetrySource(attempts, card.ID, "")
+	carried := ok && keepsRetryChannel(last)
+	if carried {
+		// A complete pair was already verified against auto_route above.
+		// The preceding attempt may have run on the failed channel.
+		if name != "" {
+			reselect = true
+		} else {
+			// A launch failure alone cannot have written a channel-only
+			// suggestion. An operator may have set it since the failure.
+			last, ok = latestRetrySource(slices.DeleteFunc(attempts, keepsRetryChannel), card.ID, "")
+		}
+	}
+	switched := route.LatestAutoSelection(events, card.ID)
+	source := card
+	if ok && last.Route.Channel == card.Channel && (name == "" || name == last.Route.Model) {
+		// Check the actual model, never a stronger sibling on the channel.
+		name = last.Route.Model
+		if automaticRetryAttempt(last) {
+			internal = true
+			reselect = carried || last.RouteReason.Profile != nil && last.RouteReason.Profile.Applied
+			if card.Model == "" && last.RouteReason.Dispatch != nil && switched.Channel != "" {
+				// A same-channel retry records the actual dispatch, which
+				// may differ from the suggestion that began this failure chain.
+				source.Channel = switched.Channel
+			}
+		}
+	}
+	if !internal {
+		return nil
+	}
+	// DevStep's target is a suggestion. A new preference need not match it.
+	// Exclude earlier failures before resolving the objective pin, so clearing
+	// the suggestion cannot restore the carrier that caused the switch.
+	auto := *req
+	auto.Card.Channel, auto.Card.Model = "", ""
+	if switched.Channel != "" {
+		auto.AvoidChannels, _, err = loop.AutomaticFallbackExclusions(ctx, db, source)
+		if err != nil {
+			return err
+		}
+		delete(auto.AvoidChannels, source.Channel)
+		if source.Channel != card.Channel && len(auto.AvoidChannels) > 0 {
+			reselect = true
+		}
+		if auto.AvoidChannels[auto.Objective.Channel] {
+			auto.Objective.Channel, auto.Objective.Model = "", ""
+		}
+	}
+	target := model.Route{Channel: card.Channel, Model: name}
+	if reselect || profileSelectsRetry(auto) || name != "" && !route.PinnedRequirementsMet(auto, name) ||
+		(card.Model != "" || card.Kind == model.KindReview) && retryNeedsSelection(ctx, auto, target) {
+		*req = auto
+	}
+	return nil
+}
+
 // chooseHeldReviewRoute enforces the original constraints before invoking the ordinary selector.
 func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
 	if r != nil && !r.balanceOccReady && db != nil {
@@ -394,11 +598,21 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 	if originalModel != "" {
 		probe.Model = originalModel
 	}
-	if len(route.ExplicitCompatibleHold(launchRequest(probe, obj, channels, pos, inUse, quotas, classified, r.now()))) != 0 {
+	req, err := r.launchPolicy(ctx, db, launchRequest(probe, obj, channels, pos, inUse, quotas, classified, r.now()))
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	if len(route.ExplicitCompatibleHold(req)) != 0 {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, true, r.holdExplicitCompatibleCard(ctx, db, card, obj, probe)
 	}
+	if originalChannel == "" && originalModel == "" {
+		if err := prepareProfileRetry(ctx, db, &req, nil); err != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+		}
+		probe = req.Card
+	}
 	objectivePin := probe.Channel == "" && probe.Model == ""
-	probe.Channel, probe.Model = route.EffectivePin(reviewRequest(ctx, launchRequest(probe, obj, channels, pos, inUse, quotas, classified, r.now())))
+	probe.Channel, probe.Model = route.EffectivePin(req)
 	objectiveModelPinned := objectivePin && probe.Model != ""
 
 	routed := channels
@@ -450,7 +664,8 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 	}
 
-	req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now()))))
+	req.Card, req.Channels = probe, routed
+	req = attachAttemptIndex(ctx, db, card.ID, req)
 	req.Objective.Channel, req.Objective.Model = "", ""
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	policy, bypass, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
@@ -574,15 +789,35 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 	}
 	rt, reason, err := chooseRoute(ctx, req)
 	if errors.Is(err, route.ErrNoCandidate) && card.Tier == model.TierT3 {
-		// The ordinary selector borrows one tier. A held review can also use T1.
+		// Only the baseline gets a second borrow. The profile was already
+		// evaluated against T3, including any T3-only reserve or pool limit.
+		// A refused model may itself be positioned for ordinary T1 review.
+		var refused model.Route
+		if profileSelectsRetry(req) {
+			refused = req.Profile.Kinds[card.Kind]
+		}
+		refusedModel := func(name string) bool {
+			return name == refused.Model || route.SubscriptionModelName(name, refused.Channel) == refused.Model
+		}
+		if ch, ok := channelByID(req.Channels, refused.Channel); ok && refused.Channel != "" {
+			models := slices.DeleteFunc(slices.Clone(ch.Models), refusedModel)
+			req.Channels = replaceChannelModels(req.Channels, ch.ID, models)
+		}
+		req.Profile = nil
 		req.Card.Tier = model.TierT1
 		next, nextReason, nextErr := chooseRoute(ctx, req)
 		if !errors.Is(nextErr, route.ErrNoCandidate) || subscriptionRefusal(reason, card, req.Classified) == nil {
-			if nextErr != nil && len(reason.Filtered) > 0 {
-				for _, item := range reason.Filtered {
-					if !slices.Contains(nextReason.Filtered, item) {
-						nextReason.Filtered = append(nextReason.Filtered, item)
-					}
+			nextReason.Profile = reason.Profile
+			if nextErr == nil && nextReason.PinSelected == nil {
+				nextReason.RequestedTier, nextReason.ActualTier = card.Tier, model.TierT1
+				nextReason.BorrowReason = "tier_unavailable"
+			}
+			for _, item := range reason.Filtered {
+				if nextErr == nil && (item.Channel != refused.Channel || !refusedModel(item.Model)) {
+					continue
+				}
+				if !slices.Contains(nextReason.Filtered, item) {
+					nextReason.Filtered = append(nextReason.Filtered, item)
 				}
 			}
 			rt, reason, err = next, nextReason, nextErr
@@ -590,11 +825,12 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 	}
 	if err == nil {
 		recordPinnedCandidateTier(req, rt, &reason)
-	}
-	if err == nil && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
-		(card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||
-		!loop.ReviewFloorMet(req.Channels, req.Positioning, rt.Channel, rt.Model, card.Tier)) {
-		err = route.ErrNoCandidate
+		profileApplied := reason.Profile != nil && reason.Profile.Applied
+		if (card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||
+			!profileApplied && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
+				!loop.ReviewFloorMet(req.Channels, req.Positioning, rt.Channel, rt.Model, card.Tier)) {
+			err = route.ErrNoCandidate
+		}
 	}
 	return rt, reason, err
 }
@@ -709,22 +945,32 @@ func (r *Runner) chooseRouteWithModelPinRecheck(ctx context.Context, req *route.
 // Any other card whose stored pin cannot be launched is routed without that pin,
 // or marked needs_input with one question when no candidate remains.
 func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
+	req, err := r.retryRequest(ctx, db, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	return r.choosePreparedRoute(ctx, db, card, obj, req)
+}
+
+func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, req route.Request) (model.Route, model.RouteReason, pinRelease, bool, error) {
+	channels, pos, inUse, quotas, classified := req.Channels, req.Positioning, req.InUse, req.Quota, req.Classified
 	if r != nil && !r.balanceOccReady && db != nil {
 		if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	probe, probeObj := card, obj
+	probe, probeObj := req.Card, req.Objective
 	routed := channels
 	var rel pinRelease
+	var err error
 	if card.Kind != model.KindBacklog {
-		var err error
-		probe, probeObj, routed, rel, err = releaseUnusablePin(ctx, r.now(), card, obj, channels, quotas)
+		probe, probeObj, routed, rel, err = releaseUnusablePin(ctx, r.now(), probe, probeObj, channels, quotas)
 		if err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now()))))
+	req.Card, req.Objective, req.Channels = probe, probeObj, routed
+	req = attachAttemptIndex(ctx, db, card.ID, req)
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	policy, bypass, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
 	if err != nil {
@@ -786,7 +1032,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	if !spikeChannelPin && len(poolFiltered) == 0 && !rel.released && card.Channel != "" && card.Model == "" && req.SubscriptionPolicy != nil {
+	if !spikeChannelPin && len(poolFiltered) == 0 && !rel.released && probe.Channel != "" && probe.Model == "" && req.SubscriptionPolicy != nil {
 		if ch, found := channelByID(routed, card.Channel); found && len(ch.Models) > 0 &&
 			slices.ContainsFunc(req.SubscriptionPolicy.RuleHits[ch.ID][route.SubscriptionModelName(ch.Models[0], ch.ID)], func(h model.SubscriptionRuleHit) bool {
 				return h.Mode == "on" && h.Action == route.RuleExclude
@@ -937,7 +1183,11 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			probeObj.Channel, probeObj.Model = "", ""
 		}
 		var err2 error
-		req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))))
+		req, err := r.launchPolicy(ctx, db, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))
+		if err != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+		}
+		req = attachAttemptIndex(ctx, db, card.ID, req)
 		req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 		if bypass {
 			cloned, _, bypassErr := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
@@ -982,6 +1232,7 @@ func automaticCandidateTier(ctx context.Context, req route.Request, ch model.Cha
 	}
 	req.Channels = []model.Channel{ch}
 	req.InUse, req.Quota, req.SubscriptionPolicy = nil, nil, nil
+	req.Profile = nil
 	req.UnknownQuota = ""
 	_, proof, err := route.Select(ctx, req)
 	if err != nil {
@@ -1093,14 +1344,26 @@ func replaceChannelModels(channels []model.Channel, channelID string, models []s
 	return out
 }
 
-func (r *Runner) attachQuotaPolicy(req route.Request) route.Request {
+func profileSelectsRetry(req route.Request) bool {
+	if req.Profile.Status(req.Now) != "active" {
+		return false
+	}
+	pref := req.Profile.Kinds[req.Card.Kind]
+	channel, name := route.EffectivePin(req)
+	return pref.Channel != "" && pref.Model != "" && channel == "" && name == ""
+}
+
+func (r *Runner) launchPolicy(ctx context.Context, db *store.Store, req route.Request) (route.Request, error) {
+	req = reviewRequest(ctx, req)
 	if r == nil || r.Home == "" {
-		return req
+		return req, nil
 	}
 	cfg := loop.LoadConfig(r.Home)
 	req.UnknownQuota = cfg.UnknownQuota
 	req.ChannelBilling = cfg.ChannelBilling
-	return req
+	profile, err := cfg.EffectiveProfile(ctx, db, cmp.Or(req.Card.Objective, req.Objective.ID))
+	req.Profile = profile
+	return req, err
 }
 
 func launchRequest(card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier, now time.Time) route.Request {

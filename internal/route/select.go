@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,10 +31,17 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrCompatibleRuntimeHeld
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
+		profile := req.Profile.Record(req.Card.Kind, now)
+		if profile != nil && profile.FallbackReason == "" {
+			profile.FallbackReason = "explicit_pin"
+		}
 		if manualCardPin(req) {
-			return selectManualCardPin(ctx, req, channelID, modelName, tier)
+			rt, reason, err := selectManualCardPin(ctx, req, channelID, modelName, tier)
+			reason.Profile = profile
+			return rt, reason, err
 		}
 		reason := emptyReason()
+		reason.Profile = profile
 		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
 		choosePinnedModel := modelName == "" && (strictReview || needsExec(req.Card))
 		if req.CheckPinnedPool && !choosePinnedModel {
@@ -63,7 +71,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			if len(reason.Filtered) != 0 {
 				return model.Route{}, reason, ErrNoCandidate
 			}
-			return model.Route{}, emptyReason(), err
+			return model.Route{}, reason, err
 		}
 		if chosen != "" && manualOnlyBlocked(req, chosen) {
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonManualOnly})
@@ -119,6 +127,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		pinned := true
 		return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
+			Profile:           profile,
 			PinSelected:       &pinned,
 			Candidates:        []model.RouteCandidate{cand},
 			Filtered:          reason.Filtered,
@@ -130,7 +139,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
 	kept, filtered := rankTier(ctx, req, tier, now, &sub, false)
 	borrowReason := ""
-	if len(kept) == 0 || allSameFamily(kept) {
+	if len(kept) == 0 || (req.ReviewRouting.AuthorModel == "" && allSameFamily(kept)) {
 		// Also retain the legacy family-only borrow when the author model is unknown.
 		if next, ok := upOne(tier); ok && (req.Card.Kind != model.KindResearch || next != model.TierT1) {
 			more, extra := rankTier(ctx, req, next, now, &sub, true)
@@ -151,23 +160,32 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 
 	reason := emptyReason()
 	reason.Filtered = filtered
-	reason.Subscription = sub.evidence
-	reason.SubscriptionRules = sub.ruleEvidence
 	if reason.Filtered == nil {
 		reason.Filtered = []model.FilteredCandidate{}
+	}
+	var balanceErr error
+	if len(kept) > 0 {
+		kept = sub.order(kept, &reason)
+		kept, balanceErr = applyBalance(req, kept, &reason, now)
+	}
+	if len(kept) > 0 {
+		reason.BorrowReason = borrowReason
+	}
+	kept = applyProfile(ctx, req, tier, kept, &reason, now, &sub)
+	reason.Subscription = sub.evidence
+	reason.SubscriptionRules = sub.ruleEvidence
+	if reason.Profile != nil && reason.Profile.Applied && len(kept) > 0 {
+		balanceErr = nil
+	}
+	if balanceErr != nil {
+		return model.Route{}, reason, balanceErr
 	}
 	if len(kept) == 0 {
 		return model.Route{}, reason, ErrNoCandidate
 	}
-	kept = sub.order(kept, &reason)
-	kept, balanceErr := applyBalance(req, kept, &reason, now)
-	if balanceErr != nil {
-		return model.Route{}, reason, balanceErr
-	}
-	if kept[0].tier != tier && borrowReason != "" {
+	if kept[0].tier != tier {
 		reason.RequestedTier = tier
 		reason.ActualTier = kept[0].tier
-		reason.BorrowReason = borrowReason
 	}
 	for _, item := range kept {
 		reason.Candidates = append(reason.Candidates, model.RouteCandidate{
@@ -186,6 +204,150 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	}
 	win := kept[0]
 	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
+}
+
+func applyProfile(ctx context.Context, req Request, requestedTier model.Tier, kept []ranked, reason *model.RouteReason, now time.Time, sub *subscriptionSelection) []ranked {
+	p := req.Profile.Record(req.Card.Kind, now)
+	reason.Profile = p
+	if p == nil || p.FallbackReason != "" {
+		return kept
+	}
+	i := slices.IndexFunc(kept, func(item ranked) bool {
+		return item.ch.ID == p.Preferred.Channel &&
+			(item.modelName == p.Preferred.Model || routeSurface(item.modelName, item.ch.ID) == p.Preferred.Model)
+	})
+	var item ranked
+	if i >= 0 {
+		item = kept[i]
+	} else {
+		var ok bool
+		item, p.FallbackReason, ok = buildProfileCandidate(ctx, req, p.Preferred, requestedTier, now, sub, kept)
+		if !ok {
+			if item.modelName != "" {
+				f := model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: p.FallbackReason}
+				if !slices.Contains(reason.Filtered, f) {
+					reason.Filtered = append(reason.Filtered, f)
+				}
+			}
+			return kept
+		}
+	}
+	// A borrowed winner may have skipped balance on its own tier even
+	// though the requested tier requires admission.
+	if i != 0 || item.tier != requestedTier {
+		p.FallbackReason = profileBalanceRefusal(req, item, requestedTier, reason, now)
+	}
+	if p.FallbackReason != "" {
+		if i < 0 {
+			return kept
+		}
+		kept = slices.Delete(kept, i, i+1)
+		if i == 0 {
+			rec := reason.Balance
+			if len(kept) == 0 {
+				reason.BorrowReason = ""
+				rec.Chosen = ""
+				clearChosenBottleneck(rec)
+			} else {
+				alignChosenToRoute(req, balancePolicy(req), rec, kept, kept[0], now)
+			}
+		}
+		return kept
+	}
+	p.Applied = true
+	reason.Filtered = slices.DeleteFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
+		return f.Channel == item.ch.ID && f.Model == item.modelName
+	})
+	if i < 0 {
+		// The profile supplied this route independently of the baseline borrow.
+		reason.BorrowReason = ""
+		return slices.Insert(kept, 0, item)
+	}
+	copy(kept[1:i+1], kept[:i])
+	kept[0] = item
+	return kept
+}
+
+// A profile can choose outside normal positioning, but it is still automatic.
+// Return the catalog identity on refusal so the caller can record the filter.
+func buildProfileCandidate(ctx context.Context, req Request, preferred model.Route, requestedTier model.Tier, now time.Time, sub *subscriptionSelection, kept []ranked) (ranked, string, bool) {
+	var c cand
+	for _, ch := range req.Channels {
+		if ch.ID != preferred.Channel {
+			continue
+		}
+		for _, name := range ch.Models {
+			if name == preferred.Model || routeSurface(name, ch.ID) == preferred.Model {
+				c.ch, c.modelName = ch, name
+				break
+			}
+		}
+		break
+	}
+	if c.modelName == "" {
+		return ranked{}, "not_eligible", false
+	}
+	if manualOnlyBlocked(req, routeSurface(c.modelName, c.ch.ID)) {
+		return ranked{cand: c}, ReasonManualOnly, false
+	}
+	if c.ch.CompatibleRuntimeHeld() {
+		return ranked{cand: c}, ReasonCompatibleRuntime, false
+	}
+	capsOK := hasCardCaps(nil, req.Card)
+	for _, row := range req.Positioning {
+		if row.Model != c.modelName {
+			continue
+		}
+		capsOK = capsOK || hasCardCaps(row.Capabilities, req.Card)
+		if c.family == "" {
+			c.family = row.Family
+		}
+	}
+	if !capsOK {
+		return ranked{cand: c}, ReasonCapability, false
+	}
+	if c.family == "" {
+		c.family = c.ch.Family
+	}
+	c.authorConflict = reviewAuthorReason(req, c.ch, c.modelName, c.family)
+	rejectConflict := reviewConflictFilter(req.ReviewRouting.Mode, kept)
+	if rejectConflict(c.authorConflict) {
+		return ranked{cand: c}, c.authorConflict, false
+	}
+	c.tier = profileCandidateTier(req.Positioning, c.ch, c.modelName, requestedTier)
+	item, why := rankCandidate(ctx, req, c, now, sub)
+	return item, why, why == ""
+}
+
+func profileCandidateTier(rows []model.Positioning, ch model.Channel, name string, requested model.Tier) model.Tier {
+	var stronger, weaker model.Tier
+	for _, row := range rows {
+		if row.Model != name {
+			continue
+		}
+		for _, tier := range row.Tiers {
+			switch {
+			case tier == requested:
+				return tier
+			case tier.Rank() > requested.Rank():
+				if stronger == model.TierNone || tier.Rank() < stronger.Rank() {
+					stronger = tier
+				}
+			case tier.Rank() > weaker.Rank():
+				weaker = tier
+			}
+		}
+	}
+	if stronger != model.TierNone {
+		return stronger
+	}
+	if weaker != model.TierNone {
+		return weaker
+	}
+	if ch.Tier.Rank() > 0 {
+		return ch.Tier
+	}
+	return requested
 }
 
 func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
@@ -246,66 +408,63 @@ type ranked struct {
 // rankTier filters one tier and preserves the baseline order. Borrow looks at this
 // result, so a tier full of unusable candidates does not count as available.
 func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, sub *subscriptionSelection, borrowed bool) ([]ranked, []model.FilteredCandidate) {
-	cands, filtered := collect(ctx, req, tier)
+	cands, filtered := collect(req, tier)
 	kept := make([]ranked, 0, len(cands))
 	for _, c := range cands {
 		if borrowed && req.SubscriptionPolicy != nil && req.SubscriptionPolicy.ProtectedChannels[c.ch.ID] {
 			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: ReasonProtectedTier})
 			continue
 		}
-		subRank := sub.evaluate(c.ch, now)
-		subRank.ruleAction = sub.evaluateRules(c.ch, c.modelName)
-		if req.SubscriptionPolicy.PoolBlocked(c.ch.ID, c.modelName) {
-			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: ReasonExhaustionPool})
+		item, why := rankCandidate(ctx, req, c, now, sub)
+		if why != "" {
+			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: why})
 			continue
-		}
-		if reason := rejectReason(c, req, now, subRank.blocked || subRank.ruleAction == RuleExclude); reason != "" {
-			filtered = append(filtered, model.FilteredCandidate{Channel: c.ch.ID, Model: c.modelName, Reason: reason})
-			continue
-		}
-		item := ranked{cand: c, subscriptionRank: subRank}
-		if c.known {
-			item.demoted = overUsed(c.est, 90)
-			item.pace = paceOf(c.est.Ratio, c.est.Reset, now)
 		}
 		kept = append(kept, item)
 	}
-	cross := kept[:0:0]
-	var same []ranked
+	rejectConflict := reviewConflictFilter(req.ReviewRouting.Mode, kept)
+	eligible := kept[:0]
 	for _, item := range kept {
-		if item.authorConflict != "" {
-			same = append(same, item)
-		} else {
-			cross = append(cross, item)
-		}
-	}
-	if len(cross) > 0 || req.ReviewRouting.Mode == RequireDifferent {
-		for _, item := range same {
+		if rejectConflict(item.authorConflict) {
 			filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: item.authorConflict})
+			continue
 		}
-		kept = cross
+		eligible = append(eligible, item)
 	}
-	if len(cross) > 0 && req.ReviewRouting.AuthorModel != "" &&
-		req.ReviewRouting.Mode != AllowSame && req.ReviewRouting.Mode != RequireDifferent {
-		if family := authorFamily(req); req.Card.Kind == model.KindReview && family != "" {
-			var otherFamily []ranked
-			for _, item := range kept {
-				if item.family != family {
-					otherFamily = append(otherFamily, item)
-				}
-			}
-			if len(otherFamily) > 0 {
-				for _, item := range kept {
-					if item.family == family {
-						filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: ReasonFamily})
-					}
-				}
-				kept = otherFamily
-			}
-		}
-	}
+	kept = eligible
 	sortRanked(kept, false, false)
 	return kept, filtered
+}
+
+func rankCandidate(ctx context.Context, req Request, c cand, now time.Time, sub *subscriptionSelection) (ranked, string) {
+	subRank := sub.evaluate(c.ch, now)
+	subRank.ruleAction = sub.evaluateRules(c.ch, c.modelName)
+	if req.SubscriptionPolicy.PoolBlocked(c.ch.ID, c.modelName) {
+		return ranked{cand: c}, ReasonExhaustionPool
+	}
+	c.est, c.known = fetchEst(ctx, req.Quota, c.ch.ID)
+	if why := rejectReason(c, req, now, subRank.blocked || subRank.ruleAction == RuleExclude); why != "" {
+		return ranked{cand: c}, why
+	}
+	item := ranked{cand: c, subscriptionRank: subRank}
+	if c.known {
+		item.demoted = overUsed(c.est, 90)
+		item.pace = paceOf(c.est.Ratio, c.est.Reset, now)
+	}
+	return item, ""
+}
+
+// Prefer another family, then a different model in the same family,
+// then the author. Strict reviews only admit the first group.
+func reviewConflictFilter(mode ReviewModelMode, kept []ranked) func(string) bool {
+	hasCross, hasPeer := false, false
+	for _, item := range kept {
+		hasCross = hasCross || item.authorConflict == ""
+		hasPeer = hasPeer || item.authorConflict == ReasonFamily
+	}
+	return func(conflict string) bool {
+		return conflict != "" && (mode == RequireDifferent || hasCross || hasPeer && conflict == ReasonAuthorModel)
+	}
 }
 
 func sortRanked(kept []ranked, soft, boost bool) {
@@ -645,7 +804,7 @@ func authorFamily(req Request) string {
 	return req.Card.AuthorFamily
 }
 
-func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model.FilteredCandidate) {
+func collect(req Request, tier model.Tier) ([]cand, []model.FilteredCandidate) {
 	var cands []cand
 	var filtered []model.FilteredCandidate
 	for _, row := range req.Positioning {
@@ -674,9 +833,8 @@ func collect(ctx context.Context, req Request, tier model.Tier) ([]cand, []model
 			if fam == "" {
 				fam = ch.Family
 			}
-			est, known := fetchEst(ctx, req.Quota, ch.ID)
 			cands = append(cands, cand{
-				ch: ch, modelName: row.Model, family: fam, tier: tier, pref: row.Preference, est: est, known: known,
+				ch: ch, modelName: row.Model, family: fam, tier: tier, pref: row.Preference,
 				authorConflict: reviewAuthorReason(req, ch, row.Model, fam),
 			})
 		}

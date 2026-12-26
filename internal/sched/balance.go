@@ -741,6 +741,12 @@ func skipBalanceAdmission(ctx context.Context, db *store.Store, policy *route.Su
 	if policy == nil || policy.Balance == nil {
 		return true
 	}
+	if reason.Profile != nil && reason.Profile.Applied {
+		// Match profileBalanceRefusal. A cross-tier route records the request
+		// after any review floor has been applied. Otherwise both tiers coincide.
+		return !balanceCardEligible(policy, card, reason.RequestedTier) &&
+			!balanceCardEligible(policy, card, effectiveBalanceTier(card, rt, reason, model.SingleShot{}))
+	}
 	pinSelected := reason.PinSelected != nil && *reason.PinSelected
 	if balanceManualPin(ctx, db, card, rt, pinSelected) {
 		return true

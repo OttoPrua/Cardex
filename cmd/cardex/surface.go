@@ -1080,12 +1080,13 @@ func channelCheck(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	return 0
 }
 
-const routeGroupUsage = `route — inspect recorded and hypothetical routes
-purpose: explain, simulate, and summarize subscription routing without writing to the store
+const routeGroupUsage = `route — inspect routes and manage dispatch profiles
+purpose: explain and simulate routing or switch the global dispatch profile in config.json
 
 parameters:
   explain <card> --json
   simulate <card> [--policy current|soft|full|balanced] [--json]
+  profile show [--json] | set <name> | clear
   shadow-report [--since 7d] [--compare <from>..<to>] [--json]
   shadow        alias of shadow-report
 `
@@ -1095,6 +1096,8 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 		return 0
 	}
 	switch args[0] {
+	case "profile":
+		return routeProfile(home, asJSON, args[1:], stdout, stderr)
 	case "simulate":
 		return routeSimulate(home, asJSON, args[1:], stdout, stderr)
 	case "shadow-report", "shadow":
@@ -1136,11 +1139,51 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	return code
 }
 
+func routeProfile(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	const usage = "route profile show [--json] | set <name> | clear\n"
+	if groupHelp(stdout, args, usage) {
+		return 0
+	}
+	name := ""
+	switch {
+	case len(args) == 2 && args[0] == "set" && strings.TrimSpace(args[1]) != "":
+		name = strings.TrimSpace(args[1])
+	case len(args) == 1 && (args[0] == "show" || args[0] == "clear"):
+	default:
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	dir, err := resolveHome(home)
+	if err == nil && args[0] != "show" {
+		err = loop.SetActiveProfile(dir, name)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	cfg := loop.LoadConfig(dir)
+	status := cfg.DispatchProfile(cfg.ActiveProfile).Status(time.Now())
+	if cfg.DispatchProfiles == nil {
+		cfg.DispatchProfiles = map[string]loop.DispatchProfileConfig{}
+	}
+	if asJSON {
+		return writeJSON(stdout, map[string]any{
+			"active_profile": cfg.ActiveProfile, "status": status, "dispatch_profiles": cfg.DispatchProfiles,
+		})
+	}
+	fmt.Fprintf(stdout, "active_profile=%s status=%s\n", cfg.ActiveProfile, status)
+	if args[0] == "show" {
+		return writeJSON(stdout, cfg.DispatchProfiles)
+	}
+	return 0
+}
+
 type routeExplanation struct {
 	model.RouteReason
 	Comparison          *model.ComparisonResult                      `json:"comparison_result,omitempty"`
 	Metering            *apiusage.View                               `json:"api_metering,omitempty"`
 	Current             []quota.SubscriptionStatus                   `json:"current_subscription,omitempty"`
+	CurrentProfile      *model.ProfileRouteRecord                    `json:"current_profile,omitempty"`
 	RedlineMode         string                                       `json:"subscription_redline_mode,omitempty"`
 	CurrentRuleHits     []model.SubscriptionRuleHit                  `json:"current_subscription_rule_hits,omitempty"`
 	CurrentPoolRefusals []model.FilteredCandidate                    `json:"current_pool_refusals,omitempty"`
@@ -1199,6 +1242,11 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 	if simErr == nil {
 		out.CurrentPoolRefusals = simulation.PoolRefusals
 		if simulation.Current != nil {
+			if len(attempts) == 0 {
+				out.Profile = simulation.Current.Reason.Profile
+			} else {
+				out.CurrentProfile = simulation.Current.Reason.Profile
+			}
 			out.CurrentRuleHits = simulation.Current.Reason.SubscriptionRules
 			for _, f := range simulation.Current.Reason.Filtered {
 				if f.Reason == route.ReasonExhaustionPool && !slices.Contains(out.CurrentPoolRefusals, f) {

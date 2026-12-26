@@ -78,18 +78,34 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		return out, err
 	}
 	req := reviewRequest(ctx, routingRequest(card, obj, channels, rows))
-	pinCh, pinModel := route.EffectivePin(req)
 	events, err := db.ListEvents(ctx, "card:"+id)
 	if err != nil {
 		return out, err
 	}
 	_, recovery := route.RecoveryPin(card, events)
-	_, heldChannel, heldModel, held := loop.ReviewHold(card)
+	heldFloor, heldChannel, heldModel, held := loop.ReviewHold(card)
+	homeCfg := loop.LoadConfig(r.Home)
+	cfg := homeCfg.SubscriptionRouting
+	now := r.now()
+	req.Now = now
+	req.Profile, err = homeCfg.EffectiveProfile(ctx, db, card.Objective)
+	if err != nil {
+		return out, err
+	}
+	if heldChannel == "" && heldModel == "" {
+		if held && req.Card.Tier.Rank() < heldFloor.Rank() {
+			req.Card.Tier = heldFloor
+		}
+		if err := prepareProfileRetry(ctx, db, &req, events); err != nil {
+			return out, err
+		}
+		card, obj = req.Card, req.Objective
+	}
 	internal := internalPoolPin(card, events)
-	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
-	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
+	pinCh, pinModel := route.EffectivePin(req)
+	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
 	if balanceAdmissionOn(poolPolicy) {
-		poolPolicy, err = r.simulationSubscriptionPolicy(ctx, db, channels, r.now(), cfg)
+		poolPolicy, err = r.simulationSubscriptionPolicy(ctx, db, channels, now, cfg)
 		if err != nil {
 			return out, err
 		}
@@ -119,16 +135,20 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		}
 		tier := pinnedCandidateTier(req, channel, name)
 		if balanceCardEligible(balancePolicy, card, tier) {
-			if why := balanceCandidateRefusal(balancePolicy, channel, name, tier, r.now()); why != "" {
+			if why := balanceCandidateRefusal(balancePolicy, channel, name, tier, now); why != "" {
 				out.PoolRefusals = append(out.PoolRefusals, model.FilteredCandidate{Channel: ch, Model: name, Reason: why})
 			}
 		}
 	}
+	selectRoute := route.Select
 	switch {
 	case card.StrictComparison():
 		out.Path = "strict_comparison"
 	case len(route.ExplicitCompatibleHold(req)) != 0:
 		out.Path = "api_hold"
+	case held && heldChannel == "" && heldModel == "" && pinCh == "" && pinModel == "":
+		out.Tier = card.Tier
+		selectRoute = selectHeldReviewRoute
 	case held:
 		out.Path = "held_review"
 		if internal {
@@ -145,14 +165,20 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	case recovery:
 		out.Path = "approved_recovery_pin"
 	default:
-		if pinCh == "" {
-			savedRoute, saved, err := savedLaunchRoute(ctx, db, id)
+		if pinCh == "" && !profileSelectsRetry(req) {
+			savedRoute, saved, err := savedLaunchRoute(ctx, db, req)
 			if err != nil {
 				return out, err
 			}
 			if saved {
-				out.Path = "saved_route"
-				addRefusal(savedRoute.Channel, savedRoute.Model, true, false)
+				ch, _ := channelByID(channels, savedRoute.Channel)
+				req.SubscriptionPolicy = poolPolicy
+				if rt, ok := savedRouteTarget(req, ch, savedRoute); ok {
+					if tier, _, _ := savedRouteTier(ctx, db, req, ch, rt, balancePolicy); tier != model.TierNone {
+						out.Path = "saved_route"
+						addRefusal(rt.Channel, rt.Model, true, false)
+					}
+				}
 			}
 		}
 		if out.Path == "automatic" && internal {
@@ -182,14 +208,13 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
-	now := r.now()
 	out.Signals = quota.SubscriptionStatuses(r.Home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
 	cardAttempts, err := db.ListAttempts(ctx, id)
 	if err != nil {
 		return out, err
 	}
-	homeCfg := loop.LoadConfig(r.Home)
 	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{
+		Profile: req.Profile, AvoidChannels: req.AvoidChannels,
 		Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse,
 		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
 	}, card, now))
@@ -204,7 +229,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			!slices.Contains(out.Coverage, shadowOccupancyUnavailableCoverage) {
 			out.Coverage = append(out.Coverage, shadowOccupancyUnavailableCoverage)
 		}
-		picked, reason, err := route.Select(ctx, req)
+		picked, reason, err := selectRoute(ctx, req)
 		result := &SimulatedRoute{Route: picked, Reason: reason}
 		if errors.Is(err, route.ErrNoCandidate) {
 			result.Error = err.Error()

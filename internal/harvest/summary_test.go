@@ -117,6 +117,18 @@ func TestRouteMatch(t *testing.T) {
 	if routeMatches(in, "cha", "model-a") {
 		t.Fatal("missing tier info cannot establish a match")
 	}
+	in.Card.Kind = model.KindReview
+	in.ExpectedChannel, in.ExpectedModel = "", ""
+	reason := &in.Attempt.RouteReason
+	reason.RequestedTier, reason.ActualTier = model.TierT1, model.TierT2
+	reason.Profile = &model.ProfileRouteRecord{Preferred: model.Route{Channel: "cha", Model: "model-a"}, Applied: true}
+	if !routeMatches(in, "cha", "model-a") || routeMatches(in, "chb", "model-a") || routeMatches(in, "cha", "other") {
+		t.Fatal("only the recorded preference may cross the review floor")
+	}
+	reason.Profile.Applied = false
+	if routeMatches(in, "cha", "model-a") {
+		t.Fatal("an unapplied preference lowered the review floor")
+	}
 }
 
 func TestParseReviewSummary(t *testing.T) {

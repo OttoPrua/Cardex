@@ -22,6 +22,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 const (
@@ -525,6 +526,12 @@ func renderFacts(questions []model.OpenQuestion) string {
 	return b.String()
 }
 
+// NormalizeReviewFocus keeps profile guidance inside the card segment.
+func NormalizeReviewFocus(s string) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "<!--", "&lt;!--")
+	return strings.TrimSpace(textclip.TruncateHead(s, 2*1024))
+}
+
 func renderCard(in Input) string {
 	body := in.Card.Body
 	note := in.ReworkNote
@@ -546,6 +553,11 @@ func renderCard(in Input) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "标题：%s\n正文：\n%s\n", in.Card.Title, body)
+	if in.Card.Kind == model.KindReview {
+		if focus := NormalizeReviewFocus(in.ReviewFocus); focus != "" {
+			fmt.Fprintf(&b, "复核重点：\n%s\n", focus)
+		}
+	}
 	b.WriteString("声明：\n")
 	for _, claim := range in.Card.Claims {
 		fmt.Fprintf(&b, "- %s %s\n", claim.Path, claim.Symbol)

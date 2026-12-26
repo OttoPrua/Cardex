@@ -270,6 +270,7 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	branch := fs.String("integration-branch", "", "integration branch")
 	channel := fs.String("channel", "", "explicit channel")
 	modelName := fs.String("model", "", "explicit model")
+	profile := fs.String("profile", "", "dispatch profile name, or clear to inherit the global setting")
 	objReview := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (defaults to on with --origin; otherwise inherits the project)")
 	if code, ok := parseSet(fs, args); !ok {
@@ -353,9 +354,19 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		return 1
 	}
 	defer db.Close()
+	profileName, err := objectiveProfileName(db.Home(), *profile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
 	err = db.WithTx(context.Background(), func(ctx context.Context) error {
 		if err := db.CreateObjective(ctx, &o); err != nil {
 			return err
+		}
+		if flagSeen(fs, "profile") {
+			if err := db.SetObjectiveProfile(ctx, o.ID, profileName); err != nil {
+				return err
+			}
 		}
 		if strictBudget {
 			if err := db.ConfigureStrictAttemptBudget(ctx, o.ID, model.StrictAttemptBudget{AttemptTokens: *attemptBudget, ObjectiveTokens: *objectiveBudget}); err != nil {

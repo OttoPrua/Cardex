@@ -308,7 +308,8 @@ func (d Deps) absorbDevReview(ctx context.Context, obj model.Objective, card mod
 	secs := splitSections(result)
 	problem := strings.TrimSpace(secs["设计问题"])
 	if card.Kind == model.KindReview && problem == "" && card.Node != "" && freezePassAllowed(card.Status, outcome) {
-		if passedReview(secs["复核结论"]) {
+		section := secs["复核结论"]
+		if passedReview(section) {
 			raw, err := json.Marshal(reviewBind{Design: card.ID})
 			if err != nil {
 				return err
@@ -316,15 +317,15 @@ func (d Deps) absorbDevReview(ctx context.Context, obj model.Objective, card mod
 			if err := d.Store.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: evReviewPass, Data: raw}); err != nil {
 				return err
 			}
-		} else if obj.Review == string(model.ReviewBatch) {
+		} else {
+			// Safe detail and batch checkpoints share the same binding.
 			// Ordinary dev reviews on this node have their own rework path.
 			bound, err := d.hasEvent(ctx, "card:"+card.ID, evReviewBind)
 			if err != nil {
 				return err
 			}
 			if bound {
-				verdict, opinion, _ := ReviewOf(result)
-				detail, _ := truncateOpinion(strings.TrimSpace(verdict + " " + opinion))
+				detail, _ := truncateOpinion(strings.TrimSpace(section))
 				_, err = d.questions().Create(ctx, model.Question{
 					Objective: obj.ID, Scope: card.Node, ScopeKind: "node", Kind: model.QuestionReopen,
 					Text:    fmt.Sprintf("冻结前复核 %s 未通过（%s）。是否重开节点并重新规划？", card.ID, detail),

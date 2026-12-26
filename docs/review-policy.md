@@ -27,7 +27,9 @@ cardex card add ...  --review off
 
 用 `cardex objective set --id <o> --review batch` 启用。方向、模块、细节节点在自动冻结前都要通过一次独立复核。原有的负责人批准步骤仍然保留。手动 `cardex node freeze` 仍可直接冻结。
 
-冻结前复核给出 `rework`、`blocked` 或 `escalate` 时，负责人会收到节点重开问题。同意后，重规划卡提出的新冻结方案也要独立复核。设计卡和重规划卡都不会因这次复核进入开发合并队列。
+冻结前复核给出 `rework`、`blocked` 或 `escalate` 时，负责人会收到节点重开问题。同意后，重规划卡提出的新冻结方案也要独立复核。这条规则也适用于其他复核模式下采用 `safe` 冻结策略的细节节点。设计卡和重规划卡都不会因这次复核进入开发合并队列。
+
+手动创建的设计复核如果没有绑定冻结提案，Cardex 会在设计卡上记录 `review_verdict`，保留设计卡的状态和返工次数。手动复核不能代替冻结前复核。
 
 开发类卡通过验收后记录 `batch_review_deferred` 并进入合并队列。单卡显式指定 `--review check` 或 `--review review` 可增加合并前复核，返工保留原有复核要求。单卡 `off` 和 `auto` 仍参加批次复核。
 

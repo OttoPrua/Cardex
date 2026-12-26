@@ -291,10 +291,11 @@ func (p batchHistory) triggerBatchReview(ctx context.Context, db *store.Store, c
 func (st *step) queueBatchReview(h batchHistory, head string) (string, error) {
 	obj := st.snap.obj
 	members, authors := h.participants()
+	plan := reviewPlan{Mode: model.ReviewFull, Tier: model.TierT1, Why: "批次复核"}
 	review, err := st.createCard(model.Card{
-		Objective: obj.ID, Kind: model.KindReview, Tier: model.TierT1, Status: model.CardReady,
-		Base: head, Review: string(model.ReviewFull), Title: "批次复核 " + obj.Title,
-		Body: fmt.Sprintf("独立复核目标 %s 的集成差异 %s..%s，检查各卡合并后的交互和回归。\n", obj.Title, h.base, head),
+		Objective: obj.ID, Kind: model.KindReview, Tier: plan.Tier, Status: model.CardReady,
+		Base: head, Review: string(plan.Mode), Title: "批次复核 " + obj.Title,
+		Body: reviewBody(plan, "") + fmt.Sprintf("独立复核目标 %s 的集成差异 %s..%s，检查各卡合并后的交互和回归。\n", obj.Title, h.base, head),
 	})
 	if err != nil {
 		return "", err

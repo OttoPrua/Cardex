@@ -1579,7 +1579,7 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		}
 		return st.event("card:"+card.ID, "review_unparsable", map[string]string{"card": card.ID, "attempt": attempt.ID})
 	}
-	if !standalone && (parent.Kind == model.KindDesign || st.snap.hasEvent("card:"+card.ID, evReviewBind)) {
+	if !standalone && st.snap.hasEvent("card:"+card.ID, evReviewBind) {
 		// A freeze proposal can also come from a replan after reopening.
 		// designStep owns its verdict and any decision to reopen the node.
 		card.Status = model.CardDone
@@ -1635,8 +1635,9 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		card.Status = model.CardDone
 		return st.saveCard(card)
 	}
-	if parent.Status == model.CardCanceled {
-		// Keep the verdict on record but leave the canceled card alone.
+	if parent.Status == model.CardCanceled || parent.Kind == model.KindDesign {
+		// A manual design review has no freeze binding. Keep its verdict
+		// without sending the design through dev merge or rework.
 		if err := st.noteReviewVerdict(parent, card, attempt, verdict, stored, false); err != nil {
 			return err
 		}

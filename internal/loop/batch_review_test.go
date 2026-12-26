@@ -54,6 +54,8 @@ func TestBatchDesignReviewBeforeFreeze(t *testing.T) {
 		{model.LayerModule, model.FreezeFast, "pass", false},
 		{model.LayerDetail, model.FreezeSafe, "pass", false},
 		{model.LayerDetail, model.FreezeFast, "pass", false},
+		{model.LayerDetail, model.FreezeSafe, "`pass`", false},
+		{model.LayerDirection, model.FreezeFast, "**pass**", true},
 		{model.LayerDetail, model.FreezeFast, "rework\n## 设计问题\n约束冲突", false},
 		{model.LayerDetail, model.FreezeSafe, "rework 缺少边界条件", false},
 		{model.LayerDirection, model.FreezeSafe, "blocked", false},
@@ -92,7 +94,12 @@ func TestBatchDesignReviewBeforeFreeze(t *testing.T) {
 			}
 			design()
 			qs := freezeQs(f.questions(), f.node.ID)
-			if tc.verdict != "pass" {
+			switch tc.verdict {
+			case "pass", "`pass`", "**pass**":
+				if reopen := questionsKind(f, model.QuestionReopen); len(reopen) != 0 {
+					t.Fatalf("pass opened a reopen question: %+v", reopen)
+				}
+			default:
 				if len(qs) != 0 || len(f.events(evReviewPass)) != 0 || nodeOf(t, f.db, f.node.ID).Status == model.NodeFrozen {
 					t.Fatal("non-pass advanced design")
 				}
@@ -126,6 +133,73 @@ func TestBatchDesignReviewBeforeFreeze(t *testing.T) {
 			}
 			if nodeOf(t, f.db, f.node.ID).Status != model.NodeFrozen {
 				t.Fatal("did not freeze")
+			}
+		})
+	}
+}
+
+func TestDesignSafeDetailReviewRejected(t *testing.T) {
+	for _, verdict := range []string{"rework", "blocked", "escalate"} {
+		t.Run(verdict, func(t *testing.T) {
+			t.Setenv("GOCACHE", t.TempDir())
+			f := newFx(t, model.ModeAuto)
+			f.node.Status = model.NodeDrafting
+			if err := f.db.UpdateNode(f.ctx, &f.node); err != nil {
+				t.Fatal(err)
+			}
+			design := func() {
+				t.Helper()
+				if err := designStep(f.ctx, depsOf(f.db), f.obj.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			parent := seedCard(t, f.db, f.obj.ID, f.node.ID, model.KindDesign, model.CardDone, "## 可冻结\n是\n")
+			design()
+			reviews := reviewDeps(t, f, parent.ID)
+			if len(reviews) != 1 || !hasCardEvent(t, f, reviews[0].ID, evReviewBind) {
+				t.Fatalf("expected a bound detail review: %+v", reviews)
+			}
+			batchResult(t, f, reviews[0], "design-base", verdict+" 缺少约束")
+			design()
+			design()
+			if c := f.mustCard(parent.ID); c.Status != model.CardDone || c.ReworkCount != 0 || f.mustCard(reviews[0].ID).Status != model.CardDone {
+				t.Fatalf("changed design or did not finish review: %+v", c)
+			}
+			reopen := questionsKind(f, model.QuestionReopen)
+			if len(reopen) != 1 || reopen[0].Scope != f.node.ID || !strings.Contains(reopen[0].Text, verdict+" 缺少约束") {
+				t.Fatalf("expected one actionable reopen question: %+v", reopen)
+			}
+			if len(f.events(evReviewPass)) != 0 || nodeOf(t, f.db, f.node.ID).Status != model.NodeFreezable {
+				t.Fatal("rejected review advanced design")
+			}
+			if _, err := question.New(f.db, nil).Answer(f.ctx, reopen[0].ID, "同意"); err != nil {
+				t.Fatal(err)
+			}
+			design()
+			if nodeOf(t, f.db, f.node.ID).Status != model.NodeReopened || readyKind(t, f.db, f.obj.ID, f.node.ID, model.KindReplan) == "" {
+				t.Fatal("accepted reopen did not start replanning")
+			}
+		})
+	}
+}
+
+func TestReviewManualDesignVerdict(t *testing.T) {
+	for _, verdict := range []string{"pass", "rework", "blocked", "escalate"} {
+		t.Run(verdict, func(t *testing.T) {
+			t.Setenv("GOCACHE", t.TempDir())
+			f := newFx(t, model.ModeManual)
+			parent := f.card(model.Card{ID: "design", Kind: model.KindDesign, Status: model.CardDone})
+			review := f.card(model.Card{ID: "manual", Kind: model.KindReview, Deps: []string{parent.ID}})
+			batchResult(t, f, review, "design-base", verdict+" 手动复核意见")
+			f.step()
+			if c := f.mustCard(parent.ID); c.Status != model.CardDone || c.ReworkCount != 0 || f.mustCard(review.ID).Status != model.CardDone {
+				t.Fatalf("changed design or did not finish review: %+v", c)
+			}
+			events := f.events("review_verdict")
+			var v reviewVerdictData
+			if len(events) != 1 || events[0].Entity != "card:"+parent.ID || json.Unmarshal(events[0].Data, &v) != nil ||
+				v.ReviewCardID != review.ID || v.Verdict != verdict || !strings.Contains(v.Opinion, "手动复核意见") {
+				t.Fatalf("missing design review verdict: %+v, %+v", events, v)
 			}
 		})
 	}
@@ -310,6 +384,9 @@ func TestBatchRepairRangeAndManualRetry(t *testing.T) {
 		return f.mustCard(id)
 	}
 	first := trigger()
+	if !strings.HasPrefix(first.Body, "复核模式：review，档位 T1") || !strings.Contains(first.Body, base+".."+head) {
+		t.Fatalf("missing review mode or range: %s", first.Body)
+	}
 	b, err := f.db.BatchReviewBinding(f.ctx, first)
 	if err != nil || b == nil || b.BatchBase != base || b.BatchHead != head || !slices.Equal(b.Members, []string{"fix", "source"}) || !slices.Equal(b.AuthorFamilies, []string{"one", "two"}) {
 		t.Fatalf("%+v %v", b, err)

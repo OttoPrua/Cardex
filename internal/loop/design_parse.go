@@ -1001,7 +1001,10 @@ func passedReview(section string) bool {
 		return false
 	}
 	first := strings.Fields(s)[0]
-	return strings.EqualFold(first, "pass") || first == "通过"
+	// Use the dev parser's Markdown rules, but never freeze on a later
+	// mention of pass in the reviewer's explanation.
+	verdict, _, _ := ReviewOf(first)
+	return verdict == "pass" || first == "通过"
 }
 
 // freezePassAllowed is the freeze-pass gate. The attempt outcome decides.

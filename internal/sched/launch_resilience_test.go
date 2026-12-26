@@ -596,37 +596,7 @@ func TestLaunchResilienceStartup(t *testing.T) {
 	t.Run("missing config", func(t *testing.T) {
 		home := t.TempDir()
 		stderr := captureStderr(t)
-		serveCtx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- serveWithFastHeartbeats(serveCtx, home)
-		}()
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			body, _ := readServeLog(home)
-			if strings.Contains(string(body), " heartbeat ") {
-				break
-			}
-			select {
-			case err := <-errCh:
-				t.Fatalf("serve exited: %v", err)
-			default:
-			}
-			if time.Now().After(deadline) {
-				cancel()
-				t.Fatal("missing config did not loop")
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		cancel()
-		select {
-		case err := <-errCh:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("serve did not return")
-		}
+		serveOnce(t, home)
 		if text := stderr(); strings.Contains(text, "parse config.json") || strings.Contains(text, "database:") {
 			t.Fatalf("stderr %q", text)
 		}

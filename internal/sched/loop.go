@@ -1252,6 +1252,7 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 	if err != nil {
 		return err
 	}
+	reporter := serveReport(ctx)
 	var first error
 	for _, obj := range objs {
 		if obj.Mode != model.ModeAuto {
@@ -1279,6 +1280,11 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 			}
 		default:
 			continue
+		}
+		// Only completed objective steps signal progress. A stuck step must
+		// still be visible to the watchdog.
+		if reporter != nil && reporter.progress != nil {
+			reporter.progress()
 		}
 		if stepErr == nil || errors.Is(stepErr, loop.ErrNotImplemented) {
 			continue

@@ -21,6 +21,9 @@ var v20Indexes = []string{
 	ON attempts(branch, card_id)`,
 	`CREATE INDEX IF NOT EXISTS cards_objective_status_v20
 	ON cards(objective_id, status, id)`,
+	// v20 cards have no created_at. ListCards orders by id within an objective.
+	`CREATE INDEX IF NOT EXISTS idx_cards_obj_created_id_v20
+	ON cards(objective_id, id)`,
 	`CREATE INDEX IF NOT EXISTS events_type_entity_v20
 	ON events(event_type, entity)`,
 }

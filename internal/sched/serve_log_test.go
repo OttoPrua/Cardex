@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
 
 func TestServeKeepsLegacyAndLimitsIdleWrites(t *testing.T) {
@@ -66,6 +68,48 @@ func TestServeKeepsLegacyAndLimitsIdleWrites(t *testing.T) {
 	}
 	if strings.Count(outcome, " heartbeat ") != 1 || strings.Count(outcome, "\n") != 2 {
 		t.Errorf("expected listening and one idle heartbeat, got %q", outcome)
+	}
+	_, startup, _ := strings.Cut(outcome, "\n")
+	stamp := strings.TrimSuffix(strings.TrimPrefix(startup, "serve loop "), " heartbeat tick=0\n")
+	if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil {
+		t.Fatalf("expected startup heartbeat immediately after listening, got %q", outcome)
+	}
+}
+
+func TestServeAdvanceHeartbeatsBeforeFirstTickCompletes(t *testing.T) {
+	home, db, _ := newHome(t)
+	writeEmptySchedules(t, home)
+	start := time.Date(2026, 12, 26, 0, 0, 0, 123, time.UTC)
+	now, setNow := serveTestClock(t, home, start)
+	// Each step observes the previous step's output, then advances the clock.
+	seconds := []int{29, 30, 59, 60, 61}
+	want := []int{0, 0, 1, 1, 2}
+	for i := range seconds {
+		obj := model.Objective{ID: fmt.Sprintf("o%d", i), Mode: model.ModeAuto, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+		if err := db.CreateObjective(t.Context(), &obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out lockedBuf
+	runner := New(home)
+	runner.bindStore(db)
+	step := 0
+	runner.Engine = func(context.Context, string) error {
+		got := out.String()
+		if !strings.HasPrefix(got, "serve loop "+start.Format(time.RFC3339Nano)+" heartbeat tick=0\n") ||
+			strings.Count(got, "heartbeat tick=1\n") != want[step] {
+			t.Fatalf("heartbeats before objective %d: %q", step, got)
+		}
+		setNow(start.Add(time.Duration(seconds[step]) * time.Second))
+		step++
+		return nil
+	}
+	if err := serveTicks(WithLog(t.Context(), &out), runner, now, func(context.Context) bool { return false }, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readServeLog(home)
+	if err != nil || step != len(seconds) || strings.Count(string(raw), " heartbeat ") != 3 || strings.Count(out.String(), " heartbeat ") != 3 {
+		t.Fatalf("steps=%d, journal=%q, log=%q, err=%v", step, raw, out.String(), err)
 	}
 }
 
@@ -139,7 +183,7 @@ func TestServeFakeClockLogsActualTickErrorAndRecovery(t *testing.T) {
 		config := filepath.Join(home, "config.json")
 		switch round {
 		case 1:
-			if records != 1 || !strings.Contains(body, "heartbeat tick=1") {
+			if records != 1 || !strings.Contains(body, "heartbeat tick=0") {
 				t.Fatalf("initial heartbeat: %q", body)
 			}
 			setNow(start.Add(time.Minute - time.Nanosecond))
@@ -304,7 +348,7 @@ func TestServeFakeClockIdleWriteBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	writes := strings.Count(string(raw), "\n") - 1
-	if writes != 2 || !strings.Contains(string(raw), "heartbeat tick=1\n") || !strings.Contains(string(raw), "heartbeat tick=401\n") {
+	if writes != 2 || !strings.Contains(string(raw), "heartbeat tick=0\n") || !strings.Contains(string(raw), "heartbeat tick=401\n") {
 		t.Fatalf("idle budget: %q", raw)
 	}
 	t.Logf("actual idle tick calls=%d journal writes=%d total bytes=%d", rounds, writes, len(raw))

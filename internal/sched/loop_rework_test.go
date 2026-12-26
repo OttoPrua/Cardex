@@ -1069,31 +1069,19 @@ func TestHarvestStaysPendingUntilDisposition(t *testing.T) {
 
 func serveOnce(t *testing.T, home string) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := make(chan error, 1)
-	go func() {
-		errc <- serveWithFastHeartbeats(ctx, home)
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		body, _ := readServeLog(home)
-		if strings.Contains(string(body), " heartbeat ") {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatalf("serve did not tick: %s", body)
-		}
-		time.Sleep(20 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Startup and advance heartbeats can both precede the first completed Tick.
+	ticked := false
+	err := serve(ctx, home, "127.0.0.1:0", time.Now, func(context.Context) bool {
+		ticked = true
+		return false
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	cancel()
-	select {
-	case err := <-errc:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serve did not return")
+	if !ticked {
+		t.Fatal("serve stopped before completing its first tick")
 	}
 }
 

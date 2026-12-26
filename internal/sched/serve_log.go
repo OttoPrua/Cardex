@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	serveHeartbeat  = time.Minute
-	serveFaultLimit = 256 // distinct fingerprints retained per serve instance
+	serveHeartbeat        = time.Minute
+	serveAdvanceHeartbeat = 30 * time.Second
+	serveFaultLimit       = 256 // distinct fingerprints retained per serve instance
 	// This namespace is independent of serve-loop.log and all other historical logs.
 	serveLogDir      = "serve-loop-v2"
 	serveSegmentMark = "# cardex scheduler log v2\n"
@@ -28,8 +29,9 @@ const (
 type serveEventKey struct{}
 
 type serveReporter struct {
-	event func(string)
-	fault func(serveFault)
+	event    func(string)
+	fault    func(serveFault)
+	progress func()
 }
 
 type serveFault struct {

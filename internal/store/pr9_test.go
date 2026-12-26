@@ -121,6 +121,58 @@ func TestPR9IndexesAndExplainQueryPlan(t *testing.T) {
 	}
 }
 
+func TestListCardsObjectiveIndexV20(t *testing.T) {
+	const index = "idx_cards_obj_created_id_v20"
+	ctx := t.Context()
+	db := openDB(t)
+	if latestSchema != 20 {
+		t.Fatalf("latestSchema = %d, want 20", latestSchema)
+	}
+	for _, id := range []string{"b", "a"} {
+		card := model.Card{ID: id, Objective: "obj", Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Simulate an existing v20 home. Only a writable open may install the index.
+	if _, err := db.db.ExecContext(ctx, "DROP INDEX "+index); err != nil {
+		t.Fatal(err)
+	}
+	checkReadOnly := func(reader *Store) {
+		cards, err := reader.ListCards(ctx, "obj")
+		if err != nil || len(cards) != 2 || cards[0].ID != "a" || cards[1].ID != "b" {
+			t.Fatalf("read-only ListCards = %v, err = %v", cards, err)
+		}
+		var count int
+		if err := reader.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE name=?", index).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("read-only index count = %d, err = %v", count, err)
+		}
+	}
+	if err := Inspect(db.path, checkReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := OpenForBackup(db.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backup.Close() })
+	checkReadOnly(backup)
+
+	reopened := openAt(t, db.path)
+	if version, err := reopened.SchemaVersion(ctx); err != nil || version != 20 {
+		t.Fatalf("schema version = %d, err = %v", version, err)
+	}
+	// Explain the actual projection and ordering, before the batched claim and pin queries.
+	counter := &countingExecer{execer: reopened.db}
+	if _, err := reopened.ListCards(context.WithValue(ctx, txKey{}, counter), "obj"); err != nil {
+		t.Fatal(err)
+	}
+	plan := explainPlan(t, reopened, counter.firstQuery, counter.firstArgs...)
+	if !strings.Contains(plan, index) || strings.Contains(plan, "TEMP B-TREE") {
+		t.Fatalf("ListCards plan:\n%s", plan)
+	}
+}
+
 func TestPR9VerifyAttemptBudgetSchema(t *testing.T) {
 	drops := []struct {
 		name string

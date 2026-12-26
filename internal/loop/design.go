@@ -608,27 +608,29 @@ func followKind(st model.NodeStatus) model.CardKind {
 
 func (d Deps) advanceNodes(ctx context.Context, obj model.Objective) error {
 	nodes, err := d.Store.ListNodes(ctx, obj.ID)
+	if err != nil || len(nodes) == 0 {
+		return err
+	}
+	// Share one ordered list for this pass. Card writers update the slice
+	// in place or replace it after insertion before the next node reads it.
+	cards, err := d.Store.ListCards(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
 	for _, node := range nodes {
-		if err := d.advanceNode(ctx, obj, node.ID); err != nil {
+		if err := d.advanceNode(ctx, obj, node.ID, &cards); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID string) error {
+func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID string, cards *[]model.Card) error {
 	node, err := d.Store.GetNode(ctx, nodeID)
 	if err != nil {
 		return err
 	}
 	questions, err := d.Store.ListQuestions(ctx, obj.ID)
-	if err != nil {
-		return err
-	}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
@@ -664,10 +666,6 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 	if err != nil {
 		return err
 	}
-	cards, err = d.Store.ListCards(ctx, obj.ID)
-	if err != nil {
-		return err
-	}
 	notes, err := d.reopenNotes(ctx, node.ID)
 	if err != nil {
 		return err
@@ -678,7 +676,7 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 		if blocked {
 			return nil
 		}
-		return d.freezeNode(ctx, obj, node)
+		return d.freezeNode(ctx, obj, node, cards)
 	case freezeAsk:
 		stored, ok := currentFreeze(questions, node.ID, spentFreeze(notes))
 		var q model.Question
@@ -705,13 +703,13 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 		if blocked || !consented(q) {
 			return nil
 		}
-		return d.freezeNode(ctx, obj, node)
+		return d.freezeNode(ctx, obj, node, cards)
 	case freezeReview:
 		designID, err := d.latestFreezableCard(ctx, node.ID)
 		if err != nil {
 			return err
 		}
-		review, ok, err := d.boundReview(ctx, cards, node.ID, designID)
+		review, ok, err := d.boundReview(ctx, *cards, node.ID, designID)
 		if err != nil {
 			return err
 		}
@@ -738,7 +736,11 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 			if err != nil {
 				return err
 			}
-			return d.Store.AppendEvent(ctx, &model.Event{Entity: "card:" + created.ID, Type: evReviewBind, Data: raw})
+			if err := d.Store.AppendEvent(ctx, &model.Event{Entity: "card:" + created.ID, Type: evReviewBind, Data: raw}); err != nil {
+				return err
+			}
+			*cards, err = d.Store.ListCards(ctx, obj.ID)
+			return err
 		}
 		passed, err := d.hasEvent(ctx, "card:"+review.ID, evReviewPass)
 		if err != nil {
@@ -747,13 +749,13 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 		if blocked || !passed {
 			return nil
 		}
-		return d.freezeNode(ctx, obj, node)
+		return d.freezeNode(ctx, obj, node, cards)
 	default:
 		return nil
 	}
 }
 
-func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.DesignNode, questions []model.Question, cards []model.Card) error {
+func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.DesignNode, questions []model.Question, cards *[]model.Card) error {
 	notes, err := d.reopenNotes(ctx, node.ID)
 	if err != nil {
 		return err
@@ -762,7 +764,7 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 	if !ok {
 		return nil
 	}
-	replanID, inFlight := replanInFlight(cards, node.ID)
+	replanID, inFlight := replanInFlight(*cards, node.ID)
 	node.Status = model.NodeReopened
 	if err := d.Store.UpdateNode(ctx, node); err != nil {
 		return err
@@ -771,20 +773,16 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 	if inFlight {
 		keepReplan = replanID
 	}
-	if err := d.pauseUnstartedForReopen(ctx, node.ID, keepReplan, cards); err != nil {
+	if err := d.pauseUnstartedForReopen(ctx, node.ID, keepReplan, *cards); err != nil {
 		return err
 	}
 	if !inFlight {
 		if err := d.Store.WithWriteTx(ctx, func(ctx context.Context) error {
-			return d.createWorkCardTx(ctx, obj, *node, model.KindReplan, "重规划", true)
+			return d.createWorkCardTx(ctx, obj, *node, model.KindReplan, "重规划", true, cards)
 		}); err != nil {
 			return err
 		}
-		updated, err := d.Store.ListCards(ctx, obj.ID)
-		if err != nil {
-			return err
-		}
-		for _, c := range updated {
+		for _, c := range *cards {
 			if c.Node == node.ID && c.Kind == model.KindReplan && !terminalCard(c.Status) && c.Status != model.CardPaused {
 				replanID = c.ID
 			}
@@ -803,29 +801,30 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 	if err := d.Store.AppendEvent(ctx, &model.Event{Entity: "node:" + node.ID, Type: evReopenUsed, Data: raw}); err != nil {
 		return err
 	}
-	_, err = d.protectRecoveredNormalizes(ctx, obj.ID, node.ID, "")
+	restored, err := d.protectRecoveredNormalizes(ctx, obj.ID, node.ID, "")
+	if err == nil && len(restored) != 0 {
+		*cards, err = d.Store.ListCards(ctx, obj.ID)
+	}
 	return err
 }
 
-func (d Deps) freezeNode(ctx context.Context, obj model.Objective, node model.DesignNode) error {
+func (d Deps) freezeNode(ctx context.Context, obj model.Objective, node model.DesignNode, cards *[]model.Card) error {
 	if node.Status != model.NodeFrozen {
 		node.Status = model.NodeFrozen
 		if err := d.Store.UpdateNode(ctx, &node); err != nil {
 			return err
 		}
 	}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
-	if err != nil {
-		return err
-	}
-	if hasKind(cards, node.ID, model.KindPlan) {
+	if hasKind(*cards, node.ID, model.KindPlan) {
 		return nil
 	}
-	blocked, err := d.unmergedDesignFile(ctx, obj, node, cards)
-	if err != nil || blocked {
+	blocked, err := d.unmergedDesignFile(ctx, obj, node, *cards)
+	if err != nil || blocked || unfinishedResearch(*cards, node.ID) {
 		return err
 	}
-	return d.createWorkCard(ctx, obj, node, model.KindPlan, "拆卡")
+	return d.Store.WithWriteTx(ctx, func(ctx context.Context) error {
+		return d.createWorkCardTx(ctx, obj, node, model.KindPlan, "拆卡", false, cards)
+	})
 }
 
 // PendingFreezeApproval returns the unanswered approval used by advanceNode.
@@ -954,11 +953,11 @@ func (d Deps) inventoryQ0(ctx context.Context, cardID string) (model.OpenQuestio
 
 func (d Deps) createWorkCard(ctx context.Context, obj model.Objective, node model.DesignNode, kind model.CardKind, title string) error {
 	return d.Store.WithWriteTx(ctx, func(ctx context.Context) error {
-		return d.createWorkCardTx(ctx, obj, node, kind, title, false)
+		return d.createWorkCardTx(ctx, obj, node, kind, title, false, nil)
 	})
 }
 
-func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node model.DesignNode, kind model.CardKind, title string, approvedReopen bool) error {
+func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node model.DesignNode, kind model.CardKind, title string, approvedReopen bool, snapshot *[]model.Card) error {
 	if obj.Mode != model.ModeAuto {
 		return nil
 	}
@@ -966,13 +965,22 @@ func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node mo
 	if err != nil {
 		return err
 	}
-	if unfinishedResearch(cards, node.ID) {
+	// The writer may see a plan or replan added since advanceNodes started.
+	// Keep that card for the reopen note and don't create a duplicate plan.
+	if snapshot != nil && kind == model.KindPlan && hasKind(cards, node.ID, kind) {
+		*snapshot = cards
 		return nil
 	}
 	if kind == model.KindReplan {
 		if _, inFlight := replanInFlight(cards, node.ID); inFlight {
+			if snapshot != nil {
+				*snapshot = cards
+			}
 			return nil
 		}
+	}
+	if unfinishedResearch(cards, node.ID) {
+		return nil
 	}
 	fresh, err := d.Store.GetNode(ctx, node.ID)
 	if err != nil {
@@ -1019,22 +1027,29 @@ func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node mo
 	if err := d.addCard(ctx, obj, card); err != nil {
 		return err
 	}
+	// Keep the pre-insert checks under the writer lock. Reuse the post-insert
+	// read for both node advancement and settled research.
+	if snapshot != nil || kind == model.KindPlan {
+		cards, err = d.Store.ListCards(ctx, obj.ID)
+		if err != nil {
+			return err
+		}
+		if snapshot != nil {
+			*snapshot = cards
+		}
+	}
 	if kind == model.KindDesign || kind == model.KindReplan {
 		return d.Store.AppendEvent(ctx, &model.Event{Entity: "node:" + node.ID, Type: designDispatched, TS: clockFrom(ctx), Data: designEventCard(card.ID)})
 	}
 	if kind != model.KindPlan {
 		return nil
 	}
-	return d.consumeSettledResearch(ctx, obj.ID, node.ID)
+	return d.consumeSettledResearch(ctx, cards, node.ID)
 }
 
 // consumeSettledResearch ties already-settled research to the plan just created.
 // Later research is left pending so it can receive its own successor.
-func (d Deps) consumeSettledResearch(ctx context.Context, objective, nodeID string) error {
-	cards, err := d.Store.ListCards(ctx, objective)
-	if err != nil {
-		return err
-	}
+func (d Deps) consumeSettledResearch(ctx context.Context, cards []model.Card, nodeID string) error {
 	var research []model.Card
 	for _, c := range cards {
 		if c.Node == nodeID && c.Kind == model.KindResearch && terminalCard(c.Status) {

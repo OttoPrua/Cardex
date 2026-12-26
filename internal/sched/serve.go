@@ -95,9 +95,6 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 			cancel()
 		}
 	}()
-	if w := serveWriter(ctx); w != nil {
-		fmt.Fprintf(w, "serve listening %s\n", ln.Addr())
-	}
 	runner := New(home)
 	runner.bindStore(db)
 	stopBackup := startBackupScheduleWithStore(runCtx, home, db, now)
@@ -106,6 +103,9 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 
 	// Graceful shutdown order: stop Tick -> Shutdown HTTP (wait in-flight) ->
 	// stop background workers (Backup / NativeSchedule / Lifecycle) -> db.Close().
+	if w := serveWriter(ctx); w != nil {
+		fmt.Fprintf(w, "serve listening %s\n", ln.Addr())
+	}
 	tickErr := serveTicks(runCtx, runner, now, wait, os.Stderr)
 	cancel()
 	shut, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -142,7 +142,7 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 	defer journal.close()
 	var n uint64
 	var failed, writeFailed, degraded bool
-	var next time.Time
+	var next, nextProgress time.Time
 	w := serveWriter(ctx)
 	write := func(event string) {
 		record := fmt.Sprintf("%s %s tick=%d\n", now().UTC().Format(time.RFC3339Nano), event, n)
@@ -159,9 +159,20 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 			fmt.Fprintf(w, "serve loop %s", record)
 		}
 	}
+	heartbeat := func(current time.Time) {
+		write("heartbeat")
+		next = current.Add(serveHeartbeat)
+	}
+	heartbeat(now()) // tick 0, before the first sweep
 	faults := make(serveFaultLimiter)
 	ctx = context.WithValue(ctx, serveEventKey{}, &serveReporter{
 		event: write,
+		progress: func() {
+			if current := now(); !current.Before(nextProgress) {
+				heartbeat(current)
+				nextProgress = current.Add(serveAdvanceHeartbeat)
+			}
+		},
 		fault: func(fault serveFault) {
 			// Suppression is about output, not health: an unchanged fault still
 			// keeps the scheduler degraded on an otherwise quiet round.
@@ -178,6 +189,8 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 	for ctx.Err() == nil {
 		n++
 		failed = false
+		// Short ticks keep the normal idle cadence, even with active objectives.
+		nextProgress = now().Add(serveAdvanceHeartbeat)
 		err := runner.Tick(ctx)
 		if ctx.Err() != nil {
 			break
@@ -189,10 +202,8 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 			write("transition state=healthy")
 			degraded = false
 		}
-		current := now()
-		if !current.Before(next) {
-			write("heartbeat")
-			next = current.Add(serveHeartbeat)
+		if current := now(); !current.Before(next) {
+			heartbeat(current)
 		}
 		if !wait(ctx) {
 			break

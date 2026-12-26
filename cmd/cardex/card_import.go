@@ -546,6 +546,9 @@ func validateCardBatch(ctx context.Context, db *store.Store, objective string, c
 	batch := make(map[string][]string, len(cards))
 	edgeCount := 0
 	for _, card := range cards {
+		if card.Review == string(model.ReviewBatch) {
+			return nil, fmt.Errorf("card %s: batch review is only valid on objectives", card.ID)
+		}
 		if !cardBranchOK(objective, card.ID) {
 			return nil, fmt.Errorf("card %s cannot name a branch", card.ID)
 		}
@@ -820,6 +823,9 @@ func manifestDecodeError(err error) error {
 	msg := err.Error()
 	if i := strings.Index(msg, marker); i >= 0 {
 		field := strings.Trim(msg[i+len(marker):], " \"")
+		if field == "review" {
+			return errors.New(`unsupported field "review" on imported cards; --review batch is only valid on objectives`)
+		}
 		if field != "" {
 			return fmt.Errorf("unsupported field %q", field)
 		}

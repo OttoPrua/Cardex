@@ -391,13 +391,14 @@ const (
 	ReviewAuto    ReviewMode = "auto"   // 按卡种和改动风险决定。
 	ReviewOff     ReviewMode = "off"    // 不复核，验收通过即排队合并。
 	ReviewCheck   ReviewMode = "check"  // 完成度检查：T3，只核对交付物是否齐全。
+	ReviewBatch   ReviewMode = "batch"  // 仅目标可用，按集成分支的批次复核。
 	ReviewFull    ReviewMode = "review" // 正常复核：档位按改动风险定。
 )
 
 // Valid reports whether m is a stored review mode, including inherit.
 func (m ReviewMode) Valid() bool {
 	switch m {
-	case ReviewInherit, ReviewAuto, ReviewOff, ReviewCheck, ReviewFull:
+	case ReviewInherit, ReviewAuto, ReviewOff, ReviewCheck, ReviewFull, ReviewBatch:
 		return true
 	default:
 		return false

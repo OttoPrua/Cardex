@@ -25,6 +25,14 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	if req.Card.StrictComparison() {
 		return selectStrictComparison(ctx, req, tier, now)
 	}
+	// Batch authors may be used only if every configured reviewer belongs
+	// to the batch. Temporary saturation of an independent route must wait.
+	if req.Objective.Review == string(model.ReviewBatch) && len(req.ReviewRouting.ExcludeFamilies) > 0 && req.ReviewRouting.Mode == PreferDifferent {
+		configured, _ := collect(req, tier)
+		if slices.ContainsFunc(configured, func(c cand) bool { return c.authorConflict == "" }) {
+			req.ReviewRouting.Mode = RequireDifferent
+		}
+	}
 	if filtered := ExplicitCompatibleHold(req); len(filtered) > 0 {
 		reason := emptyReason()
 		reason.Filtered = filtered

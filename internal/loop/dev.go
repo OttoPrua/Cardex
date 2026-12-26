@@ -256,6 +256,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 		if err := st.budgetLines(); err != nil {
 			return err
 		}
+		if _, err := st.triggerBatchReview(false); err != nil {
+			return err
+		}
 		if err := st.queueRedelivery(); err != nil {
 			return err
 		}
@@ -570,6 +573,9 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 			if fState != comparisonRefExact || fPin != pin {
 				return nil
 			}
+			if covered, err := fst.batchCovered(pin.OID); err != nil || !covered {
+				return err
+			}
 			if err := fst.openComparisonCandidate(pin, fExcl, fCustody); err != nil {
 				return err
 			}
@@ -593,6 +599,9 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 	scratch := st.acceptanceScratch()
 	integrationRef := model.ComparisonIntegrationRef(obj.IntegrationBranch)
 	integrationSHA, hasSHA := st.integrationOID(obj.IntegrationBranch)
+	if covered, err := st.batchCovered(integrationSHA); err != nil || !covered {
+		return err
+	}
 	if !hasSHA && len(obj.Acceptance.Commands) > 0 {
 		// Cannot verify acceptance without a valid integration branch SHA.
 		return nil
@@ -677,6 +686,9 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 		if fScopeDigest != scopeDigest {
 			// Scope changed while acceptance ran: invalidate old acceptance without counting as failure.
 			return nil
+		}
+		if covered, err := fst.batchCovered(integrationSHA); err != nil || !covered {
+			return err
 		}
 		if !ok {
 			if err := fst.noteObjectiveAcceptanceFailureWithKey(fresh.obj, key, endedAt); err != nil {

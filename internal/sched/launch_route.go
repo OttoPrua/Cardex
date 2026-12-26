@@ -138,7 +138,7 @@ func savedRouteTarget(req route.Request, ch model.Channel, saved model.Route) (m
 	}
 	if route.ReviewAuthorConflict(req, ch, rt.Model) != "" {
 		_, pinModel := route.EffectivePin(req)
-		if req.ReviewRouting.Mode == route.RequireDifferent || req.ReviewRouting.AuthorModel != "" && pinModel == "" {
+		if req.ReviewRouting.Mode == route.RequireDifferent || len(req.ReviewRouting.ExcludeFamilies) > 0 || req.ReviewRouting.AuthorModel != "" && pinModel == "" {
 			return model.Route{}, false
 		}
 	}

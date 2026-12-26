@@ -174,12 +174,44 @@ func cmdObjective(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		return objectiveSet(home, asJSON, args[1:], stdout, stderr)
 	case "pause", "resume", "cancel":
 		return objectiveTransition(home, asJSON, args[0], args[1:], stdout, stderr)
+	case "review-batch":
+		return objectiveReviewBatch(home, asJSON, args[1:], stdout, stderr)
 	case "completion":
 		return objectiveCompletion(home, asJSON, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown objective verb %q\n", args[0])
 		return 2
 	}
+}
+
+func objectiveReviewBatch(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("objective review-batch", "request or reuse a review of the current integration range", "<id> --json", stdout, stderr)
+	if code, ok := parseSet(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		fmt.Fprintln(stderr, "objective review-batch requires an objective id")
+		return 2
+	}
+	if refuseManagedCardWrite(stderr) {
+		return 2
+	}
+	db, err := openStoreForWrite(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer db.Close()
+	id, err := loop.ReviewBatch(context.Background(), db, fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	line := id
+	if line == "" {
+		line = "no batch review queued"
+	}
+	return emit(stdout, asJSON, map[string]string{"objective": fs.Arg(0), "review_card": id}, line)
 }
 
 func objectiveCompletion(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
@@ -271,7 +303,7 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	channel := fs.String("channel", "", "explicit channel")
 	modelName := fs.String("model", "", "explicit model")
 	profile := fs.String("profile", "", "dispatch profile name, or clear to inherit the global setting")
-	objReview := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
+	objReview := fs.String("review", "", "review mode: auto, off, check, review, batch, or inherit (see docs/review-policy.md)")
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (defaults to on with --origin; otherwise inherits the project)")
 	if code, ok := parseSet(fs, args); !ok {
 		return code

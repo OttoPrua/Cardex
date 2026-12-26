@@ -671,8 +671,71 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 		return err
 	}
 	blocked := nodeBlocked(node)
-	switch decideFreeze(node.Layer, obj.FreezeMode) {
-	case freezeNow:
+	freeze := decideFreeze(node.Layer, obj.FreezeMode)
+	// A batch review precedes the normal owner gate. Safe detail nodes
+	// already require this review and must not request a second one.
+	if freeze == freezeReview || obj.Review == string(model.ReviewBatch) {
+		designID, err := d.latestFreezableCard(ctx, node.ID)
+		if err != nil {
+			return err
+		}
+		review, ok, err := d.boundReview(ctx, *cards, node.ID, designID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			family, err := d.designFamily(ctx, designID)
+			if err != nil {
+				return err
+			}
+			created := &model.Card{
+				Objective:    obj.ID,
+				Node:         node.ID,
+				Kind:         model.KindReview,
+				Title:        "复核 " + node.ID,
+				Body:         "复核节点 " + node.ID + "\n",
+				Tier:         model.TierT1,
+				Status:       model.CardReady,
+				AuthorFamily: family,
+				Deps:         []string{designID},
+			}
+			// Keep creation and binding atomic. Another scheduler can have
+			// created a checkpoint since advanceNodes loaded the shared list.
+			err = d.Store.WithWriteTx(ctx, func(tx context.Context) error {
+				if obj.Review == string(model.ReviewBatch) {
+					current, err := d.Store.ListCards(tx, obj.ID)
+					if err != nil {
+						return err
+					}
+					if _, found, err := d.boundReview(tx, current, node.ID, designID); err != nil || found {
+						return err
+					}
+				}
+				if err := d.addCard(tx, obj, created); err != nil {
+					return err
+				}
+				raw, err := json.Marshal(reviewBind{Design: designID})
+				if err != nil {
+					return err
+				}
+				return d.Store.AppendEvent(tx, &model.Event{Entity: "card:" + created.ID, Type: evReviewBind, Data: raw})
+			})
+			if err != nil {
+				return err
+			}
+			*cards, err = d.Store.ListCards(ctx, obj.ID)
+			return err
+		}
+		passed, err := d.hasEvent(ctx, "card:"+review.ID, evReviewPass)
+		if err != nil {
+			return err
+		}
+		if blocked || !passed {
+			return nil
+		}
+	}
+	switch freeze {
+	case freezeNow, freezeReview:
 		if blocked {
 			return nil
 		}
@@ -701,52 +764,6 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 			return err
 		}
 		if blocked || !consented(q) {
-			return nil
-		}
-		return d.freezeNode(ctx, obj, node, cards)
-	case freezeReview:
-		designID, err := d.latestFreezableCard(ctx, node.ID)
-		if err != nil {
-			return err
-		}
-		review, ok, err := d.boundReview(ctx, *cards, node.ID, designID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			family, err := d.designFamily(ctx, designID)
-			if err != nil {
-				return err
-			}
-			created := &model.Card{
-				Objective:    obj.ID,
-				Node:         node.ID,
-				Kind:         model.KindReview,
-				Title:        "复核 " + node.ID,
-				Body:         "复核节点 " + node.ID + "\n",
-				Tier:         model.TierT1,
-				Status:       model.CardReady,
-				AuthorFamily: family,
-				Deps:         []string{designID},
-			}
-			if err := d.addCard(ctx, obj, created); err != nil {
-				return err
-			}
-			raw, err := json.Marshal(reviewBind{Design: designID})
-			if err != nil {
-				return err
-			}
-			if err := d.Store.AppendEvent(ctx, &model.Event{Entity: "card:" + created.ID, Type: evReviewBind, Data: raw}); err != nil {
-				return err
-			}
-			*cards, err = d.Store.ListCards(ctx, obj.ID)
-			return err
-		}
-		passed, err := d.hasEvent(ctx, "card:"+review.ID, evReviewPass)
-		if err != nil {
-			return err
-		}
-		if blocked || !passed {
 			return nil
 		}
 		return d.freezeNode(ctx, obj, node, cards)

@@ -28,7 +28,7 @@ func prepareObjective(o *model.Objective) error {
 	}
 	o.Acceptance.Commands = normStrings(o.Acceptance.Commands)
 	o.Acceptance.Checklist = normStrings(o.Acceptance.Checklist)
-	if err := normReview("objective review", &o.Review); err != nil {
+	if err := normReview("objective review", &o.Review, true); err != nil {
 		return err
 	}
 	return normEvents(&o.Events)
@@ -68,7 +68,7 @@ func (s *Store) UpdateObjective(ctx context.Context, o *model.Objective) error {
 	if !o.Mode.Valid() || !o.FreezeMode.Valid() || !o.Status.Valid() {
 		return fmt.Errorf("invalid objective enum")
 	}
-	if err := normReview("objective review", &o.Review); err != nil {
+	if err := normReview("objective review", &o.Review, true); err != nil {
 		return err
 	}
 	if err := normEvents(&o.Events); err != nil {

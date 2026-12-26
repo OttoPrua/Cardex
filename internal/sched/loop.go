@@ -1841,7 +1841,17 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	}
 	startPoint := card.Base
 	detached := false
-	if readOnly && !preservePrior && !gitRefExists(gitCheckCtx, project.RepoPath, "refs/heads/"+branch) {
+	var batch *model.BatchReviewBind
+	if readOnly && pin.Standalone && !preservePrior {
+		batch, err = db.BatchReviewBinding(ctx, card)
+		if err != nil {
+			return "", err
+		}
+	}
+	if batch != nil {
+		// Neither a stale branch nor a prior attempt can retarget a checkpoint.
+		cont, detached, startPoint = false, true, batch.BatchHead
+	} else if readOnly && !preservePrior && !gitRefExists(gitCheckCtx, project.RepoPath, "refs/heads/"+branch) {
 		// A prefix review of a dev card waits until that card has a candidate
 		// branch. Reviewing main and still naming the dev card lets a later
 		// pass queue a commit this attempt never read.

@@ -97,7 +97,8 @@ var reviewPhaseLabel = map[string]string{
 	"planned": "已规划", "reused": "已复用", "waiting": "等待",
 	"paused": "暂停", "no_route": "无可用路由", "started": "已启动",
 	"absorbed": "已吸收", "needs_input": "等你决定", "closed": "已结束",
-	"unknown": "未知",
+	"unknown":  "未知",
+	"deferred": "待批次复核",
 }
 
 func (p ReviewProgress) phase(phase string) ReviewProgress {
@@ -275,7 +276,7 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 			if e.Review != "" {
 				plan, currentNamed = e, e.Review
 			}
-		case "review_skipped":
+		case "review_skipped", model.EventBatchReviewDeferred:
 			plan, currentNamed = e, ""
 		case "review_hold_unmet":
 			if parent.Status == model.CardNeedsInput {
@@ -289,6 +290,8 @@ func (s *Store) reviewProgress(ctx context.Context, cardID string) (ReviewProgre
 		Reason: reviewProgressText(plan.Reason),
 	}
 	switch plan.Type {
+	case model.EventBatchReviewDeferred:
+		return finish(progress.phase("deferred"), nil), nil
 	case "review_skipped":
 		return finish(progress.phase("skipped"), nil), nil
 	case "review_hold_unmet":

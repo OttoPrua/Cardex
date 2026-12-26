@@ -810,7 +810,7 @@ func (q *Service) boundPassForMerge(ctx context.Context, repo string, card *mode
 	}
 	for i := len(events) - 1; i >= 0; i-- {
 		e := events[i]
-		if e.Type == "review_skipped" {
+		if e.Type == "review_skipped" || e.Type == model.EventBatchReviewDeferred {
 			return boundReviewPass{}, false, nil
 		}
 		if e.Type != "review_verdict" {

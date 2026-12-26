@@ -21,7 +21,7 @@ func (s *Store) CreateProject(ctx context.Context, p *model.Project) error {
 	if err := normProjectSandbox(p); err != nil {
 		return err
 	}
-	if err := normReview("project review", &p.Review); err != nil {
+	if err := normReview("project review", &p.Review, false); err != nil {
 		return err
 	}
 	if err := normEvents(&p.Events); err != nil {
@@ -59,7 +59,7 @@ func (s *Store) UpdateProject(ctx context.Context, p *model.Project) error {
 	if err := normProjectSandbox(p); err != nil {
 		return err
 	}
-	if err := normReview("project review", &p.Review); err != nil {
+	if err := normReview("project review", &p.Review, false); err != nil {
 		return err
 	}
 	if err := normEvents(&p.Events); err != nil {
@@ -176,9 +176,9 @@ func normEvents(v *string) error {
 }
 
 // normReview stores a review mode; "inherit" becomes "".
-func normReview(field string, v *string) error {
+func normReview(field string, v *string, objective bool) error {
 	m, ok := model.ParseReviewMode(*v)
-	if !ok {
+	if !ok || m == model.ReviewBatch && !objective {
 		return invalid(field, *v)
 	}
 	*v = string(m)

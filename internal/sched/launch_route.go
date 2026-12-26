@@ -206,7 +206,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		}
 		if actual != model.TierNone {
 			tier = actual
-		} else if balanceRequired && attemptBalancePool(balancePolicy, model.Attempt{Route: rt}, nil) != "" &&
+		} else if balanceRequired && balancePolicy.BalancePoolID(ch, rt.Model) != "" &&
 			(len(balancePolicy.Balance.EligibleKinds) == 0 || slices.Contains(balancePolicy.Balance.EligibleKinds, string(card.Kind))) {
 			// Reselect managed retries whose actual tier can no longer be established.
 			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)

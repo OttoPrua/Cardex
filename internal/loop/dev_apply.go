@@ -866,10 +866,7 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 	}
 	balanced := req.SubscriptionPolicy != nil && req.SubscriptionPolicy.Balance != nil &&
 		req.SubscriptionPolicy.Balance.Mode == "balanced"
-	poolCapacityRefusal := func(f model.FilteredCandidate) bool {
-		return f.Reason == route.ReasonPoolConcurrency || f.Reason == route.ReasonBalanceReserve
-	}
-	hasBalanceCapacity := balanced && slices.ContainsFunc(reason.Filtered, poolCapacityRefusal)
+	hasBalanceCapacity := balanced && route.HasBalanceRefusal(reason)
 	if balanced && !hasBalanceCapacity && slices.ContainsFunc(reason.Filtered, func(f model.FilteredCandidate) bool {
 		return f.Reason == route.ReasonConcurrency
 	}) {
@@ -881,7 +878,7 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 		if probeErr != nil && !errors.Is(probeErr, route.ErrNoCandidate) && !errors.Is(probeErr, route.ErrPinnedUnavailable) {
 			return "", "", "", probeErr
 		}
-		hasBalanceCapacity = slices.ContainsFunc(withoutChannelUse.Filtered, poolCapacityRefusal)
+		hasBalanceCapacity = route.HasBalanceRefusal(withoutChannelUse)
 	}
 	enforcing := req.SubscriptionPolicy != nil && (req.SubscriptionPolicy.EnforceRedline || req.SubscriptionPolicy.HasRuleExclusions() || hasBalanceCapacity)
 	if !enforcing && !alreadyWaiting {
@@ -900,10 +897,10 @@ func (st *step) nextRoute(card model.Card, previous model.Route, exhausted, alre
 	}
 	otherwise, probeReason, probeErr := route.Select(st.ctx, req)
 	if errors.Is(probeErr, route.ErrNoCandidate) && balanced &&
-		(hasBalanceCapacity || slices.ContainsFunc(probeReason.Filtered, poolCapacityRefusal)) {
+		(hasBalanceCapacity || route.HasBalanceRefusal(probeReason)) {
 		// Test a full quota window with the real balance evaluator. Keep the
 		// candidate's effective tier and channel/default redline in the probe.
-		req.SubscriptionPolicy = fullFailoverBalancePolicy(req.SubscriptionPolicy)
+		req.SubscriptionPolicy = fullFailoverBalancePolicy(req)
 		otherwise, _, probeErr = route.Select(st.ctx, req)
 	}
 	if usableFallback(otherwise, failed, probeErr) {

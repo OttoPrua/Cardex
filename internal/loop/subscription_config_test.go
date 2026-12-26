@@ -57,6 +57,7 @@ func TestSubscriptionRoutingConfig(t *testing.T) {
 }
 
 func TestSubscriptionDevRouteUsesHome(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
 	f := newFx(t, model.ModeAuto)
 	now := time.Now().UTC()
 	ch := f.channel("route", "sub", "model")
@@ -76,7 +77,7 @@ func TestSubscriptionDevRouteUsesHome(t *testing.T) {
 	if _, err := quota.SaveMappingConfirmation(f.home, ch, s.Provider, now); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CARDEX_HOME", "")
+	t.Setenv("CARDEX_HOME", t.TempDir()) // WithHome must win over this unrelated home.
 	ctx := WithHome(f.ctx, f.home)
 	req, err := routeRequestFrom(ctx, f.db, model.Card{Kind: model.KindDev, Tier: model.TierT2}, f.obj, now, "", true)
 	if err != nil {

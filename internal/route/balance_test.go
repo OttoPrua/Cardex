@@ -753,6 +753,244 @@ func filteredHas(reason model.RouteReason, channel, why string) bool {
 	return false
 }
 
+func TestBalanceCrossBandBoundary(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, firstPool, winner string
+		remaining               float64
+	}{
+		{"unmanaged first", "", "beta", 0.8},
+		{"unknown first", "alpha", "beta", 0.8},
+		{"unknown sibling in shared pool", "beta", "beta", 0.8},
+		{"reserved uses first unmanaged", "", "alpha", 0.2},
+		{"reserved uses first unknown", "alpha", "alpha", 0.2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CARDEX_HOME", t.TempDir())
+			t.Setenv("GOCACHE", t.TempDir())
+			req := twoPoolRequest(now, "balanced")
+			req.Channels[1].Models = []string{"sidekick"}
+			req.Channels = append([]model.Channel{{ID: "gamma", Health: model.HealthOK, Models: []string{"last"}}}, req.Channels...)
+			req.ChannelBilling["gamma"] = string(BillingSubscription)
+			req.Positioning = append(req.Positioning,
+				model.Positioning{Model: "sidekick", Tiers: []model.Tier{model.TierT2}, Preference: 2},
+				model.Positioning{Model: "last", Tiers: []model.Tier{model.TierT2}, Preference: 3})
+			p := req.SubscriptionPolicy
+			if tc.firstPool != "" {
+				p.Signals["alpha"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonStale}
+			}
+			setRemain(req, "beta", tc.remaining)
+			if tc.firstPool != "alpha" {
+				p.Balance.Pools = p.Balance.Pools[1:]
+				if tc.firstPool == "beta" {
+					p.Balance.Pools[0].Match.Channels = []string{"alpha", "beta"}
+				}
+			}
+			got, why, err := Select(t.Context(), req)
+			rec := why.Balance
+			if err != nil || got.Channel != tc.winner || rec == nil || rec.Baseline != "alpha/workhorse" ||
+				rec.Chosen != rankedRoute(got) || rec.Applied != (tc.winner == "beta") {
+				t.Fatalf("route=%+v record=%+v err=%v", got, rec, err)
+			}
+			if rec.Applied {
+				pool := poolByID(rec.Pools, "beta")
+				if pool == nil || pool.State != "known" || pool.TopCandidate != rec.Chosen || pool.Share != 1 || pool.HashKey == nil || rec.Confidence != "confirmed" {
+					t.Fatalf("winning band not reflected in record: %+v", rec)
+				}
+			} else if !filteredHas(why, "beta", ReasonBalanceReserve) || rec.Weight != nil || rec.Share != nil {
+				t.Fatalf("fallback scored or reserve missing: %+v", why)
+			}
+			for _, pool := range rec.Pools {
+				if pool.State != "known" && (pool.Weight != 0 || pool.Share != 0 || pool.HashKey != nil) {
+					t.Fatalf("fallback entered scoring: %+v", pool)
+				}
+			}
+			p.Balance.Mode = "shadow"
+			live, shadow, err := Select(t.Context(), req)
+			if err != nil || live.Channel != "alpha" || shadow.Balance == nil || shadow.Balance.Applied ||
+				shadow.Balance.Chosen != rec.Chosen || !reflect.DeepEqual(shadow.Balance.Pools, rec.Pools) || len(shadow.Filtered) != 0 {
+				t.Fatalf("shadow route=%+v record=%+v filtered=%+v err=%v", live, shadow.Balance, shadow.Filtered, err)
+			}
+		})
+	}
+}
+
+func TestBalanceCrossBandFallbackPreservesDemotion(t *testing.T) {
+	for _, poolID := range []string{"unmanaged", "shared"} {
+		t.Run(poolID, func(t *testing.T) {
+			t.Setenv("CARDEX_HOME", t.TempDir())
+			t.Setenv("GOCACHE", t.TempDir())
+			req := twoPoolRequest(time.Now(), "off")
+			req.Channels[1].Models = []string{"sidekick"}
+			req.Positioning = append(req.Positioning, model.Positioning{Model: "sidekick", Tiers: []model.Tier{model.TierT2}, Preference: 2})
+			p := req.SubscriptionPolicy
+			p.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+				"alpha": {"workhorse": {{Mode: "on", Action: RuleDemote, Channel: "alpha", Model: "workhorse"}}},
+			}
+			p.Balance.Pools = nil
+			if poolID == "shared" {
+				pool := poolFixture(poolID, "alpha", "week", 1)
+				pool.Match.Channels = []string{"alpha", "beta"}
+				p.Balance.Pools = []BalancePool{pool}
+				delete(p.Signals, "alpha")
+				p.Signals["beta"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: quota.ReasonStale}
+			}
+			baseline, _, err := Select(t.Context(), req)
+			if err != nil || baseline.Channel != "beta" {
+				t.Fatalf("demoted baseline=%+v err=%v", baseline, err)
+			}
+			for _, mode := range []string{"balanced", "shadow"} {
+				p.Balance.Mode = mode
+				got, why, err := Select(t.Context(), req)
+				rec := why.Balance
+				if err != nil || got != baseline || rec == nil || rec.Applied || rec.Baseline != rankedRoute(baseline) || rec.Chosen != rec.Baseline {
+					t.Errorf("%s route=%+v record=%+v err=%v", mode, got, rec, err)
+					continue
+				}
+				pool := poolByID(rec.Pools, poolID)
+				if pool == nil || pool.TopCandidate != rec.Chosen || pool.HashKey != nil || pool.Weight != 0 ||
+					(poolID == "shared" && pool.ExcludeReason != quota.ReasonStale) {
+					t.Errorf("%s fallback evidence=%+v", mode, pool)
+				}
+			}
+		})
+	}
+}
+
+func TestBalanceCrossBandStaysInSelectedTier(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	tiers := []model.Tier{model.TierT1, model.TierT2, model.TierT3}
+	for _, tier := range tiers {
+		req := twoPoolRequest(time.Now(), "balanced")
+		req.Card.Tier = tier
+		req.Positioning[0].Tiers = []model.Tier{tier}
+		req.SubscriptionPolicy.Balance.Pools = req.SubscriptionPolicy.Balance.Pools[1:]
+		req.Channels[1].Models = []string{"sidekick"}
+		for _, other := range tiers {
+			if other != tier {
+				req.Positioning = append(req.Positioning, model.Positioning{Model: "sidekick", Tiers: []model.Tier{other}, Preference: 2})
+			}
+		}
+		for _, mode := range []string{"balanced", "shadow"} {
+			req.SubscriptionPolicy.Balance.Mode = mode
+			got, why, err := Select(t.Context(), req)
+			if err != nil || got.Channel != "alpha" || why.Balance == nil || why.Balance.ChosenPool != "unmanaged" ||
+				why.SelectedTier(got) != tier || why.BorrowReason != "" || poolByID(why.Balance.Pools, "beta") != nil {
+				t.Fatalf("%s %s: route=%+v reason=%+v err=%v", tier, mode, got, why, err)
+			}
+		}
+	}
+}
+
+func TestBalancePoolIDUnknownSnapshotProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, reason, wantPool string
+		changeProfile, stale             bool
+	}{
+		{"mismatch", "claude", quota.ReasonProviderMismatch, "alpha", false, false},
+		{"changed", "codex", quota.ReasonMappingChanged, "", true, false},
+		{"unconfirmed", "codex", quota.ReasonUnconfirmed, "", false, false},
+		{"stale after profile change", "codex", quota.ReasonStale, "", true, true},
+		{"stale before provider check", "claude", quota.ReasonStale, "alpha", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("CARDEX_HOME", home)
+			t.Setenv("GOCACHE", t.TempDir())
+			now := time.Now().UTC()
+			req := twoPoolRequest(now, "balanced")
+			req.Channels = req.Channels[:1]
+			ch := &req.Channels[0]
+			ch.Runner = model.RunnerFake
+			if tc.reason != quota.ReasonUnconfirmed {
+				if _, err := quota.SaveMappingConfirmation(home, *ch, "codex", now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.changeProfile {
+				ch.EngineProfile = "changed"
+			}
+			snap := quota.Subscription{Provider: tc.provider, Source: "oauth", CapturedAt: now,
+				Windows: knownSignal(now, "alpha-week", 0.8).Windows}
+			if tc.stale {
+				snap.CapturedAt = now.Add(-time.Hour)
+			}
+			if err := quota.SaveSubscription(home, ch.SourceGroup, ch.ID, snap); err != nil {
+				t.Fatal(err)
+			}
+			p := req.SubscriptionPolicy
+			p.Balance.Pools = p.Balance.Pools[:1]
+			p.Balance.Pools[0].Match = BalancePoolMatch{Provider: "codex"}
+			p.Balance.Pools[0].UnknownPolicy = ""
+			p.Signals, p.Confirmations = quota.LoadSignalsWithConfirmations(home, req.Channels, now, 0)
+			if sig := p.Signals[ch.ID]; sig.UnknownWhy != tc.reason || sig.Provider != tc.provider {
+				t.Fatalf("unexpected snapshot signal: %+v", sig)
+			}
+			if got := p.BalancePoolID(*ch, ch.Models[0]); got != tc.wantPool {
+				t.Fatalf("pool = %q, want %q", got, tc.wantPool)
+			}
+			rt, why, err := Select(t.Context(), req)
+			if tc.wantPool != "" {
+				if !errors.Is(err, ErrNoCandidate) || !filteredHas(why, ch.ID, tc.reason) {
+					t.Fatalf("unproven reserve admitted: route=%+v filtered=%+v err=%v", rt, why.Filtered, err)
+				}
+			} else if err != nil || rt.Channel != ch.ID || why.Balance.ChosenPool != "unmanaged" {
+				t.Fatalf("unexpected provider binding: route=%+v balance=%+v err=%v", rt, why.Balance, err)
+			}
+		})
+	}
+}
+
+func TestBalanceUnknownQuotaReserve(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, reason string
+		reserve              float64
+		exclude              bool
+	}{
+		{"missing", "", quota.ReasonMissing, 0.20, true},
+		{"stale", "", quota.ReasonStale, 0.20, true},
+		{"override", "fallback_only", quota.ReasonStale, 0.20, false},
+		{"zero", "", quota.ReasonMissing, 0, false},
+		{"explicit exclude", "exclude", quota.ReasonMissing, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CARDEX_HOME", t.TempDir())
+			t.Setenv("GOCACHE", t.TempDir())
+			req := twoPoolRequest(time.Now(), "balanced")
+			req.Channels = req.Channels[:1]
+			p := req.SubscriptionPolicy
+			pool := &p.Balance.Pools[0]
+			pool.UnknownPolicy, pool.Windows[0].Reserve = tc.policy, tc.reserve
+			delete(p.Signals, "alpha")
+			if tc.reason == quota.ReasonStale {
+				p.Signals["alpha"] = quota.SubscriptionSignal{State: quota.SignalUnknown, UnknownWhy: tc.reason}
+			}
+			got, why, err := Select(t.Context(), req)
+			if why.Balance == nil || why.Balance.Applied || why.Balance.FallbackReason != tc.reason {
+				t.Fatalf("record=%+v err=%v", why.Balance, err)
+			}
+			cand := poolByID(why.Balance.Pools, "alpha")
+			if cand == nil || cand.ExcludeReason != tc.reason || cand.Available != nil || cand.Remaining != nil {
+				t.Fatalf("unknown quota evidence: %+v", cand)
+			}
+			if tc.exclude {
+				if !errors.Is(err, ErrNoCandidate) || got.Channel != "" || cand.State != "excluded" || !filteredHas(why, "alpha", tc.reason) {
+					t.Fatalf("unproven reserve admitted: route=%+v pool=%+v filtered=%+v err=%v", got, cand, why.Filtered, err)
+				}
+			} else if err != nil || got.Channel != "alpha" || cand.State != "unknown" || len(why.Filtered) != 0 {
+				t.Fatalf("expected fallback: route=%+v pool=%+v err=%v", got, cand, err)
+			}
+			p.Balance.Mode = "shadow"
+			live, shadow, err := Select(t.Context(), req)
+			if err != nil || live.Channel != "alpha" || len(shadow.Filtered) != 0 || shadow.Balance == nil ||
+				shadow.Balance.Chosen != why.Balance.Chosen || !reflect.DeepEqual(shadow.Balance.Pools, why.Balance.Pools) {
+				t.Fatalf("shadow route=%+v record=%+v err=%v", live, shadow.Balance, err)
+			}
+		})
+	}
+}
+
 func TestBalancePrefersLowerBandWhenHigherBandReserved(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	req := twoPoolRequest(now, "balanced")

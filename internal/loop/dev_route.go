@@ -62,7 +62,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 	laterModel := laterPinnedModel(card, objective, auto)
 	excluded := autoExcludedSince(events, card.ID, after)
 	policy := LoadSubscriptionPolicy(ctx, channels, now)
-	policy, err = attachFailoverBalanceOccupancy(ctx, db, policy, cfg.SubscriptionRouting.MaxAge, now)
+	policy, err = attachFailoverBalanceOccupancy(ctx, db, channels, policy, cfg.SubscriptionRouting.MaxAge, now)
 	if err != nil {
 		return route.Request{}, err
 	}
@@ -148,15 +148,20 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 // fullFailoverBalancePolicy represents capacity that a future quota refresh
 // could make available. The caller has already released transient occupancy
 // in the probe. Retain the lowest floor attainable during a configured ramp.
-func fullFailoverBalancePolicy(policy *route.SubscriptionPolicy) *route.SubscriptionPolicy {
-	probe := *policy
-	balance := *policy.Balance
+func fullFailoverBalancePolicy(req route.Request) *route.SubscriptionPolicy {
+	probe := *req.SubscriptionPolicy
+	balance := *probe.Balance
 	balance.Pools = slices.Clone(balance.Pools)
+	// With occupancy cleared, every spec can read the same full window.
+	// Keep each spec's own reserve and tier costs, even for missing windows.
+	full := 1.0
+	windows := []quota.SubscriptionWindow{{ID: "full", Remaining: &full, ResetAt: req.Now.Add(time.Hour)}}
 	for i := range balance.Pools {
 		pool := &balance.Pools[i]
 		pool.Windows = slices.Clone(pool.Windows)
 		for j := range pool.Windows {
 			window := &pool.Windows[j]
+			window.ID, window.Period = windows[0].ID, ""
 			if window.TailRampStart > 0 && window.TailReserve != nil {
 				window.Reserve = min(window.Reserve, *window.TailReserve)
 				window.TailRampStart = 0
@@ -164,16 +169,12 @@ func fullFailoverBalancePolicy(policy *route.SubscriptionPolicy) *route.Subscrip
 		}
 	}
 	probe.Balance = &balance
-	probe.Signals = make(map[string]quota.SubscriptionSignal, len(policy.Signals))
-	full := 1.0
-	for channel, signal := range policy.Signals {
-		signal.Windows = slices.Clone(signal.Windows)
-		for i := range signal.Windows {
-			if signal.Windows[i].Remaining != nil {
-				signal.Windows[i].Remaining = &full
-			}
+	probe.Signals = make(map[string]quota.SubscriptionSignal, len(req.Channels))
+	for _, ch := range req.Channels {
+		probe.Signals[ch.ID] = quota.SubscriptionSignal{
+			Provider: req.SubscriptionPolicy.BalanceProvider(ch),
+			State:    quota.SignalUsable, Windows: windows, Floor: &full,
 		}
-		probe.Signals[channel] = signal
 	}
 	return &probe
 }
@@ -184,7 +185,7 @@ const (
 	failoverMaxReserveMaxAge     = 15 * time.Minute
 )
 
-func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, policy *route.SubscriptionPolicy, configuredMaxAge time.Duration, now time.Time) (*route.SubscriptionPolicy, error) {
+func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, channels []model.Channel, policy *route.SubscriptionPolicy, configuredMaxAge time.Duration, now time.Time) (*route.SubscriptionPolicy, error) {
 	if policy == nil || policy.Balance == nil || policy.Balance.Mode != "balanced" || db == nil {
 		return policy, nil
 	}
@@ -216,6 +217,10 @@ func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, policy
 	if unsentErr != nil {
 		unsent = nil
 	}
+	byChannel := make(map[string]model.Channel, len(channels))
+	for _, ch := range channels {
+		byChannel[ch.ID] = ch
+	}
 	inFlight := map[string]int{}
 	reserved := map[string]map[string]float64{}
 	for _, row := range rows {
@@ -231,7 +236,7 @@ func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, policy
 		if row.SingleShotEnabled && row.SingleShotStopped && !row.SingleShotHostClaimed {
 			continue
 		}
-		poolID := failoverBalancePool(policy, row)
+		poolID := failoverBalancePool(policy, row, byChannel)
 		if poolID == "" || poolID == "unmanaged" {
 			continue
 		}
@@ -266,26 +271,16 @@ func attachFailoverBalanceOccupancy(ctx context.Context, db *store.Store, policy
 	return &cloned, nil
 }
 
-func failoverBalancePool(policy *route.SubscriptionPolicy, row store.BalanceAttemptRow) string {
+func failoverBalancePool(policy *route.SubscriptionPolicy, row store.BalanceAttemptRow, channels map[string]model.Channel) string {
 	if policy == nil || policy.Balance == nil {
 		return ""
 	}
 	if rec := row.RouteReason.Balance; rec != nil && rec.Applied && rec.ChosenPool != "" && rec.ChosenPool != "unmanaged" {
 		return rec.ChosenPool
 	}
-	provider := ""
-	if policy.Signals != nil {
-		provider = policy.Signals[row.Channel].Provider
-	}
-	name := route.SubscriptionModelName(row.Model, row.Channel)
-	for _, pool := range policy.Balance.Pools {
-		if quota.MatchBalancePool(quota.BalancePoolMatch{
-			Channels: pool.Match.Channels, Provider: pool.Match.Provider, Models: pool.Match.Models,
-		}, row.Channel, provider, name) {
-			return pool.ID
-		}
-	}
-	return ""
+	ch := channels[row.Channel]
+	ch.ID = row.Channel // Historical attempts may outlive their channel.
+	return policy.BalancePoolID(ch, row.Model)
 }
 
 func failoverBalanceHold(row store.BalanceAttemptRow, sig quota.SubscriptionSignal, grace, maxAge time.Duration, now time.Time) (open, reserve bool) {

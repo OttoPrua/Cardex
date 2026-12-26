@@ -7,13 +7,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 	"github.com/OttoPrua/Cardex/internal/workspace"
@@ -192,6 +195,277 @@ func TestProjectBalanceOccupancySingleShotStoppedVsClaimed(t *testing.T) {
 	}
 	if occ.PoolReserved["alpha"]["alpha-week"] <= 0 {
 		t.Fatalf("claimed spike cost must not be zero: %+v", occ.PoolReserved)
+	}
+}
+
+func TestBalanceCrossBandDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		mode, live, trial string
+		remaining         float64
+	}{
+		{"balanced", "beta", "beta", 0.8},
+		{"shadow", "alpha", "beta", 0.8},
+		{"balanced", "alpha", "alpha", 0.2},
+		{"shadow", "alpha", "alpha", 0.2},
+	} {
+		t.Run(tc.mode+"/"+tc.trial, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			t.Setenv("CARDEX_HOME", r.Home)
+			t.Setenv("GOCACHE", t.TempDir())
+			ctx := t.Context()
+			addPinChannel(t, db, pinChannel{id: "alpha", modelName: "first", pref: 1})
+			addPinChannel(t, db, pinChannel{id: "beta", modelName: "second", pref: 2})
+			addPinChannel(t, db, pinChannel{id: "gamma", modelName: "last", pref: 3})
+			if err := db.UpdatePositioning(ctx, &model.Positioning{ID: "pos-beta", Model: "second", Family: "beta", Tiers: []model.Tier{model.TierT2}, Preference: 2}); err != nil {
+				t.Fatal(err)
+			}
+			writeBalanceWindow(t, r.Home, db, "beta", "week", *now, tc.remaining)
+			subscriptionConfig(t, r.Home, `{"balance":{"mode":"`+tc.mode+`","pools":[
+				{"id":"beta","match":{"channels":["beta"]},"windows":[{"id":"week","reserve":0.20,"estimated_cost":0.05}]}
+			]}}`)
+			subscriptionCard(t, db, obj, "work", model.TierT2, model.KindDev, "")
+			sim, err := r.SimulateRoute(ctx, db, "work", "balanced")
+			if err != nil || sim.Current == nil || sim.Balanced == nil || sim.Current.Route.Channel != tc.live || sim.Balanced.Route.Channel != tc.trial {
+				t.Fatalf("current=%+v balanced=%+v err=%v", sim.Current, sim.Balanced, err)
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			a := subscriptionAttempt(t, db, "work")
+			rec := a.RouteReason.Balance
+			if a.Route != sim.Current.Route || rec == nil || rec.Mode != tc.mode || rec.Chosen != sim.Balanced.Route.Channel+"/"+sim.Balanced.Route.Model ||
+				rec.Applied != (tc.mode == "balanced" && tc.trial == "beta") {
+				t.Fatalf("stored dispatch=%+v record=%+v", a.Route, rec)
+			}
+			if u := poolByIDForTest(rec.Pools, "unmanaged"); u == nil || u.TopCandidate != "alpha/first" || u.Weight != 0 || u.Share != 0 || u.HashKey != nil {
+				t.Fatalf("unexpected unmanaged record: %+v", u)
+			}
+			for _, tier := range []model.Tier{model.TierT1, model.TierT3} {
+				id := "work-" + string(tier)
+				subscriptionCard(t, db, obj, id, tier, model.KindDev, "")
+				other, err := r.SimulateRoute(ctx, db, id, "balanced")
+				if err != nil || other.Current == nil || other.Balanced == nil {
+					t.Fatalf("%s simulation: %+v err=%v", tier, other, err)
+				}
+				for _, result := range []*SimulatedRoute{other.Current, other.Balanced} {
+					bal := result.Reason.Balance
+					if result.Route.Channel != "alpha" || result.Reason.SelectedTier(result.Route) != tier || bal == nil ||
+						bal.Chosen != "alpha/first" || poolByIDForTest(bal.Pools, "beta") != nil {
+						t.Fatalf("%s crossed tier: %+v", tier, result)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestBalanceUnknownQuotaAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, reason, reserve string
+		exclude                       bool
+	}{
+		{"missing", "", quota.ReasonMissing, "0.20", true},
+		{"stale", "", quota.ReasonStale, "0.20", true},
+		{"override", "fallback_only", quota.ReasonStale, "0.20", false},
+		{"zero", "", quota.ReasonMissing, "0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db, obj, now := subscriptionDispatch(t)
+			t.Setenv("CARDEX_HOME", r.Home)
+			t.Setenv("GOCACHE", t.TempDir())
+			ctx := t.Context()
+			addPinChannel(t, db, pinChannel{id: "alpha", modelName: "first", pref: 1})
+			if tc.reason == quota.ReasonStale {
+				writeBalanceWindow(t, r.Home, db, "alpha", "week", now.Add(-time.Hour), 0.8)
+			}
+			optional := ""
+			if tc.policy != "" {
+				optional = `"unknown_policy":"` + tc.policy + `",`
+			}
+			subscriptionConfig(t, r.Home, `{"balance":{"mode":"balanced","pools":[
+				{"id":"alpha",`+optional+`"match":{"channels":["alpha"]},"windows":[{"id":"week","reserve":`+tc.reserve+`,"estimated_cost":0.05}]}
+			]}}`)
+			card := model.Card{ID: "work", Objective: obj, Tier: model.TierT2, Kind: model.KindDev, Status: model.CardReady}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			sim, err := r.SimulateRoute(ctx, db, card.ID, "balanced")
+			if err != nil || sim.Current == nil || sim.Balanced == nil {
+				t.Fatalf("simulation: %+v err=%v", sim, err)
+			}
+			rt := model.Route{Channel: "alpha", Model: "first"}
+			wantRoute, wantState := rt, "unknown"
+			if tc.exclude {
+				wantRoute, wantState = model.Route{}, "excluded"
+			}
+			for _, result := range []*SimulatedRoute{sim.Current, sim.Balanced} {
+				rec := result.Reason.Balance
+				if rec == nil || rec.FallbackReason != tc.reason {
+					t.Fatalf("unexpected balance record: %+v", rec)
+				}
+				pool := poolByIDForTest(rec.Pools, "alpha")
+				filter := model.FilteredCandidate{Channel: rt.Channel, Model: rt.Model, Reason: tc.reason}
+				if pool == nil || pool.ExcludeReason != tc.reason || pool.State != wantState || result.Route != wantRoute ||
+					slices.Contains(result.Reason.Filtered, filter) != tc.exclude || (result.Error != "") != tc.exclude {
+					t.Errorf("route=%+v pool=%+v filtered=%+v error=%q", result.Route, pool, result.Reason.Filtered, result.Error)
+				}
+			}
+			channels, err := db.ListChannels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, age := r.liveBalanceAdmissionConfig(channels)
+			// Admission also accepts policies constructed without the config parser.
+			policy.Balance.Pools[0].UnknownPolicy = tc.policy
+			if tc.reason == quota.ReasonMissing {
+				// A valid mapping still identifies a provider-specific pool without a snapshot.
+				ch := channels[0]
+				key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+				provider := "fixture"
+				policy.Balance.Pools[0].Match.Provider = provider
+				policy.Confirmations = map[string]*quota.MappingConfirmation{
+					key: {Key: key, Provider: provider, Fingerprint: quota.MappingFingerprint(ch, provider)},
+				}
+				ch.EngineProfile += "-changed"
+				if id := policy.BalancePoolID(ch, rt.Model); id != "" {
+					t.Fatalf("changed mapping incorrectly matched pool %q", id)
+				}
+			}
+			want := ""
+			if tc.exclude {
+				want = tc.reason
+			}
+			if got := balanceCandidateRefusal(policy, channels[0], rt.Model, card.Tier, *now); got != want {
+				t.Errorf("candidate refusal %q, want %q", got, want)
+			}
+			err = db.WithWriteTx(ctx, func(tx context.Context) error {
+				return r.verifyPoolAdmissionTx(tx, db, channels, policy, age, card, rt, model.RouteReason{}, *now)
+			})
+			if (tc.exclude && !errors.Is(err, errPoolReservationChanged)) || (!tc.exclude && err != nil) {
+				t.Errorf("transaction refusal=%v, want exclude=%t", err, tc.exclude)
+			}
+			if err := r.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if tc.exclude {
+				if attempts, err := db.ListAttempts(ctx, card.ID); err != nil || len(attempts) != 0 {
+					t.Fatalf("expected no launch: attempts=%d err=%v", len(attempts), err)
+				}
+				events, err := db.ListEvents(ctx, "card:"+card.ID)
+				if err != nil || !slices.ContainsFunc(events, func(e model.Event) bool {
+					return e.Type == EventRouteNoCandidate && strings.Contains(string(e.Data), "alpha/first: "+tc.reason)
+				}) {
+					t.Fatalf("missing route explain note for %q: %v", tc.reason, err)
+				}
+			} else if a := subscriptionAttempt(t, db, card.ID); a.Route != rt || a.Outcome == model.OutcomeLaunchFailed {
+				t.Fatalf("fallback dispatch: %+v", a.Route)
+			}
+		})
+	}
+}
+
+func TestBalanceUnknownQuotaWaitsForRefresh(t *testing.T) {
+	for _, why := range []string{quota.ReasonMissing, quota.ReasonStale, "partial", quota.ReasonResetElapsedAwaitingSnapshot} {
+		t.Run(why, func(t *testing.T) {
+			r, db, objID, now := subscriptionDispatch(t)
+			t.Setenv("CARDEX_HOME", r.Home)
+			t.Setenv("GOCACHE", t.TempDir())
+			ctx := t.Context()
+			addPinChannel(t, db, pinChannel{id: "alpha", modelName: "first", pref: 1})
+			subscriptionConfig(t, r.Home, `{"balance":{"mode":"balanced","pools":[
+				{"id":"alpha","match":{"channels":["alpha"]},"windows":[{"id":"week","reserve":0.20,"estimated_cost":0.05}]}
+			]}}`)
+			switch why {
+			case quota.ReasonStale:
+				writeBalanceWindow(t, r.Home, db, "alpha", "week", now.Add(-time.Hour), 0.8)
+			case "partial":
+				writeBalanceWindow(t, r.Home, db, "alpha", "other", *now, 0.8)
+			case quota.ReasonResetElapsedAwaitingSnapshot:
+				remaining := 0.8
+				writeBalanceWindows(t, r.Home, db, "alpha", *now, []quota.SubscriptionWindow{
+					{ID: "week", Remaining: &remaining, ResetAt: *now},
+					{ID: "other", Remaining: &remaining, ResetAt: now.Add(time.Hour)},
+				})
+			}
+			obj, err := db.GetObjective(ctx, objID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			channels, err := db.ListChannels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos, err := db.ListPositioning(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cards := []model.Card{
+				{ID: "held", Kind: model.KindReview, Channel: "alpha", Model: "first", Body: loop.AppendReviewHold("review", model.TierT2, "alpha", "first")},
+				{ID: "released", Kind: model.KindDev, Channel: "removed"},
+			}
+			for i := range cards {
+				card := &cards[i]
+				card.Objective, card.Tier, card.Status = objID, model.TierT2, model.CardReady
+				if err := db.CreateCard(ctx, card); err != nil {
+					t.Fatal(err)
+				}
+				_, reason, _, settled, err := r.resolveLaunchRoute(ctx, db, *card, obj, channels, pos, nil, nil, card.Tier)
+				want := why
+				if card.Kind == model.KindReview && why == "partial" {
+					want = quota.ReasonWindowMissing // Pin checks report the individual window failure.
+				}
+				var refusal routeRefusal
+				if settled || !errors.Is(err, route.ErrNoCandidate) || !errors.As(err, &refusal) ||
+					!slices.Contains(reason.Filtered, model.FilteredCandidate{Channel: "alpha", Model: "first", Reason: want}) {
+					t.Errorf("%s: settled=%v err=%v filtered=%+v", card.ID, settled, err, reason.Filtered)
+				}
+				if stored, err := db.GetCard(ctx, card.ID); err != nil || stored.Status != model.CardReady {
+					t.Errorf("%s: status=%s err=%v, want ready", card.ID, stored.Status, err)
+				}
+			}
+			writeBalanceWindow(t, r.Home, db, "alpha", "week", *now, 0.8)
+			for _, card := range cards {
+				rt, _, rel, settled, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, pos, nil, nil, card.Tier)
+				if err != nil || settled || rt.Channel != "alpha" || rel.released != (card.ID == "released") {
+					t.Errorf("%s after refresh: route=%+v release=%+v settled=%v err=%v", card.ID, rt, rel, settled, err)
+				}
+			}
+		})
+	}
+}
+
+func TestBalanceSavedRouteConfirmedPoolWithoutSnapshot(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	t.Setenv("CARDEX_HOME", r.Home)
+	t.Setenv("GOCACHE", t.TempDir())
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	addPinChannel(t, db, pinChannel{id: "alpha", modelName: "first", pref: 1})
+	addPinChannel(t, db, pinChannel{id: "beta", modelName: "second", pref: 2})
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscriptionConfig(t, r.Home, `{"balance":{"mode":"balanced","eligible_tiers":["T1"],"pools":[
+		{"id":"shared","match":{"provider":"fixture"},"windows":[{"id":"week","reserve":0.2,"estimated_cost":0.05}]}
+	]}}`)
+	p := loop.LoadSubscriptionPolicy(ctx, channels, *now)
+	ch, _ := channelByID(channels, "alpha")
+	key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+	p.Confirmations[key] = &quota.MappingConfirmation{Key: key, Provider: "fixture", Fingerprint: quota.MappingFingerprint(ch, "fixture")}
+	card := model.Card{ID: "retry", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	// The saved model lost its positioning. Its original tier cannot be inferred from the T2 request.
+	pos := []model.Positioning{{Model: "second", Family: "beta", Tiers: []model.Tier{model.TierT2}}}
+	saved := model.Route{Channel: "alpha", Model: "first"}
+	got, _, _, settled, err := r.reuseSavedRoute(ctx, db, card, obj, saved, channels, pos, nil, nil, card.Tier)
+	if err != nil || settled || got.Channel != "beta" {
+		t.Fatalf("saved retry: route=%+v settled=%v err=%v", got, settled, err)
 	}
 }
 

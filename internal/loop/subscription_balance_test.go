@@ -65,6 +65,68 @@ func TestManualOnlyAndBalanceConfig(t *testing.T) {
 	}
 }
 
+func TestBalanceUnknownPolicyDefaults(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
+	raw := `{"subscription_routing":{"balance":{"mode":"balanced","pools":[
+		{"id":"reserved","match":{"channels":["a"]},"windows":[{"period":"weekly","reserve":0.20,"estimated_cost":0.05}]},
+		{"id":"mixed","match":{"channels":["b"]},"unknown_policy":"","windows":[
+			{"period":"daily","reserve":0,"estimated_cost":0.05},
+			{"period":"weekly","reserve":0.20,"tail_reserve":0,"estimated_cost":0.05}]},
+		{"id":"override","match":{"channels":["c"]},"unknown_policy":"fallback_only","windows":[{"period":"weekly","reserve":0.20,"estimated_cost":0.05}]},
+		{"id":"zero","match":{"channels":["d"]},"windows":[{"period":"weekly","reserve":0,"estimated_cost":0.05}]},
+		{"id":"strict","match":{"channels":["e"]},"unknown_policy":"exclude","windows":[{"period":"weekly","estimated_cost":0.05}]}
+	]}}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig(home)
+	pools := cfg.SubscriptionRouting.Balance.Pools
+	policy := SubscriptionPolicyFor(home, nil, time.Now(), cfg.SubscriptionRouting)
+	want := []string{"exclude", "exclude", "fallback_only", "fallback_only", "exclude"}
+	if len(cfg.Warnings) != 0 || len(pools) != len(want) || policy == nil || policy.Balance == nil || len(policy.Balance.Pools) != len(want) {
+		t.Fatalf("unexpected balance config: %v, warnings %v", pools, cfg.Warnings)
+	}
+	for i, expected := range want {
+		if got := policy.Balance.Pools[i].UnknownPolicy; pools[i].UnknownPolicy != expected || got != expected {
+			t.Errorf("%s: config=%q route=%q want %q", pools[i].ID, pools[i].UnknownPolicy, got, expected)
+		}
+	}
+}
+
+func TestBalanceFailoverConfirmedPoolWithoutSnapshot(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
+	f := newFx(t, model.ModeManual)
+	now := time.Now().UTC()
+	ch := f.channel("alpha", "shared", "first")
+	holder := f.card(model.Card{ID: "holder", Kind: model.KindDev, Tier: model.TierT2, Status: model.CardRunning})
+	if err := f.db.CreateAttempt(f.ctx, &model.Attempt{
+		ID: "live", Card: holder.ID, Route: model.Route{Channel: ch.ID, Model: ch.Models[0]}, StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"subscription_routing":{"balance":{"mode":"balanced","pools":[
+		{"id":"shared","match":{"provider":"fixture"},"windows":[{"id":"week","reserve":0.2,"estimated_cost":0.05}]}
+	]}}}`
+	if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithSubscriptionTick(f.ctx, f.home)
+	p := LoadSubscriptionPolicy(ctx, []model.Channel{ch}, now)
+	key := quota.SubscriptionKey(ch.SourceGroup, ch.ID)
+	p.Confirmations[key] = &quota.MappingConfirmation{Key: key, Provider: "fixture", Fingerprint: quota.MappingFingerprint(ch, "fixture")}
+	probe := f.card(model.Card{ID: "probe", Kind: model.KindDev, Tier: model.TierT2})
+	req, err := routeRequestFrom(ctx, f.db, probe, f.obj, now, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := req.SubscriptionPolicy
+	if got.PoolInFlight["shared"] != 1 || got.PoolReserved["shared"]["week"] != 0.05 {
+		t.Fatalf("confirmed pool occupancy: in flight=%v reserved=%v", got.PoolInFlight, got.PoolReserved)
+	}
+}
+
 func TestBalanceTailReserveOmittedAndExplicit(t *testing.T) {
 	home := t.TempDir()
 	write := func(raw string) Config {

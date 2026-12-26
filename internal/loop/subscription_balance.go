@@ -287,6 +287,11 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 		}
 		seen[key] = true
 		pool.Windows = append(pool.Windows, window)
+		// A single reserved window protects the entire pool, including when
+		// the snapshot needed to determine a tail release is unavailable.
+		if body.UnknownPolicy == "" && window.Reserve > 0 {
+			pool.UnknownPolicy = "exclude"
+		}
 	}
 	return pool, true
 }

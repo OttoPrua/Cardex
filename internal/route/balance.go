@@ -82,148 +82,65 @@ func balancePolicy(req Request) *BalancePolicy {
 
 func trialBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Time) (*model.BalanceRecord, ranked, []model.FilteredCandidate, bool) {
 	record := &model.BalanceRecord{Version: balanceRecordVersion, Confidence: "unknown"}
+	// Select has already resolved a single tier, including any allowed borrow.
+	// Both shadow and active selection preserve that tier and boost priority.
 	boosted, ordinary := splitBoost(kept)
 	var filtered []model.FilteredCandidate
-	if winner, pools, groupFiltered, ok := balanceGroup(req, policy, boosted, now); ok {
-		record.Pools = pools
-		fillChosen(req, policy, record, winner, pools, now)
-		return record, winner, groupFiltered, true
-	} else if len(boosted) > 0 {
-		record.Pools = pools
-		filtered = append(filtered, groupFiltered...)
-		winner, fallbackPools, fallbackFiltered, ok := fallbackGroup(req, policy, boosted, now)
-		filtered = append(filtered, fallbackFiltered...)
-		record.Pools = mergePoolRecords(record.Pools, fallbackPools)
-		if ok {
-			record.FallbackReason = balanceFallbackReason(req, policy, winner, record.Pools, now)
-			fillChosen(req, policy, record, winner, record.Pools, now)
-			return record, winner, uniqueFiltered(filtered), false
-		}
-	}
-	if winner, pools, groupFiltered, ok := balanceGroup(req, policy, ordinary, now); ok {
-		record.Pools = mergePoolRecords(record.Pools, pools)
-		fillChosen(req, policy, record, winner, record.Pools, now)
-		return record, winner, uniqueFiltered(append(filtered, groupFiltered...)), true
-	} else if len(ordinary) > 0 {
-		record.Pools = mergePoolRecords(record.Pools, pools)
-		filtered = append(filtered, groupFiltered...)
-	}
-	winner, pools, fallbackFiltered, applied, fallback := fallbackBalance(req, policy, ordinaryOrKept(ordinary, kept), now)
-	filtered = append(filtered, fallbackFiltered...)
-	if len(record.Pools) == 0 {
-		record.Pools = pools
-	} else {
-		record.Pools = mergePoolRecords(record.Pools, pools)
-	}
-	record.FallbackReason = fallback
-	if winner.ch.ID != "" {
-		fillChosen(req, policy, record, winner, record.Pools, now)
-	}
-	return record, winner, uniqueFiltered(filtered), applied
-}
-
-func ordinaryOrKept(ordinary, kept []ranked) []ranked {
-	if len(ordinary) > 0 {
-		return ordinary
-	}
-	return kept
-}
-
-func fallbackGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
-	if len(group) == 0 {
-		return ranked{}, nil, nil, false
-	}
-	var pools []model.BalancePoolCandidate
-	var filtered []model.FilteredCandidate
-	for _, band := range preferenceBands(group) {
-		bandPools, bandFiltered := aggregatePools(req, policy, band, now, true)
-		pools = mergePoolRecords(pools, bandPools)
-		filtered = append(filtered, bandFiltered...)
-		excluded := filteredKeys(bandFiltered)
-		for _, item := range band {
-			if excluded[rankedKey(item)] {
-				continue
-			}
-			id := poolIDFor(req, policy, item)
-			if id == "" {
-				return item, pools, uniqueFiltered(filtered), true
-			}
-			pool := poolByID(bandPools, id)
-			if pool != nil && pool.State == "unknown" && unknownPolicy(policy, id) == "fallback_only" {
-				return item, pools, uniqueFiltered(filtered), true
-			}
-		}
-	}
-	return ranked{}, pools, uniqueFiltered(filtered), false
-}
-
-func balanceGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
-	if len(group) == 0 {
-		return ranked{}, nil, nil, false
-	}
-	var pools []model.BalancePoolCandidate
-	var filtered []model.FilteredCandidate
-	for _, band := range preferenceBands(group) {
-		bandPools, bandFiltered := aggregatePools(req, policy, band, now, true)
-		pools = mergePoolRecords(pools, bandPools)
-		filtered = append(filtered, bandFiltered...)
-		winnerPool, ok := pickWeightedPool(req, bandPools)
-		if !ok {
+	for _, group := range [][]ranked{boosted, ordinary} {
+		if len(group) == 0 {
 			continue
 		}
-		excluded := filteredKeys(bandFiltered)
-		if pool := poolByID(bandPools, winnerPool); pool != nil {
+		winner, pools, groupFiltered, applied := balanceGroup(req, policy, group, now)
+		record.Pools = mergePoolRecords(record.Pools, pools)
+		filtered = append(filtered, groupFiltered...)
+		if winner.ch.ID == "" {
+			continue
+		}
+		if !applied {
+			record.FallbackReason = balanceFallbackReason(req, policy, winner, record.Pools, now)
+		}
+		fillChosen(req, policy, record, winner, record.Pools, now)
+		return record, winner, uniqueFiltered(filtered), applied
+	}
+	record.FallbackReason = exclusionFallbackReason(filtered, record.Pools)
+	return record, ranked{}, uniqueFiltered(filtered), false
+}
+
+// Only the first preference band with a known, eligible pool scores. Fallbacks
+// retain the baseline order, including demotions across preference bands.
+func balanceGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
+	var pools []model.BalancePoolCandidate
+	var filtered []model.FilteredCandidate
+	fallbacks := make(map[string]model.BalancePoolCandidate)
+	for _, band := range preferenceBands(group) {
+		bandPools, bandFiltered := aggregatePools(req, policy, band, now, true)
+		winnerPool, ok := pickWeightedPool(req, bandPools)
+		pools = mergePoolRecords(pools, bandPools)
+		filtered = append(filtered, bandFiltered...)
+		if ok {
+			winner := poolByID(bandPools, winnerPool)
 			for _, item := range band {
-				if !excluded[rankedKey(item)] && rankedKey(item) == pool.TopCandidate {
-					return item, pools, uniqueFiltered(filtered), true
+				if rankedKey(item) == winner.TopCandidate {
+					return item, pools, filtered, true
 				}
 			}
 		}
-		for _, item := range band {
-			if excluded[rankedKey(item)] {
-				continue
+		// Each band keeps baseline order within a pool. Its representative
+		// is the first allowed member, even if a sibling was excluded.
+		for _, pool := range bandPools {
+			if pool.State == "unmanaged" || pool.State == "unknown" {
+				fallbacks[pool.TopCandidate] = pool
 			}
-			if poolIDFor(req, policy, item) == winnerPool {
-				return item, pools, uniqueFiltered(filtered), true
-			}
 		}
 	}
-	return ranked{}, pools, uniqueFiltered(filtered), false
-}
-
-func fallbackBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool, string) {
-	pools, filtered := aggregatePools(req, policy, kept, now, true)
-	excluded := filteredKeys(filtered)
-	var fallback ranked
-	found := false
-	for _, item := range kept {
-		if excluded[rankedKey(item)] {
-			continue
-		}
-		id := poolIDFor(req, policy, item)
-		if id == "" {
-			fallback, found = item, true
-			break
-		}
-		pool := poolByID(pools, id)
-		if pool != nil && pool.State == "unknown" && unknownPolicy(policy, id) == "fallback_only" {
-			fallback, found = item, true
-			break
+	for _, item := range group {
+		if pool, ok := fallbacks[rankedKey(item)]; ok {
+			// A shared pool's earlier band may describe a different sibling.
+			*poolByID(pools, pool.PoolID) = pool
+			return item, pools, filtered, false
 		}
 	}
-	if found {
-		return fallback, pools, filtered, false, balanceFallbackReason(req, policy, fallback, pools, now)
-	}
-	for _, item := range kept {
-		if excluded[rankedKey(item)] {
-			continue
-		}
-		return item, pools, filtered, false, balanceFallbackReason(req, policy, item, pools, now)
-	}
-	if len(kept) > 0 {
-		return ranked{}, pools, filtered, false, exclusionFallbackReason(filtered, pools)
-	}
-	return ranked{}, pools, filtered, false, "known_pools_unavailable"
+	return ranked{}, pools, filtered, false
 }
 
 func exclusionFallbackReason(filtered []model.FilteredCandidate, pools []model.BalancePoolCandidate) string {
@@ -260,7 +177,7 @@ func exclusionFallbackReason(filtered []model.FilteredCandidate, pools []model.B
 
 func balanceFallbackReason(req Request, policy *BalancePolicy, chosen ranked, pools []model.BalancePoolCandidate, now time.Time) string {
 	if chosen.ch.ID != "" {
-		if id := poolIDFor(req, policy, chosen); id != "" {
+		if id := req.SubscriptionPolicy.BalancePoolID(chosen.ch, chosen.modelName); id != "" {
 			eval, reserved := evaluatePool(req, poolConfig(policy, id), chosen, now)
 			if eval.State != quota.SignalUsable {
 				return normalizeBalanceReason(eval.Reason)
@@ -321,7 +238,7 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 	members := map[string][]ranked{}
 	unmanaged := []ranked{}
 	for _, item := range items {
-		id := poolIDFor(req, policy, item)
+		id := req.SubscriptionPolicy.BalancePoolID(item.ch, item.modelName)
 		if id == "" {
 			unmanaged = append(unmanaged, item)
 			continue
@@ -336,6 +253,7 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 	var filtered []model.FilteredCandidate
 	for _, id := range order {
 		pool := poolConfig(policy, id)
+		excludeUnknown := pool.EffectiveUnknownPolicy() == "exclude"
 		group := members[id]
 		type memberEval struct {
 			item     ranked
@@ -368,7 +286,7 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 				cand.ExcludeReason = quota.ReasonMissing
 			}
 			cand.Remaining, cand.Available, cand.HardReserve = nil, nil, nil
-			if unknownPolicy(policy, id) == "exclude" && enforce {
+			if excludeUnknown && enforce {
 				cand.State = "excluded"
 			}
 		case !chosen.eval.Eligible:
@@ -388,7 +306,7 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 				case concurrencyExcluded:
 					reason = ReasonPoolConcurrency
 				case member.eval.State != quota.SignalUsable || member.eval.Remaining == nil || member.eval.Available == nil:
-					if unknownPolicy(policy, id) == "exclude" {
+					if excludeUnknown {
 						reason = normalizeBalanceReason(member.eval.Reason)
 						if reason == "" {
 							reason = quota.ReasonMissing
@@ -517,7 +435,7 @@ func assignShares(pools []model.BalancePoolCandidate) {
 func fillChosen(req Request, policy *BalancePolicy, record *model.BalanceRecord, chosen ranked, pools []model.BalancePoolCandidate, now time.Time) {
 	clearChosenBottleneck(record)
 	record.Chosen = rankedKey(chosen)
-	id := poolIDFor(req, policy, chosen)
+	id := req.SubscriptionPolicy.BalancePoolID(chosen.ch, chosen.modelName)
 	if id == "" {
 		id = "unmanaged"
 	}
@@ -658,7 +576,7 @@ func preferenceBands(items []ranked) [][]ranked {
 
 func alignChosenToRoute(req Request, policy *BalancePolicy, record *model.BalanceRecord, kept []ranked, chosen ranked, now time.Time) {
 	pools := record.Pools
-	id := poolIDFor(req, policy, chosen)
+	id := req.SubscriptionPolicy.BalancePoolID(chosen.ch, chosen.modelName)
 	if id == "" {
 		id = "unmanaged"
 	}
@@ -690,25 +608,28 @@ func clearChosenBottleneck(record *model.BalanceRecord) {
 	record.Confidence = "unknown"
 }
 
-func poolIDFor(req Request, policy *BalancePolicy, item ranked) string {
-	provider := candidateProvider(req, item.ch)
-	name := SubscriptionModelName(item.modelName, item.ch.ID)
-	for _, pool := range policy.Pools {
-		if quota.MatchBalancePool(quota.BalancePoolMatch{
-			Channels: pool.Match.Channels, Provider: pool.Match.Provider, Models: pool.Match.Models,
-		}, item.ch.ID, provider, name) {
-			return pool.ID
-		}
-	}
-	return ""
-}
-
-func candidateProvider(req Request, ch model.Channel) string {
-	if req.SubscriptionPolicy == nil {
+// BalancePoolID uses the same allowlist for selection and scheduler admission.
+// A missing snapshot does not erase a confirmed provider binding or prove quota.
+func (p *SubscriptionPolicy) BalancePoolID(ch model.Channel, modelName string) string {
+	if p == nil || p.Balance == nil {
 		return ""
 	}
-	if sig, ok := req.SubscriptionPolicy.Signals[ch.ID]; ok {
-		return sig.Provider
+	sig := p.Signals[ch.ID]
+	provider := sig.Provider
+	if provider == "" && sig.State != quota.SignalUsable &&
+		sig.UnknownWhy != quota.ReasonMappingChanged && sig.UnknownWhy != quota.ReasonProviderMismatch {
+		mapping := p.Confirmations[quota.SubscriptionKey(ch.SourceGroup, ch.ID)]
+		if quota.ValidMappingConfirmation(mapping, ch, "") {
+			provider = mapping.Provider
+		}
+	}
+	name := SubscriptionModelName(modelName, ch.ID)
+	for _, pool := range p.Balance.Pools {
+		if quota.MatchBalancePool(quota.BalancePoolMatch{
+			Channels: pool.Match.Channels, Provider: pool.Match.Provider, Models: pool.Match.Models,
+		}, ch.ID, provider, name) {
+			return pool.ID
+		}
 	}
 	return ""
 }
@@ -722,12 +643,18 @@ func poolConfig(policy *BalancePolicy, id string) BalancePool {
 	return BalancePool{ID: id, Weight: 1, UnknownPolicy: "fallback_only"}
 }
 
-func unknownPolicy(policy *BalancePolicy, id string) string {
-	pool := poolConfig(policy, id)
-	if pool.UnknownPolicy == "" {
-		return "fallback_only"
+// EffectiveUnknownPolicy also covers pools constructed without the config parser.
+// Missing quota cannot prove that every declared reserve will be respected.
+func (pool BalancePool) EffectiveUnknownPolicy() string {
+	if pool.UnknownPolicy != "" {
+		return pool.UnknownPolicy
 	}
-	return pool.UnknownPolicy
+	for _, window := range pool.Windows {
+		if window.Reserve > 0 {
+			return "exclude"
+		}
+	}
+	return "fallback_only"
 }
 
 func poolSpecs(pool BalancePool) []quota.WindowReserveSpec {
@@ -816,13 +743,18 @@ func poolByID(pools []model.BalancePoolCandidate, id string) *model.BalancePoolC
 }
 
 func mergePoolRecords(a, b []model.BalancePoolCandidate) []model.BalancePoolCandidate {
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	var out []model.BalancePoolCandidate
 	for _, pool := range append(a, b...) {
-		if seen[pool.PoolID] {
+		if i, ok := seen[pool.PoolID]; ok {
+			// One pool may span bands. An earlier rejected or unknown member
+			// must not hide the later representative that actually won.
+			if pool.State == "known" || (pool.State == "unknown" && out[i].State == "excluded") {
+				out[i] = pool
+			}
 			continue
 		}
-		seen[pool.PoolID] = true
+		seen[pool.PoolID] = len(out)
 		out = append(out, pool)
 	}
 	return out

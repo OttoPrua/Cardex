@@ -431,20 +431,8 @@ func attemptBalancePool(policy *route.SubscriptionPolicy, attempt model.Attempt,
 		return rec.ChosenPool
 	}
 	ch := channels[attempt.Route.Channel]
-	provider := ""
-	if policy.Signals != nil {
-		provider = policy.Signals[attempt.Route.Channel].Provider
-	}
-	name := route.SubscriptionModelName(attempt.Route.Model, attempt.Route.Channel)
-	for _, pool := range policy.Balance.Pools {
-		if quota.MatchBalancePool(quota.BalancePoolMatch{
-			Channels: pool.Match.Channels, Provider: pool.Match.Provider, Models: pool.Match.Models,
-		}, attempt.Route.Channel, provider, name) {
-			return pool.ID
-		}
-	}
-	_ = ch
-	return ""
+	ch.ID = attempt.Route.Channel // Historical routes may lack a current channel row.
+	return policy.BalancePoolID(ch, attempt.Route.Model)
 }
 
 func attemptBalanceCosts(policy *route.SubscriptionPolicy, poolID string, card model.Card, attempt model.Attempt, shot model.SingleShot) (map[string]float64, bool) {
@@ -555,6 +543,8 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 		return nil
 	}
 	poolID := admissionPoolID(policy, channels, rt, reason)
+	// Selection already ordered the fallbacks within the resolved tier.
+	// Admission only rechecks a managed pool, never a shadow choice.
 	if poolID == "" || poolID == "unmanaged" {
 		return nil
 	}
@@ -583,7 +573,7 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	reserved := occ.PoolReserved[poolID]
 	eval := quota.EvaluatePoolBalance(poolID, sig, redline, poolWindowSpecs(pool), reserved, tier, now)
 	if eval.State != quota.SignalUsable {
-		if pool.UnknownPolicy == "exclude" {
+		if pool.EffectiveUnknownPolicy() == "exclude" {
 			return errPoolReservationChanged
 		}
 		return nil
@@ -623,7 +613,7 @@ func balanceCandidateRefusal(policy *route.SubscriptionPolicy, ch model.Channel,
 	if !balanceAdmissionOn(policy) {
 		return ""
 	}
-	poolID := attemptBalancePool(policy, model.Attempt{Route: model.Route{Channel: ch.ID, Model: modelName}}, map[string]model.Channel{ch.ID: ch})
+	poolID := policy.BalancePoolID(ch, modelName)
 	if poolID == "" || poolID == "unmanaged" {
 		return ""
 	}
@@ -650,11 +640,11 @@ func balanceCandidateRefusal(policy *route.SubscriptionPolicy, ch model.Channel,
 	}
 	eval := quota.EvaluatePoolBalance(poolID, sig, redline, poolWindowSpecs(pool), reserved, tier, now)
 	if eval.State != quota.SignalUsable {
-		if pool.UnknownPolicy == "exclude" {
+		if pool.EffectiveUnknownPolicy() == "exclude" {
 			if eval.Reason != "" {
 				return eval.Reason
 			}
-			return route.ReasonUnknownQuota
+			return quota.ReasonMissing
 		}
 		return ""
 	}
@@ -666,7 +656,15 @@ func balanceCandidateRefusal(policy *route.SubscriptionPolicy, ch model.Channel,
 
 func balanceRefusal(reason model.RouteReason, card model.Card, classified model.Tier) error {
 	for _, f := range reason.Filtered {
-		if f.Reason == route.ReasonBalanceReserve || f.Reason == route.ReasonPoolConcurrency {
+		// A refresh can reopen an excluded pool. Pinned checks report raw
+		// window failures, while automatic selection groups them as partial.
+		switch f.Reason {
+		case route.ReasonBalanceReserve, route.ReasonPoolConcurrency,
+			quota.ReasonMissing, quota.ReasonStale, quota.ReasonUnavailable, quota.ReasonReadFailed,
+			quota.ReasonUnsupportedSource, quota.ReasonUnconfirmed, quota.ReasonMappingChanged,
+			quota.ReasonProviderMismatch, quota.ReasonNoKnownWindow, quota.ReasonResetElapsedAwaitingSnapshot,
+			quota.ReasonWindowMissing, quota.ReasonAmbiguousWindow, quota.ReasonWindowResetUnknown,
+			quota.ReasonRemainingUnknown, quota.ReasonEstimatedCostMissing, "partial":
 			return newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
 		}
 	}

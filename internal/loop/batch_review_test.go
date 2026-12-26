@@ -1,6 +1,7 @@
 package loop
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/question"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func batchFixture(t *testing.T) *fx {
@@ -53,7 +55,9 @@ func TestBatchDesignReviewBeforeFreeze(t *testing.T) {
 		{model.LayerDetail, model.FreezeSafe, "pass", false},
 		{model.LayerDetail, model.FreezeFast, "pass", false},
 		{model.LayerDetail, model.FreezeFast, "rework\n## 设计问题\n约束冲突", false},
+		{model.LayerDetail, model.FreezeSafe, "rework 缺少边界条件", false},
 		{model.LayerDirection, model.FreezeSafe, "blocked", false},
+		{model.LayerModule, model.FreezeFast, "escalate", false},
 	} {
 		t.Run(string(tc.layer)+"/"+string(tc.mode)+"/"+strings.Fields(tc.verdict)[0], func(t *testing.T) {
 			f := batchFixture(t)
@@ -92,6 +96,18 @@ func TestBatchDesignReviewBeforeFreeze(t *testing.T) {
 				if len(qs) != 0 || len(f.events(evReviewPass)) != 0 || nodeOf(t, f.db, f.node.ID).Status == model.NodeFrozen {
 					t.Fatal("non-pass advanced design")
 				}
+				design()
+				reopen := questionsKind(f, model.QuestionReopen)
+				if len(reopen) != 1 || reopen[0].Scope != f.node.ID || reopen[0].Answer != "" {
+					t.Fatalf("missing or duplicate reopen question: %+v", reopen)
+				}
+				if strings.Contains(tc.verdict, "设计问题") {
+					if reopen[0].Text != "约束冲突" {
+						t.Fatal(reopen[0].Text)
+					}
+				} else if !strings.Contains(reopen[0].Text, tc.verdict) {
+					t.Fatal(reopen[0].Text)
+				}
 				return
 			}
 			if len(f.events(evReviewPass)) != 1 || len(reviewDeps(t, f, parent.ID)) != 1 {
@@ -115,6 +131,43 @@ func TestBatchDesignReviewBeforeFreeze(t *testing.T) {
 	}
 }
 
+func TestBatchReopenedDesignReview(t *testing.T) {
+	f := batchFixture(t)
+	design := func() {
+		t.Helper()
+		if err := designStep(f.ctx, depsOf(f.db), f.obj.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := question.New(f.db, nil)
+	q, err := svc.Create(f.ctx, model.Question{Objective: f.obj.ID, Scope: f.node.ID, Kind: model.QuestionReopen, Text: "重新规划", Options: []string{"同意", "拒绝"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Answer(f.ctx, q.ID, "同意"); err != nil {
+		t.Fatal(err)
+	}
+	design()
+	replan := readyKind(t, f.db, f.obj.ID, f.node.ID, model.KindReplan)
+	if replan == "" || nodeOf(t, f.db, f.node.ID).Status != model.NodeReopened {
+		t.Fatal("reopen did not start a replan")
+	}
+	finishCard(t, f.db, replan, "## 可冻结\n是\n")
+	design()
+	reviews := reviewDeps(t, f, replan)
+	if len(reviews) != 1 || nodeOf(t, f.db, f.node.ID).Status != model.NodeFreezable {
+		t.Fatalf("wrong review for replan: %+v", reviews)
+	}
+	batchResult(t, f, reviews[0], "replan-base", "pass")
+	if c := f.mustCard(replan); c.Status != model.CardDone || c.ReworkCount != 0 {
+		t.Fatalf("review changed replan: %+v", c)
+	}
+	design()
+	if nodeOf(t, f.db, f.node.ID).Status != model.NodeFrozen || len(f.events(evReviewPass)) != 1 {
+		t.Fatal("replan review pass did not freeze node")
+	}
+}
+
 func batchMergeEvent(t *testing.T, f *fx, id, old, next string) {
 	t.Helper()
 	raw, err := json.Marshal(map[string]string{"expected_old_sha": old, "proposed_sha": next})
@@ -134,6 +187,101 @@ func TestBatchZeroChanges(t *testing.T) {
 	if len(f.events(model.EventBatchReviewBind)) != 0 || f.objective().Status != model.ObjectiveDoneCandidate {
 		t.Fatal("zero diff stalled")
 	}
+}
+
+func TestBatchGitOutsideWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name, args string
+		manual     bool
+	}{
+		{"manual", "show-ref --verify --hash", true},
+		{"automatic", "merge-base --is-ancestor", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := batchFixture(t)
+			repo, base := integrationRepo(t)
+			f.pointRepo(repo)
+			f.card(model.Card{ID: "dev", Status: model.CardMerged})
+			batchMergeEvent(t, f, "dev", base, gitSHA(t, repo, "integration"))
+			cx12WhileGitBlocked(t, f, tc.args, func(ctx context.Context) error {
+				if tc.manual {
+					_, err := ReviewBatch(ctx, f.db, f.obj.ID)
+					return err
+				}
+				return DevStep(ctx, f.obj.ID)
+			}, func(writer *store.Store) error {
+				return writer.CreateCard(f.ctx, &model.Card{ID: "late", Objective: f.obj.ID, Kind: model.KindDev, Status: model.CardReady})
+			})
+			// A late dev card stops automatic review. An operator can still
+			// request a checkpoint while development continues.
+			if got := len(f.events(model.EventBatchReviewBind)); tc.manual && got != 1 || !tc.manual && got != 0 {
+				t.Fatalf("did not recheck queue under writer: %d bindings", got)
+			}
+		})
+	}
+}
+
+func TestBatchCompletionWriterUsesVerifiedHead(t *testing.T) {
+	f := batchFixture(t)
+	repo, base := integrationRepo(t)
+	f.pointRepo(repo)
+	head := gitSHA(t, repo, "integration")
+	f.card(model.Card{ID: "dev", Status: model.CardMerged})
+	batchMergeEvent(t, f, "dev", base, head)
+	f.setNodeStatus(f.node.ID, model.NodeDrafting)
+	f.step()
+	reviews := cardsKind(f, model.KindReview)
+	if len(reviews) != 1 {
+		t.Fatalf("expected one batch review, got %d", len(reviews))
+	}
+	batchResult(t, f, reviews[0], head, "pass")
+	f.setNodeStatus(f.node.ID, model.NodeFrozen)
+
+	cx12WhileGitBlocked(t, f, "show-ref --verify --hash", func(ctx context.Context) error {
+		return evaluateObjectiveCompletion(ctx, f.db, f.home, f.obj.ID, LoadConfig(f.home), time.Now())
+	}, func(writer *store.Store) error {
+		return writer.AppendEvent(f.ctx, &model.Event{Entity: "objective:" + f.obj.ID, Type: "concurrent_write"})
+	})
+	if f.objective().Status != model.ObjectiveDoneCandidate {
+		t.Fatal("verified batch did not complete")
+	}
+	// The final in-transaction check must work without any Git executable.
+	t.Setenv("PATH", t.TempDir())
+	if err := f.db.WithWriteTx(f.ctx, func(tx context.Context) error {
+		s, err := loadSnap(tx, f.db, f.obj.ID)
+		if err != nil {
+			return err
+		}
+		st := &step{ctx: tx, db: f.db, snap: s}
+		for _, oid := range []string{head, base} {
+			if ok, err := st.batchCovered(oid); err != nil || ok != (oid == head) {
+				t.Errorf("batchCovered(%s) = %v, %v", oid, ok, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBatchOptionalComparisonCompletion(t *testing.T) {
+	t.Setenv("GOCACHE", t.TempDir())
+	f, repo, base := api2CompletionFixture(t)
+	obj := f.objective()
+	obj.Review = "batch"
+	if err := f.db.UpdateObjective(f.ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	api2HoldUnlaunchedCard(f, api2StandaloneCard(f, nil))
+	head := gitSHA(t, repo, "integration")
+	batchMergeEvent(t, f, "finished", base, head)
+	f.step()
+	reviews := cardsKind(f, model.KindReview)
+	if len(reviews) != 1 || f.objective().Status != model.ObjectiveActive {
+		t.Fatal("optional comparison bypassed batch review")
+	}
+	batchResult(t, f, reviews[0], head, "pass")
+	pendingComparisonApproval(t, f, head, "")
 }
 
 func TestBatchRepairRangeAndManualRetry(t *testing.T) {
@@ -199,6 +347,9 @@ func TestBatchRepairRangeAndManualRetry(t *testing.T) {
 	f.step()
 	if f.objective().Status != model.ObjectiveActive || len(questionsKind(f, model.QuestionCustom)) != 2 || len(f.events(model.EventBatchReviewBind)) != 3 {
 		t.Fatal("non-ancestor must stop with one new question")
+	}
+	if id, err := ReviewBatch(f.ctx, f.db, f.obj.ID); id != "" || err == nil || !strings.Contains(err.Error(), "祖先") || len(questionsKind(f, model.QuestionCustom)) != 2 {
+		t.Fatalf("manual trigger after rewrite: %q %v", id, err)
 	}
 }
 

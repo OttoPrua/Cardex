@@ -10,10 +10,65 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/merge"
 	"github.com/OttoPrua/Cardex/internal/model"
 )
+
+func TestBatchManualObjectiveTick(t *testing.T) {
+	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
+	ctx := loop.WithStore(loop.WithHome(t.Context(), home), db)
+	_, id := seedRepo(t, db, repo, "")
+	obj, err := db.GetObjective(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Mode, obj.Review = model.ModeManual, "batch"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	base := rev(t, repo, obj.IntegrationBranch)
+	branch(t, repo, id, "dev", "note.txt", "done\n")
+	c := model.Card{ID: "dev", Objective: id, Kind: model.KindDev, Status: model.CardHarvesting}
+	if err := db.CreateCard(ctx, &c); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{Card: c.ID, Branch: merge.CardBranch(id, c.ID), BaseCommit: base, EndedAt: time.Now().UTC()}
+	if err := db.CreateAttempt(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.Dispose(loop.WithAtomicAttempt(loop.WithAttempt(ctx, a.ID), &a), &c, harvest.Result{Outcome: model.OutcomePassed}); err != nil {
+		t.Fatal(err)
+	}
+	if c.Status != model.CardMergeQueued {
+		t.Fatalf("manual dev card not queued: %s", c.Status)
+	}
+	r := New(home)
+	r.Engine = func(context.Context, string) error {
+		t.Fatal("manual objective entered auto engine")
+		return nil
+	}
+	for range 2 {
+		if err := r.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err = db.GetCard(ctx, c.ID)
+	if err != nil || c.Status != model.CardMerged {
+		t.Fatalf("merge: %s %v", c.Status, err)
+	}
+	events, err := db.ListEventsByTypes(ctx, model.EventBatchReviewBind)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("manual objective bindings: %+v %v", events, err)
+	}
+	var b model.BatchReviewBind
+	if err := json.Unmarshal(events[0].Data, &b); err != nil || b.BatchBase != base || b.BatchHead != rev(t, repo, obj.IntegrationBranch) || !slices.Equal(b.Members, []string{c.ID}) {
+		t.Fatalf("manual objective range: %+v %v", b, err)
+	}
+}
 
 func TestBatchReviewEndToEnd(t *testing.T) {
 	home, db, repo := newHome(t)

@@ -1317,6 +1317,14 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			if err := r.keepStep(ctx, db, "merge", "objective", obj.ID, err, &first); err != nil {
 				return err
 			}
+			continue
+		}
+		if obj.Mode == model.ModeManual && obj.Status == model.ObjectiveActive && obj.Review == string(model.ReviewBatch) {
+			if err := loop.MaybeReviewBatch(ctx, db, obj.ID); err != nil {
+				if err := r.keepStep(ctx, db, "batch_review", "objective", obj.ID, err, &first); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return first

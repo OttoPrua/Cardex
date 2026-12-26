@@ -78,6 +78,15 @@ func (st *step) openComparisonCandidate(pin comparisonAcceptancePin, excluded []
 	if current, state := st.currentComparisonAcceptance(scope); state != comparisonRefExact || current != pin {
 		return nil
 	}
+	return st.recordComparisonCandidate(pin, excluded, previous)
+}
+
+// The caller has verified the ref and the stored scope against pin. Keep
+// this part database-only for the post-acceptance completion writer.
+func (st *step) recordComparisonCandidate(pin comparisonAcceptancePin, excluded []string, previous comparisonExemption) error {
+	if covered, err := st.batchCovered(pin.OID); err != nil || !covered {
+		return err
+	}
 	if previous.Question != "" {
 		if _, err := st.db.RetireComparisonInstructions(st.ctx, st.snap.obj.ID, previous.Question); err != nil {
 			return err

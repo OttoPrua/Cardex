@@ -1579,8 +1579,9 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		}
 		return st.event("card:"+card.ID, "review_unparsable", map[string]string{"card": card.ID, "attempt": attempt.ID})
 	}
-	if !standalone && parent.Kind == model.KindDesign {
-		// designStep owns both the freeze decision and design questions.
+	if !standalone && (parent.Kind == model.KindDesign || st.snap.hasEvent("card:"+card.ID, evReviewBind)) {
+		// A freeze proposal can also come from a replan after reopening.
+		// designStep owns its verdict and any decision to reopen the node.
 		card.Status = model.CardDone
 		return st.saveCard(card)
 	}

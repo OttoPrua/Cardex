@@ -307,13 +307,33 @@ func (d Deps) absorbDevReview(ctx context.Context, obj model.Objective, card mod
 	}
 	secs := splitSections(result)
 	problem := strings.TrimSpace(secs["设计问题"])
-	if card.Kind == model.KindReview && problem == "" && passedReview(secs["复核结论"]) && card.Node != "" && freezePassAllowed(card.Status, outcome) {
-		raw, err := json.Marshal(reviewBind{Design: card.ID})
-		if err != nil {
-			return err
-		}
-		if err := d.Store.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: evReviewPass, Data: raw}); err != nil {
-			return err
+	if card.Kind == model.KindReview && problem == "" && card.Node != "" && freezePassAllowed(card.Status, outcome) {
+		if passedReview(secs["复核结论"]) {
+			raw, err := json.Marshal(reviewBind{Design: card.ID})
+			if err != nil {
+				return err
+			}
+			if err := d.Store.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: evReviewPass, Data: raw}); err != nil {
+				return err
+			}
+		} else if obj.Review == string(model.ReviewBatch) {
+			// Ordinary dev reviews on this node have their own rework path.
+			bound, err := d.hasEvent(ctx, "card:"+card.ID, evReviewBind)
+			if err != nil {
+				return err
+			}
+			if bound {
+				verdict, opinion, _ := ReviewOf(result)
+				detail, _ := truncateOpinion(strings.TrimSpace(verdict + " " + opinion))
+				_, err = d.questions().Create(ctx, model.Question{
+					Objective: obj.ID, Scope: card.Node, ScopeKind: "node", Kind: model.QuestionReopen,
+					Text:    fmt.Sprintf("冻结前复核 %s 未通过（%s）。是否重开节点并重新规划？", card.ID, detail),
+					Options: []string{"同意", "拒绝"},
+				})
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return d.markAbsorbed(ctx, card.ID, nil)

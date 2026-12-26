@@ -224,6 +224,7 @@ func devStep(ctx context.Context, objectiveID string) error {
 	}
 	cfg := LoadConfig(home)
 	var notices []Notice
+	var batch batchHistory
 	runOrdinary := func(ctx context.Context, s *snap, diffs map[string]preparedAttemptDiff, candidates map[string]preparedReviewCandidate) error {
 		st := &step{
 			ctx:              ctx,
@@ -256,7 +257,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 		if err := st.budgetLines(); err != nil {
 			return err
 		}
-		if _, err := st.triggerBatchReview(false); err != nil {
+		var err error
+		batch, err = st.pendingBatch(false)
+		if err != nil {
 			return err
 		}
 		if err := st.queueRedelivery(); err != nil {
@@ -387,7 +390,10 @@ func devStep(ctx context.Context, objectiveID string) error {
 			return comparisonResumeDiagnostic(diagnostic)
 		}
 	}
-	var noticeErr error
+	var batchErr, noticeErr error
+	if batch.open == "" && batch.base != "" {
+		_, batchErr = batch.triggerBatchReview(ctx, db, cfg, false)
+	}
 	n := notifierFrom(ctx, home)
 	for _, notice := range notices {
 		if err := n.Deliver(ctx, notice); err != nil {
@@ -397,6 +403,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 			}
 			noticeErr = errors.Join(noticeErr, fmt.Errorf("deliver notice %s: %w", label, err))
 		}
+	}
+	if batchErr != nil {
+		return errors.Join(batchErr, noticeErr)
 	}
 	completionErr := evaluateObjectiveCompletion(ctx, db, home, objectiveID, cfg, clockFrom(ctx))
 	return errors.Join(noticeErr, completionErr)
@@ -510,6 +519,9 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 		if state != comparisonRefExact {
 			return nil
 		}
+		if covered, err := st.batchCovered(pin.OID); err != nil || !covered {
+			return err
+		}
 		seqBefore, err := db.OptionalCompletionEventSequence(ctx, obj.ID)
 		if err != nil {
 			return err
@@ -526,7 +538,11 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 		if err != nil || outcome != comparisonQualificationPassed {
 			return err
 		}
-		// Short write tx: re-verify sequence, graph, cards, deps, scope, and ref.
+		// Re-observe the exact Git ref before acquiring the completion writer.
+		if current, state := st.currentComparisonAcceptance(scope); state != comparisonRefExact || current != pin {
+			return nil
+		}
+		// Short write tx: re-verify sequence, graph, cards, deps and scope.
 		var notices []Notice
 		err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
 			fresh, err := loadSnap(tx, db, objectiveID)
@@ -569,14 +585,10 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 			if err != nil {
 				return err
 			}
-			fPin, fState := fst.currentComparisonAcceptance(fScope)
-			if fState != comparisonRefExact || fPin != pin {
+			if fScope != scope {
 				return nil
 			}
-			if covered, err := fst.batchCovered(pin.OID); err != nil || !covered {
-				return err
-			}
-			if err := fst.openComparisonCandidate(pin, fExcl, fCustody); err != nil {
+			if err := fst.recordComparisonCandidate(pin, fExcl, fCustody); err != nil {
 				return err
 			}
 			notices = append(notices, fst.notices...)
@@ -598,7 +610,7 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 	projCfg := cfg.ObjectiveCompletionFor(obj.Project)
 	scratch := st.acceptanceScratch()
 	integrationRef := model.ComparisonIntegrationRef(obj.IntegrationBranch)
-	integrationSHA, hasSHA := st.integrationOID(obj.IntegrationBranch)
+	integrationSHA, hasSHA := st.completionHead()
 	if covered, err := st.batchCovered(integrationSHA); err != nil || !covered {
 		return err
 	}
@@ -648,7 +660,7 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 
 	// Re-check integration SHA unchanged after acceptance finished.
 	if hasSHA {
-		afterSHA, stillThere := st.integrationOID(obj.IntegrationBranch)
+		afterSHA, stillThere := st.completionHead()
 		if !stillThere || afterSHA != integrationSHA {
 			// Integration branch moved while acceptance ran; discard without backoff or candidate.
 			return nil
@@ -682,7 +694,7 @@ func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, obj
 			return err
 		}
 		fDisps := fresh.activeCompletionDispositions()
-		fScopeDigest := completionScopeDigest(fresh, integrationRef, scratch, fDisps, projCfg)
+		fScopeDigest := completionScopeDigest(fresh, model.ComparisonIntegrationRef(fresh.obj.IntegrationBranch), scratch, fDisps, projCfg)
 		if fScopeDigest != scopeDigest {
 			// Scope changed while acceptance ran: invalidate old acceptance without counting as failure.
 			return nil

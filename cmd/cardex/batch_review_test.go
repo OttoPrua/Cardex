@@ -42,6 +42,36 @@ func TestObjectiveReviewBatchManual(t *testing.T) {
 	if err := db.AppendEvent(ctx, &model.Event{Entity: "card:dev", Type: "merge_success", Data: raw}); err != nil {
 		t.Fatal(err)
 	}
+	obj, err := db.GetObjective(ctx, "batch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.IntegrationBranch = "missing"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		code, out, msg := callCLI(t, []string{"--home", home, "objective", "review-batch", "batch"})
+		if code == 0 || out != "" || !strings.Contains(msg, "refs/heads/missing") {
+			t.Fatalf("missing integration: exit %d out %q error %q", code, out, msg)
+		}
+	}
+	qs, err := db.ListQuestions(ctx, obj.ID)
+	if err != nil || len(qs) != 1 || qs[0].Scope != obj.ID || !strings.Contains(qs[0].Text, "refs/heads/missing") {
+		t.Fatalf("blocked trigger questions %+v %v", qs, err)
+	}
+	notice, err := os.ReadFile(filepath.Join(home, "notifications", qs[0].ID+".json"))
+	if err != nil || !strings.Contains(string(notice), qs[0].Text) {
+		t.Fatalf("missing question notice %q %v", notice, err)
+	}
+	gitCmd(t, repo, "branch", "missing", base)
+	if out := strings.TrimSpace(mustHome(t, home, "objective", "review-batch", "batch")); out != "no batch review queued" {
+		t.Fatalf("empty range: %q", out)
+	}
+	obj.IntegrationBranch = "main"
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
 	first := strings.TrimSpace(mustHome(t, home, "objective", "review-batch", "batch"))
 	var got struct {
 		Review string `json:"review_card"`

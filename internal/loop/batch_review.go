@@ -3,12 +3,14 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -21,10 +23,16 @@ type batchVerdict struct {
 }
 
 type batchHistory struct {
-	base, passed, open string
-	held               map[string]bool
-	members            []string
-	cards              map[string]model.Card
+	batchRange
+	passed, open string
+	held         map[string]bool
+	members      []string
+	cards        map[string]model.Card
+}
+
+// A concurrent merge can change membership without changing the base.
+type batchRange struct {
+	objective, repo, ref, base, lastMerge string
 }
 
 func batchDevKind(kind model.CardKind) bool {
@@ -37,6 +45,9 @@ func batchDevKind(kind model.CardKind) bool {
 
 func (st *step) batchHistory() (batchHistory, error) {
 	h := batchHistory{cards: make(map[string]model.Card), held: make(map[string]bool)}
+	h.objective = st.snap.obj.ID
+	h.repo = st.snap.project.RepoPath
+	h.ref = model.ComparisonIntegrationRef(st.snap.obj.IntegrationBranch)
 	for _, c := range st.snap.cards {
 		h.cards[c.ID] = c
 	}
@@ -68,6 +79,7 @@ func (st *step) batchHistory() (batchHistory, error) {
 			if h.base == "" {
 				h.base = m.Old
 			}
+			h.lastMerge = e.ID
 			h.members = append(h.members, card.ID)
 		case model.EventBatchReviewBind:
 			var b model.BatchReviewBind
@@ -128,18 +140,27 @@ func (h batchHistory) participants() ([]string, []string) {
 	return members, authors
 }
 
-func (st *step) batchHead() (string, bool) {
-	ref := model.ComparisonIntegrationRef(st.snap.obj.IntegrationBranch)
-	if ref == "" || st.snap.project.RepoPath == "" {
+func batchHead(ctx context.Context, repo, ref string) (string, bool) {
+	if ref == "" || repo == "" {
 		return "", false
 	}
-	out, err := acceptGit(proc.WithExactGitObjects(st.ctx), st.snap.project.RepoPath, "show-ref", "--verify", "--hash", ref)
+	out, err := acceptGit(proc.WithExactGitObjects(ctx), repo, "show-ref", "--verify", "--hash", ref)
 	head := strings.TrimSpace(out)
-	return head, err == nil && model.ExactComparisonOID(head)
+	if err != nil || !model.ExactComparisonOID(head) {
+		return "", false
+	}
+	return head, true
 }
 
-// batchCovered is rechecked under the completion writer against the commit
-// that passed objective acceptance. No nonempty merge means no checkpoint.
+// Resolve the exact integration ref both before and after acceptance. The
+// completion writer only checks the resulting pin against durable verdicts.
+func (st *step) completionHead() (string, bool) {
+	if st.snap.obj.Review == string(model.ReviewBatch) {
+		return batchHead(st.ctx, st.snap.project.RepoPath, model.ComparisonIntegrationRef(st.snap.obj.IntegrationBranch))
+	}
+	return st.integrationOID(st.snap.obj.IntegrationBranch)
+}
+
 func (st *step) batchCovered(accepted string) (bool, error) {
 	if st.snap.obj.Review != string(model.ReviewBatch) {
 		return true, nil
@@ -151,65 +172,124 @@ func (st *step) batchCovered(accepted string) (bool, error) {
 	if h.base == "" {
 		return true, nil
 	}
-	if h.open != "" || accepted == "" || accepted != h.passed {
-		return false, nil
-	}
-	head, ok := st.batchHead()
-	return ok && head == accepted, nil
+	return h.open == "" && accepted != "" && accepted == h.passed, nil
 }
 
-// ReviewBatch requests an early checkpoint or explicitly retries a rejected
-// range. The automatic caller holds the same writer throughout devStep.
+// ReviewBatch requests an early checkpoint or explicitly retries a rejected range.
 func ReviewBatch(ctx context.Context, db *store.Store, objective string) (string, error) {
-	var id string
-	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+	return requestBatchReview(ctx, db, objective, true)
+}
+
+// MaybeReviewBatch checks a manual objective after the scheduler drains its
+// merge queue without running the automatic design or completion loop.
+func MaybeReviewBatch(ctx context.Context, db *store.Store, objective string) error {
+	_, err := requestBatchReview(ctx, db, objective, false)
+	return err
+}
+
+func requestBatchReview(ctx context.Context, db *store.Store, objective string, manual bool) (string, error) {
+	var history batchHistory
+	err := db.WithTx(ctx, func(tx context.Context) error {
 		s, err := loadSnap(tx, db, objective)
 		if err != nil {
 			return err
 		}
-		if s.obj.Review != string(model.ReviewBatch) || s.obj.Status != model.ObjectiveActive {
-			return fmt.Errorf("objective %s must be active with --review batch", objective)
-		}
-		st := &step{ctx: tx, db: db, home: db.Home(), snap: s, cfg: LoadConfig(db.Home()), now: clockFrom(tx)}
-		id, err = st.triggerBatchReview(true)
+		st := &step{ctx: tx, db: db, snap: s}
+		history, err = st.pendingBatch(manual)
 		return err
 	})
-	return id, err
+	if err != nil || history.open != "" || history.base == "" {
+		return history.open, err
+	}
+	ctx = runner.WithCompatibleCredentialEnv(ctx, db.Home())
+	return history.triggerBatchReview(ctx, db, LoadConfig(db.Home()), manual)
 }
 
-func (st *step) triggerBatchReview(manual bool) (string, error) {
+// pendingBatch is database-only. Recompute it under the writer after Git
+// verification so a concurrent merge, verdict, or open review takes priority.
+func (st *step) pendingBatch(manual bool) (batchHistory, error) {
 	obj := st.snap.obj
 	if obj.Review != string(model.ReviewBatch) || obj.Status != model.ObjectiveActive {
-		return "", nil
+		if manual {
+			return batchHistory{}, fmt.Errorf("objective %s must be active with --review batch", obj.ID)
+		}
+		return batchHistory{}, nil
 	}
 	if !manual {
 		for _, card := range st.snap.cards {
 			if batchDevKind(card.Kind) {
 				switch card.Status {
 				case model.CardReady, model.CardRunning, model.CardWaiting, model.CardReviewing, model.CardMergeQueued, model.CardHarvesting:
-					return "", nil
+					return batchHistory{}, nil
 				}
 			}
 		}
 	}
-	h, err := st.batchHistory()
-	if err != nil || h.open != "" || h.base == "" {
-		return h.open, err
-	}
-	head, ok := st.batchHead()
-	ref := model.ComparisonIntegrationRef(obj.IntegrationBranch)
+	return st.batchHistory()
+}
+
+func (p batchHistory) triggerBatchReview(ctx context.Context, db *store.Store, cfg Config, manual bool) (string, error) {
+	head, ok := batchHead(ctx, p.repo, p.ref)
+	var blocked error
 	if !ok {
-		return "", st.batchQuestion(fmt.Sprintf("无法验证集成分支 %s，请恢复分支后重试。", ref))
-	}
-	if h.base == head || !manual && h.held[h.base+".."+head] {
+		blocked = fmt.Errorf("无法验证集成分支 %s，请恢复分支后重试。", p.ref)
+	} else if p.base == head || !manual && p.held[p.base+".."+head] {
 		return "", nil
-	}
-	if _, err := acceptGit(proc.WithExactGitObjects(st.ctx), st.snap.project.RepoPath, "merge-base", "--is-ancestor", h.base, head); err != nil {
-		if st.ctx.Err() != nil {
-			return "", st.ctx.Err()
+	} else {
+		if _, err := acceptGit(proc.WithExactGitObjects(ctx), p.repo, "merge-base", "--is-ancestor", p.base, head); err != nil {
+			blocked = fmt.Errorf("无法确认 %s 是 %s 当前提交 %s 的祖先，请检查集成分支历史并恢复连续的复核范围。", p.base, p.ref, head)
 		}
-		return "", st.batchQuestion(fmt.Sprintf("无法确认 %s 是 %s 当前提交 %s 的祖先，请检查集成分支历史并恢复连续的复核范围。", h.base, ref, head))
+		if current, valid := batchHead(ctx, p.repo, p.ref); !valid || current != head {
+			return "", fmt.Errorf("批次复核期间集成分支 %s 已变化，请重试", p.ref)
+		}
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var id string
+	var notices []Notice
+	var triggerErr error
+	err := db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
+		s, err := loadSnap(tx, db, p.objective)
+		if err != nil {
+			return err
+		}
+		st := &step{ctx: tx, db: db, home: db.Home(), cfg: cfg, snap: s, now: clockFrom(tx)}
+		h, err := st.pendingBatch(manual)
+		if err != nil || h.open != "" || h.base == "" {
+			id = h.open
+			return err
+		}
+		if h.batchRange != p.batchRange {
+			return fmt.Errorf("目标 %s 的批次复核范围已变化，请重试", p.objective)
+		}
+		if blocked != nil {
+			if err := st.batchQuestion(blocked.Error()); err != nil {
+				return err
+			}
+			notices = st.notices
+			if manual {
+				triggerErr = blocked // Return only after committing the question.
+			}
+			return nil
+		}
+		if !manual && h.held[p.base+".."+head] {
+			return nil
+		}
+		id, err = st.queueBatchReview(h, head)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, n := range notices {
+		triggerErr = errors.Join(triggerErr, notifierFrom(ctx, db.Home()).Deliver(ctx, n))
+	}
+	return id, triggerErr
+}
+
+func (st *step) queueBatchReview(h batchHistory, head string) (string, error) {
+	obj := st.snap.obj
 	members, authors := h.participants()
 	review, err := st.createCard(model.Card{
 		Objective: obj.ID, Kind: model.KindReview, Tier: model.TierT1, Status: model.CardReady,
@@ -220,7 +300,7 @@ func (st *step) triggerBatchReview(manual bool) (string, error) {
 		return "", err
 	}
 	return review.ID, st.event("card:"+review.ID, model.EventBatchReviewBind, model.BatchReviewBind{
-		Objective: obj.ID, Ref: ref, BatchBase: h.base, BatchHead: head, Members: members, AuthorFamilies: authors, ReviewCard: review.ID,
+		Objective: obj.ID, Ref: h.ref, BatchBase: h.base, BatchHead: head, Members: members, AuthorFamilies: authors, ReviewCard: review.ID,
 	})
 }
 

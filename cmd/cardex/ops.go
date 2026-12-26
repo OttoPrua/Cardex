@@ -101,16 +101,27 @@ const objectiveGroupUsage = `objective — read and update objective records
 purpose: add, list, show, brief, budget, set, pause, resume, or cancel an objective
 
 parameters:
-  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --review --events on|off|inherit
+  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --profile <name> --review --events on|off|inherit
   list    --project --status --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> [--pending | --node-tree] --json
   budget  <id> --json
-  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin
+  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin --profile <name|clear>
   pause   <id>
   resume  <id>
   cancel  <id> [--cascade] --json
 `
+
+func objectiveProfileName(home, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "clear" {
+		return "", nil
+	}
+	if loop.LoadConfig(home).DispatchProfile(name) == nil {
+		return "", fmt.Errorf("unknown dispatch profile %q", name)
+	}
+	return name, nil
+}
 
 func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("objective set", "update mode, freeze-mode, budget, priority, or channel/model pin on a stored objective", "--json", stdout, stderr)
@@ -126,12 +137,13 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (empty inherits the project; default off)")
 	digestMode := fs.String("lifecycle-digest", "", "batch merged events and remind on unresolved failures: 30m or off (default off)")
+	profile := fs.String("profile", "", "dispatch profile name, or clear to inherit the global setting")
 	channel := fs.String("channel", "", "explicit channel pin for this objective")
 	modelName := fs.String("model", "", "explicit model pin for this objective")
 	clearPin := fs.Bool("clear-pin", false, "clear the objective channel and model and restore automatic routing")
 	var rules stringsFlag
 	fs.Var(&rules, "hard-rule", "replace objective hard rules; repeat for multiple rules or pass an empty value to clear")
-	if code, ok := parseSet(fs, args); !ok {
+	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
 		return code
 	}
 	if *id == "" && fs.NArg() == 1 {
@@ -208,9 +220,19 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 			o.Model = strings.TrimSpace(*modelName)
 		}
 	}
+	profileName, err := objectiveProfileName(db.Home(), *profile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
 	if err := db.WithWriteTx(context.Background(), func(ctx context.Context) error {
 		if err := db.UpdateObjective(ctx, &o); err != nil {
 			return err
+		}
+		if flagSeen(fs, "profile") {
+			if err := db.SetObjectiveProfile(ctx, o.ID, profileName); err != nil {
+				return err
+			}
 		}
 		if flagSeen(fs, "lifecycle-digest") {
 			return db.SetLifecycleDigest(ctx, o.ID, *digestMode)

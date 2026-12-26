@@ -8,6 +8,8 @@ import (
 )
 
 func TestReviewModelModes(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
 	for _, tc := range []struct {
 		name string
 		mode ReviewModelMode
@@ -17,7 +19,7 @@ func TestReviewModelModes(t *testing.T) {
 	}{
 		{name: "default prefers a same-tier model even within the author family", want: "other"},
 		{name: "default falls back on the requested tier when a peer is busy", busy: true, want: "author"},
-		{name: "require different", mode: RequireDifferent, want: "other"},
+		{name: "require different rejects a same-family peer and borrows", mode: RequireDifferent, want: "up"},
 		{name: "require different can borrow", mode: RequireDifferent, busy: true, want: "up"},
 		{name: "require different rejects a model pin", mode: RequireDifferent, pin: "draft"},
 		{name: "allow same uses normal ranking", mode: AllowSame, want: "author"},

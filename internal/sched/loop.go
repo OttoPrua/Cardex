@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -2371,6 +2372,16 @@ func (r *Runner) writePrompt(ctx context.Context, db *store.Store, card model.Ca
 		ProjectRules: project.HardRules,
 		Revision:     attempt.BaseCommit,
 		RepairHint:   hint,
+	}
+	if card.Kind == model.KindReview {
+		cfg := loop.LoadConfig(r.Home)
+		profile, err := cfg.EffectiveProfile(ctx, db, cmp.Or(card.Objective, obj.ID))
+		if err != nil {
+			return err
+		}
+		if profile.Status(r.now()) == "active" {
+			in.ReviewFocus = cfg.DispatchProfiles[profile.Name].ReviewFocus
+		}
 	}
 	if card.Kind == model.KindRebase {
 		in.ConflictFiles = prompt.ConflictFilesFromCard(card)

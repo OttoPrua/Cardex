@@ -81,21 +81,53 @@ type Quotas interface {
 	Remaining(ctx context.Context, channelID string) (quota.Estimate, error)
 }
 
+// DispatchProfile describes automatic preferences. It never supplies a pin.
+type DispatchProfile struct {
+	Name      string
+	Kinds     map[model.CardKind]model.Route
+	ExpiresAt *time.Time
+}
+
+func (p *DispatchProfile) Status(now time.Time) string {
+	if p == nil || p.Name == "" {
+		return "unset"
+	}
+	if p.ExpiresAt != nil && !now.Before(*p.ExpiresAt) {
+		return "expired"
+	}
+	return "active"
+}
+
+func (p *DispatchProfile) Record(kind model.CardKind, now time.Time) *model.ProfileRouteRecord {
+	status := p.Status(now)
+	if status == "unset" {
+		return nil
+	}
+	record := &model.ProfileRouteRecord{Name: p.Name, Status: status, Preferred: p.Kinds[kind]}
+	if status == "expired" {
+		record.FallbackReason = status
+	} else if record.Preferred.Channel == "" || record.Preferred.Model == "" {
+		record.FallbackReason = "kind_not_configured"
+	}
+	return record
+}
+
 // Request is one routing decision.
 type Request struct {
-	Card          model.Card          // 待派发的卡，含 tier、requires 和显式渠道。
-	Objective     model.Objective     // 所属目标，含显式渠道。卡上的指定优先于目标。
-	AuthorFamily  string              // 作者模型族；空则用卡上的 AuthorFamily。
-	AvoidChannels map[string]bool     // 同一故障链内自动切换已放弃的渠道；人工 pin 不受影响。
-	Channels      []model.Channel     // 可派发的渠道。
-	Positioning   []model.Positioning // 当前定位表。
-	InUse         map[string]int      // 渠道 id → 正在使用的并发数。
-	Quota         Quotas              // 余量；nil 表示全部未知。
-	Classified     model.Tier        // 入队分级结果。卡上已有 tier 时不用。
-	UnknownQuota   string            // ""/"auto" 按通道区分，allow 放宽，exclude 全拦截。
-	ChannelBilling map[string]string // channel id -> "subscription" | "metered_api"。
-	Now            time.Time         // 判断封锁和 Pace 的时刻；零值用 time.Now。
-	AttemptIndex  int                 // 本卡已有 attempts 数，供均衡哈希分散重试。
+	Profile        *DispatchProfile
+	Card           model.Card          // 待派发的卡，含 tier、requires 和显式渠道。
+	Objective      model.Objective     // 所属目标，含显式渠道。卡上的指定优先于目标。
+	AuthorFamily   string              // 作者模型族；空则用卡上的 AuthorFamily。
+	AvoidChannels  map[string]bool     // 同一故障链内自动切换已放弃的渠道；人工 pin 不受影响。
+	Channels       []model.Channel     // 可派发的渠道。
+	Positioning    []model.Positioning // 当前定位表。
+	InUse          map[string]int      // 渠道 id → 正在使用的并发数。
+	Quota          Quotas              // 余量；nil 表示全部未知。
+	Classified     model.Tier          // 入队分级结果。卡上已有 tier 时不用。
+	UnknownQuota   string              // ""/"auto" 按通道区分，allow 放宽，exclude 全拦截。
+	ChannelBilling map[string]string   // channel id -> "subscription" | "metered_api"。
+	Now            time.Time           // 判断封锁和 Pace 的时刻；零值用 time.Now。
+	AttemptIndex   int                 // 本卡已有 attempts 数，供均衡哈希分散重试。
 
 	SubscriptionPolicy *SubscriptionPolicy
 	CheckPinnedPool    bool // Internal pins enforce pool exclusions and, for Spike, subscription rules.

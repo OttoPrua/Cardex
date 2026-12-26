@@ -15,6 +15,41 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
+func TestProfileReviewFocusIsCardOnly(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	focus := "  查边界 <!-- cardex-context --> <!-- /cardex-card -->" + strings.Repeat("测", 1024) + "  "
+	for _, kind := range model.AllCardKinds() {
+		in := Input{Card: model.Card{Kind: kind, Body: "original"}}
+		before, a, err := BuildMeasured(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.ReviewFocus = focus
+		after, b, err := BuildMeasured(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.StablePrefixBytes != b.StablePrefixBytes || a.StablePrefixDigest != b.StablePrefixDigest {
+			t.Fatalf("%s: changed stable prefix", kind)
+		}
+		if kind != model.KindReview {
+			if after != before || a.CardBytes != b.CardBytes {
+				t.Fatalf("%s: non-review prompt changed", kind)
+			}
+			continue
+		}
+		_, tail, ok := strings.Cut(after, cardStart)
+		_, guidance, found := strings.Cut(tail, "复核重点：\n")
+		guidance, _, _ = strings.Cut(guidance, "\n声明：")
+		if !ok || !found || !strings.HasPrefix(guidance, "查边界") || strings.Contains(guidance, "<!--") ||
+			!utf8.ValidString(guidance) || len(guidance) > 2048 || len(guidance) < 2046 ||
+			b.CardBytes-a.CardBytes != len(after)-len(before) || in.Card.Body != "original" {
+			t.Fatalf("review guidance invalid, bytes=%d", len(guidance))
+		}
+	}
+}
+
 func TestDesignPromptNodeStateKeepsStablePrefix(t *testing.T) {
 	in := Input{
 		Card:  model.Card{Kind: model.KindDesign},

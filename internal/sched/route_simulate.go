@@ -86,10 +86,17 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	_, recovery := route.RecoveryPin(card, events)
 	_, heldChannel, heldModel, held := loop.ReviewHold(card)
 	internal := internalPoolPin(card, events)
-	cfg := loop.LoadConfig(r.Home).SubscriptionRouting
-	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, r.now(), cfg)
+	homeCfg := loop.LoadConfig(r.Home)
+	cfg := homeCfg.SubscriptionRouting
+	now := r.now()
+	req.Now = now
+	req.Profile, err = homeCfg.EffectiveProfile(ctx, db, card.Objective)
+	if err != nil {
+		return out, err
+	}
+	poolPolicy := loop.SubscriptionPolicyFor(r.Home, channels, now, cfg)
 	if balanceAdmissionOn(poolPolicy) {
-		poolPolicy, err = r.simulationSubscriptionPolicy(ctx, db, channels, r.now(), cfg)
+		poolPolicy, err = r.simulationSubscriptionPolicy(ctx, db, channels, now, cfg)
 		if err != nil {
 			return out, err
 		}
@@ -119,7 +126,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		}
 		tier := pinnedCandidateTier(req, channel, name)
 		if balanceCardEligible(balancePolicy, card, tier) {
-			if why := balanceCandidateRefusal(balancePolicy, channel, name, tier, r.now()); why != "" {
+			if why := balanceCandidateRefusal(balancePolicy, channel, name, tier, now); why != "" {
 				out.PoolRefusals = append(out.PoolRefusals, model.FilteredCandidate{Channel: ch, Model: name, Reason: why})
 			}
 		}
@@ -150,7 +157,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			if err != nil {
 				return out, err
 			}
-			if saved {
+			if saved && !profileSelectsRetry(req) {
 				out.Path = "saved_route"
 				addRefusal(savedRoute.Channel, savedRoute.Model, true, false)
 			}
@@ -182,14 +189,13 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
-	now := r.now()
 	out.Signals = quota.SubscriptionStatuses(r.Home, channels, now, cfg.MaxAge, cfg.DefaultRedline)
 	cardAttempts, err := db.ListAttempts(ctx, id)
 	if err != nil {
 		return out, err
 	}
-	homeCfg := loop.LoadConfig(r.Home)
 	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{
+		Profile:   req.Profile,
 		Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse,
 		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
 	}, card, now))

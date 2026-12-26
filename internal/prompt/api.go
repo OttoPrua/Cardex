@@ -17,6 +17,7 @@ type Input struct {
 	Facts          []model.OpenQuestion // 事实摘要。仅 design、plan、replan 渲染，含目标的 Q0。
 	Context        string               // 上下文包正文；空则从集成分支的提交读取。
 	ReworkNote     string               // 返工意见；没有则为空。
+	ReviewFocus    string               // Runtime-only guidance for review cards.
 	Repo           string               // 读取 context.md 和节点文档的仓库。
 	Revision       string               // 读取文档所用的提交，通常是集成分支 HEAD。
 	DesignDir      string               // 设计文档目录；空则 docs/design/。

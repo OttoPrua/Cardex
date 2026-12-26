@@ -30,10 +30,17 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrCompatibleRuntimeHeld
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
+		profile := req.Profile.Record(req.Card.Kind, now)
+		if profile != nil && profile.FallbackReason == "" {
+			profile.FallbackReason = "explicit_pin"
+		}
 		if manualCardPin(req) {
-			return selectManualCardPin(ctx, req, channelID, modelName, tier)
+			rt, reason, err := selectManualCardPin(ctx, req, channelID, modelName, tier)
+			reason.Profile = profile
+			return rt, reason, err
 		}
 		reason := emptyReason()
+		reason.Profile = profile
 		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
 		choosePinnedModel := modelName == "" && (strictReview || needsExec(req.Card))
 		if req.CheckPinnedPool && !choosePinnedModel {
@@ -63,7 +70,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			if len(reason.Filtered) != 0 {
 				return model.Route{}, reason, ErrNoCandidate
 			}
-			return model.Route{}, emptyReason(), err
+			return model.Route{}, reason, err
 		}
 		if chosen != "" && manualOnlyBlocked(req, chosen) {
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonManualOnly})
@@ -119,6 +126,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		pinned := true
 		return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
+			Profile:           profile,
 			PinSelected:       &pinned,
 			Candidates:        []model.RouteCandidate{cand},
 			Filtered:          reason.Filtered,
@@ -130,7 +138,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
 	kept, filtered := rankTier(ctx, req, tier, now, &sub, false)
 	borrowReason := ""
-	if len(kept) == 0 || allSameFamily(kept) {
+	if len(kept) == 0 || (req.ReviewRouting.AuthorModel == "" && allSameFamily(kept)) {
 		// Also retain the legacy family-only borrow when the author model is unknown.
 		if next, ok := upOne(tier); ok && (req.Card.Kind != model.KindResearch || next != model.TierT1) {
 			more, extra := rankTier(ctx, req, next, now, &sub, true)
@@ -156,11 +164,14 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	if reason.Filtered == nil {
 		reason.Filtered = []model.FilteredCandidate{}
 	}
-	if len(kept) == 0 {
-		return model.Route{}, reason, ErrNoCandidate
+	var balanceErr error
+	if len(kept) > 0 {
+		kept = sub.order(kept, &reason)
+		kept, balanceErr = applyBalance(req, kept, &reason, now)
+	} else {
+		balanceErr = ErrNoCandidate
 	}
-	kept = sub.order(kept, &reason)
-	kept, balanceErr := applyBalance(req, kept, &reason, now)
+	kept = applyProfile(req, kept, &reason, now)
 	if balanceErr != nil {
 		return model.Route{}, reason, balanceErr
 	}
@@ -186,6 +197,37 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 	}
 	win := kept[0]
 	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
+}
+
+func applyProfile(req Request, kept []ranked, reason *model.RouteReason, now time.Time) []ranked {
+	p := req.Profile.Record(req.Card.Kind, now)
+	reason.Profile = p
+	if p == nil || p.FallbackReason != "" {
+		return kept
+	}
+	for i, item := range kept {
+		if item.ch.ID != p.Preferred.Channel || routeSurface(item.modelName, item.ch.ID) != p.Preferred.Model {
+			continue
+		}
+		if i > 0 {
+			if why := profileBalanceRefusal(req, item, reason, now); why != "" {
+				p.FallbackReason = why
+				return append(kept[:i], kept[i+1:]...)
+			}
+			copy(kept[1:i+1], kept[:i])
+			kept[0] = item
+		}
+		p.Applied = true
+		return kept
+	}
+	p.FallbackReason = "not_eligible"
+	for _, f := range reason.Filtered {
+		if f.Channel == p.Preferred.Channel && routeSurface(f.Model, f.Channel) == p.Preferred.Model {
+			p.FallbackReason = f.Reason
+			break
+		}
+	}
+	return kept
 }
 
 func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
@@ -270,40 +312,23 @@ func rankTier(ctx context.Context, req Request, tier model.Tier, now time.Time, 
 		}
 		kept = append(kept, item)
 	}
-	cross := kept[:0:0]
-	var same []ranked
+	// Prefer another family, then a different model in the same family,
+	// then the author. Strict reviews only admit the first group.
+	hasCross, hasPeer := false, false
 	for _, item := range kept {
-		if item.authorConflict != "" {
-			same = append(same, item)
-		} else {
-			cross = append(cross, item)
-		}
+		hasCross = hasCross || item.authorConflict == ""
+		hasPeer = hasPeer || item.authorConflict == ReasonFamily
 	}
-	if len(cross) > 0 || req.ReviewRouting.Mode == RequireDifferent {
-		for _, item := range same {
+	eligible := kept[:0]
+	for _, item := range kept {
+		if item.authorConflict != "" && (hasCross || req.ReviewRouting.Mode == RequireDifferent ||
+			(hasPeer && item.authorConflict == ReasonAuthorModel)) {
 			filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: item.authorConflict})
+			continue
 		}
-		kept = cross
+		eligible = append(eligible, item)
 	}
-	if len(cross) > 0 && req.ReviewRouting.AuthorModel != "" &&
-		req.ReviewRouting.Mode != AllowSame && req.ReviewRouting.Mode != RequireDifferent {
-		if family := authorFamily(req); req.Card.Kind == model.KindReview && family != "" {
-			var otherFamily []ranked
-			for _, item := range kept {
-				if item.family != family {
-					otherFamily = append(otherFamily, item)
-				}
-			}
-			if len(otherFamily) > 0 {
-				for _, item := range kept {
-					if item.family == family {
-						filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: ReasonFamily})
-					}
-				}
-				kept = otherFamily
-			}
-		}
-	}
+	kept = eligible
 	sortRanked(kept, false, false)
 	return kept, filtered
 }

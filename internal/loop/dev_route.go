@@ -1,6 +1,7 @@
 package loop
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -133,7 +134,23 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 			omit = ""
 		}
 	}
+	if floor, channel, name, held := ReviewHold(card); held {
+		if probe.Tier.Rank() < floor.Rank() {
+			probe.Tier = floor
+		}
+		if channel != "" {
+			probe.Channel = channel
+		}
+		if name != "" {
+			probe.Model = name
+		}
+	}
+	profile, err := cfg.EffectiveProfile(ctx, db, cmp.Or(card.Objective, objective.ID))
+	if err != nil {
+		return route.Request{}, err
+	}
 	req := BuildRouteRequest(RouteInputs{
+		Profile:   profile,
 		Objective: obj, Channels: withoutChannel(channels, omit), Positioning: rows, InUse: inUse,
 		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: policy,
 		UnknownQuota: cfg.UnknownQuota, ChannelBilling: cfg.ChannelBilling,

@@ -81,6 +81,34 @@ cardex channel show cursor --json
 
 明确的 Grok Build 余额耗尽（402）会记录为独立的渠道订阅锁存，未报告重置时间时不猜测。锁存在红线 `shadow` 中只记录，在 `enforce` 和命中 `groups` 时才从自动候选移除；不会改渠道健康或本地额度。更新且已确认的 Grok 快照报告正余量即可恢复，或运行 `cardex channel clear-redline-hold --id <channel>` 手动清除。已有的 degraded 状态不随之重置。
 
+### 临时切换派发偏好
+
+在 `$CARDEX_HOME/config.json` 的 `dispatch_profiles` 中给一组偏好命名。`kinds` 使用标准卡种，渠道和模型要填本机已配置的 ID。下面的 `review_focus` 和 `expires_at` 都可省略。
+
+```json
+{
+  "active_profile": "burst",
+  "dispatch_profiles": {
+    "burst": {
+      "kinds": {
+        "dev": {"channel": "<开发渠道>", "model": "<开发模型>"},
+        "review": {"channel": "<复核渠道>", "model": "<复核模型>"}
+      },
+      "review_focus": "复查并发占用和失败回退",
+      "expires_at": "2030-01-01T08:00:00+08:00"
+    }
+  }
+}
+```
+
+- `cardex route profile show --json` 显示全局选择、状态和各组定义。`cardex route profile set burst` 启用，`cardex route profile clear` 清除全局选择。三条命令都不打开数据库。
+- 创建目标时可加 `--profile burst`。已有目标用 `cardex objective set --id <目标> --profile burst`，用 `--profile clear` 或 `--profile ''` 恢复继承全局选择。
+- 目标设置优先于全局设置。到达所选配置的 RFC3339 截止时间后，选路恢复常规策略，复核重点也随之失效。到期不会修改配置文件。要让已过期的目标设置重新继承全局选择，请清除该目标的设置。
+
+卡片和目标上有效的显式指定优先。自动选路只在满足档位、能力、复核策略、额度预留和并发限制的候选中提升偏好。未命中时沿用常规结果。`review_focus` 仅在生成复核提示词时加入，最多 2048 字节，不写入卡片正文。
+
+用 `cardex route simulate <卡> --policy current --json` 查看 `current.reason.profile` 中的 `applied` 和 `fallback_reason`。`cardex route explain <卡> --json` 的 `profile` 保留最近一次派发记录，能模拟时另列 `current_profile`。还没有尝试时，`profile` 展示当前模拟结果。
+
 ### 按模型和额度窗口试行
 
 在 `subscription_routing.protected_channels` 列出稀缺渠道 ID（如 `["my-protected-channel"]`），可禁止仅因本档无候选而向上借用这些渠道；同档和显式 pin 不变。留空时不启用该限制。Spike 自动要求定位表为候选模型声明 `exec` 能力；只在渠道确实可执行命令时声明。

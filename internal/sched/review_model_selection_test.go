@@ -14,6 +14,8 @@ import (
 func TestReviewModelSelectionBySubjectKind(t *testing.T) {
 	ctx := t.Context()
 	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
 	_, objID := seedRepo(t, db, repo, "true")
 	obj, err := db.GetObjective(ctx, objID)
 	if err != nil {
@@ -41,7 +43,7 @@ func TestReviewModelSelectionBySubjectKind(t *testing.T) {
 		busy string
 	}{
 		{model.KindDev, "peer", "main"},
-		{model.KindDesign, "peer", ""},
+		{model.KindDesign, "", ""}, // Both available models belong to the author's family.
 		{model.KindRepair, "main", "main"},
 	} {
 		t.Run(string(tc.kind), func(t *testing.T) {

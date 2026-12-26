@@ -135,6 +135,15 @@ type Route struct {
 	Model   string `json:"model"`   // 模型。
 }
 
+// ProfileRouteRecord captures the preference at selection time, without prompt text.
+type ProfileRouteRecord struct {
+	Name           string `json:"name"`
+	Status         string `json:"status"`
+	Preferred      Route  `json:"preferred"`
+	Applied        bool   `json:"applied"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
+}
+
 // RouteCandidate is one model considered during routing.
 type RouteCandidate struct {
 	Channel    string  `json:"channel"`    // 候选渠道。
@@ -161,6 +170,7 @@ type RouteScore struct {
 
 // RouteReason is the structured explanation stored on an attempt.
 type RouteReason struct {
+	Profile           *ProfileRouteRecord    `json:"profile,omitempty"`
 	PinSelected       *bool                  `json:"pin_selected,omitempty"`
 	Candidates        []RouteCandidate       `json:"candidates"` // 候选列表。
 	Filtered          []FilteredCandidate    `json:"filtered"`   // 被过滤的候选和原因。

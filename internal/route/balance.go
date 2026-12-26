@@ -73,6 +73,45 @@ func applyBalance(req Request, kept []ranked, reason *model.RouteReason, now tim
 	return reorderKept(baseline, chosen, filtered), nil
 }
 
+// balanceGroup stops at the first winning band. A later preference (or a
+// sibling of the pool representative) needs its own admission before promotion.
+func profileBalanceRefusal(req Request, item ranked, reason *model.RouteReason, now time.Time) string {
+	policy := balancePolicy(req)
+	if policy == nil || policy.Mode != "balanced" {
+		return ""
+	}
+	rec := reason.Balance
+	if !balanceEligible(policy, req.Card, item.tier) {
+		alignChosenToRoute(req, policy, rec, nil, item, now)
+		return ""
+	}
+	pools, filtered := aggregatePools(req, policy, []ranked{item}, now, true)
+	if len(filtered) > 0 {
+		reason.Filtered = append(reason.Filtered, filtered...)
+		rec.Pools = mergePoolRecords(rec.Pools, pools)
+		return filtered[0].Reason
+	}
+	if pools[0].State != "known" && rec.Applied {
+		reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: "fallback_only"})
+		return "fallback_only"
+	}
+	// Admission and subsequent occupancy must use the actual route's pool.
+	if old := poolByID(rec.Pools, pools[0].PoolID); old == nil {
+		rec.Pools = append(rec.Pools, pools[0])
+		assignShares(rec.Pools)
+	} else if old.TopCandidate != rankedKey(item) {
+		*old = pools[0]
+		assignShares(rec.Pools)
+	}
+	rec.Applied = pools[0].State == "known"
+	rec.FallbackReason = ""
+	if !rec.Applied {
+		rec.FallbackReason = balanceFallbackReason(req, policy, item, rec.Pools, now)
+	}
+	fillChosen(req, policy, rec, item, rec.Pools, now)
+	return ""
+}
+
 func balancePolicy(req Request) *BalancePolicy {
 	if req.SubscriptionPolicy == nil {
 		return nil

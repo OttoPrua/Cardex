@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -101,6 +102,15 @@ func (r *Runner) resolveLaunchRoute(ctx context.Context, db *store.Store, card m
 }
 
 func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, saved model.Route, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
+	req, err := r.launchPolicy(ctx, db, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	// Revalidate an automatic retry through all current filters. A matching
+	// preference still wins if admitted. Explicit pins keep their retry path.
+	if profileSelectsRetry(req) {
+		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
+	}
 	if r != nil && !r.balanceOccReady && db != nil {
 		if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
@@ -140,7 +150,6 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if _, inSet := channelByID(channels, saved.Channel); !inSet {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
-	req := r.attachQuotaPolicy(reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now())))
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	modelName := saved.Model
 	if modelName == "" && card.Model != "" {
@@ -162,7 +171,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	}
 	if conflict := route.ReviewAuthorConflict(req, ch, modelName); conflict != "" {
 		_, pinModel := route.EffectivePin(req)
-		if req.ReviewRouting.Mode == route.RequireDifferent || conflict == route.ReasonAuthorModel && pinModel == "" {
+		if req.ReviewRouting.Mode == route.RequireDifferent || req.ReviewRouting.AuthorModel != "" && pinModel == "" {
 			return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 		}
 	}
@@ -227,7 +236,12 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 			return chosen, reason, rel, settled, err
 		}
 	}
+	profile := req.Profile.Record(card.Kind, req.Now)
+	if profile != nil && profile.FallbackReason == "" {
+		profile.FallbackReason = "explicit_pin"
+	}
 	return rt, model.RouteReason{
+		Profile:     profile,
 		PinSelected: &pinned,
 		Candidates: []model.RouteCandidate{{
 			Channel: rt.Channel, Model: rt.Model, Family: ch.Family, Tier: tier,
@@ -450,7 +464,11 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 	}
 
-	req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now()))))
+	req, err := r.launchPolicy(ctx, db, launchRequest(probe, obj, routed, pos, inUse, quotas, classified, r.now()))
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	req = attachAttemptIndex(ctx, db, card.ID, req)
 	req.Objective.Channel, req.Objective.Model = "", ""
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	policy, bypass, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
@@ -724,7 +742,11 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 		}
 	}
-	req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now()))))
+	req, err := r.launchPolicy(ctx, db, launchRequest(probe, probeObj, routed, pos, inUse, quotas, classified, r.now()))
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+	}
+	req = attachAttemptIndex(ctx, db, card.ID, req)
 	req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 	policy, bypass, err := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
 	if err != nil {
@@ -937,7 +959,11 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 			probeObj.Channel, probeObj.Model = "", ""
 		}
 		var err2 error
-		req := r.attachQuotaPolicy(attachAttemptIndex(ctx, db, card.ID, reviewRequest(ctx, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))))
+		req, err := r.launchPolicy(ctx, db, launchRequest(probe, probeObj, next, pos, inUse, quotas, classified, r.now()))
+		if err != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
+		}
+		req = attachAttemptIndex(ctx, db, card.ID, req)
 		req.SubscriptionPolicy = r.poolPolicy(ctx, channels)
 		if bypass {
 			cloned, _, bypassErr := r.strictBudgetBalanceBypass(ctx, db, card, req.SubscriptionPolicy)
@@ -1093,14 +1119,26 @@ func replaceChannelModels(channels []model.Channel, channelID string, models []s
 	return out
 }
 
-func (r *Runner) attachQuotaPolicy(req route.Request) route.Request {
+func profileSelectsRetry(req route.Request) bool {
+	if req.Profile.Status(req.Now) != "active" {
+		return false
+	}
+	_, configured := req.Profile.Kinds[req.Card.Kind]
+	channel, name := route.EffectivePin(req)
+	return configured && channel == "" && name == ""
+}
+
+func (r *Runner) launchPolicy(ctx context.Context, db *store.Store, req route.Request) (route.Request, error) {
+	req = reviewRequest(ctx, req)
 	if r == nil || r.Home == "" {
-		return req
+		return req, nil
 	}
 	cfg := loop.LoadConfig(r.Home)
 	req.UnknownQuota = cfg.UnknownQuota
 	req.ChannelBilling = cfg.ChannelBilling
-	return req
+	profile, err := cfg.EffectiveProfile(ctx, db, cmp.Or(req.Card.Objective, req.Objective.ID))
+	req.Profile = profile
+	return req, err
 }
 
 func launchRequest(card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier, now time.Time) route.Request {

@@ -53,6 +53,8 @@ type Config struct {
 	SubscriptionRouting  SubscriptionRoutingConfig
 	ScheduledJobs        ScheduledJobsConfig
 	ReviewModelSelection ReviewModelSelectionConfig
+	ActiveProfile        string
+	DispatchProfiles     map[string]DispatchProfileConfig
 	ObjectiveCompletion  ObjectiveCompletionConfig
 	UnknownQuota         string
 	ChannelBilling       map[string]string
@@ -217,6 +219,7 @@ func LoadConfig(home string) Config {
 	applyObjectiveCompletion(&cfg, top["objective_completion"])
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyReviewModelSelection(&cfg, top["review_model_selection"])
+	applyDispatchProfiles(&cfg, top)
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
 	applyBlockedReviewRecovery(&cfg, top["blocked_review_recovery"])
 	applyScheduledJobs(&cfg, top["scheduled_jobs"])
@@ -523,6 +526,8 @@ func applyObjectiveCompletion(cfg *Config, raw json.RawMessage) {
 
 func knownTop(key string) bool {
 	switch key {
+	case "active_profile", "dispatch_profiles":
+		return true
 	case "loop", "positioning", "engines", "unknown_quota", "channel_billing", "objective_completion", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
 		return true
 	default:

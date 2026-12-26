@@ -1,6 +1,8 @@
 package loop
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -131,7 +133,7 @@ func TestDesignStepNeedsStoreAndDevStaysOpen(t *testing.T) {
 	if !errors.Is(DesignStep(t.Context(), "o"), ErrNotImplemented) {
 		t.Fatal("DesignStep")
 	}
-	t.Setenv("CARDEX_HOME", "")
+	t.Setenv("CARDEX_HOME", t.TempDir())
 	if err := DevStep(t.Context(), "o"); err == nil || errors.Is(err, ErrNotImplemented) {
 		t.Fatalf("DevStep %v", err)
 	}
@@ -205,6 +207,95 @@ func TestManualCreatesNothing(t *testing.T) {
 	}
 	if len(nodes) != 0 {
 		t.Fatalf("manual nodes %+v", nodes)
+	}
+}
+
+// Wrap the transaction supplied by Store.WithTx so we count real card
+// queries, including any issued by helpers below advanceNode.
+type advanceReads struct {
+	context.Context
+	lists int
+}
+
+func (r *advanceReads) Value(key any) any {
+	value := r.Context.Value(key)
+	if tx, ok := value.(*sql.Tx); ok {
+		return advanceReadTx{tx, r}
+	}
+	return value
+}
+
+type advanceReadTx struct {
+	*sql.Tx
+	reads *advanceReads
+}
+
+func (tx advanceReadTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(query, " FROM cards WHERE objective_id") {
+		tx.reads.lists++
+	}
+	return tx.Tx.QueryContext(ctx, query, args...)
+}
+
+func TestAdvanceNodesSharesListUntilReviewCreated(t *testing.T) {
+	db := openLoop(t)
+	obj := seedObjective(t, db, "", model.ModeAuto, model.FreezeSafe)
+	d := depsOf(db)
+	for range 6 {
+		seedNode(t, db, obj.ID, "", model.LayerDetail)
+	}
+	nodes, err := db.ListNodes(t.Context(), obj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := nodes[0]
+	design := seedCard(t, db, obj.ID, first.ID, model.KindDesign, model.CardDone, "")
+	advance := func(want int) {
+		t.Helper()
+		var reads advanceReads
+		if err := db.WithTx(t.Context(), func(ctx context.Context) error {
+			reads.Context = ctx
+			return d.advanceNodes(&reads, obj)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if reads.lists != want {
+			t.Fatalf("ListCards queries for %d nodes = %d, want %d", len(nodes), reads.lists, want)
+		}
+	}
+	advance(1)
+	if err := d.noteFreezable(t.Context(), first.ID, design.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	advance(2) // Initial list and a refresh after the first node creates a review.
+	advance(1) // The bound review needs no further writes or refreshes.
+	if got := readyCount(t, db, obj.ID, first.ID, model.KindReview); got != 1 {
+		t.Fatalf("ready reviews = %d, want 1", got)
+	}
+}
+
+func TestAdvanceNodeSharesCreatedCards(t *testing.T) {
+	for _, tc := range []struct {
+		mode model.FreezeMode
+		kind model.CardKind
+	}{{model.FreezeFast, model.KindPlan}, {model.FreezeSafe, model.KindReview}} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			db := openLoop(t)
+			obj := seedObjective(t, db, "", model.ModeAuto, tc.mode)
+			node := seedNode(t, db, obj.ID, "", model.LayerDetail)
+			design := seedCard(t, db, obj.ID, node.ID, model.KindDesign, model.CardDone, "")
+			d := depsOf(db)
+			if err := d.noteFreezable(t.Context(), node.ID, design.ID, false); err != nil {
+				t.Fatal(err)
+			}
+			cards := cardsOf(t, db, obj.ID)
+			if err := d.advanceNode(t.Context(), obj, node.ID, &cards); err != nil {
+				t.Fatal(err)
+			}
+			if len(cards) != 2 || !hasKind(cards, node.ID, tc.kind) {
+				t.Fatalf("cards visible to the next node = %+v", cards)
+			}
+		})
 	}
 }
 

@@ -15,10 +15,15 @@ import (
 
 type countingExecer struct {
 	execer
-	queries int
+	queries    int
+	firstQuery string
+	firstArgs  []any
 }
 
 func (c *countingExecer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if c.queries == 0 {
+		c.firstQuery, c.firstArgs = query, args
+	}
 	c.queries++
 	return c.execer.QueryContext(ctx, query, args...)
 }

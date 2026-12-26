@@ -4,10 +4,27 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+// Include file identity and ctime: a checkpoint can leave the same size
+// and mtime. Avoid opening and closing the live DB outside SQLite, which
+// could release process-wide POSIX locks held by another connection.
+func backupFileStamp(path string) (string, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return "", err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size <= 0 {
+		return "", os.ErrInvalid
+	}
+	return fmt.Sprintf("%d %d %d %d %d", st.Dev, st.Ino, st.Size, st.Mtim.Nano(), st.Ctim.Nano()), nil
+}
 
 func prepareBackupDestination(path string) error {
 	return prepareBackupPath(path, func(path string) error {

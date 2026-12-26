@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -99,6 +100,17 @@ func readServeLog(home string) ([]byte, error) {
 	return res, nil
 }
 
+// The periodic backup worker reads the clock concurrently with the tick
+// loop. Publish each new instant as a single value.
+func serveTestClock(t *testing.T, home string, start time.Time) (now func() time.Time, set func(time.Time)) {
+	t.Helper()
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
+	var current atomic.Value
+	current.Store(start)
+	return func() time.Time { return current.Load().(time.Time) }, func(at time.Time) { current.Store(at) }
+}
+
 func TestServeFakeClockLogsActualTickErrorAndRecovery(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "private-repo-SECRET-canary")
 	if err := os.Mkdir(home, 0o700); err != nil {
@@ -109,10 +121,10 @@ func TestServeFakeClockLogsActualTickErrorAndRecovery(t *testing.T) {
 	defer cancel()
 	var out lockedBuf
 	ctx = WithLog(ctx, &out)
-	now := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
-	start := now
+	start := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	now, setNow := serveTestClock(t, home, start)
 	var round, records, bytes int
-	err := serve(ctx, home, "127.0.0.1:0", func() time.Time { return now }, func(context.Context) bool {
+	err := serve(ctx, home, "127.0.0.1:0", now, func(context.Context) bool {
 		round++
 		raw, err := readServeLog(home)
 		if err != nil {
@@ -130,7 +142,7 @@ func TestServeFakeClockLogsActualTickErrorAndRecovery(t *testing.T) {
 			if records != 1 || !strings.Contains(body, "heartbeat tick=1") {
 				t.Fatalf("initial heartbeat: %q", body)
 			}
-			now = start.Add(time.Minute - time.Nanosecond)
+			setNow(start.Add(time.Minute - time.Nanosecond))
 		case 2:
 			if records != 1 {
 				t.Fatalf("idle tick wrote before the exact deadline: %q", body)
@@ -153,7 +165,7 @@ func TestServeFakeClockLogsActualTickErrorAndRecovery(t *testing.T) {
 			if records != 4 || !strings.Contains(body, "transition state=healthy tick=4") {
 				t.Fatalf("missing immediate recovery: %q", body)
 			}
-			now = start.Add(time.Minute)
+			setNow(start.Add(time.Minute))
 		case 5:
 			if records != 5 || !strings.Contains(body, "heartbeat tick=5") {
 				t.Fatalf("missing exact-boundary heartbeat: %q", body)
@@ -277,11 +289,11 @@ func TestServeJournalRejectsSymlinkNamespace(t *testing.T) {
 func TestServeFakeClockIdleWriteBudget(t *testing.T) {
 	home := t.TempDir()
 	writeEmptySchedules(t, home)
-	now := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	now, setNow := serveTestClock(t, home, time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC))
 	rounds := 0
-	err := serve(t.Context(), home, "127.0.0.1:0", func() time.Time { return now }, func(context.Context) bool {
+	err := serve(t.Context(), home, "127.0.0.1:0", now, func(context.Context) bool {
 		rounds++
-		now = now.Add(150 * time.Millisecond)
+		setNow(now().Add(150 * time.Millisecond))
 		return rounds < 401
 	})
 	if err != nil {
@@ -344,11 +356,11 @@ func TestServeRepeatedFaultRemainsDegradedWithoutLogChurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
-	now := base
+	now, setNow := serveTestClock(t, home, base)
 	round := 0
 	config := filepath.Join(home, "config.json")
 	var out lockedBuf
-	err := serve(WithLog(t.Context(), &out), home, "127.0.0.1:0", func() time.Time { return now }, func(context.Context) bool {
+	err := serve(WithLog(t.Context(), &out), home, "127.0.0.1:0", now, func(context.Context) bool {
 		round++
 		switch round {
 		case 1:
@@ -359,10 +371,10 @@ func TestServeRepeatedFaultRemainsDegradedWithoutLogChurn(t *testing.T) {
 				t.Fatal(err)
 			}
 		case 402:
-			now = base.Add(150*time.Millisecond + tickErrorWindow - time.Nanosecond)
+			setNow(base.Add(150*time.Millisecond + tickErrorWindow - time.Nanosecond))
 			return true
 		case 403:
-			now = now.Add(time.Nanosecond)
+			setNow(now().Add(time.Nanosecond))
 			return true
 		case 404:
 			if err := os.Remove(config); err != nil {
@@ -372,7 +384,7 @@ func TestServeRepeatedFaultRemainsDegradedWithoutLogChurn(t *testing.T) {
 		case 405:
 			return false
 		}
-		now = now.Add(150 * time.Millisecond)
+		setNow(now().Add(150 * time.Millisecond))
 		return true
 	})
 	if err != nil {

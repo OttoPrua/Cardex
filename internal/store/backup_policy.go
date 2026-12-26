@@ -92,7 +92,8 @@ func backupLockPath(dbPath string) string {
 }
 
 // BackupIfDue checks under <abs>.backup.lock whether this database has an
-// owned automatic backup within the last hour. When backups_dir is not set
+// owned automatic backup within the last hour or a verified, unchanged
+// snapshot from a previous check. When backups_dir is not set
 // (opt-in contract, D-02) it returns (false, nil). Corrupt config.json fails
 // closed. After publishing a new snapshot it rotates only owned non-future
 // auto backups, keeping the latest 10.
@@ -148,24 +149,38 @@ func (s *Store) backupIfDue(ctx context.Context, dir string, now time.Time, io b
 	if future > 0 {
 		fmt.Fprintf(os.Stderr, "cardex backup: ignoring %d future-timestamp auto backup(s)\n", future)
 	}
-	if latest != nil && now.Sub(latest.at) < autoBackupInterval {
+	rotate := func() {
 		if err := rotateAutoBackups(copies, now, autoBackupKeep); err != nil {
 			fmt.Fprintf(os.Stderr, "cardex backup: rotation warning: %v\n", err)
 		}
+	}
+	if latest != nil && now.Sub(latest.at) < autoBackupInterval {
+		if _, err := backupFileStamp(latest.path); err == nil {
+			rotate()
+			return false, nil
+		}
+	}
+
+	// Sample before the online copy. A commit during verification or
+	// publication must never be credited to an older snapshot.
+	source, ok := s.backupFingerprint(ctx)
+	statePath := s.path + ".backup.state"
+	if ok && latest != nil && matchesBackupState(statePath, latest.path, source) {
+		fmt.Fprintln(os.Stderr, "cardex backup: skipped automatic backup, database unchanged")
+		rotate()
 		return false, nil
 	}
 	dest, err := s.createBackupLocked(ctx, dir, autoBackupPrefix(dbKey), now, io)
 	if err != nil {
 		return false, err
 	}
-	copies = append(copies, ownedAutoBackup{
-		path: dest,
-		name: filepath.Base(dest),
-		at:   now,
-	})
-	if err := rotateAutoBackups(copies, now, autoBackupKeep); err != nil {
-		fmt.Fprintf(os.Stderr, "cardex backup: rotation warning: %v\n", err)
+	if ok {
+		if err := saveBackupState(statePath, dest, source); err != nil {
+			fmt.Fprintf(os.Stderr, "cardex backup: cannot cache snapshot fingerprint: %v\n", err)
+		}
 	}
+	copies = append(copies, ownedAutoBackup{path: dest, name: filepath.Base(dest), at: now})
+	rotate()
 	return true, nil
 }
 

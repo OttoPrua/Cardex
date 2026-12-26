@@ -17,13 +17,15 @@ import (
 func setupPR1Home(t *testing.T, backupsDir string) (string, string, string) {
 	t.Helper()
 	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
 	dbPath := filepath.Join(home, "cardex.db")
 	db, err := Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	if err := db.CreateProject(context.Background(), &model.Project{ID: "p1", RepoPath: "repo"}); err != nil {
-		_ = db.Close()
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -39,6 +41,14 @@ func setupPR1Home(t *testing.T, backupsDir string) (string, string, string) {
 		}
 	}
 	return home, dbPath, backupsDir
+}
+
+// Exercise the hourly boundary and rotation with distinct committed states.
+func writeBackupProject(t *testing.T, db *Store, hour int) {
+	t.Helper()
+	if err := db.CreateProject(t.Context(), &model.Project{ID: fmt.Sprintf("hour-%d", hour), RepoPath: "repo"}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPR1BackupFiftyOwnerWrites(t *testing.T) {
@@ -79,6 +89,7 @@ func TestPR1BackupExactHourlyBoundary(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("initial backup: created=%v err=%v", created, err)
 	}
+	writeBackupProject(t, db, 1)
 	created, err = db.BackupIfDue(context.Background(), t0.Add(time.Hour-time.Second))
 	if err != nil || created {
 		t.Fatalf("59m59s backup should skip: created=%v err=%v", created, err)
@@ -103,6 +114,7 @@ func TestPR1BackupKeepsLatestTen(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 15; i++ {
+		writeBackupProject(t, db, i)
 		created, err := db.BackupIfDue(context.Background(), t0.Add(time.Duration(i)*time.Hour))
 		if err != nil || !created {
 			t.Fatalf("hour %d: created=%v err=%v", i, created, err)
@@ -155,6 +167,7 @@ func TestPR1BackupProtectsPreAndLegacy(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 12; i++ {
+		writeBackupProject(t, db, i)
 		if _, err := db.BackupIfDue(context.Background(), t0.Add(time.Duration(i)*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
@@ -191,6 +204,7 @@ func TestPR1BackupSeparatesDatabaseOwners(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 12; i++ {
+		writeBackupProject(t, dbA, i)
 		created, err := dbA.BackupIfDue(context.Background(), t0.Add(time.Duration(i)*time.Hour))
 		if err != nil || !created {
 			t.Fatalf("dbA hour %d: %v %v", i, created, err)
@@ -400,6 +414,7 @@ func TestPR1BackupBeforeUpgrade(t *testing.T) {
 	// Run 12 auto backups and ensure the pre-upgrade snapshot is preserved.
 	t0 := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 12; i++ {
+		writeBackupProject(t, db, i)
 		if _, err := db.BackupIfDue(context.Background(), t0.Add(time.Duration(i)*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
@@ -446,19 +461,13 @@ func TestPR1BackupCrossProcessLock(t *testing.T) {
 	start := make(chan struct{})
 	errs := make(chan error, workers)
 	var wg sync.WaitGroup
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC()
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			cmd := exec.Command(os.Args[0], "-test.run=TestPR1BackupLockHelper")
-			cmd.Env = append(os.Environ(),
-				"CARDEX_PR1_HELPER=1",
-				"CARDEX_PR1_DB="+dbPath,
-				"CARDEX_PR1_NOW="+now,
-			)
-			out, err := cmd.CombinedOutput()
+			out, err := runBackupHelper(dbPath, now)
 			if err != nil {
 				errs <- fmt.Errorf("worker failed: %v: %s", err, out)
 			}
@@ -479,11 +488,23 @@ func TestPR1BackupCrossProcessLock(t *testing.T) {
 	}
 }
 
+func runBackupHelper(dbPath string, now time.Time) ([]byte, error) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPR1BackupLockHelper$")
+	cmd.Env = append(os.Environ(),
+		"CARDEX_PR1_HELPER=1",
+		"CARDEX_PR1_DB="+dbPath,
+		"CARDEX_PR1_NOW="+now.UTC().Format(time.RFC3339Nano),
+	)
+	return cmd.CombinedOutput()
+}
+
 func TestPR1BackupLockHelper(t *testing.T) {
 	if os.Getenv("CARDEX_PR1_HELPER") != "1" {
 		return
 	}
 	dbPath := os.Getenv("CARDEX_PR1_DB")
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
 	now, err := time.Parse(time.RFC3339Nano, os.Getenv("CARDEX_PR1_NOW"))
 	if err != nil {
 		t.Fatal(err)
@@ -492,7 +513,7 @@ func TestPR1BackupLockHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = db.Close() }()
+	t.Cleanup(func() { _ = db.Close() })
 	if _, err := db.BackupIfDue(context.Background(), now); err != nil {
 		t.Fatal(err)
 	}

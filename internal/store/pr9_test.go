@@ -100,7 +100,7 @@ func TestPR9IndexesAndExplainQueryPlan(t *testing.T) {
 		},
 		{
 			name:      "events_type_entity",
-			query:     `SELECT entity, data FROM events WHERE event_type = ? AND entity IN ('card:c1','card:c2') ORDER BY ts, id`,
+			query:     `SELECT entity, data FROM events WHERE event_type = ? AND entity IN ('card:c1','card:c2')` + eventTimeOrder,
 			args:      []any{eventManualPin},
 			wantIndex: "events_type_entity_v20",
 		},

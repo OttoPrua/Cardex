@@ -11,6 +11,34 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
+func TestListEventsKeepsAppendOrderOnClockTies(t *testing.T) {
+	db := openDB(t)
+	ctx := t.Context()
+	const entity = "attempt:clock-tie"
+	at := time.Unix(1700000000, 100000000).UTC()
+	// Append .12Z and .11Z before .1Z, with reversed IDs on the .1Z tie.
+	// Neither raw RFC3339Nano text, ID order nor append order alone suffices.
+	for _, ev := range []model.Event{
+		{ID: "120ms", Entity: entity, Type: "progress", TS: at.Add(20 * time.Millisecond)},
+		{ID: "110ms", Entity: entity, Type: "progress", TS: at.Add(10 * time.Millisecond)},
+		{ID: "z", Entity: entity, Type: "host_finish", TS: at},
+		{ID: "a", Entity: entity, Type: "workspace_commit", TS: at},
+		{ID: "b", Entity: entity, Type: "host_start", TS: at.Add(-100 * time.Millisecond)},
+	} {
+		if err := db.AppendEvent(ctx, &ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.ListEvents(ctx, entity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"b", "z", "a", "110ms", "120ms"}
+	if ids := eventIDs(got); !reflect.DeepEqual(ids, want) {
+		t.Fatalf("event order %v, want %v", ids, want)
+	}
+}
+
 func TestListObjectiveEventsMatchesFullScanSubset(t *testing.T) {
 	ctx := t.Context()
 	db := openLookupDB(t)

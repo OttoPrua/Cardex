@@ -42,6 +42,7 @@ func legacyTierFixture(t *testing.T, reason string) string {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	prepareTestBackupOnWindows(t, filepath.Join(filepath.Dir(path), "backups"))
 	return path
 }
 

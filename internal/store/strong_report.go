@@ -299,7 +299,7 @@ func (s *Store) readStrongStageUsage(ctx context.Context, key StrongRunKey, appr
 	}
 	// ST2/ST3 have one owned execution per slot, no model-internal counts,
 	// tool telemetry or provider measurement. Leave those columns unknown.
-	rows, err := s.q(ctx).QueryContext(ctx, `SELECT event_type,ts FROM events WHERE entity=? OR entity=? ORDER BY ts,id LIMIT 65`, "attempt:"+aid, "card:"+cid)
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT event_type,ts FROM events WHERE entity=? OR entity=?`+eventTimeOrder+` LIMIT 65`, "attempt:"+aid, "card:"+cid)
 	if err != nil {
 		return err
 	}

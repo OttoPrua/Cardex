@@ -67,7 +67,7 @@ func (s *Store) loadManualPins(ctx context.Context, cards []model.Card) error {
 			placeholders[i] = "?"
 			args = append(args, "card:"+c.ID)
 		}
-		query := `SELECT entity, data FROM events WHERE event_type=? AND entity IN (` + strings.Join(placeholders, ",") + `) ORDER BY ts, id`
+		query := `SELECT entity, data FROM events WHERE event_type=? AND entity IN (` + strings.Join(placeholders, ",") + `)` + eventTimeOrder
 		rows, err := s.q(ctx).QueryContext(ctx, query, args...)
 		if err != nil {
 			return err

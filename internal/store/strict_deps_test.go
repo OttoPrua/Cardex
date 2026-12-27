@@ -29,6 +29,7 @@ func TestStrictDepsMigrationAndRoundTrip(t *testing.T) {
 	if err := original.Close(); err != nil {
 		t.Fatal(err)
 	}
+	prepareTestBackupOnWindows(t, filepath.Join(filepath.Dir(original.path), "backups"))
 	db, err := OpenTierUpgrade(original.path)
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +118,7 @@ func TestStrictDepsV13MigratesBothV12ShapesAndFresh(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			prepareTestBackupOnWindows(t, filepath.Join(filepath.Dir(initial.path), "backups"))
 			for range 2 {
 				db, err := OpenTierUpgrade(initial.path)
 				if err != nil {

@@ -48,11 +48,20 @@ func TestSubscriptionRoutingConfig(t *testing.T) {
 		cfg.SubscriptionRouting.MaxAge != 15*time.Minute || cfg.SubscriptionRouting.Floor != .15 {
 		t.Fatalf("invalid values did not warn and fall back: %+v / %v", cfg.SubscriptionRouting, cfg.Warnings)
 	}
-	cfg = load(`{"subscription_routing":{"mode":"soft","redline_mode":"enforce","reset_boost_mode":"on","groups":["group:sub"],"floor":0.25,"default_redline":0.1,"max_age":"1h","reset_grace":"1m"}}`)
+	cfg = load(`{"subscription_routing":{"mode":"soft","redline_mode":"enforce","reset_boost_mode":"on","groups":["group:sub"],"floor":0.25,"default_redline":0.1,"max_age":"5m","reset_grace":"1m"}}`)
 	c := cfg.SubscriptionRouting
 	if len(cfg.Warnings) != 0 || c.Mode != "soft" || c.RedlineMode != "enforce" || c.ResetBoostMode != "on" ||
-		!c.Groups["group:sub"] || c.Floor != .25 || c.DefaultRedline != .1 || c.MaxAge != time.Hour || c.ResetGrace != time.Minute {
+		!c.Groups["group:sub"] || c.Floor != .25 || c.DefaultRedline != .1 || c.MaxAge != 5*time.Minute || c.ResetGrace != time.Minute {
 		t.Fatalf("legal config did not parse: %+v / %v", c, cfg.Warnings)
+	}
+	cfg = load(`{"subscription_routing":{"max_age":"15m"}}`)
+	if cfg.SubscriptionRouting.MaxAge != 15*time.Minute || len(cfg.Warnings) != 0 {
+		t.Fatalf("max_age at cap: %v / %v", cfg.SubscriptionRouting.MaxAge, cfg.Warnings)
+	}
+	cfg = load(`{"subscription_routing":{"mode":"soft","max_age":"1h"}}`)
+	if cfg.SubscriptionRouting.MaxAge != 15*time.Minute || cfg.SubscriptionRouting.Mode != "soft" ||
+		len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "subscription_routing.max_age") || !strings.Contains(cfg.Warnings[0], "15m") {
+		t.Fatalf("max_age above cap: %+v / %v", cfg.SubscriptionRouting, cfg.Warnings)
 	}
 }
 

@@ -97,8 +97,7 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	}
 	var fresh model.Card
 	var failure model.Attempt
-	var changed, strict bool
-	prior := 0
+	var changed, ask bool
 	err = db.WithWriteTx(ctx, func(tx context.Context) error {
 		var err error
 		fresh, err = db.GetCard(tx, card.ID)
@@ -125,7 +124,7 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 				}
 			}
 		}
-		prior, err = r.launchFailureStreak(tx, db, card.ID)
+		prior, err := r.launchFailureStreak(tx, db, card.ID)
 		if err != nil {
 			return err
 		}
@@ -140,12 +139,11 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 				rt = failure.Route
 			}
 		}
-		strict = fresh.StrictComparison() || (attempt != nil && failure.StrictComparison())
-		if strict {
+		if fresh.StrictComparison() || (attempt != nil && failure.StrictComparison()) {
 			fresh.Status = model.CardNeedsInput
 			fresh.WaitReason = "strict comparison could not start; no automatic retry"
 		} else {
-			r.applyLaunchBackoff(&fresh, prior)
+			ask = r.applyLaunchBackoff(&fresh, prior)
 		}
 		if err := db.UpdateCard(tx, &fresh); err != nil {
 			return err
@@ -172,7 +170,7 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 			_ = noteEvidenceWriteFailed(ctx, db, r.Home, *attempt, err)
 		}
 	}
-	if !strict && prior+1 >= 3 {
+	if ask {
 		if qerr := db.WithWriteTx(ctx, func(tx context.Context) error {
 			current, err := db.GetCard(tx, fresh.ID)
 			if err != nil || !reflect.DeepEqual(current, fresh) {
@@ -186,20 +184,10 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	return "", nil
 }
 
-func (r *Runner) applyLaunchBackoff(card *model.Card, prior int) {
-	cfg := loop.LoadConfig(r.Home)
-	wait := cfg.RetryBackoff
-	if prior >= 1 {
-		wait *= 2
-	}
-	if wait <= 0 {
-		card.Status = model.CardReady
-		card.WaitReason = ""
-		return
-	}
-	until := r.now().UTC().Add(wait)
-	card.Status = model.CardWaiting
-	card.WaitReason = "backoff:" + until.Format(time.RFC3339Nano)
+func (r *Runner) applyLaunchBackoff(card *model.Card, prior int) (ask bool) {
+	dec := loop.DecideLaunchFailure(prior)
+	card.Status, card.WaitReason = dec.Backoff(loop.LoadConfig(r.Home).RetryBackoff, r.now)
+	return dec.Ask
 }
 
 // markLaunchDisposed records the marker generic disposition already skips.
@@ -415,10 +403,9 @@ func tickObject(kind, id string) string {
 func (r *Runner) failStrictLaunch(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt, step string, cause error, rt model.Route, scratch launchScratch) (string, error) {
 	summary := clipSummary(cause.Error())
 	attemptID := ""
-	prior := 0
+	var ask bool
 	changed, err := withObservedCard(ctx, db, *card, func(ctx context.Context) error {
-		var err error
-		prior, err = r.launchFailureStreak(ctx, db, card.ID)
+		prior, err := r.launchFailureStreak(ctx, db, card.ID)
 		if err != nil {
 			return err
 		}
@@ -449,7 +436,7 @@ func (r *Runner) failStrictLaunch(ctx context.Context, db *store.Store, card *mo
 				}
 			}
 		}
-		r.applyLaunchBackoff(card, prior)
+		ask = r.applyLaunchBackoff(card, prior)
 		if err := db.UpdateCard(ctx, card); err != nil {
 			return err
 		}
@@ -471,7 +458,7 @@ func (r *Runner) failStrictLaunch(ctx context.Context, db *store.Store, card *mo
 			_ = noteEvidenceWriteFailed(ctx, db, r.Home, *attempt, err)
 		}
 	}
-	if prior+1 >= 3 {
+	if ask {
 		if _, err := withObservedCard(ctx, db, *card, func(ctx context.Context) error {
 			return r.openLaunchQuestion(ctx, db, card, step, summary)
 		}); err != nil {

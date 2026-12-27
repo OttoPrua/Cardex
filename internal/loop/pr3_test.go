@@ -70,6 +70,23 @@ func TestPR3LaunchFailureBackoff(t *testing.T) {
 	}
 }
 
+func TestLaunchFailureZeroBackoffStillAsksOnThird(t *testing.T) {
+	f := newFx(t, model.ModeManual)
+	f.writeConfig(`{"loop":{"retry_backoff_seconds":0}}`)
+	card := f.card(model.Card{ID: "dev", Channel: "ch", ReworkCount: 1})
+	for i, want := range []model.CardStatus{model.CardReady, model.CardReady, model.CardNeedsInput} {
+		f.attempt(card, i, model.OutcomeLaunchFailed, "ch", "prompt down")
+		f.step()
+		got := f.mustCard(card.ID)
+		if got.Status != want || got.WaitReason != "" || got.Channel != card.Channel || got.ReworkCount != card.ReworkCount {
+			t.Fatalf("failure %d: got %+v, want %s without a wait or reroute", i+1, got, want)
+		}
+	}
+	if qs := f.questions(); len(qs) != 1 || qs[0].Text != "launch failed 3 consecutive times: prompt down" {
+		t.Fatalf("unexpected questions: %+v", qs)
+	}
+}
+
 func TestPR3SandboxKnownTopConfig(t *testing.T) {
 	if !knownTop("sandbox") {
 		t.Fatal("expected knownTop(\"sandbox\") == true")

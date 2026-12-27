@@ -234,6 +234,7 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 		Weight        *float64          `json:"weight"`
 		MaxInflight   *int              `json:"max_inflight"`
 		UnknownPolicy string            `json:"unknown_policy"`
+		FallbackOnly  json.RawMessage   `json:"fallback_only"` // Diagnostic only. The policy is set by unknown_policy.
 		Match         BalancePoolMatch  `json:"match"`
 		Windows       []json.RawMessage `json:"windows"`
 	}{}
@@ -275,6 +276,7 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 		return fail("windows")
 	}
 	seen := map[string]bool{}
+	reserved := false
 	for i, value := range body.Windows {
 		windowPath := fmt.Sprintf("%s.windows[%d]", path, i)
 		window, ok := parseBalanceWindow(value, horizons, warnings, windowPath)
@@ -287,10 +289,17 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 		}
 		seen[key] = true
 		pool.Windows = append(pool.Windows, window)
-		// A single reserved window protects the entire pool, including when
-		// the snapshot needed to determine a tail release is unavailable.
-		if body.UnknownPolicy == "" && window.Reserve > 0 {
+		reserved = reserved || window.Reserve > 0
+	}
+	// A single reserved window protects the whole pool unless explicitly overridden.
+	if reserved {
+		if body.UnknownPolicy == "" {
 			pool.UnknownPolicy = "exclude"
+		}
+		if pool.UnknownPolicy == "fallback_only" {
+			*warnings = append(*warnings, path+".unknown_policy=fallback_only permits fallback when quota is unknown and reserve > 0 cannot be verified")
+		} else if string(body.FallbackOnly) == "true" {
+			*warnings = append(*warnings, path+".fallback_only=true is ignored (reserve > 0 uses unknown_policy=exclude)")
 		}
 	}
 	return pool, true

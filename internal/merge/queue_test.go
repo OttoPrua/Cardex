@@ -1118,6 +1118,60 @@ func TestMergeQueueUnchangedForSkipReviewAndRepairChain(t *testing.T) {
 	})
 }
 
+func TestQueueDependencyPassUnknownCoordinate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		withBase bool
+		want     model.CardStatus
+	}{
+		{"reviewer base pins the pass", true, model.CardReviewing},
+		{"no head keeps the legacy unbound path", false, model.CardMerged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, repo := openFixture(t)
+			proj := seedProject(t, db, repo, "p", "true")
+			obj := seedObjective(t, db, repo, proj, "o", "main")
+			dev := commitCard(t, db, repo, obj, "main", "dev", "a.txt", "v1\n")
+			review := model.Card{ID: "review", Objective: obj, Kind: model.KindReview, Title: "review",
+				Tier: model.TierT2, Status: model.CardDone, Deps: []string{dev.ID}}
+			if err := db.CreateCard(ctx, &review); err != nil {
+				t.Fatal(err)
+			}
+			attempt := model.Attempt{ID: "a-review", Card: review.ID, Outcome: model.OutcomePassed, EndedAt: time.Now().UTC()}
+			if tc.withBase {
+				head, err := gitRev(dev.Worktree, "HEAD")
+				if err != nil {
+					t.Fatal(err)
+				}
+				attempt.BaseCommit = head
+			}
+			if err := db.CreateAttempt(ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+			appendVerdictEvent(t, db, dev.ID, `{"review_card_id":"review","review_attempt_id":"a-review","verdict":"pass","verdict_coordinate":{"status":"unknown"}}`)
+			q := New(db)
+			if err := q.Enqueue(ctx, dev.ID); err != nil {
+				t.Fatal(err)
+			}
+			next := commitInWorktree(t, dev.Worktree, "a.txt", "v2\n", "author-v2")
+			pass, bound, err := q.boundPassForMerge(ctx, repo, &dev.Card)
+			if err != nil || bound != tc.withBase || pass.ReviewedHead != attempt.BaseCommit {
+				t.Fatalf("pass = %+v, bound = %v, err = %v, want reviewer base %q", pass, bound, err, attempt.BaseCommit)
+			}
+			if err := q.Step(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := db.GetCard(ctx, dev.ID); err != nil || got.Status != tc.want {
+				t.Fatalf("dev status = %s, err = %v, want %s", got.Status, err, tc.want)
+			}
+			if ancestor(t, repo, next, "main") != (tc.want == model.CardMerged) {
+				t.Fatalf("unexpected integration of new candidate %s", next)
+			}
+		})
+	}
+}
+
 func TestMergeQueueLegacyPassWithoutBinding(t *testing.T) {
 	ctx := context.Background()
 	db, repo := openFixture(t)

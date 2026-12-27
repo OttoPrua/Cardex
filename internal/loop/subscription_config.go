@@ -77,10 +77,14 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 	} else {
 		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.default_redline")
 	}
-	if age, err := time.ParseDuration(body.MaxAge); err == nil && age > 0 {
-		c.MaxAge = age
-	} else {
+	age, err := time.ParseDuration(body.MaxAge)
+	switch {
+	case err != nil || age <= 0:
 		cfg.Warnings = append(cfg.Warnings, "invalid subscription_routing.max_age")
+	case age > quota.SubscriptionMaxAge:
+		cfg.Warnings = append(cfg.Warnings, "subscription_routing.max_age capped at "+quota.SubscriptionMaxAge.String())
+	default:
+		c.MaxAge = age
 	}
 	if grace, err := time.ParseDuration(body.ResetGrace); err == nil && grace >= 0 {
 		c.ResetGrace = grace

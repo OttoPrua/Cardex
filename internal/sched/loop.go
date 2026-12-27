@@ -193,6 +193,10 @@ func (r *Runner) Tick(ctx context.Context) error {
 }
 
 func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecycle bool) error {
+	// Reconciliation belongs to harvest, ranking and schedules to dispatch.
+	// Design includes objective acceptance. Backup and serve's lifecycle
+	// worker run independently of this sweep.
+	reporter := serveReport(ctx)
 	ctx = runner.WithCompatibleCredentialEnv(ctx, r.Home)
 	ctx = loop.WithSubscriptionTick(ctx, r.Home)
 	var first error
@@ -222,6 +226,7 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 			r.noteTickError(ctx, db, "harvest", "", "", err)
 		}
 	}
+	reporter.finishPhase(tickHarvest)
 	if err := r.advance(ctx, db); err != nil {
 		if keep(err) {
 			return ctx.Err()
@@ -230,6 +235,7 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 			r.noteTickError(ctx, db, "advance", "", "", err)
 		}
 	}
+	reporter.finishPhase(tickDesign)
 	if err := r.mergeStep(ctx, db); err != nil {
 		if keep(err) {
 			return ctx.Err()
@@ -238,6 +244,7 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 			r.noteTickError(ctx, db, "merge", "", "", err)
 		}
 	}
+	reporter.finishPhase(tickMerge)
 	// A stored 批准 from question.New is applied here, before dispatch, so this tick routes with the new table.
 	if err := loop.FollowRanking(loop.WithStore(loop.WithHome(ctx, r.Home), db), db); err != nil {
 		if keep(err) {
@@ -259,6 +266,7 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 		}
 		r.noteTickError(ctx, db, "schedules", "", "", err)
 	}
+	reporter.finishPhase(tickDispatch)
 	if err := r.notify(ctx, db); err != nil {
 		if keep(err) {
 			return ctx.Err()
@@ -276,6 +284,7 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 			r.noteTickError(ctx, db, "lifecycle", "", "", err)
 		}
 	}
+	reporter.finishPhase(tickNotify)
 	return first
 }
 
@@ -1249,7 +1258,7 @@ func (r *Runner) familyOf(ctx context.Context, db *store.Store, channelID string
 }
 
 func (r *Runner) advance(ctx context.Context, db *store.Store) error {
-	objs, err := db.ListObjectives(ctx, "")
+	objs, err := db.ListSchedulingObjectives(ctx)
 	if err != nil {
 		return err
 	}
@@ -1305,14 +1314,11 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			return err
 		}
 	}
-	objs, err := db.ListObjectives(ctx, "")
+	objs, err := db.ListSchedulingObjectives(ctx)
 	if err != nil {
 		return err
 	}
 	for _, obj := range objs {
-		if obj.Status != model.ObjectiveActive && obj.Status != model.ObjectiveDoneCandidate {
-			continue
-		}
 		if err := q.Step(ctx, obj.ID); err != nil {
 			if err := r.keepStep(ctx, db, "merge", "objective", obj.ID, err, &first); err != nil {
 				return err
@@ -1335,7 +1341,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		return nil, err
 	}
 	used := map[string]bool{}
-	cards, err := db.ListCards(ctx, "")
+	cards, err := db.ListDispatchCards(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1360,7 +1366,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 			strictPrepared[attempt.Card] = true
 		}
 	}
-	objs, err := db.ListObjectives(ctx, "")
+	objs, err := db.ListSchedulingObjectives(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1422,6 +1428,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 	}
 	var occupy []model.Card
 	var ready []model.Card
+	hasBacklogReady := false
 	for _, card := range cards {
 		if (card.Status == model.CardRunning && (!strictPrepared[card.ID] || live[card.ID])) ||
 			card.Status == model.CardHarvesting {
@@ -1429,28 +1436,33 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		}
 		// Paused, canceled, and other stopped cards stay put even when an
 		// open attempt has no PID. A claim wait is still dispatchable.
-		if !canDispatch(card) {
+		if _, ok := objByID[card.Objective]; !ok || !canDispatch(card) {
 			continue
 		}
 		// A ready backlog waits for fill. One already running with no PID is an
 		// interrupted start and resumes here, the same way as any other card.
-		if card.Kind == model.KindBacklog && !resumable(card, attempts) {
-			continue
+		if card.Kind == model.KindBacklog {
+			hasBacklogReady = hasBacklogReady || card.Status == model.CardReady
+			if !resumable(card, attempts) {
+				continue
+			}
 		}
 		if card.Status == model.CardReady || claimWait(card) || resumable(card, attempts) {
 			ready = append(ready, card)
 		}
 	}
-	sortCards(ready, objByID)
-	hasBacklogReady := false
-	for _, card := range cards {
-		if card.Kind == model.KindBacklog && canDispatch(card) && card.Status == model.CardReady {
-			hasBacklogReady = true
-			break
-		}
-	}
-	if len(ready) == 0 && !hasBacklogReady && !r.starterNeeded(ctx, db) {
+	if len(ready) == 0 && !hasBacklogReady && (len(objs) != 0 || !r.starterNeeded(ctx, db)) {
 		return used, nil
+	}
+	sortCards(ready, objByID)
+	// Preserve the pre-launch demand snapshot even for ready cards belonging
+	// to stopped objectives. Only backlog fill needs this projection.
+	var demand map[string]bool
+	if hasBacklogReady {
+		demand, err = db.ReadyChannels(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	channels, err := db.ListChannels(ctx)
 	if err != nil {
@@ -1513,7 +1525,7 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 			occupy = append(occupy, card)
 		}
 	}
-	if err := r.fill(ctx, db, used, cards, objByID, channels, pos, occupy, inUse, quotas); err != nil {
+	if err := r.fill(ctx, db, used, cards, objByID, channels, pos, occupy, inUse, quotas, demand); err != nil {
 		return nil, err
 	}
 	return used, nil
@@ -2780,7 +2792,7 @@ func (r *Runner) scriptFor(card model.Card) []byte {
 	return b
 }
 
-func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool, cards []model.Card, objByID map[string]model.Objective, channels []model.Channel, pos []model.Positioning, occupy []model.Card, inUse map[string]int, quotas route.Quotas) error {
+func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool, cards []model.Card, objByID map[string]model.Objective, channels []model.Channel, pos []model.Positioning, occupy []model.Card, inUse map[string]int, quotas route.Quotas, demand map[string]bool) error {
 	var backlog []model.Card
 	for _, card := range cards {
 		if card.Status == model.CardReady && card.Kind == model.KindBacklog {
@@ -2810,7 +2822,7 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 			r.noteTickError(ctx, db, "dispatch", "card", "", err)
 			continue
 		}
-		if used[ch.ID] || !windowFills(ch, est, now) || readyNeeds(cards, ch.ID) {
+		if used[ch.ID] || !windowFills(ch, est, now) || demand[""] || demand[ch.ID] {
 			continue
 		}
 		var card model.Card
@@ -2882,18 +2894,6 @@ func (r *Runner) fill(ctx context.Context, db *store.Store, used map[string]bool
 	return nil
 }
 
-func readyNeeds(cards []model.Card, channelID string) bool {
-	for _, card := range cards {
-		if card.Status != model.CardReady || card.Kind == model.KindBacklog {
-			continue
-		}
-		if card.Channel == "" || card.Channel == channelID {
-			return true
-		}
-	}
-	return false
-}
-
 // windowFills is §7.5. One confirmable estimate has to meet every condition
 // together: a configured token or request limit, remaining ratio above the
 // redline plus the fill margin, and a reset inside the fill horizon.
@@ -2960,10 +2960,7 @@ func (r *Runner) schedules(ctx context.Context, db *store.Store) error {
 		return nil
 	}
 	now := r.now()
-	objs, err := db.ListObjectives(ctx, "")
-	if err != nil {
-		return err
-	}
+	var objs []model.Objective
 	for _, entry := range file.Schedules {
 		entry.tierConvention = file.TierConvention
 		if strings.TrimSpace(entry.Name) == "" {
@@ -2972,6 +2969,12 @@ func (r *Runner) schedules(ctx context.Context, db *store.Store) error {
 		due, slot, ok := scheduleDue(r.Home, entry, now)
 		if !ok || !due {
 			continue
+		}
+		if objs == nil && strings.TrimSpace(entry.Template.Objective) == "" {
+			objs, err = db.ListSchedulingObjectives(ctx)
+			if err != nil {
+				return err
+			}
 		}
 		if err := enqueueTemplate(ctx, db, objs, entry, slot); err != nil {
 			reportServeError(ctx, "schedules", err)
@@ -3793,11 +3796,8 @@ func (r *Runner) starterNeeded(ctx context.Context, db *store.Store) bool {
 	if recent {
 		return false
 	}
-	objs, err := db.ListObjectives(ctx, "")
-	if err != nil {
-		return false
-	}
-	return len(objs) == 0
+	found, err := db.HasObjectives(ctx)
+	return err == nil && !found
 }
 
 func attemptFinished(a model.Attempt) bool {

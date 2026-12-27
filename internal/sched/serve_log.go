@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 const (
 	serveHeartbeat        = time.Minute
 	serveAdvanceHeartbeat = 30 * time.Second
+	serveSlowTick         = 5 * time.Second
 	serveFaultLimit       = 256 // distinct fingerprints retained per serve instance
 	// This namespace is independent of serve-loop.log and all other historical logs.
 	serveLogDir      = "serve-loop-v2"
@@ -32,6 +34,71 @@ type serveReporter struct {
 	event    func(string)
 	fault    func(serveFault)
 	progress func()
+	now      func() time.Time
+	mark     time.Time
+	timing   tickTiming
+}
+
+const (
+	tickTotal = iota
+	tickHarvest
+	tickDesign
+	tickDispatch
+	tickMerge
+	tickNotify
+	tickPhaseCount
+)
+
+var tickPhaseNames = [tickPhaseCount]string{"total", "harvest", "design", "dispatch", "merge", "notify"}
+
+type tickTiming [tickPhaseCount]time.Duration
+
+// The serial serve loop owns the clock and sample. Standalone Tick needs neither.
+func (r *serveReporter) finishPhase(phase int) {
+	if r == nil || r.now == nil {
+		return
+	}
+	end := r.now()
+	r.timing[phase] = end.Sub(r.mark)
+	r.mark = end
+}
+
+func (t tickTiming) breakdown() string {
+	var b strings.Builder
+	for i, name := range tickPhaseNames {
+		fmt.Fprintf(&b, " %s_ms=%d", name, t[i].Milliseconds())
+	}
+	return b.String()
+}
+
+type tickHistory struct {
+	samples     [128]tickTiming
+	next, count int
+}
+
+func (h *tickHistory) add(t tickTiming) {
+	h.samples[h.next] = t
+	h.next = (h.next + 1) % len(h.samples)
+	h.count = min(h.count+1, len(h.samples))
+}
+
+// Sort a copy of one column only at heartbeat time. Nearest rank uses
+// ceil(p*n/100), so even a one-tick window reports the observed duration.
+func (h *tickHistory) summary() string {
+	if h.count == 0 {
+		return ""
+	}
+	var b strings.Builder
+	var values [len(h.samples)]time.Duration
+	for phase, name := range tickPhaseNames {
+		for i := 0; i < h.count; i++ {
+			values[i] = h.samples[i][phase]
+		}
+		slices.Sort(values[:h.count])
+		fmt.Fprintf(&b, " %s_p50_ms=%d %s_p95_ms=%d", name, values[(50*h.count-1)/100].Milliseconds(),
+			name, values[(95*h.count-1)/100].Milliseconds())
+	}
+	return b.String()
 }
 
 type serveFault struct {

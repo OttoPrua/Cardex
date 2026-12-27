@@ -15,7 +15,7 @@ func releaseDueBackoff(ctx context.Context, db *store.Store, now time.Time) erro
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	cards, err := db.ListCards(ctx, "")
+	cards, err := db.ListBackoffWaits(ctx)
 	if err != nil {
 		return err
 	}

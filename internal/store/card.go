@@ -245,6 +245,41 @@ func (s *Store) ListCards(ctx context.Context, objectiveID string) ([]model.Card
 	return s.listCards(ctx, objectiveID, nil)
 }
 
+// ListDispatchCards selects IDs before loading card bodies, claims and pins.
+// Occupants, unstarted preparations and unclaimed single shots need attention
+// even when their objective or card has since been stopped.
+func (s *Store) ListDispatchCards(ctx context.Context) ([]model.Card, error) {
+	return s.queryCards(ctx, s.cardSelect()+` WHERE id IN (
+		SELECT id FROM cards WHERE status IN ('running','harvesting')
+		UNION ALL
+		SELECT id FROM cards WHERE status IN ('ready','waiting') AND objective_id IN (
+			SELECT id FROM objectives WHERE status IN ('active','done_candidate'))
+		UNION ALL
+		SELECT card_id FROM attempts WHERE outcome='' AND exited=0 AND ended_at='' AND pid=0
+		UNION ALL
+		SELECT card_id FROM single_shot_spikes WHERE attempt_id IS NOT NULL AND host_claimed=0 AND stopped=0
+	) ORDER BY id`)
+}
+
+// ReadyChannels preserves the global demand check for backlog fill, including
+// ready cards outside the dispatch set. An empty channel claims any channel.
+func (s *Store) ReadyChannels(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT DISTINCT channel FROM cards WHERE status='ready' AND kind<>'backlog'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var channel string
+		if err := rows.Scan(&channel); err != nil {
+			return nil, err
+		}
+		out[channel] = true
+	}
+	return out, rows.Err()
+}
+
 // ListCardsChangedSince includes card and attempt writes after since. For
 // historical rows, the stored attempt times and status events provide evidence.
 func (s *Store) ListCardsChangedSince(ctx context.Context, objectiveID string, since time.Time) ([]model.Card, error) {
@@ -274,6 +309,10 @@ func (s *Store) listCards(ctx context.Context, objectiveID string, since *time.T
 		q += ` WHERE ` + strings.Join(conditions, ` AND `)
 	}
 	q += ` ORDER BY id`
+	return s.queryCards(ctx, q, args...)
+}
+
+func (s *Store) queryCards(ctx context.Context, q string, args ...any) ([]model.Card, error) {
 	rows, err := s.q(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

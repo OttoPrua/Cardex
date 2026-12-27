@@ -143,30 +143,34 @@ func nonCacheOf(a AttemptView) *int64 {
 }
 
 func testDuration(a AttemptView) *int64 {
-	// Keep measured executor tests authoritative. A missing stream or a
-	// stream with no tests can still have separately timed acceptance tests.
-	// The sources have no shared command IDs, so never sum both.
-	ms := toolTestDuration(a)
-	if (ms == nil || *ms == 0) && a.acceptanceTestMS != nil {
+	// Acceptance can supply test time when there is no executor protocol
+	// or a complete stream has no tests. It cannot fill a gap in a run.
+	tools := a.Tools
+	if tools == nil {
 		return a.acceptanceTestMS
 	}
-	return ms
-}
-
-func toolTestDuration(a AttemptView) *int64 {
-	if a.Tools == nil || a.Tools.Coverage == CoverageUnknown || a.Tools.interrupted || a.Tools.streamUnclosed || a.Tools.mayHaveUncountedTests {
+	if tools.interrupted || tools.streamUnclosed || tools.mayHaveUncountedTests {
 		return nil
 	}
-	if !a.Terminal && !a.Tools.streamCompleted {
+	if tools.Coverage == CoverageUnknown {
+		return a.acceptanceTestMS
+	}
+	if !a.Terminal && !tools.streamCompleted {
 		return nil
 	}
-	if a.Tools.Categories == nil || a.Tools.Categories.Test == nil || a.Tools.Categories.Test.Calls == 0 {
-		if a.Tools.Coverage != CoverageComplete {
-			return nil
-		}
-		return cloneInt(0)
+	if cats := tools.Categories; cats != nil && cats.Test != nil && cats.Test.Calls > 0 {
+		// Measured zero and missing timing are both authoritative here.
+		return cloneIntPtr(cats.Test.DurationMS)
 	}
-	return cloneIntPtr(a.Tools.Categories.Test.DurationMS)
+	if tools.Coverage != CoverageComplete {
+		return nil
+	}
+	// A test-free executor cannot establish zero test time for separately
+	// recorded acceptance work whose test portion is unknown.
+	if a.acceptanceTestMS != nil || (a.acceptanceDurationMS != nil && *a.acceptanceDurationMS > 0) {
+		return a.acceptanceTestMS
+	}
+	return cloneInt(0)
 }
 
 type tokenSum struct {

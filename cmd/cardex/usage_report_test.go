@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -114,13 +115,14 @@ func TestUsageReportManagerAttribution(t *testing.T) {
 	home := usageReportTestHome(t)
 	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
 	for _, id := range []string{"o1", "o2"} {
-		mustHome(t, home, "objective", "add", "--id", id, "--project", "p1", "--title", "cost")
+		mustHome(t, home, "objective", "add", "--id", id, "--project", "p1", "--title", "cost", "--origin", "file:private-manager")
 	}
 	db, err := store.Open(filepath.Join(home, "cardex.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	db.SetLifecycleWake(func() {}) // Drive the outbox locally without sending notifications.
 	ctx := context.Background()
 	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	end := start.Add(time.Hour)
@@ -229,6 +231,50 @@ func TestUsageReportManagerAttribution(t *testing.T) {
 		t.Fatalf("text: %d %s %s", code, stderr, out)
 	}
 	assertHomeUnchanged(t, before, snapshotHome(t, home))
+
+	// An ordinary delivery may lack a hop event. The lease and retry time
+	// do not timestamp the send, even when other wakes have valid receipts.
+	rows, err := db.ListLifecycle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	for _, row := range rows {
+		if row.Objective == "o1" && row.Done == 0 {
+			id = row.ID
+			break
+		}
+	}
+	claim, err := db.ClaimLifecycle(ctx, id, start, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishLifecycle(ctx, id, claim.Attempts, true, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	all = read()
+	requireUsageInt(t, "all o1 wakes", all.ManagerByObjective["o1"].WakeCount, 4)
+	requireUsageInt(t, "all wakes", all.Total.Manager.WakeCount, 6)
+	flags := []string{"--since", start.Format(time.RFC3339), "--until", end.Format(time.RFC3339)}
+	checkUndated := func() {
+		t.Helper()
+		report := read(flags...)
+		if report.ManagerByObjective["o1"].WakeCount != nil || report.Total.Manager.WakeCount != nil {
+			t.Error("undated delivery produced a known window count")
+		}
+		requireUsageInt(t, "unaffected o2 wakes", report.ManagerByObjective["o2"].WakeCount, 1)
+	}
+	checkUndated()
+	code, out, stderr = callCLI(t, []string{"--home", home, "usage", "report", "--since", start.Format(time.RFC3339)})
+	if code != 0 || stderr != "" || strings.Count(out, "wake_count=unknown") != 2 {
+		t.Fatalf("want unknown wakes for o1 and total: %d %s %s", code, stderr, out)
+	}
+	key := strconv.FormatInt(id, 10)
+	hop := map[string]string{"hop": "fixture"}
+	event(key, "lifecycle_hop_delivered", hop, start)
+	checkUndated()
+	event("lifecycle:"+key, "lifecycle_hop_delivered", hop, start)
+	requireUsageInt(t, "timestamped lifecycle wake", read(flags...).Total.Manager.WakeCount, 4)
 }
 
 func TestUsageReportReviewBindingSources(t *testing.T) {

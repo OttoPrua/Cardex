@@ -192,6 +192,19 @@ func TestTaskReportExcludesStrictAndSyntheticEvidence(t *testing.T) {
 }
 
 func TestUsageAcceptanceTestEvidence(t *testing.T) {
+	for _, command := range []string{
+		"go build ./... && go test ./b",
+		"./run_tests.sh",
+		"tmp=$(mktemp -d); CARDEX_HOME=$tmp go test ./b",
+	} {
+		total, tests := AcceptanceDurations([]AcceptanceCommand{
+			{"go test ./a", n(500)}, {command, n(1000)}, {"pytest", n(250)},
+		})
+		requireInt(t, command, total, 1750)
+		if tests != nil {
+			t.Errorf("%q allowed a partial test sum of %d ms", command, *tests)
+		}
+	}
 	for name, cmds := range map[string][]AcceptanceCommand{
 		"non-tests": {{"go test -c", n(500)}, {"pytest --collect-only", n(500)}, {"go build ./...", n(500)}},
 		"mixed":     {{"go build ./... && go test ./...", n(1000)}},
@@ -208,6 +221,41 @@ func TestUsageAcceptanceTestEvidence(t *testing.T) {
 	if total != nil || tests == nil || *tests != 0 {
 		t.Fatalf("independent zero test: total=%v tests=%v", total, tests)
 	}
+}
+
+func TestUsageAcceptanceFallbackRespectsExecutorEvidence(t *testing.T) {
+	a := taskAttempt("a", "dev", 0, "passed", 10, 1, 0, 500)
+	a.AcceptanceTestMS = n(500)
+	report := func(a Attempt) TaskUsage {
+		return SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{a},
+		}).Total
+	}
+	requireSeconds(t, "measured executor zero", report(a).TestSeconds, 0)
+	a.ToolStream = `{"type":"turn.completed"}`
+	requireSeconds(t, "no executor tests", report(a).TestSeconds, 0.5)
+	for name, stream := range map[string]string{
+		"interrupted":    `{"type":"thread.started"}`,
+		"truncated":      `{"type":"item.completed","item":`,
+		"opaque":         `{"type":"item.completed","item":{"id":"x","type":"command_execution","command":"./run_tests.sh","duration_ms":10,"aggregated_output":"ok"}}`,
+		"missing timing": `{"type":"item.completed","item":{"id":"x","type":"command_execution","command":"go test ./...","aggregated_output":"ok"}}`,
+	} {
+		a.ToolStream = stream
+		got := report(a)
+		requireSeconds(t, name, got.AcceptanceSeconds, 0.5)
+		requireCoverage(t, name, got.TestCoverage, 0, 1, 0)
+	}
+	a.ToolStream = `{"type":"turn.completed"}`
+	a.AcceptanceDurationMS, a.AcceptanceTestMS = AcceptanceDurations([]AcceptanceCommand{
+		{"go test ./a", n(500)}, {"./run_tests.sh", n(1000)},
+	})
+	got := report(a)
+	requireSeconds(t, "mixed acceptance", got.AcceptanceSeconds, 1.5)
+	if got.TestSeconds != nil || got.KnownTestSeconds != nil {
+		t.Fatal("empty executor stream masked uncertain acceptance test time")
+	}
+	requireCoverage(t, "mixed acceptance", got.TestCoverage, 0, 1, 0)
 }
 
 func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T) {

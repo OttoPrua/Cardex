@@ -273,8 +273,11 @@ func loadUsageManagers(ctx context.Context, db *store.Store, cards map[string]mo
 		if _, ok := managers[c.Objective]; ok || (objective != "" && c.Objective != objective) {
 			continue
 		}
-		count := wakes[c.Objective]
-		m := usagepkg.ManagerAttribution{WakeCount: &count}
+		count, seen := wakes[c.Objective]
+		if !seen {
+			count = new(int64)
+		}
+		m := usagepkg.ManagerAttribution{WakeCount: count}
 		if allTime {
 			m.ReadCalls, m.PollCalls = new(int64), new(int64)
 		}
@@ -311,8 +314,22 @@ func addUsageCount(sum *int64, n int) *int64 {
 	return sum
 }
 
-func usageWakeCounts(ctx context.Context, db *store.Store, objective string, since, until *time.Time) (map[string]int64, error) {
-	counts := map[string]int64{}
+func usageWakeCounts(ctx context.Context, db *store.Store, objective string, since, until *time.Time) (map[string]*int64, error) {
+	window := since != nil || until != nil
+	// An absent objective has zero wakes. A present nil records an undated
+	// delivery in a bounded query and stays unknown across later receipts.
+	counts := map[string]*int64{}
+	observe := func(id string, at time.Time) {
+		if window && at.IsZero() {
+			counts[id] = nil
+		} else if usageInRange(at, since, until) {
+			n, seen := counts[id]
+			if !seen {
+				n = new(int64)
+			}
+			counts[id] = addUsageCount(n, 1)
+		}
+	}
 	questions, err := db.ListQuestions(ctx, objective)
 	if err != nil {
 		return nil, err
@@ -321,12 +338,11 @@ func usageWakeCounts(ctx context.Context, db *store.Store, objective string, sin
 		for _, d := range q.Deliveries {
 			// The loop writes file markers before delivery. Count the actual
 			// notice receipt below, never a provenance marker or a queued wake.
-			if d.Adapter != "" && d.Adapter != "file" && d.StallEpisode == "" && !d.UrgentBreaker && usageInRange(d.At, since, until) {
-				counts[q.Objective]++
+			if d.Adapter != "" && d.Adapter != "file" && d.StallEpisode == "" && !d.UrgentBreaker {
+				observe(q.Objective, d.At)
 			}
 		}
 	}
-	window := since != nil || until != nil
 	types := []string{"notice_due", "notice_delivered"}
 	if window {
 		types = append(types, "lifecycle_hop_delivered")
@@ -345,8 +361,12 @@ func usageWakeCounts(ctx context.Context, db *store.Store, objective string, sin
 			continue
 		}
 		if e.Type == "lifecycle_hop_delivered" {
-			id, err := strconv.ParseInt(strings.TrimPrefix(e.Entity, "lifecycle:"), 10, 64)
-			if err == nil && data.Hop != "" && lifecycle[id].IsZero() {
+			raw, ok := strings.CutPrefix(e.Entity, "lifecycle:")
+			if !ok || data.Hop == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err == nil && id > 0 && lifecycle[id].IsZero() {
 				lifecycle[id] = e.TS
 			}
 			continue
@@ -362,8 +382,8 @@ func usageWakeCounts(ctx context.Context, db *store.Store, objective string, sin
 		}
 	}
 	for key, id := range notices {
-		if at, ok := delivered[key]; ok && usageInRange(at, since, until) {
-			counts[id]++
+		if at, ok := delivered[key]; ok {
+			observe(id, at)
 		}
 	}
 	if window {
@@ -389,9 +409,7 @@ func usageWakeCounts(ctx context.Context, db *store.Store, objective string, sin
 		if row.Done != store.LifecycleDelivered || json.Unmarshal([]byte(row.Payload), &payload) != nil || payload.Digest != nil {
 			continue
 		}
-		if usageInRange(lifecycle[row.ID], since, until) {
-			counts[row.Objective]++
-		}
+		observe(row.Objective, lifecycle[row.ID])
 	}
 	stalls, err := db.ListEvents(ctx, model.StallNoticeEntity)
 	if err != nil {
@@ -407,9 +425,7 @@ func usageWakeCounts(ctx context.Context, db *store.Store, objective string, sin
 	for _, e := range stalls {
 		var id string
 		if e.Type == stallwake.EventDelivered && json.Unmarshal(e.Data, &id) == nil && batches[id] != "" {
-			if usageInRange(e.TS, since, until) {
-				counts[batches[id]]++
-			}
+			observe(batches[id], e.TS)
 			delete(batches, id)
 		}
 	}

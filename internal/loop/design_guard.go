@@ -132,19 +132,20 @@ func (d Deps) designDispatchAllowedExcluding(ctx context.Context, obj model.Obje
 		if card.Node != node.ID || card.StrictComparison() {
 			continue
 		}
-		attempts, err := d.Store.ListAttempts(ctx, card.ID)
+		s.cards = append(s.cards, card)
+	}
+	if len(s.cards) > 0 {
+		attempts, err := d.Store.ListAttemptsForObjective(ctx, obj.ID)
 		if err != nil {
 			return false, err
 		}
-		if card.Status == model.CardMerged || len(attempts) > 0 {
-			events, err := d.Store.ListEvents(ctx, "card:"+card.ID)
-			if err != nil {
-				return false, err
-			}
-			s.events = append(s.events, events...)
+		for _, a := range attempts {
+			s.attempts[a.Card] = append(s.attempts[a.Card], a)
 		}
-		s.cards = append(s.cards, card)
-		s.attempts[card.ID] = attempts
+		s.events, err = d.Store.NodeMergeTimes(ctx, obj.ID, node.ID)
+		if err != nil {
+			return false, err
+		}
 	}
 	st := step{snap: s, now: now, cfg: LoadConfig(HomeFrom(ctx))}
 	_, tripped := EvaluateBreaker(st.breakerInput(node.ID))

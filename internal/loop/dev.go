@@ -270,7 +270,7 @@ func devStep(ctx context.Context, objectiveID string) error {
 	}
 	var candidate, diagnostic model.Objective
 	loadOrdinary := func(ctx context.Context) (*snap, bool, error) {
-		s, err := loadSnap(ctx, db, objectiveID)
+		s, err := loadStepSnap(ctx, db, objectiveID)
 		if err != nil {
 			return nil, false, err
 		}
@@ -421,10 +421,21 @@ func ResumeOrdinaryCandidate(ctx context.Context, db *store.Store, obj model.Obj
 	}
 	home := db.Home()
 	cfg := LoadConfig(home)
+	current, err := db.GetObjective(ctx, obj.ID)
+	if err != nil {
+		return err
+	}
+	if cfg.ObjectiveCompletionFor(current.Project).Integration != CompletionIntegrationAutoAfterApproval {
+		return nil
+	}
 	return resumeOrdinaryCandidate(ctx, db, home, obj.ID, cfg, true, clockFrom(ctx))
 }
 
 func evaluateObjectiveCompletion(ctx context.Context, db *store.Store, home, objectiveID string, cfg Config, now time.Time) error {
+	ready, err := db.MayComplete(ctx, objectiveID, comparisonGitUnknown, EventObjectiveCompletionCardDisposition)
+	if err != nil || !ready {
+		return err
+	}
 	s, err := loadSnap(ctx, db, objectiveID)
 	if err != nil {
 		return err
@@ -1095,7 +1106,7 @@ type snap struct {
 	positioning []model.Positioning
 }
 
-func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, error) {
+func loadObjectiveState(ctx context.Context, db *store.Store, objectiveID string, projected bool) (*snap, error) {
 	obj, err := db.GetObjective(ctx, objectiveID)
 	if err != nil {
 		return nil, err
@@ -1112,7 +1123,11 @@ func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, 
 	if err != nil {
 		return nil, err
 	}
-	s.cards, err = db.ListCards(ctx, objectiveID)
+	if projected {
+		s.cards, err = db.ListStepCards(ctx, objectiveID)
+	} else {
+		s.cards, err = db.ListCards(ctx, objectiveID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1129,6 +1144,42 @@ func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, 
 		}
 	}
 	s.questions, err = db.ListQuestions(ctx, objectiveID)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Under the ordinary step's writer, first read only the fields used by
+// budgets, backoff, breakers, batch checks and notices. Disposition and
+// rerouting can rewrite complete cards, so upgrade before either can run.
+func loadStepSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, error) {
+	s, err := loadObjectiveState(ctx, db, objectiveID, true)
+	if err != nil {
+		return nil, err
+	}
+	s.events, err = db.ListStepEvents(ctx, objectiveID, dispositionEvents)
+	if err != nil {
+		return nil, err
+	}
+	if s.hasEvent("objective:"+objectiveID, model.EventOptionalComparisonCompletion) {
+		return loadSnap(ctx, db, objectiveID)
+	}
+	for _, c := range s.cards {
+		if WaitingForSubscriptionRetry(c) {
+			return loadSnap(ctx, db, objectiveID)
+		}
+		for _, a := range s.attempts[c.ID] {
+			if s.pendingDisposition(c, a) {
+				return loadSnap(ctx, db, objectiveID)
+			}
+		}
+	}
+	return s, nil
+}
+
+func loadSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, error) {
+	s, err := loadObjectiveState(ctx, db, objectiveID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1220,8 +1271,23 @@ func (s *snap) putChannel(ch model.Channel) {
 	s.channels = append(s.channels, ch)
 }
 
+var dispositionEvents = [...]string{
+	model.EventStrictBudgetStopped, model.EventLegacyClaudeBuildHeld,
+	model.EventCompatibleAttemptHeld, model.EventCompatibleRefusedNoWire,
+	"dev_disposed", staleDesignAttemptEvent,
+}
+
 func (s *snap) disposed(attemptID string) bool {
-	return s.hasEvent(attemptKey(attemptID), model.EventStrictBudgetStopped) || s.hasEvent(attemptKey(attemptID), model.EventLegacyClaudeBuildHeld) || s.hasEvent(attemptKey(attemptID), model.EventCompatibleAttemptHeld) || s.hasEvent(attemptKey(attemptID), model.EventCompatibleRefusedNoWire) || s.hasEvent(attemptKey(attemptID), "dev_disposed") || s.hasEvent(attemptKey(attemptID), staleDesignAttemptEvent)
+	for _, typ := range dispositionEvents {
+		if s.hasEvent(attemptKey(attemptID), typ) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *snap) pendingDisposition(c model.Card, a model.Attempt) bool {
+	return !c.StrictComparison() && !a.StrictComparison() && a.Outcome != "" && !a.HistoricalCompatibleHoldQuarantine() && !s.disposed(a.ID)
 }
 
 func (s *snap) spend() int64 {

@@ -194,7 +194,7 @@ func MaybeReviewBatch(ctx context.Context, db *store.Store, objective string) er
 func requestBatchReview(ctx context.Context, db *store.Store, objective string, manual bool) (string, error) {
 	var history batchHistory
 	err := db.WithTx(ctx, func(tx context.Context) error {
-		s, err := loadSnap(tx, db, objective)
+		s, err := loadObjectiveState(tx, db, objective, true)
 		if err != nil {
 			return err
 		}

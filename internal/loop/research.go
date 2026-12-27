@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -41,11 +42,17 @@ func (d Deps) dispatchResearch(ctx context.Context, obj model.Objective) error {
 	if err != nil {
 		return err
 	}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
-	if err != nil {
-		return err
-	}
+	var cards []model.Card
 	for _, node := range nodes {
+		if !slices.ContainsFunc(node.OpenQuestions, func(q model.OpenQuestion) bool { return q.Type == model.OQFact && q.Status == model.OQOpen }) {
+			continue
+		}
+		if cards == nil {
+			cards, err = d.Store.ListStepCards(ctx, obj.ID)
+			if err != nil {
+				return err
+			}
+		}
 		if unfinishedResearch(cards, node.ID) {
 			continue
 		}
@@ -165,7 +172,7 @@ func (d Deps) dispatchResearch(ctx context.Context, obj model.Objective) error {
 		}); err != nil {
 			return err
 		}
-		cards, err = d.Store.ListCards(ctx, obj.ID)
+		cards, err = d.Store.ListStepCards(ctx, obj.ID)
 		if err != nil {
 			return err
 		}
@@ -286,7 +293,7 @@ func (d Deps) absorbResearch(ctx context.Context, obj model.Objective, card mode
 }
 
 func (d Deps) researchIDs(ctx context.Context, card model.Card) ([]string, error) {
-	ev, err := d.Store.ListEvents(ctx, "card:"+card.ID)
+	ev, err := d.Store.ListEntityEvents(ctx, "card:"+card.ID, evResearch)
 	if err != nil {
 		return nil, err
 	}
@@ -312,6 +319,12 @@ func (d Deps) markStale(ctx context.Context, obj model.Objective, n *model.Desig
 	if !headOK || !diffOK {
 		return nil
 	}
+	citedFact := func(q model.OpenQuestion) bool {
+		return q.Type == model.OQFact && q.Commit != "" && len(q.CitedPaths) > 0 && (q.Status == model.OQAnswered || q.Status == model.OQStale)
+	}
+	if !slices.ContainsFunc(n.OpenQuestions, citedFact) {
+		return nil
+	}
 	repo, err := d.repoPath(ctx, obj)
 	if err != nil || repo == "" {
 		return err
@@ -322,10 +335,7 @@ func (d Deps) markStale(ctx context.Context, obj model.Objective, n *model.Desig
 	}
 	cache := map[string]map[string]bool{}
 	for i, q := range n.OpenQuestions {
-		if q.Type != model.OQFact || q.Commit == "" || len(q.CitedPaths) == 0 {
-			continue
-		}
-		if q.Status != model.OQAnswered && q.Status != model.OQStale {
+		if !citedFact(q) {
 			continue
 		}
 		files, ok := cache[q.Commit]

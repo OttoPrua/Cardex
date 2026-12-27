@@ -706,6 +706,8 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 	}
 	out.UnattributedInput = cloneIntPtr(trustedInput)
 	out.KnownUnattributedInput = cloneIntPtr(trustedInput)
+	// A capture can be truncated before the first recognizable event.
+	out.streamUnclosed = p.inTurn || p.openThread || p.afterEnd || p.truncated
 	if !p.protocol {
 		out.Coverage = CoverageUnknown
 		return out
@@ -800,8 +802,7 @@ func (p *toolParser) report(trustedInput *int64) *ToolReport {
 		}
 		out.UnclassifiedBPS = cloneInt(other * 10000 / calls)
 	}
-	out.streamCompleted = (p.sawTurn || p.sawEnd) && !p.inTurn && !p.openThread && !p.afterEnd && !p.truncated
-	out.streamUnclosed = p.inTurn || p.openThread || p.afterEnd || p.truncated
+	out.streamCompleted = (p.sawTurn || p.sawEnd) && !out.streamUnclosed
 	out.interrupted = p.inTurn || p.truncated || (calls == 0 && (p.openThread || (!p.sawTurn && !p.sawEnd)))
 	if all.missing || out.Overflow || out.interrupted {
 		out.Coverage = CoveragePartial
@@ -983,6 +984,31 @@ func nameCategory(name string) string {
 type commandClass struct {
 	category    string
 	mayRunTests bool
+}
+
+// AcceptanceCommand is the timing evidence from one executed summary entry.
+// A nil duration distinguishes absent evidence from a measured zero.
+type AcceptanceCommand struct {
+	Command    string `json:"command"`
+	DurationMS *int64 `json:"duration_ms"`
+}
+
+// AcceptanceDurations sums total and test time independently. When tests is
+// nil, testUnknown distinguishes unmeasurable tests from a test-free list.
+func AcceptanceDurations(commands []AcceptanceCommand) (total, tests *int64, testUnknown bool) {
+	var all, test tokenSum
+	for _, cmd := range commands {
+		all.observe(cmd.DurationMS)
+		cls := classifyCommandString(cmd.Command, 0)
+		if cls.mayRunTests {
+			test.observe(nil)
+		} else if cls.category == catTest {
+			test.observe(cmd.DurationMS)
+		}
+	}
+	total, _ = all.values()
+	tests, _ = test.values()
+	return total, tests, test.observed && tests == nil
 }
 
 const maxShellUnwrapDepth = 6

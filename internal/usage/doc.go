@@ -15,6 +15,6 @@
 // report unchanged. The stream is scanned as top-level protocol events, so
 // JSON inside model text is not a tool call. Result bytes stay beside token
 // components; input that cannot be assigned to a tool is unattributed.
-// Management fields are reserved with partial coverage and are not filled
-// from CLI call counts.
+// Manager interactions come from separate store evidence. Executor commands
+// and management read counts cannot establish management token usage.
 package usage

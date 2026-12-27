@@ -150,8 +150,8 @@ func TestTaskReportNonCacheRequiresVerifiedTerminalReceipt(t *testing.T) {
 		name   string
 		mutate func(*Receipt)
 	}{
-		{name: "cache write", mutate: func(r *Receipt) { r.CacheWrite = n(0) }},
-		{name: "reasoning", mutate: func(r *Receipt) { r.Reasoning = n(0) }},
+		{name: "missing cache read", mutate: func(r *Receipt) { r.InputSemantics = SemanticsIncludesCacheRead }},
+		{name: "reasoning exceeds output", mutate: func(r *Receipt) { r.Reasoning = n(2) }},
 		{name: "non-terminal", mutate: func(r *Receipt) { r.Terminal = false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,6 +189,98 @@ func TestTaskReportExcludesStrictAndSyntheticEvidence(t *testing.T) {
 	requireSeconds(t, "ordinary test", task.TestSeconds, 1)
 	requireCoverage(t, "ordinary tokens", task.TokenCoverage, 1, 1, 100)
 	requireCoverage(t, "ordinary tests", task.TestCoverage, 1, 1, 100)
+}
+
+func TestUsageAcceptanceTestEvidence(t *testing.T) {
+	for _, command := range []string{
+		"go build ./... && go test ./b",
+		"./run_tests.sh",
+		"tmp=$(mktemp -d); CARDEX_HOME=$tmp go test ./b",
+	} {
+		total, tests, unknown := AcceptanceDurations([]AcceptanceCommand{
+			{"go test ./a", n(500)}, {command, n(1000)}, {"pytest", n(250)},
+		})
+		requireInt(t, command, total, 1750)
+		if tests != nil || !unknown {
+			t.Errorf("%q: tests=%v unknown=%t, want unknown", command, tests, unknown)
+		}
+	}
+	_, tests, unknown := AcceptanceDurations([]AcceptanceCommand{
+		{"go test -c", n(500)}, {"pytest --collect-only", n(500)}, {"go build ./...", n(500)},
+	})
+	if tests != nil || unknown {
+		t.Errorf("non-tests: tests=%v unknown=%t, want no tests", tests, unknown)
+	}
+	for name, cmds := range map[string][]AcceptanceCommand{
+		"mixed":    {{"go build ./... && go test ./...", n(1000)}},
+		"opaque":   {{"./run_tests.sh", n(1000)}},
+		"missing":  {{"go test ./...", n(500)}, {"pytest", nil}},
+		"negative": {{"go test ./...", n(-1)}},
+		"overflow": {{"go test ./...", n(math.MaxInt64)}, {"pytest", n(1)}},
+	} {
+		if _, tests, unknown := AcceptanceDurations(cmds); tests != nil || !unknown {
+			t.Errorf("%s: tests=%v unknown=%t, want unknown", name, tests, unknown)
+		}
+	}
+	total, tests, unknown := AcceptanceDurations([]AcceptanceCommand{{"go vet ./...", nil}, {"env CI=1 go test ./...", n(0)}})
+	if total != nil || tests == nil || *tests != 0 || unknown {
+		t.Fatalf("independent zero test: total=%v tests=%v unknown=%t", total, tests, unknown)
+	}
+}
+
+func TestUsageAcceptanceFallbackRespectsExecutorEvidence(t *testing.T) {
+	a := taskAttempt("a", "dev", 0, "passed", 10, 1, 0, 500)
+	a.AcceptanceTestMS = n(500)
+	report := func(a Attempt) TaskUsage {
+		return SummarizeTasks(Graph{
+			Cards:    []Card{{ID: "dev", ObjectiveID: "obj", Kind: "dev", Status: statusMerged}},
+			Attempts: []Attempt{a},
+		}).Total
+	}
+	requireSeconds(t, "measured executor zero", report(a).TestSeconds, 0)
+	a.ToolStream = `{"type":"turn.completed"}`
+	requireSeconds(t, "no executor tests", report(a).TestSeconds, 0.5)
+	for name, stream := range map[string]string{
+		"interrupted":    `{"type":"thread.started"}`,
+		"truncated":      `{"type":"item.completed","item":`,
+		"opaque":         `{"type":"item.completed","item":{"id":"x","type":"command_execution","command":"./run_tests.sh","duration_ms":10,"aggregated_output":"ok"}}`,
+		"missing timing": `{"type":"item.completed","item":{"id":"x","type":"command_execution","command":"go test ./...","aggregated_output":"ok"}}`,
+	} {
+		a.ToolStream = stream
+		got := report(a)
+		requireSeconds(t, name, got.AcceptanceSeconds, 0.5)
+		requireCoverage(t, name, got.TestCoverage, 0, 1, 0)
+	}
+	a.ToolStream = `{"type":"turn.completed"}`
+	for name, cmds := range map[string][]AcceptanceCommand{
+		"mixed acceptance":       {{"go test ./a", n(500)}, {"./run_tests.sh", n(1000)}},
+		"untimed test":           {{"go test ./...", nil}},
+		"untimed vet and script": {{"go vet ./...", nil}, {"./run_tests.sh", n(1000)}},
+		"zero duration script":   {{"./run_tests.sh", n(0)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a.AcceptanceDurationMS, a.AcceptanceTestMS, a.AcceptanceTestUnknown = AcceptanceDurations(cmds)
+			got := report(a)
+			if got.TestSeconds != nil || got.KnownTestSeconds != nil {
+				t.Fatal("empty executor stream masked uncertain acceptance test time")
+			}
+			requireCoverage(t, name, got.TestCoverage, 0, 1, 0)
+		})
+	}
+	a.AcceptanceDurationMS, a.AcceptanceTestMS, a.AcceptanceTestUnknown = AcceptanceDurations([]AcceptanceCommand{
+		{"go vet ./...", n(500)}, {"go build ./...", n(1000)},
+	})
+	got := report(a)
+	requireSeconds(t, "non-test acceptance", got.AcceptanceSeconds, 1.5)
+	requireSeconds(t, "no tests", got.TestSeconds, 0)
+	requireSeconds(t, "known no tests", got.KnownTestSeconds, 0)
+	requireCoverage(t, "no tests", got.TestCoverage, 1, 1, 100)
+	a.ToolStream = ""
+	got = report(a)
+	if got.TestSeconds != nil || got.KnownTestSeconds != nil {
+		t.Fatal("non-test acceptance cannot establish zero without executor evidence")
+	}
+	requireCoverage(t, "no executor", got.TestCoverage, 0, 1, 0)
 }
 
 func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T) {

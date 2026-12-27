@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/runner"
+	"github.com/OttoPrua/Cardex/internal/stallwake"
 	"github.com/OttoPrua/Cardex/internal/store"
 	usagepkg "github.com/OttoPrua/Cardex/internal/usage"
 )
@@ -107,6 +109,172 @@ func TestUsageReportCompletedChainAndReadOnly(t *testing.T) {
 	if code != 0 || stderr != "" || !strings.Contains(text, "completed_tasks=1") || !strings.Contains(text, "non_cache_coverage=100% (4/4)") {
 		t.Fatalf("text report: %d %s\n%s", code, stderr, text)
 	}
+}
+
+func TestUsageReportManagerAttribution(t *testing.T) {
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	for _, id := range []string{"o1", "o2"} {
+		mustHome(t, home, "objective", "add", "--id", id, "--project", "p1", "--title", "cost", "--origin", "file:private-manager")
+	}
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetLifecycleWake(func() {}) // Drive the outbox locally without sending notifications.
+	ctx := context.Background()
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	for id, objective := range map[string]string{"a": "o1", "b": "o1", "c": "o2"} {
+		card := model.Card{ID: id, Objective: objective, Kind: model.KindDev, Status: model.CardMerged}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		createUsageReportAttempt(t, ctx, db, model.Attempt{ID: id + "-run", Card: id, Outcome: model.OutcomePassed, StartedAt: start}, knownUsageReceipt(10, 1))
+	}
+	createUsageReportAttempt(t, ctx, db, model.Attempt{ID: "a-retry", Card: "a", Index: 1, Outcome: model.OutcomePassed, StartedAt: start}, knownUsageReceipt(10, 1))
+	mustHome(t, home, "wait", "a", "--until", "merged", "--timeout", "1s", "--origin", "file:private-manager")
+	for _, command := range []string{"card-list", "card-list", "objective-show"} {
+		if err := db.AddReads(ctx, "file:other-manager", command, []string{"a", "b", "c"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.CreateQuestion(ctx, &model.Question{
+		ID: "q1", Objective: "o1", Kind: model.QuestionCustom,
+		Deliveries: []model.Delivery{
+			{At: start, Adapter: "sched", Destination: "private-manager"},
+			{At: start, Adapter: "file", StallEpisode: "marker"},
+			{At: end, Adapter: "notify"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	event := func(entity, kind string, data any, at time.Time) {
+		t.Helper()
+		body, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{Entity: entity, Type: kind, Data: body, TS: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event("notice:n", "notice_due", map[string]string{"objective": "o2", "episode": "one"}, start)
+	event("notice:n", "notice_delivered", map[string]string{"episode": "one"}, end)
+	event("notice:n", "notice_due", map[string]string{"objective": "o2", "episode": "two"}, end)
+	pins := []string{strings.Repeat("a", 64)}
+	notice := model.StallNotice{Objective: "o1", Node: "n", Question: "stall", Episode: "ep", Destinations: pins}
+	queued := start.Add(-time.Hour)
+	batch := stallwake.Batch{Objective: "o1", Destinations: pins, Items: []stallwake.Item{{StallNotice: notice, At: queued}}}
+	batch.ID = stallwake.BatchID(batch)
+	event(model.StallNoticeEntity, model.EventStallNotice, notice, queued)
+	event(model.StallNoticeEntity, stallwake.EventBatched, batch, queued)
+	event(model.StallNoticeEntity, stallwake.EventDelivered, batch.ID, start)
+	event(model.StallNoticeEntity, stallwake.EventDelivered, batch.ID, end)
+	digest := store.LifecycleDigestBatch{Objective: "o2", Group: "merged", Pin: pins[0], Members: []int64{10, 11}}
+	if err := db.ClaimLifecycleDigestBatch(ctx, &digest, end); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishLifecycleDigestBatch(ctx, digest, store.LifecycleDelivered, start); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotHome(t, home)
+	read := func(flags ...string) usagepkg.TaskReport {
+		t.Helper()
+		code, raw, stderr := callCLI(t, append([]string{"--home", home, "--json", "usage", "report"}, flags...))
+		if code != 0 || stderr != "" || strings.Contains(raw, "private-manager") {
+			t.Fatalf("manager output: %d %s", code, stderr)
+		}
+		var wire struct {
+			Total struct{ Manager map[string]json.RawMessage }
+		}
+		if err := json.Unmarshal([]byte(raw), &wire); err != nil || string(wire.Total.Manager["uncached_input"]) != "null" {
+			t.Fatalf("manager tokens must be explicitly null: %v %s", err, wire.Total.Manager["uncached_input"])
+		}
+		var report usagepkg.TaskReport
+		if err := json.Unmarshal([]byte(raw), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	all := read()
+	if len(all.ManagerByObjective) != 2 || all.Total.Manager == nil || all.Tasks[0].Manager != nil {
+		t.Fatalf("manager scope: %+v", all)
+	}
+	o1, o2 := all.ManagerByObjective["o1"], all.ManagerByObjective["o2"]
+	requireUsageInt(t, "o1 reads", o1.ReadCalls, 7)
+	requireUsageInt(t, "o1 polls", o1.PollCalls, 1)
+	requireUsageInt(t, "o1 notifications", o1.WakeCount, 3)
+	requireUsageInt(t, "o2 reads", o2.ReadCalls, 3)
+	requireUsageInt(t, "o2 notifications", o2.WakeCount, 2)
+	total := all.Total.Manager
+	requireUsageInt(t, "total reads", total.ReadCalls, 10)
+	requireUsageInt(t, "total notifications", total.WakeCount, 5)
+	if total.UncachedInput != nil || total.ManagerTurns != nil || total.Coverage != usagepkg.CoveragePartial ||
+		o1.PollsPerCompletedTask == nil || *o1.PollsPerCompletedTask != 0.5 ||
+		total.PollsPerCompletedTask == nil || *total.PollsPerCompletedTask != 1.0/3 {
+		t.Fatalf("manager totals: %+v %+v", total, o1)
+	}
+	single := read("--objective", "o1")
+	if len(single.ManagerByObjective) != 1 || single.Total.Manager == nil {
+		t.Fatalf("objective filter: %+v", single)
+	}
+	requireUsageInt(t, "filtered reads", single.Total.Manager.ReadCalls, 7)
+	window := read("--since", start.Format(time.RFC3339), "--until", end.Format(time.RFC3339)).Total.Manager
+	if window == nil || window.ReadCalls != nil || window.PollCalls != nil || window.PollsPerCompletedTask != nil {
+		t.Fatalf("window included undated reads: %+v", window)
+	}
+	requireUsageInt(t, "timestamped notifications", window.WakeCount, 3)
+	code, out, stderr := callCLI(t, []string{"--home", home, "usage", "report", "--objective", "o1"})
+	if code != 0 || stderr != "" || !strings.Contains(out, "manager\tobjective=o1\tread_calls=7\tpoll_calls=1\tpolls_per_completed_task=0.5\twake_count=3\tuncached_input=unknown") {
+		t.Fatalf("text: %d %s %s", code, stderr, out)
+	}
+	assertHomeUnchanged(t, before, snapshotHome(t, home))
+
+	// An ordinary delivery may lack a hop event. The lease and retry time
+	// do not timestamp the send, even when other wakes have valid receipts.
+	rows, err := db.ListLifecycle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	for _, row := range rows {
+		if row.Objective == "o1" && row.Done == 0 {
+			id = row.ID
+			break
+		}
+	}
+	claim, err := db.ClaimLifecycle(ctx, id, start, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishLifecycle(ctx, id, claim.Attempts, true, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	all = read()
+	requireUsageInt(t, "all o1 wakes", all.ManagerByObjective["o1"].WakeCount, 4)
+	requireUsageInt(t, "all wakes", all.Total.Manager.WakeCount, 6)
+	flags := []string{"--since", start.Format(time.RFC3339), "--until", end.Format(time.RFC3339)}
+	checkUndated := func() {
+		t.Helper()
+		report := read(flags...)
+		if report.ManagerByObjective["o1"].WakeCount != nil || report.Total.Manager.WakeCount != nil {
+			t.Error("undated delivery produced a known window count")
+		}
+		requireUsageInt(t, "unaffected o2 wakes", report.ManagerByObjective["o2"].WakeCount, 1)
+	}
+	checkUndated()
+	code, out, stderr = callCLI(t, []string{"--home", home, "usage", "report", "--since", start.Format(time.RFC3339)})
+	if code != 0 || stderr != "" || strings.Count(out, "wake_count=unknown") != 2 {
+		t.Fatalf("want unknown wakes for o1 and total: %d %s %s", code, stderr, out)
+	}
+	key := strconv.FormatInt(id, 10)
+	hop := map[string]string{"hop": "fixture"}
+	event(key, "lifecycle_hop_delivered", hop, start)
+	checkUndated()
+	event("lifecycle:"+key, "lifecycle_hop_delivered", hop, start)
+	requireUsageInt(t, "timestamped lifecycle wake", read(flags...).Total.Manager.WakeCount, 4)
 }
 
 func TestUsageReportReviewBindingSources(t *testing.T) {
@@ -224,7 +392,172 @@ func TestUsageReportPartialUnknownStaysUnknown(t *testing.T) {
 	}
 }
 
+func TestUsageReportAcceptanceFallback(t *testing.T) {
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	for i, tc := range []struct {
+		id     string
+		engine runner.Runner
+		raw    string
+		runs   []harvest.AcceptanceResult
+	}{
+		{"no-output", runner.Codex{}, `{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":9}}`,
+			[]harvest.AcceptanceResult{{Command: "go vet ./...", DurationMS: 500}, {Command: "go test ./...", DurationMS: 1250}, {Command: "pytest -q", Exit: 1, DurationMS: 750}}},
+		{"no-tool-tests", runner.Claude{}, `{"type":"result","usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":25}}`,
+			[]harvest.AcceptanceResult{{Command: "npx vitest run", DurationMS: 1500}}},
+	} {
+		a := model.Attempt{ID: tc.id, Card: card.ID, Index: i, Outcome: model.OutcomePassed, StartedAt: start.Add(time.Duration(i) * time.Hour)}
+		raw := []byte(tc.raw)
+		receipt := runner.DescribeUsage(tc.engine, raw, tc.engine.ParseUsage(raw))
+		if runner.NonCacheFromReceipt(receipt) != nil {
+			t.Fatal("reporting changed strict settlement")
+		}
+		createUsageReportAttempt(t, ctx, db, a, receipt)
+		writeUsageReportSummaryResults(t, home, a, tc.runs)
+		if i == 1 {
+			path := filepath.Join(filepath.Dir(harvest.SummaryPath(home, a)), "output.log")
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("usage report: %d %s", code, stderr)
+	}
+	var report usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	requireUsageInt(t, "reported non-cache", report.Total.NonCacheTokens, 245)
+	requireUsageSeconds(t, "all acceptance", report.Total.AcceptanceSeconds, 4)
+	requireUsageSeconds(t, "test subset", report.Total.TestSeconds, 3.5)
+	requireUsageSeconds(t, "known test subset", report.Tasks[0].KnownTestSeconds, 3.5)
+	if report.Total.TestCoverage.KnownAttempts != 2 || report.Total.NonCacheCoverage.KnownAttempts != 2 {
+		t.Fatalf("incomplete coverage: %+v", report.Total)
+	}
+}
+
+func usageReportAcceptanceAttempt(t *testing.T, commands []string) (string, model.Attempt) {
+	t.Helper()
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged, Acceptance: commands}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: "run", Card: card.ID, Outcome: model.OutcomePassed, StartedAt: time.Now()}
+	createUsageReportAttempt(t, ctx, db, a, knownUsageReceipt(10, 1))
+	return home, a
+}
+
+func checkUsageReportTestTime(t *testing.T, home string, known int) {
+	t.Helper()
+	code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("usage report: %d %s", code, stderr)
+	}
+	var report usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Tasks) != 1 {
+		t.Fatalf("got %d tasks, want 1", len(report.Tasks))
+	}
+	for _, task := range []usagepkg.TaskUsage{report.Tasks[0], report.Total} {
+		cov := task.TestCoverage
+		if cov.KnownAttempts != known || cov.TotalAttempts != 1 || cov.Percent == nil || *cov.Percent != float64(known*100) {
+			t.Fatalf("test coverage=%+v, want %d/1", cov, known)
+		}
+		if known == 1 {
+			requireUsageSeconds(t, "no tests", task.TestSeconds, 0)
+			requireUsageSeconds(t, "known no tests", task.KnownTestSeconds, 0)
+		} else if task.TestSeconds != nil || task.KnownTestSeconds != nil {
+			t.Fatalf("unknown test seconds were filled: %+v", task)
+		}
+	}
+}
+
+func TestUsageReportAcceptanceWithoutExecutorTests(t *testing.T) {
+	home, a := usageReportAcceptanceAttempt(t, nil)
+	writeUsageReportSummaryResults(t, home, a, []harvest.AcceptanceResult{
+		{Command: "go vet ./...", DurationMS: 500}, {Command: "go build ./...", DurationMS: 1000},
+	})
+	checkUsageReportTestTime(t, home, 0) // Missing output.log.
+	path := harvest.SummaryPath(home, a)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "output.log"), []byte(`{"type":"turn.completed"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkUsageReportTestTime(t, home, 1)
+	if err := os.WriteFile(path, []byte(`{"acceptance":[{"command":"go test ./...","duration_ms":null}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkUsageReportTestTime(t, home, 0)
+}
+
+func TestUsageReportUnrecordedAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		commands []string
+		known    int
+	}{
+		{"test", []string{"go test ./..."}, 0},
+		{"script", []string{"go vet ./...", "./run_tests.sh"}, 0},
+		{"non-test", []string{"go vet ./...", "go build ./..."}, 1},
+		{"empty", nil, 1},
+	} {
+		for _, summary := range []struct{ name, body string }{
+			{"missing", ""},
+			{"corrupt", `{"acceptance":[`},
+			{"mismatch", `{"attempt_id":"other","acceptance":[{"command":"go vet ./...","duration_ms":100}]}`},
+			{"null", `{"acceptance":null}`},
+			{"empty", `{"acceptance":[]}`},
+		} {
+			t.Run(tc.name+"/"+summary.name, func(t *testing.T) {
+				home, a := usageReportAcceptanceAttempt(t, tc.commands)
+				path := harvest.SummaryPath(home, a)
+				dir := filepath.Dir(path)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "output.log"), []byte(`{"type":"turn.completed"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if summary.body != "" {
+					if err := os.WriteFile(path, []byte(summary.body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				checkUsageReportTestTime(t, home, tc.known)
+			})
+		}
+	}
+}
+
 func TestUsageReportAcceptanceSummarySemantics(t *testing.T) {
+	recordedAcceptanceDuration := func(home string, attempt model.Attempt, card model.Card) *int64 {
+		total, _, _ := recordedAcceptanceDurations(home, attempt, card)
+		return total
+	}
 	home := usageReportTestHome(t)
 	attempt := model.Attempt{ID: "review-attempt", Card: "review"}
 	writeUsageReportSummaryResults(t, home, attempt, []harvest.AcceptanceResult{})

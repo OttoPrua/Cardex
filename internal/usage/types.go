@@ -120,6 +120,10 @@ type Attempt struct {
 	// AcceptanceDurationMS is the sum of recorded acceptance command durations.
 	// Nil means the summary or at least one duration was not recorded.
 	AcceptanceDurationMS *int64 `json:"acceptance_duration_ms,omitempty"`
+	// AcceptanceTestMS is the timed test subset, absent if none was recorded.
+	AcceptanceTestMS *int64 `json:"acceptance_test_ms,omitempty"`
+	// AcceptanceTestUnknown marks possible tests without an isolated duration.
+	AcceptanceTestUnknown bool `json:"acceptance_test_unknown,omitempty"`
 	// ReviewPin overrides card-level ReviewBinds for a review attempt. Nil
 	// preserves the historical card-level ReviewBinds compatibility path.
 	ReviewPin *ReviewPin `json:"review_pin,omitempty"`
@@ -149,6 +153,8 @@ type Graph struct {
 	Attempts    []Attempt    `json:"attempts,omitempty"`
 	ReviewBinds []ReviewBind `json:"review_binds,omitempty"`
 	SharedKinds []string     `json:"shared_kinds,omitempty"`
+	// Managers contains objective-level store counters, never per-attempt costs.
+	Managers map[string]ManagerAttribution `json:"managers,omitempty"`
 }
 
 // Tokens holds provider token components. The unqualified fields are set only
@@ -237,10 +243,12 @@ type AttemptView struct {
 	LegacyMatch   *bool       `json:"legacy_match,omitempty"`
 	Tools         *ToolReport `json:"tools,omitempty"`
 
-	overflow             bool
-	totalTokens          *int64
-	nonCacheTokens       *int64
-	acceptanceDurationMS *int64
+	overflow              bool
+	totalTokens           *int64
+	nonCacheTokens        *int64
+	acceptanceDurationMS  *int64
+	acceptanceTestMS      *int64
+	acceptanceTestUnknown bool
 }
 
 // Root is one original task. Repair, review, and rebase cards in the chain
@@ -336,20 +344,23 @@ type ToolCategories struct {
 	Other      *ToolCategoryStat `json:"other,omitempty"`
 }
 
-// ManagerAttribution is reserved for an external management trace.
-// Coverage stays partial. CLI invocations are not management model cost,
-// so the count and token fields stay unset until that trace exists.
+// ManagerAttribution has partial coverage. Reads are per-card observations
+// and polls are the wait subset, not individual timer ticks. WakeCount counts
+// recorded notifications, which cannot establish manager turns or tokens.
 type ManagerAttribution struct {
-	Coverage       string `json:"coverage"`
-	ManagerTurns   *int64 `json:"manager_turns,omitempty"`
-	ToolCalls      *int64 `json:"tool_calls,omitempty"`
-	ReceiptCalls   *int64 `json:"receipt_calls,omitempty"`
-	SummaryCalls   *int64 `json:"summary_calls,omitempty"`
-	VerifyCalls    *int64 `json:"verify_calls,omitempty"`
-	PollCalls      *int64 `json:"poll_calls,omitempty"`
-	EmptyWakes     *int64 `json:"empty_wakes,omitempty"`
-	DuplicateWakes *int64 `json:"duplicate_wakes,omitempty"`
-	UncachedInput  *int64 `json:"uncached_input,omitempty"`
+	Coverage              string   `json:"coverage"`
+	ReadCalls             *int64   `json:"read_calls,omitempty"`
+	WakeCount             *int64   `json:"wake_count,omitempty"`
+	PollsPerCompletedTask *float64 `json:"polls_per_completed_task,omitempty"`
+	ManagerTurns          *int64   `json:"manager_turns,omitempty"`
+	ToolCalls             *int64   `json:"tool_calls,omitempty"`
+	ReceiptCalls          *int64   `json:"receipt_calls,omitempty"`
+	SummaryCalls          *int64   `json:"summary_calls,omitempty"`
+	VerifyCalls           *int64   `json:"verify_calls,omitempty"`
+	PollCalls             *int64   `json:"poll_calls,omitempty"`
+	EmptyWakes            *int64   `json:"empty_wakes,omitempty"`
+	DuplicateWakes        *int64   `json:"duplicate_wakes,omitempty"`
+	UncachedInput         *int64   `json:"uncached_input"`
 }
 
 // ToolReport is low-sensitivity tool attribution for one attempt or rollup.

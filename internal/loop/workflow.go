@@ -14,7 +14,8 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
-const maxWorkflowBytes = 64 << 10
+// MaxWorkflowBytes bounds both imported files and exported JSON.
+const MaxWorkflowBytes = 64 << 10
 
 var workflowName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
@@ -81,7 +82,7 @@ func readWorkflow(path string) (WorkflowConfig, []byte, error) {
 	if !info.Mode().IsRegular() {
 		return w, nil, fmt.Errorf("expected a regular workflow file, symlinks are not allowed")
 	}
-	if info.Size() > maxWorkflowBytes {
+	if info.Size() > MaxWorkflowBytes {
 		return w, nil, fmt.Errorf("workflow exceeds 64 KiB")
 	}
 	f, err := os.Open(path)
@@ -92,11 +93,11 @@ func readWorkflow(path string) (WorkflowConfig, []byte, error) {
 	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
 		return w, nil, fmt.Errorf("workflow changed while opening")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxWorkflowBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, MaxWorkflowBytes+1))
 	if err != nil {
 		return w, nil, err
 	}
-	if len(data) > maxWorkflowBytes {
+	if len(data) > MaxWorkflowBytes {
 		return w, nil, fmt.Errorf("workflow exceeds 64 KiB")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))

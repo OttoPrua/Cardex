@@ -110,16 +110,25 @@ func (c Config) EffectiveProfile(ctx context.Context, db *store.Store, objective
 // SetActiveProfile validates and patches the same config snapshot. Only an
 // explicit set/clear writes the file, never expiry or profile resolution.
 func SetActiveProfile(home, name string) error {
-	path := filepath.Join(home, "config.json")
-	mode := os.FileMode(0600)
-	if info, err := os.Stat(path); err == nil {
-		mode = info.Mode().Perm()
-	} else if !os.IsNotExist(err) {
-		return err
-	}
 	top, err := readConfigTop(home)
 	if err != nil {
 		return err
+	}
+	return patchActiveProfile(home, name, top)
+}
+
+func patchActiveProfile(home, name string, top map[string]json.RawMessage) error {
+	path := filepath.Join(home, "config.json")
+	mode := os.FileMode(0600)
+	replace := top != nil
+	if replace {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		mode = info.Mode().Perm()
+	} else {
+		top = make(map[string]json.RawMessage)
 	}
 	if name == "" {
 		if _, ok := top["active_profile"]; !ok {
@@ -134,16 +143,17 @@ func SetActiveProfile(home, name string) error {
 		if cfg.DispatchProfile(name) == nil {
 			return fmt.Errorf("unknown dispatch profile %q", name)
 		}
-		top["active_profile"], err = json.Marshal(name)
+		active, err := json.Marshal(name)
 		if err != nil {
 			return err
 		}
+		top["active_profile"] = active
 	}
 	data, err := json.MarshalIndent(top, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeProfileFile(path, append(data, '\n'), mode, true)
+	return writeProfileFile(path, append(data, '\n'), mode, replace)
 }
 
 func writeProfileFile(path string, data []byte, mode os.FileMode, replace bool) error {

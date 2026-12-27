@@ -186,13 +186,18 @@ func (c Config) BudgetFor(kind model.CardKind) model.Budget {
 	return model.Budget{SoftTokens: defaultDesignSoft, HardTokens: defaultDesignHard}
 }
 
+// A nil map distinguishes a missing file from an existing empty config so
+// first activation can publish without replacing a concurrent creation.
 func readConfigTop(home string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(filepath.Join(home, "config.json"))
-	if os.IsNotExist(err) || (err == nil && len(bytesTrim(data)) == 0) {
-		return make(map[string]json.RawMessage), nil
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("config.json unreadable: %w", err)
+	}
+	if len(bytesTrim(data)) == 0 {
+		return make(map[string]json.RawMessage), nil
 	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil || top == nil {

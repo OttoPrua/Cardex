@@ -63,7 +63,7 @@ func TestWorkflowContract(t *testing.T) {
 		"freeze":           replace("fast", "none"),
 		"review":           replace("batch", "none"),
 		"rules":            replace(" one ", `line\nbreak`),
-		"size":             validWorkflow + strings.Repeat(" ", maxWorkflowBytes+1-len(validWorkflow)),
+		"size":             validWorkflow + strings.Repeat(" ", MaxWorkflowBytes+1-len(validWorkflow)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			putWorkflow(t, path, body)
@@ -79,7 +79,7 @@ func TestWorkflowContract(t *testing.T) {
 			t.Errorf("accepted slug %q", slug)
 		}
 	}
-	putWorkflow(t, path, validWorkflow+strings.Repeat(" ", maxWorkflowBytes-len(validWorkflow)))
+	putWorkflow(t, path, validWorkflow+strings.Repeat(" ", MaxWorkflowBytes-len(validWorkflow)))
 	if _, _, err := readWorkflow(path); err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +160,29 @@ func TestWorkflowInvalidConfig(t *testing.T) {
 				t.Error("imported workflow despite invalid config")
 			}
 		})
+	}
+}
+
+func TestWorkflowConcurrentConfigCreation(t *testing.T) {
+	home := workflowHome(t)
+	src := filepath.Join(home, "test.json")
+	putWorkflow(t, src, validWorkflow)
+	if _, err := ImportWorkflow(home, src, false); err != nil {
+		t.Fatal(err)
+	}
+	top, err := readConfigTop(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second writer creates config.json after the first activation's read.
+	config := filepath.Join(home, "config.json")
+	const other = `{"loop":{"rework_limit":3}}`
+	putWorkflow(t, config, other)
+	if err := patchActiveProfile(home, "test", top); !os.IsExist(err) {
+		t.Errorf("expected concurrent creation conflict, got %v", err)
+	}
+	if data, err := os.ReadFile(config); err != nil || string(data) != other {
+		t.Fatalf("concurrent settings lost: %s %v", data, err)
 	}
 }
 

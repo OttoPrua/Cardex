@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -122,6 +123,10 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 			fmt.Fprintf(stderr, "workflow %q is shadowed by config.json dispatch_profiles\n", w.Name)
 			return 1
 		}
+		if workflowStatus(w, cfg.ActiveProfile, now) == "expired" {
+			fmt.Fprintf(stderr, "workflow %q has expired\n", w.Name)
+			return 1
+		}
 		if err := loop.SetActiveProfile(dir, w.Name); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -152,11 +157,24 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 }
 
 func exportWorkflow(stdout io.Writer, path string, w loop.WorkflowConfig) error {
-	if path == "" {
-		return encodeJSON(stdout, w)
-	}
 	var buf bytes.Buffer
 	if err := encodeJSON(&buf, w); err != nil {
+		return err
+	}
+	// Keep readable formatting when it fits. At the limit even the encoder's
+	// final newline can prevent the exported template from being imported.
+	if buf.Len() > loop.MaxWorkflowBytes {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, buf.Bytes()); err != nil {
+			return err
+		}
+		if compact.Len() > loop.MaxWorkflowBytes {
+			return fmt.Errorf("normalized workflow exceeds 64 KiB")
+		}
+		buf = compact
+	}
+	if path == "" {
+		_, err := buf.WriteTo(stdout)
 		return err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

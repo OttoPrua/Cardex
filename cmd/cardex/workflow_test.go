@@ -125,6 +125,75 @@ func TestWorkflowCLI(t *testing.T) {
 	}
 }
 
+func TestWorkflowApplyExpired(t *testing.T) {
+	home, src := workflowCLIHome(t)
+	expired := strings.Replace(workflowFixture, `"kinds"`, `"expires_at":"2000-01-01T00:00:00Z","kinds"`, 1)
+	if err := os.WriteFile(src, []byte(expired), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustHome(t, home, "workflow", "import", src)
+	config := filepath.Join(home, "config.json")
+	const previous = `{"active_profile":"prior","dispatch_profiles":{"prior":{"review_focus":"keep"}}}`
+	if err := os.WriteFile(config, []byte(previous), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := callCLI(t, []string{"--home", home, "workflow", "apply", "local-test"})
+	if code == 0 || !strings.Contains(stderr, "expired") {
+		t.Errorf("apply expired workflow: exit=%d stderr=%q", code, stderr)
+	}
+	if data, err := os.ReadFile(config); err != nil || string(data) != previous {
+		t.Fatalf("changed previous selection: %s %v", data, err)
+	}
+}
+
+func TestWorkflowExportSizeLimit(t *testing.T) {
+	home, src := workflowCLIHome(t)
+	const template = `{"schema_version":1,"name":"local-test","profile":{"kinds":{"dev":{"channel":"alpha","model":""}}}}`
+	model := strings.Repeat("x", loop.MaxWorkflowBytes-len(template))
+	body := strings.Replace(template, `"model":""`, `"model":"`+model+`"`, 1)
+	if err := os.WriteFile(src, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustHome(t, home, "workflow", "import", src)
+	for _, dest := range []string{"stdout", "file"} {
+		t.Run(dest, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "local-test.json")
+			if dest == "stdout" {
+				out := mustHome(t, home, "workflow", "export", "local-test")
+				if err := os.WriteFile(path, []byte(out), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mustHome(t, home, "workflow", "export", "local-test", "--out", path)
+			}
+			fresh := t.TempDir()
+			mustHome(t, fresh, "workflow", "import", path)
+			if loop.LoadConfig(fresh).DispatchProfiles["local-test"].Kinds["dev"].Model != model {
+				t.Fatal("model changed during round trip")
+			}
+		})
+	}
+
+	// Escaping a comment opener during normalization can exceed the limit
+	// even with no formatting. Neither destination should receive partial JSON.
+	const focus = `"review_focus":"<!--",`
+	body = strings.Replace(body, model, model[len(focus):], 1)
+	body = strings.Replace(body, `"kinds"`, focus+`"kinds"`, 1)
+	if err := os.WriteFile(src, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustHome(t, home, "workflow", "import", src, "--force")
+	code, out, stderr := callCLI(t, []string{"--home", home, "workflow", "export", "local-test"})
+	if code == 0 || out != "" || !strings.Contains(stderr, "64 KiB") {
+		t.Fatalf("oversized export: exit=%d bytes=%d stderr=%q", code, len(out), stderr)
+	}
+	path := filepath.Join(t.TempDir(), "local-test.json")
+	workflowMustFail(t, home, "workflow", "export", "local-test", "--out", path)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("oversized export created a file: %v", err)
+	}
+}
+
 func TestWorkflowObjectiveAdd(t *testing.T) {
 	home, path := workflowCLIHome(t)
 	mustHome(t, home, "workflow", "import", path)

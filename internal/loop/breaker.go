@@ -54,6 +54,7 @@ type Config struct {
 	ScheduledJobs        ScheduledJobsConfig
 	ReviewModelSelection ReviewModelSelectionConfig
 	ActiveProfile        string
+	Workflows            []WorkflowConfig `json:"-"`
 	DispatchProfiles     map[string]DispatchProfileConfig
 	ObjectiveCompletion  ObjectiveCompletionConfig
 	UnknownQuota         string
@@ -185,27 +186,34 @@ func (c Config) BudgetFor(kind model.CardKind) model.Budget {
 	return model.Budget{SoftTokens: defaultDesignSoft, HardTokens: defaultDesignHard}
 }
 
-// LoadConfig reads $CARDEX_HOME/config.json. A missing file uses defaults.
-// Unknown keys are ignored and returned as warnings. Invalid JSON uses defaults.
+func readConfigTop(home string) (map[string]json.RawMessage, error) {
+	data, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if os.IsNotExist(err) || (err == nil && len(bytesTrim(data)) == 0) {
+		return make(map[string]json.RawMessage), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("config.json unreadable: %w", err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil || top == nil {
+		return nil, fmt.Errorf("config.json unparsable")
+	}
+	return top, nil
+}
+
+// LoadConfig reads config.json and local workflows afresh, even in a
+// workflow-only home. Invalid settings are reported as warnings.
 func LoadConfig(home string) Config {
 	cfg := DefaultConfig()
 	if home == "" {
 		return cfg
 	}
-	data, err := os.ReadFile(filepath.Join(home, "config.json"))
+	top, err := readConfigTop(home)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return cfg
-		}
-		cfg.Warnings = append(cfg.Warnings, "config.json unreadable")
-		return cfg
+		cfg.Warnings = append(cfg.Warnings, err.Error())
 	}
-	if len(bytesTrim(data)) == 0 {
-		return cfg
-	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(data, &top); err != nil {
-		cfg.Warnings = append(cfg.Warnings, "config.json unparsable")
+	applyDispatchProfiles(&cfg, home, top)
+	if len(top) == 0 {
 		return cfg
 	}
 	for key := range top {
@@ -219,7 +227,6 @@ func LoadConfig(home string) Config {
 	applyObjectiveCompletion(&cfg, top["objective_completion"])
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyReviewModelSelection(&cfg, top["review_model_selection"])
-	applyDispatchProfiles(&cfg, top)
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
 	applyBlockedReviewRecovery(&cfg, top["blocked_review_recovery"])
 	applyScheduledJobs(&cfg, top["scheduled_jobs"])

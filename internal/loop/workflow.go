@@ -1,0 +1,194 @@
+package loop
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/store"
+)
+
+const maxWorkflowBytes = 64 << 10
+
+var workflowName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// WorkflowConfig contains only routing preferences and objective settings.
+// In particular it cannot supply acceptance commands or other executable hooks.
+type WorkflowConfig struct {
+	SchemaVersion     int                    `json:"schema_version"`
+	Name              string                 `json:"name"`
+	Description       string                 `json:"description,omitempty"`
+	Profile           *DispatchProfileConfig `json:"profile"`
+	ObjectiveDefaults *WorkflowDefaults      `json:"objective_defaults,omitempty"`
+	Shadowed          bool                   `json:"-"` // explicit config.json profile wins
+}
+
+type WorkflowDefaults struct {
+	Mode       string   `json:"mode,omitempty"`
+	Review     string   `json:"review,omitempty"`
+	FreezeMode string   `json:"freeze_mode,omitempty"`
+	HardRules  []string `json:"hard_rules,omitempty"`
+}
+
+func (w *WorkflowConfig) validate(filename string) error {
+	if w.SchemaVersion != 1 {
+		return fmt.Errorf("schema_version must be 1")
+	}
+	if !workflowName.MatchString(w.Name) || filename != w.Name+".json" {
+		return fmt.Errorf("name must be a safe slug matching the .json filename")
+	}
+	w.Description = strings.TrimSpace(w.Description)
+	if len(w.Description) > 512 {
+		return fmt.Errorf("description exceeds 512 bytes")
+	}
+	if w.Profile == nil {
+		return fmt.Errorf("profile is required")
+	}
+	if invalid := w.Profile.normalize(); len(invalid) > 0 {
+		return fmt.Errorf("invalid profile.kinds.%s: expected known kind and nonempty channel and model", invalid[0])
+	}
+	if d := w.ObjectiveDefaults; d != nil {
+		if d.Mode != "" && !model.ObjectiveMode(d.Mode).Valid() {
+			return fmt.Errorf("invalid objective_defaults.mode %q", d.Mode)
+		}
+		if _, ok := model.ParseReviewMode(d.Review); !ok {
+			return fmt.Errorf("invalid objective_defaults.review %q", d.Review)
+		}
+		if d.FreezeMode != "" && !model.FreezeMode(d.FreezeMode).Valid() {
+			return fmt.Errorf("invalid objective_defaults.freeze_mode %q", d.FreezeMode)
+		}
+		rules, err := store.NormalizeHardRules(d.HardRules)
+		if err != nil {
+			return fmt.Errorf("objective_defaults.hard_rules: %w", err)
+		}
+		d.HardRules = rules
+	}
+	return nil
+}
+
+func readWorkflow(path string) (WorkflowConfig, []byte, error) {
+	var w WorkflowConfig
+	info, err := os.Lstat(path)
+	if err != nil {
+		return w, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return w, nil, fmt.Errorf("expected a regular workflow file, symlinks are not allowed")
+	}
+	if info.Size() > maxWorkflowBytes {
+		return w, nil, fmt.Errorf("workflow exceeds 64 KiB")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return w, nil, err
+	}
+	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
+		return w, nil, fmt.Errorf("workflow changed while opening")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkflowBytes+1))
+	if err != nil {
+		return w, nil, err
+	}
+	if len(data) > maxWorkflowBytes {
+		return w, nil, fmt.Errorf("workflow exceeds 64 KiB")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&w); err != nil {
+		return w, nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return w, nil, fmt.Errorf("unexpected trailing JSON after workflow")
+	}
+	err = w.validate(filepath.Base(path))
+	return w, data, err
+}
+
+func workflowDir(home string) (string, error) {
+	dir := filepath.Join(home, "workflows")
+	info, err := os.Lstat(dir)
+	if err == nil && !info.IsDir() {
+		return dir, fmt.Errorf("workflows must be a directory, symlinks are not allowed")
+	}
+	return dir, err
+}
+
+func mergeWorkflows(cfg *Config, home string, explicit map[string]json.RawMessage) {
+	dir, err := workflowDir(home)
+	if os.IsNotExist(err) {
+		return
+	}
+	var entries []os.DirEntry
+	if err == nil {
+		entries, err = os.ReadDir(dir) // sorted by filename
+	}
+	if err != nil {
+		cfg.Warnings = append(cfg.Warnings, err.Error())
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		w, _, err := readWorkflow(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("workflows/%s: %v", entry.Name(), err))
+			continue
+		}
+		if _, w.Shadowed = explicit[w.Name]; w.Shadowed {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("config.json dispatch_profiles.%s takes precedence over workflows/%s", w.Name, entry.Name()))
+		} else {
+			if cfg.DispatchProfiles == nil {
+				cfg.DispatchProfiles = make(map[string]DispatchProfileConfig)
+			}
+			cfg.DispatchProfiles[w.Name] = *w.Profile
+		}
+		cfg.Workflows = append(cfg.Workflows, w)
+	}
+}
+
+// ImportWorkflow installs the exact bytes validated above, never re-opening
+// the source or copying its profile into config.json.
+func ImportWorkflow(home, path string, force bool) (string, error) {
+	w, data, err := readWorkflow(path)
+	if err != nil {
+		return "", err
+	}
+	top, err := readConfigTop(home)
+	if err != nil {
+		return "", err
+	}
+	profiles, err := explicitProfiles(top)
+	if err != nil {
+		return "", err
+	}
+	if _, found := profiles[w.Name]; found {
+		return "", fmt.Errorf("config.json already declares dispatch_profiles.%s", w.Name)
+	}
+	dir, err := workflowDir(home)
+	if os.IsNotExist(err) {
+		err = os.MkdirAll(dir, 0700)
+	}
+	if err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, w.Name+".json")
+	if info, err := os.Lstat(dst); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("refusing to replace non-regular workflow %q", w.Name)
+		}
+		if !force {
+			return "", fmt.Errorf("workflow %q already exists (use --force to replace)", w.Name)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return w.Name, writeProfileFile(dst, data, 0600)
+}

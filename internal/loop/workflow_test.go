@@ -1,0 +1,176 @@
+package loop
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const validWorkflow = `{"schema_version":1,"name":"test","description":"  sample  ",
+"profile":{"kinds":{"dev":{"channel":" a ","model":" m "}},"review_focus":"focus"},
+"objective_defaults":{"mode":"manual","freeze_mode":"fast","review":"batch","hard_rules":[" one ","one"]}}`
+
+func workflowHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
+	return home
+}
+
+func putWorkflow(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowContract(t *testing.T) {
+	home := workflowHome(t)
+	path := filepath.Join(home, "test.json")
+	putWorkflow(t, path, validWorkflow)
+	w, _, err := readWorkflow(path)
+	if err != nil || w.Description != "sample" || w.Profile.Kinds["dev"].Channel != "a" ||
+		w.Profile.Kinds["dev"].Model != "m" || !slices.Equal(w.ObjectiveDefaults.HardRules, []string{"one"}) {
+		t.Fatalf("workflow %+v, error %v", w, err)
+	}
+	putWorkflow(t, path, strings.Replace(validWorkflow, `"focus"`, `"<!--`+strings.Repeat("界", 1000)+`"`, 1))
+	w, _, err = readWorkflow(path)
+	if err != nil || !strings.HasPrefix(w.Profile.ReviewFocus, "&lt;!--") || len(w.Profile.ReviewFocus) > 2048 {
+		t.Fatalf("review focus normalization failed: %v", err)
+	}
+	replace := func(old, new string) string { return strings.Replace(validWorkflow, old, new, 1) }
+	for name, body := range map[string]string{
+		"unknown":          replace(`"name"`, `"command":"forbidden","name"`),
+		"acceptance":       replace(`"mode"`, `"acceptance":["forbidden"],"mode"`),
+		"route command":    replace(`"channel"`, `"shell":"forbidden","channel"`),
+		"ttl":              replace(`"kinds"`, `"ttl":"1m","kinds"`),
+		"trailing object":  validWorkflow + " {}",
+		"trailing garbage": validWorkflow + " !",
+		"traversal":        replace(`"test"`, `"../test"`),
+		"filename":         replace(`"test"`, `"another"`),
+		"version":          replace(`"schema_version":1`, `"schema_version":2`),
+		"missing profile":  `{"schema_version":1,"name":"test"}`,
+		"description":      replace("sample", strings.Repeat("界", 171)),
+		"kind":             replace(`"dev"`, `"bogus"`),
+		"channel":          replace(`" a "`, `""`),
+		"model":            replace(`" m "`, `"  "`),
+		"expiry":           replace(`"kinds"`, `"expires_at":"soon","kinds"`),
+		"mode":             replace("manual", "none"),
+		"freeze":           replace("fast", "none"),
+		"review":           replace("batch", "none"),
+		"rules":            replace(" one ", `line\nbreak`),
+		"size":             validWorkflow + strings.Repeat(" ", maxWorkflowBytes+1-len(validWorkflow)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			putWorkflow(t, path, body)
+			if _, _, err := readWorkflow(path); err == nil {
+				t.Fatalf("accepted %s", name)
+			}
+		})
+	}
+	for _, slug := range []string{"Upper", "-bad", "bad name", strings.Repeat("a", 65)} {
+		p := filepath.Join(home, slug+".json")
+		putWorkflow(t, p, replace(`"test"`, `"`+slug+`"`))
+		if _, _, err := readWorkflow(p); err == nil {
+			t.Errorf("accepted slug %q", slug)
+		}
+	}
+	putWorkflow(t, path, validWorkflow+strings.Repeat(" ", maxWorkflowBytes-len(validWorkflow)))
+	if _, _, err := readWorkflow(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowSingleSource(t *testing.T) {
+	home := workflowHome(t)
+	src := filepath.Join(home, "test.json")
+	putWorkflow(t, src, validWorkflow)
+	if _, err := ImportWorkflow(home, src, false); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "workflows", "test.json")
+	config := filepath.Join(home, "config.json")
+	for _, model := range []string{"first", "second"} {
+		putWorkflow(t, path, strings.Replace(validWorkflow, " m ", model, 1))
+		if err := SetActiveProfile(home, "test"); err != nil {
+			t.Fatal(err)
+		}
+		cfg := LoadConfig(home)
+		if cfg.ActiveProfile != "test" || len(cfg.Warnings) != 0 || cfg.DispatchProfiles["test"].Kinds["dev"].Model != model {
+			t.Fatalf("routing after edit: %+v %v", cfg.DispatchProfiles, cfg.Warnings)
+		}
+		raw, err := os.ReadFile(config)
+		if err != nil || strings.Contains(string(raw), "dispatch_profiles") {
+			t.Fatalf("duplicated config %s: %v", raw, err)
+		}
+	}
+	putWorkflow(t, path, "{")
+	if err := SetActiveProfile(home, "test"); err == nil {
+		t.Fatal("activated invalid edit")
+	}
+	if cfg := LoadConfig(home); cfg.DispatchProfile("test") != nil || !strings.Contains(strings.Join(cfg.Warnings, " "), "test.json") {
+		t.Fatalf("invalid edit: %+v %v", cfg.DispatchProfiles, cfg.Warnings)
+	}
+	putWorkflow(t, path, validWorkflow)
+	putWorkflow(t, config, `{"dispatch_profiles":{"test":{"review_focus":"explicit"}}}`)
+	cfg := LoadConfig(home)
+	if cfg.DispatchProfiles["test"].ReviewFocus != "explicit" || len(cfg.Workflows) != 1 || !cfg.Workflows[0].Shadowed ||
+		!strings.Contains(strings.Join(cfg.Warnings, " "), "dispatch_profiles.test") {
+		t.Fatalf("conflicting profile: %+v %v", cfg.DispatchProfiles, cfg.Warnings)
+	}
+	if _, err := ImportWorkflow(home, src, true); err == nil || !strings.Contains(err.Error(), "dispatch_profiles.test") {
+		t.Fatalf("force bypassed explicit profile: %v", err)
+	}
+}
+
+func TestWorkflowSymlinks(t *testing.T) {
+	home := workflowHome(t)
+	src := filepath.Join(home, "test.json")
+	putWorkflow(t, src, validWorkflow)
+	dir := filepath.Join(home, "workflows")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "test.json")
+	if err := os.Symlink(src, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	if _, err := ImportWorkflow(t.TempDir(), link, false); err == nil {
+		t.Fatal("accepted symlink source")
+	}
+	if _, err := ImportWorkflow(home, src, true); err == nil {
+		t.Fatal("replaced symlink destination")
+	}
+	if cfg := LoadConfig(home); len(cfg.Workflows) != 0 || len(cfg.Warnings) != 1 {
+		t.Fatalf("symlink loaded: %v", cfg.Warnings)
+	}
+}
+
+func TestWorkflowRepoPresets(t *testing.T) {
+	workflowHome(t)
+	paths, err := filepath.Glob(filepath.Join("..", "..", "workflows", "*.json"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("repo workflows: %v %v", paths, err)
+	}
+	names := map[string]bool{}
+	for _, path := range paths {
+		w, _, err := readWorkflow(path)
+		if err != nil {
+			t.Errorf("%s: %v", path, err)
+			continue
+		}
+		names[w.Name] = true
+	}
+	for _, name := range []string{"burst-dev-audit", "design-review-dual-model", "batch-sprint"} {
+		if !names[name] {
+			t.Errorf("missing %s", name)
+		}
+	}
+}

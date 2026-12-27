@@ -44,6 +44,7 @@ commands:
   question list|show|answer
   channel list|show|set|check
   route explain|simulate|profile|shadow-report|shadow
+  workflow list|show|import|export|apply
   positioning show|propose|proposals|approve|reject
   schedule list|run <name>
   scorecard
@@ -116,6 +117,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	if isChannelSubscriptionRecord(rest) {
 		return cmdChannel(home, asJSON, rest[1:], stdout, stderr)
+	}
+	if rest[0] == "workflow" {
+		return cmdWorkflow(home, asJSON, rest[1:], stdout, stderr)
 	}
 	if rest[0] == "route" {
 		return cmdRoute(home, asJSON, rest[1:], stdout, stderr)

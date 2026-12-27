@@ -22,19 +22,44 @@ type DispatchProfileConfig struct {
 	ExpiresAt   *time.Time                     `json:"expires_at,omitempty"`
 }
 
-func applyDispatchProfiles(cfg *Config, top map[string]json.RawMessage) {
+func (p *DispatchProfileConfig) normalize() []model.CardKind {
+	var invalid []model.CardKind
+	for kind, preferred := range p.Kinds {
+		preferred.Channel = strings.TrimSpace(preferred.Channel)
+		preferred.Model = strings.TrimSpace(preferred.Model)
+		if !kindKnown(kind) || preferred.Channel == "" || preferred.Model == "" {
+			invalid = append(invalid, kind)
+			delete(p.Kinds, kind)
+			continue
+		}
+		p.Kinds[kind] = preferred
+	}
+	p.ReviewFocus = prompt.NormalizeReviewFocus(p.ReviewFocus)
+	return invalid
+}
+
+func explicitProfiles(top map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	var profiles map[string]json.RawMessage
+	if raw := top["dispatch_profiles"]; len(raw) != 0 {
+		if err := json.Unmarshal(raw, &profiles); err != nil {
+			return nil, fmt.Errorf("invalid dispatch_profiles")
+		}
+	}
+	return profiles, nil
+}
+
+func applyDispatchProfiles(cfg *Config, home string, top map[string]json.RawMessage) {
 	if raw := top["active_profile"]; len(raw) != 0 {
 		if err := json.Unmarshal(raw, &cfg.ActiveProfile); err != nil {
 			cfg.Warnings = append(cfg.Warnings, "invalid active_profile")
 		}
 		cfg.ActiveProfile = strings.TrimSpace(cfg.ActiveProfile)
 	}
-	var profiles map[string]json.RawMessage
-	if raw := top["dispatch_profiles"]; len(raw) != 0 {
-		if err := json.Unmarshal(raw, &profiles); err != nil {
-			cfg.Warnings = append(cfg.Warnings, "invalid dispatch_profiles")
-			return
-		}
+	profiles, err := explicitProfiles(top)
+	if err != nil {
+		cfg.Warnings = append(cfg.Warnings, err.Error())
+	}
+	if profiles != nil {
 		cfg.DispatchProfiles = make(map[string]DispatchProfileConfig, len(profiles))
 	}
 	for name, raw := range profiles {
@@ -45,19 +70,12 @@ func applyDispatchProfiles(cfg *Config, top map[string]json.RawMessage) {
 			cfg.Warnings = append(cfg.Warnings, "invalid dispatch_profiles."+name)
 			continue
 		}
-		for kind, preferred := range profile.Kinds {
-			preferred.Channel = strings.TrimSpace(preferred.Channel)
-			preferred.Model = strings.TrimSpace(preferred.Model)
-			if !kindKnown(kind) || preferred.Channel == "" || preferred.Model == "" {
-				cfg.Warnings = append(cfg.Warnings, "invalid dispatch_profiles."+name+".kinds."+string(kind))
-				delete(profile.Kinds, kind)
-				continue
-			}
-			profile.Kinds[kind] = preferred
+		for _, kind := range profile.normalize() {
+			cfg.Warnings = append(cfg.Warnings, "invalid dispatch_profiles."+name+".kinds."+string(kind))
 		}
-		profile.ReviewFocus = prompt.NormalizeReviewFocus(profile.ReviewFocus)
 		cfg.DispatchProfiles[name] = *profile
 	}
+	mergeWorkflows(cfg, home, profiles)
 	if cfg.ActiveProfile != "" && cfg.DispatchProfile(cfg.ActiveProfile) == nil {
 		cfg.Warnings = append(cfg.Warnings, "unknown active_profile "+cfg.ActiveProfile)
 	}
@@ -91,20 +109,15 @@ func (c Config) EffectiveProfile(ctx context.Context, db *store.Store, objective
 // explicit set/clear writes the file, never expiry or profile resolution.
 func SetActiveProfile(home, name string) error {
 	path := filepath.Join(home, "config.json")
-	info, err := os.Stat(path)
-	if os.IsNotExist(err) && name == "" {
-		return nil
-	}
-	if err != nil {
+	mode := os.FileMode(0600)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	raw, err := os.ReadFile(path)
+	top, err := readConfigTop(home)
 	if err != nil {
 		return err
-	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
-		return fmt.Errorf("invalid config.json")
 	}
 	if name == "" {
 		if _, ok := top["active_profile"]; !ok {
@@ -113,7 +126,7 @@ func SetActiveProfile(home, name string) error {
 		delete(top, "active_profile")
 	} else {
 		var cfg Config
-		applyDispatchProfiles(&cfg, top)
+		applyDispatchProfiles(&cfg, home, top)
 		if cfg.DispatchProfile(name) == nil {
 			return fmt.Errorf("unknown dispatch profile %q", name)
 		}
@@ -122,15 +135,21 @@ func SetActiveProfile(home, name string) error {
 			return err
 		}
 	}
-	tmp, err := os.CreateTemp(home, ".config-*.json")
+	data, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeProfileFile(path, append(data, '\n'), mode)
+}
+
+func writeProfileFile(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".profile-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	enc := json.NewEncoder(tmp)
-	enc.SetIndent("", "  ")
-	if err = enc.Encode(top); err == nil {
-		err = tmp.Chmod(info.Mode().Perm())
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Chmod(mode)
 	}
 	if closeErr := tmp.Close(); err != nil {
 		return err

@@ -7,6 +7,11 @@ import (
 	"unicode/utf8"
 )
 
+// NormalizeHardRules validates shared defaults before any store is opened.
+func NormalizeHardRules(rules []string) ([]string, error) {
+	return normalizeHardRules(rules)
+}
+
 func normalizeHardRules(rules []string) ([]string, error) {
 	const maxRules, maxRuleBytes = 16, 512
 	out := make([]string, 0, min(len(rules), maxRules))

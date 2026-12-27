@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "batch-sprint",
+  "description": "Freeze modules quickly and review the integrated batch. Replace the example channel and model values before use.",
+  "profile": {
+    "kinds": {
+      "dev":    { "channel": "author-channel", "model": "author-model" },
+      "review": { "channel": "review-channel", "model": "review-model" }
+    },
+    "review_focus": "Check the combined diff for integration regressions, especially where independently frozen modules interact."
+  },
+  "objective_defaults": { "mode": "auto", "review": "batch", "freeze_mode": "fast" }
+}

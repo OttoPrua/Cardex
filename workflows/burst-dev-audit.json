@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "burst-dev-audit",
+  "description": "Run development and repairs on one channel with per-change review on another.",
+  "profile": {
+    "kinds": {
+      "dev":    { "channel": "codex", "model": "gpt-6.3-astra" },
+      "design": { "channel": "codex", "model": "gpt-6.3-astra" },
+      "replan": { "channel": "codex", "model": "gpt-6.3-astra" },
+      "repair": { "channel": "codex", "model": "gpt-6.3-astra" },
+      "rebase": { "channel": "codex", "model": "gpt-6.3-astra" },
+      "review": { "channel": "agy", "model": "gemini-4-neon-high" }
+    },
+    "review_focus": "Look for blind spots in failure handling and the actual user path. Flag over-engineering and propose the smallest fix that covers a concrete risk."
+  },
+  "objective_defaults": { "mode": "auto", "review": "review", "freeze_mode": "safe" }
+}

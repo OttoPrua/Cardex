@@ -71,7 +71,12 @@ func prependGoTestWrap(env []string, dir, launchArg string) ([]string, error) {
 func writeGoWrap(dir, exe, launchArg string) error {
 	if runtime.GOOS == "windows" {
 		body := "@echo off\r\n" + winQuote(exe) + " " + launchArg + " %*\r\n"
-		return os.WriteFile(filepath.Join(dir, "go.cmd"), []byte(body), 0o644)
+		if err := os.WriteFile(filepath.Join(dir, "go.cmd"), []byte(body), 0o644); err != nil {
+			return err
+		}
+		// Git for Windows sh resolves bare "go" without PATHEXT. Give it
+		// the same shim as Unix alongside the native command wrapper.
+		exe = filepath.ToSlash(exe)
 	}
 	body := "#!/bin/sh\nexec " + shSingle(exe) + " " + launchArg + " \"$@\"\n"
 	return os.WriteFile(filepath.Join(dir, "go"), []byte(body), 0o755)

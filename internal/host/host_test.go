@@ -623,21 +623,26 @@ func TestReadCaptureFailureDistinguishesAbsentFromUnreadableAndMalformed(t *test
 	if err := os.WriteFile(path, []byte(`{"error":"untracked file","exit":3}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if os.Geteuid() != 0 {
-		if err := os.Chmod(path, 0o000); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
-		if _, ok, err := host.ReadCaptureFailure(home, id, ""); err == nil || ok {
-			t.Fatalf("unreadable receipt = (ok=%v, err=%v), want (false, non-nil)", ok, err)
-		}
-		if err := os.Chmod(path, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	receipt, ok, err := host.ReadCaptureFailure(home, id, "")
 	if err != nil || !ok || receipt.Error != "untracked file" || receipt.Exit == nil || *receipt.Exit != 3 {
 		t.Fatalf("valid receipt = (%+v, %v, %v)", receipt, ok, err)
+	}
+
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		// Mode 000 does not prevent reads here. A directory exists but
+		// cannot be read as a receipt file.
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	var pathErr *os.PathError
+	if _, ok, err := host.ReadCaptureFailure(home, id, ""); ok || !errors.As(err, &pathErr) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unreadable receipt = (ok=%v, err=%v), want (false, read error)", ok, err)
 	}
 }
 

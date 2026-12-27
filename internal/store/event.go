@@ -80,6 +80,12 @@ func (s *Store) LatestQuestionEventTimes(ctx context.Context) (map[string]time.T
 
 const latestQuestionEventTimesSQL = `SELECT entity, ts FROM events WHERE entity >= ? AND entity < ?`
 
+// formatTime writes UTC RFC3339Nano. Drop the final Z when sorting so
+// .1Z precedes .11Z. On a shared clock tick the append-only table's rowid
+// preserves write order (e.g. host_finish before workspace_commit), unlike
+// the randomly generated event ID.
+const eventTimeOrder = ` ORDER BY rtrim(ts, 'Z'), rowid`
+
 func (s *Store) ListEvents(ctx context.Context, entity string) ([]model.Event, error) {
 	q := `SELECT id, ts, entity, event_type, data FROM events`
 	var args []any
@@ -87,12 +93,12 @@ func (s *Store) ListEvents(ctx context.Context, entity string) ([]model.Event, e
 		q += ` WHERE entity=?`
 		args = append(args, entity)
 	}
-	q += ` ORDER BY ts, id`
+	q += eventTimeOrder
 	return s.listEvents(ctx, q, args...)
 }
 
 // EventLookup selects a subset of events. Empty fields leave that dimension
-// unrestricted. Results keep ListEvents order: stored timestamp text, then id.
+// unrestricted. Results keep ListEvents order: timestamp, then append order.
 // Since is exclusive and Until is exclusive, matching question --since.
 // RFC3339Nano text is not lexicographic, so the window is applied after parsing.
 type EventLookup struct {
@@ -177,7 +183,7 @@ func (s *Store) ListEventsByTypes(ctx context.Context, types ...string) ([]model
 		placeholders[i] = "?"
 		args[i] = typ
 	}
-	q := `SELECT id, ts, entity, event_type, data FROM events WHERE event_type IN (` + strings.Join(placeholders, ",") + `) ORDER BY ts, id`
+	q := `SELECT id, ts, entity, event_type, data FROM events WHERE event_type IN (` + strings.Join(placeholders, ",") + `)` + eventTimeOrder
 	return s.listEvents(ctx, q, args...)
 }
 
@@ -192,7 +198,7 @@ func (s *Store) ListRouteEvents(ctx context.Context, cardID string) ([]model.Eve
 
 func (s *Store) listEventsByPrefix(ctx context.Context, prefix string) ([]model.Event, error) {
 	start, end := prefixBounds(prefix)
-	return s.listEvents(ctx, `SELECT id, ts, entity, event_type, data FROM events WHERE entity >= ? AND entity < ? ORDER BY ts, id`, start, end)
+	return s.listEvents(ctx, `SELECT id, ts, entity, event_type, data FROM events WHERE entity >= ? AND entity < ?`+eventTimeOrder, start, end)
 }
 
 func filterEvents(events []model.Event, lookup EventLookup) []model.Event {
@@ -256,13 +262,10 @@ WHERE entity = ?
    OR (entity >= ? AND entity < ? AND substr(entity, 9) NOT IN (SELECT id FROM attempts))
    OR (entity >= ? AND entity < ? AND substr(entity, 10) NOT IN (SELECT id FROM questions))
    OR (entity >= ? AND entity < ? AND substr(entity, 6) NOT IN (SELECT id FROM design_nodes))
-   OR (entity >= ? AND entity < ? AND substr(entity, 11) NOT IN (SELECT id FROM objectives))
-ORDER BY ts, id`
+   OR (entity >= ? AND entity < ? AND substr(entity, 11) NOT IN (SELECT id FROM objectives))` + eventTimeOrder
 
-const listRouteEventsSQL = `SELECT id, ts, entity, event_type, data FROM events WHERE entity = ?
-UNION
-SELECT id, ts, entity, event_type, data FROM events WHERE event_type = ?
-ORDER BY ts, id`
+const listRouteEventsSQL = `SELECT id, ts, entity, event_type, data FROM events
+WHERE entity = ? OR event_type = ?` + eventTimeOrder
 
 // ListOpenMergeIntents reads only merge_intent events whose operation has no
 // later closing event. An empty cardID selects every existing card. Results are

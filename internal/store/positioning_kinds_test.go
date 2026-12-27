@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -10,10 +9,7 @@ import (
 
 func TestPositioningKindsRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(filepath.Join(t.TempDir(), "cardex.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openDB(t)
 	row := model.Positioning{ID: "pos-astra-design", Version: 1, Model: "astra", Family: "openai",
 		Tiers: []model.Tier{model.TierT3}, Preference: 1, Kinds: []model.CardKind{" Design ", model.KindPlan}}
 	if err := db.CreatePositioning(ctx, &row); err != nil {

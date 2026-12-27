@@ -39,6 +39,7 @@ func TestLegacyOwnerQuestionMigration(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	prepareTestBackupOnWindows(t, filepath.Join(filepath.Dir(path), "backups"))
 	reopened, err := OpenTierUpgrade(path)
 	if err != nil {
 		t.Fatal(err)

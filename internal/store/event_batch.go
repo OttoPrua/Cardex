@@ -37,8 +37,7 @@ func (s *Store) UnsentAttemptIDs(ctx context.Context, attemptIDs []string) (map[
 			args[i] = "attempt:" + id
 		}
 		rows, err := s.q(ctx).QueryContext(ctx, `SELECT entity, data FROM events
-			WHERE event_type='host_finish' AND entity IN (`+strings.Join(placeholders, ",")+`)
-			ORDER BY ts, id`, args...)
+			WHERE event_type='host_finish' AND entity IN (`+strings.Join(placeholders, ",")+`)`+eventTimeOrder, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -84,5 +83,4 @@ WHERE event_type='quota_block' AND (
 		julianday(json_extract(data,'$.reset')) > julianday(?)
 		OR julianday(json_extract(data,'$.retry_after')) > julianday(?)
 	))
-)
-ORDER BY ts, id`
+)` + eventTimeOrder

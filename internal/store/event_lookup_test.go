@@ -11,6 +11,31 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
+func TestListEventsKeepsAppendOrderOnClockTies(t *testing.T) {
+	db := openDB(t)
+	ctx := t.Context()
+	const entity = "attempt:clock-tie"
+	at := time.Unix(1700000000, 100000000).UTC()
+	// Reverse the IDs on the tied events and append the earlier event
+	// last so neither ID order nor append order alone can pass.
+	for _, ev := range []model.Event{
+		{ID: "z", Entity: entity, Type: "host_finish", TS: at},
+		{ID: "a", Entity: entity, Type: "workspace_commit", TS: at},
+		{ID: "b", Entity: entity, Type: "host_start", TS: at.Add(-100 * time.Millisecond)},
+	} {
+		if err := db.AppendEvent(ctx, &ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.ListEvents(ctx, entity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := eventIDs(got); !reflect.DeepEqual(ids, []string{"b", "z", "a"}) {
+		t.Fatalf("event order %v, want host_start, host_finish, workspace_commit", ids)
+	}
+}
+
 func TestListObjectiveEventsMatchesFullScanSubset(t *testing.T) {
 	ctx := t.Context()
 	db := openLookupDB(t)

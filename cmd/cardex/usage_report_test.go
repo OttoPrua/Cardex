@@ -450,7 +450,8 @@ func TestUsageReportAcceptanceFallback(t *testing.T) {
 	}
 }
 
-func TestUsageReportAcceptanceWithoutExecutorTests(t *testing.T) {
+func usageReportAcceptanceAttempt(t *testing.T, commands []string) (string, model.Attempt) {
+	t.Helper()
 	home := usageReportTestHome(t)
 	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
 	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
@@ -460,28 +461,32 @@ func TestUsageReportAcceptanceWithoutExecutorTests(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
-	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged}
+	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged, Acceptance: commands}
 	if err := db.CreateCard(ctx, &card); err != nil {
 		t.Fatal(err)
 	}
 	a := model.Attempt{ID: "run", Card: card.ID, Outcome: model.OutcomePassed, StartedAt: time.Now()}
 	createUsageReportAttempt(t, ctx, db, a, knownUsageReceipt(10, 1))
-	writeUsageReportSummaryResults(t, home, a, []harvest.AcceptanceResult{
-		{Command: "go vet ./...", DurationMS: 500}, {Command: "go build ./...", DurationMS: 1000},
-	})
-	check := func(known int) {
-		t.Helper()
-		code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report"})
-		if code != 0 || stderr != "" {
-			t.Fatalf("usage report: %d %s", code, stderr)
-		}
-		var report usagepkg.TaskReport
-		if err := json.Unmarshal([]byte(raw), &report); err != nil {
-			t.Fatal(err)
-		}
-		task := report.Total
-		if task.TestCoverage.KnownAttempts != known || task.TestCoverage.TotalAttempts != 1 {
-			t.Fatalf("test coverage=%+v, want %d/1", task.TestCoverage, known)
+	return home, a
+}
+
+func checkUsageReportTestTime(t *testing.T, home string, known int) {
+	t.Helper()
+	code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("usage report: %d %s", code, stderr)
+	}
+	var report usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Tasks) != 1 {
+		t.Fatalf("got %d tasks, want 1", len(report.Tasks))
+	}
+	for _, task := range []usagepkg.TaskUsage{report.Tasks[0], report.Total} {
+		cov := task.TestCoverage
+		if cov.KnownAttempts != known || cov.TotalAttempts != 1 || cov.Percent == nil || *cov.Percent != float64(known*100) {
+			t.Fatalf("test coverage=%+v, want %d/1", cov, known)
 		}
 		if known == 1 {
 			requireUsageSeconds(t, "no tests", task.TestSeconds, 0)
@@ -490,16 +495,62 @@ func TestUsageReportAcceptanceWithoutExecutorTests(t *testing.T) {
 			t.Fatalf("unknown test seconds were filled: %+v", task)
 		}
 	}
-	check(0) // Missing output.log.
+}
+
+func TestUsageReportAcceptanceWithoutExecutorTests(t *testing.T) {
+	home, a := usageReportAcceptanceAttempt(t, nil)
+	writeUsageReportSummaryResults(t, home, a, []harvest.AcceptanceResult{
+		{Command: "go vet ./...", DurationMS: 500}, {Command: "go build ./...", DurationMS: 1000},
+	})
+	checkUsageReportTestTime(t, home, 0) // Missing output.log.
 	path := harvest.SummaryPath(home, a)
 	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "output.log"), []byte(`{"type":"turn.completed"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	check(1)
+	checkUsageReportTestTime(t, home, 1)
 	if err := os.WriteFile(path, []byte(`{"acceptance":[{"command":"go test ./...","duration_ms":null}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	check(0)
+	checkUsageReportTestTime(t, home, 0)
+}
+
+func TestUsageReportUnrecordedAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		commands []string
+		known    int
+	}{
+		{"test", []string{"go test ./..."}, 0},
+		{"script", []string{"go vet ./...", "./run_tests.sh"}, 0},
+		{"non-test", []string{"go vet ./...", "go build ./..."}, 1},
+		{"empty", nil, 1},
+	} {
+		for _, summary := range []struct{ name, body string }{
+			{"missing", ""},
+			{"corrupt", `{"acceptance":[`},
+			{"mismatch", `{"attempt_id":"other","acceptance":[{"command":"go vet ./...","duration_ms":100}]}`},
+			{"null", `{"acceptance":null}`},
+			{"empty", `{"acceptance":[]}`},
+		} {
+			t.Run(tc.name+"/"+summary.name, func(t *testing.T) {
+				home, a := usageReportAcceptanceAttempt(t, tc.commands)
+				path := harvest.SummaryPath(home, a)
+				dir := filepath.Dir(path)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "output.log"), []byte(`{"type":"turn.completed"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if summary.body != "" {
+					if err := os.WriteFile(path, []byte(summary.body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				checkUsageReportTestTime(t, home, tc.known)
+			})
+		}
+	}
 }
 
 func TestUsageReportAcceptanceSummarySemantics(t *testing.T) {

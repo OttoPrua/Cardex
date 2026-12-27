@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/homeguard"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/roots"
@@ -641,41 +640,30 @@ func readUsageAttemptFile(home string, attempt model.Attempt, name string) []byt
 }
 
 func recordedAcceptanceDurations(home string, attempt model.Attempt, card model.Card) (total, tests *int64, testUnknown bool) {
-	if !cardSafeID(attempt.ID) {
-		return nil, nil, false
-	}
-	path := harvest.SummaryPath(home, attempt)
-	body, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		body, err = os.ReadFile(filepath.Join(home, "attempts", attempt.ID, "summary.json"))
-	}
-	if err != nil {
-		return nil, nil, false
-	}
+	body := readUsageAttemptFile(home, attempt, "summary.json")
 	var summary struct {
 		AttemptID  string                       `json:"attempt_id"`
 		Acceptance []usagepkg.AcceptanceCommand `json:"acceptance"`
 	}
-	if json.Unmarshal(body, &summary) != nil || summary.Acceptance == nil ||
-		(summary.AttemptID != "" && summary.AttemptID != attempt.ID) {
-		return nil, nil, false
+	valid := json.Unmarshal(body, &summary) == nil && summary.Acceptance != nil &&
+		(summary.AttemptID == "" || summary.AttemptID == attempt.ID)
+	if valid && len(summary.Acceptance) > 0 {
+		return usagepkg.AcceptanceDurations(summary.Acceptance)
 	}
-	if len(summary.Acceptance) == 0 {
-		if !hasUsageAcceptanceCommands(card.Acceptance) {
-			return new(int64), nil, false
-		}
-		return nil, nil, false
-	}
-	return usagepkg.AcceptanceDurations(summary.Acceptance)
-}
 
-func hasUsageAcceptanceCommands(commands []string) bool {
-	for _, command := range commands {
+	// Declarations have no timing evidence. Classify them with nil durations
+	// so a possible test prevents a test-free executor from implying zero.
+	declared := make([]usagepkg.AcceptanceCommand, 0, len(card.Acceptance))
+	for _, command := range card.Acceptance {
 		if strings.TrimSpace(command) != "" {
-			return true
+			declared = append(declared, usagepkg.AcceptanceCommand{Command: command})
 		}
 	}
-	return false
+	if valid && len(declared) == 0 {
+		return new(int64), nil, false
+	}
+	_, _, testUnknown = usagepkg.AcceptanceDurations(declared)
+	return nil, nil, testUnknown
 }
 
 func usageReportReadMessage(err error) string {

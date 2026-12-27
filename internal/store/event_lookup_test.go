@@ -16,9 +16,11 @@ func TestListEventsKeepsAppendOrderOnClockTies(t *testing.T) {
 	ctx := t.Context()
 	const entity = "attempt:clock-tie"
 	at := time.Unix(1700000000, 100000000).UTC()
-	// Reverse the IDs on the tied events and append the earlier event
-	// last so neither ID order nor append order alone can pass.
+	// Append .12Z and .11Z before .1Z, with reversed IDs on the .1Z tie.
+	// Neither raw RFC3339Nano text, ID order nor append order alone suffices.
 	for _, ev := range []model.Event{
+		{ID: "120ms", Entity: entity, Type: "progress", TS: at.Add(20 * time.Millisecond)},
+		{ID: "110ms", Entity: entity, Type: "progress", TS: at.Add(10 * time.Millisecond)},
 		{ID: "z", Entity: entity, Type: "host_finish", TS: at},
 		{ID: "a", Entity: entity, Type: "workspace_commit", TS: at},
 		{ID: "b", Entity: entity, Type: "host_start", TS: at.Add(-100 * time.Millisecond)},
@@ -31,8 +33,9 @@ func TestListEventsKeepsAppendOrderOnClockTies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids := eventIDs(got); !reflect.DeepEqual(ids, []string{"b", "z", "a"}) {
-		t.Fatalf("event order %v, want host_start, host_finish, workspace_commit", ids)
+	want := []string{"b", "z", "a", "110ms", "120ms"}
+	if ids := eventIDs(got); !reflect.DeepEqual(ids, want) {
+		t.Fatalf("event order %v, want %v", ids, want)
 	}
 }
 

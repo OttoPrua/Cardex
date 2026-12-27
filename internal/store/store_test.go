@@ -97,12 +97,8 @@ func runFirstOpenChild() error {
 func TestListCardsChangedSinceAfterMigration(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "cardex.db")
-	db, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	cutoff := time.Date(2026, 11, 23, 1, 0, 0, 0, time.UTC)
+	db := openAt(t, path)
+	cutoff := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	for _, sample := range []struct {
 		id      string
 		started time.Time
@@ -136,16 +132,18 @@ func TestListCardsChangedSinceAfterMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer upgraded.Close()
+	t.Cleanup(func() { _ = upgraded.Close() })
 	list, err := upgraded.ListCardsChangedSince(ctx, "", cutoff.In(time.FixedZone("offset", 8*3600)))
 	if err != nil || len(list) != 1 || list[0].ID != "later" {
 		t.Fatalf("historical attempts: %+v, %v", list, err)
 	}
-	cutoff = time.Now()
+	// Query from after all historical attempts, well before the deletion
+	// even when consecutive time.Now calls share a Windows clock tick.
+	deleteCutoff := cutoff.Add(time.Second)
 	if err := upgraded.DeleteAttempt(ctx, "a-equal"); err != nil {
 		t.Fatal(err)
 	}
-	list, err = upgraded.ListCardsChangedSince(ctx, "", cutoff)
+	list, err = upgraded.ListCardsChangedSince(ctx, "", deleteCutoff)
 	if err != nil || len(list) != 1 || list[0].ID != "equal" {
 		t.Fatalf("attempt deletion: %+v, %v", list, err)
 	}

@@ -101,6 +101,10 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 	namedFailures := map[string]bool{}
 	unfinished := map[string]struct{}{}
 	var started []string
+	startedOnce := map[string]struct{}{}
+	// Benchmarks record which package started them. A package pass/skip
+	// completes those runs; go test -json never emits a test-level pass for them.
+	benchmarks := map[string]string{}
 	terminal := map[string]string{}
 	crashLine := map[string]string{}
 	var crashOrder []string
@@ -128,11 +132,21 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 			}
 			recognized = true
 			name := testName(event.Package, event.Test)
-			if _, ok := unfinished[name]; !ok {
+			// -count=N starts the same test again. The previous iteration's
+			// terminal action and crash header belong to that iteration only.
+			// Appending the name twice makes an unfinished diagnostic repeat it.
+			if _, ok := startedOnce[name]; !ok {
+				startedOnce[name] = struct{}{}
 				started = append(started, name)
 			}
 			unfinished[name] = struct{}{}
-		case "pass", "skip", "fail":
+			delete(terminal, name)
+			delete(crashLine, name)
+			delete(contexts, name)
+			if isGoBenchmark(event.Test) {
+				benchmarks[name] = event.Package
+			}
+		case "pass", "skip", "fail", "bench":
 			recognized = true
 			if event.Action == "fail" {
 				if event.Test == "" {
@@ -145,10 +159,33 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 			}
 			if event.Test != "" {
 				name := testName(event.Package, event.Test)
-				terminal[name] = event.Action
+				// "bench" is a successful benchmark terminator (--- BENCH:),
+				// not a test pass, so it must not change pass/fail/skip counts.
+				if event.Action == "bench" {
+					terminal[name] = "pass"
+					delete(crashLine, name)
+				} else {
+					terminal[name] = event.Action
+					parsed.count(event.Action)
+				}
 				delete(unfinished, name)
-				parsed.count(event.Action)
 				delete(contexts, name)
+			} else if event.Action == "pass" || event.Action == "skip" {
+				// A passing benchmark emits Action "run" and no test-level
+				// pass/fail/skip. The package result is what completes it.
+				// A package failure leaves the run unfinished: os.Exit and
+				// -timeout never reach this branch.
+				for name, pkg := range benchmarks {
+					if pkg != event.Package {
+						continue
+					}
+					if _, ok := unfinished[name]; !ok {
+						continue
+					}
+					delete(unfinished, name)
+					delete(crashLine, name)
+					terminal[name] = "pass"
+				}
 			}
 		case "output":
 			// t.Log and t.Error indent with spaces. crashRE is anchored at
@@ -190,11 +227,15 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 	// A header counts when this test failed or never reached pass/fail/skip.
 	inTestCrash := ""
 	for _, name := range crashOrder {
+		line, ok := crashLine[name]
+		if !ok {
+			continue
+		}
 		switch terminal[name] {
 		case "pass", "skip":
 			continue
 		}
-		inTestCrash = crashLine[name]
+		inTestCrash = line
 		break
 	}
 	aborted := false
@@ -222,6 +263,18 @@ func testName(pkg, name string) string {
 		return name
 	}
 	return pkg + "/" + name
+}
+
+// isGoBenchmark reports a benchmark function name, including sub-benchmarks.
+// The rule matches go test: "Benchmark" plus a non-lowercase rune, or the
+// exact name "Benchmark".
+func isGoBenchmark(test string) bool {
+	base, _, _ := strings.Cut(test, "/")
+	rest, ok := strings.CutPrefix(base, "Benchmark")
+	if !ok || (rest != "" && rest[0] >= 'a' && rest[0] <= 'z') {
+		return false
+	}
+	return true
 }
 
 func (p *parsedTests) addFailure(name, context string) {

@@ -1,8 +1,10 @@
 package harvest
 
 import (
+	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -369,6 +371,324 @@ func TestParseGoTestJSONCrashAndUnfinished(t *testing.T) {
 				t.Fatalf("baseline %+v", bl)
 			}
 		})
+	}
+}
+
+func TestParseGoTestJSONBenchAndCount(t *testing.T) {
+	quietBench := strings.Join([]string{
+		`{"Action":"run","Package":"example","Test":"BenchmarkQuiet"}`,
+		`{"Action":"output","Package":"example","Test":"BenchmarkQuiet","Output":"BenchmarkQuiet-8\t1\t10 ns/op\n"}`,
+		`{"Action":"pass","Package":"example"}`,
+	}, "\n")
+	skipAndBench := strings.Join([]string{
+		`{"Action":"run","Package":"example","Test":"TestSkip"}`,
+		`{"Action":"skip","Package":"example","Test":"TestSkip"}`,
+		`{"Action":"run","Package":"example","Test":"BenchmarkLog"}`,
+		`{"Action":"output","Package":"example","Test":"BenchmarkLog","Output":"    bench_test.go:4: panic: not a crash\n"}`,
+		`{"Action":"bench","Package":"example","Test":"BenchmarkLog"}`,
+		`{"Action":"run","Package":"example","Test":"BenchmarkQuiet"}`,
+		`{"Action":"output","Package":"example","Test":"BenchmarkQuiet","Output":"panic: printed by a passing benchmark\n"}`,
+		`{"Action":"pass","Package":"example"}`,
+	}, "\n")
+	multi := strings.Join([]string{
+		`{"Action":"run","Package":"example/a","Test":"BenchmarkQuiet"}`,
+		`{"Action":"pass","Package":"example/a"}`,
+		`{"Action":"run","Package":"example/b","Test":"TestFail"}`,
+		`{"Action":"output","Package":"example/b","Test":"TestFail","Output":"    b_test.go:3: ordinary\n"}`,
+		`{"Action":"fail","Package":"example/b","Test":"TestFail"}`,
+		`{"Action":"fail","Package":"example/b"}`,
+	}, "\n")
+	passThenCrash := func(second string) string {
+		return strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"output","Package":"example","Test":"TestTwice","Output":"panic: recovered in log\n"}`,
+			`{"Action":"pass","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"run","Package":"example","Test":"TestTwice"}`,
+			second,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n")
+	}
+	t.Run("events", func(t *testing.T) {
+		quiet := parseGoTestOutput(quietBench, 0)
+		if !quiet.ok || quiet.crash != "" || quiet.passed+quiet.failed+quiet.skipped != 0 {
+			t.Fatalf("quiet benchmark %+v", quiet)
+		}
+		if bl := compareParsed(quiet, quiet, 0, true); bl.Status != "compared" {
+			t.Fatalf("quiet baseline %+v", bl)
+		}
+		both := parseGoTestOutput(skipAndBench, 0)
+		if !both.ok || both.crash != "" || both.passed != 0 || both.failed != 0 || both.skipped != 1 {
+			t.Fatalf("skip+bench %+v", both)
+		}
+		checks := acceptanceResults(t.Context(), "", "", "", []commandRun{{
+			Command: "go test -json -bench=. .", Output: []byte(skipAndBench), Exit: 0,
+		}}, nil, "", false)
+		if len(checks) != 1 || !checks[0].AllSkipped() {
+			t.Fatalf("all-skipped counts %+v", checks)
+		}
+		if bl := compareParsed(both, both, 0, true); bl.Status != "compared" {
+			t.Fatalf("skip+bench baseline %+v", bl)
+		}
+		got := parseGoTestOutput(multi, 1)
+		if !got.ok || got.crash != "" || len(got.names) != 1 || got.names[0] != "example/b/TestFail" {
+			t.Fatalf("multi %+v", got)
+		}
+		if bl := compareParsed(got, got, 1, true); bl.Status != "compared" || len(bl.Still) != 1 || len(bl.New) != 0 {
+			t.Fatalf("multi baseline %+v", bl)
+		}
+		sig := parseGoTestOutput(passThenCrash(`{"Action":"output","Package":"example","Test":"TestTwice","Output":"SIGSEGV: segmentation violation\n"}`), 1)
+		if sig.ok || !strings.Contains(sig.crash, "SIGSEGV:") || strings.Contains(sig.crash, "unfinished") || strings.Count(sig.crash, "TestTwice") > 1 {
+			t.Fatalf("sigsegv %+v", sig)
+		}
+		timeout := parseGoTestOutput(passThenCrash(`{"Action":"output","Package":"example","Test":"TestTwice","Output":"panic: test timed out after 1s\n"}`), 1)
+		if timeout.ok || !strings.Contains(timeout.crash, "panic: test timed out after 1s") || strings.Contains(timeout.crash, "unfinished") || strings.Count(timeout.crash, "TestTwice") > 1 {
+			t.Fatalf("timeout %+v", timeout)
+		}
+		exitOut := parseGoTestOutput(passThenCrash(`{"Action":"output","Package":"example","Test":"TestTwice","Output":"=== RUN   TestTwice\n"}`), 1)
+		if exitOut.ok || exitOut.crash != "unfinished test example/TestTwice" {
+			t.Fatalf("os.Exit %+v", exitOut)
+		}
+		ordinary := parseGoTestOutput(strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"output","Package":"example","Test":"TestTwice","Output":"panic: recovered in log\n"}`,
+			`{"Action":"pass","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"run","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"output","Package":"example","Test":"TestTwice","Output":"    twice_test.go:9: ordinary\n"}`,
+			`{"Action":"fail","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n"), 1)
+		base := parseGoTestOutput(strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"output","Package":"example","Test":"TestTwice","Output":"    twice_test.go:9: ordinary\n"}`,
+			`{"Action":"fail","Package":"example","Test":"TestTwice"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n"), 1)
+		if !ordinary.ok || ordinary.crash != "" || ordinary.passed != 1 || ordinary.failed != 1 {
+			t.Fatalf("ordinary rerun %+v", ordinary)
+		}
+		if bl := compareParsed(ordinary, base, 1, true); bl.Status != "compared" || len(bl.New) != 0 || len(bl.Still) != 1 {
+			t.Fatalf("ordinary baseline %+v", bl)
+		}
+		stuck := parseGoTestOutput(strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"TestOther"}`,
+			`{"Action":"pass","Package":"example"}`,
+		}, "\n"), 0)
+		if stuck.ok || !strings.Contains(stuck.crash, "unfinished test example/TestOther") {
+			t.Fatalf("package pass must not finish a normal test %+v", stuck)
+		}
+		benchExit := parseGoTestOutput(strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"BenchmarkExit"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n"), 1)
+		if benchExit.ok || !strings.Contains(benchExit.crash, "unfinished test example/BenchmarkExit") {
+			t.Fatalf("package fail must keep an unfinished benchmark %+v", benchExit)
+		}
+	})
+
+	t.Run("go test -json", func(t *testing.T) {
+		t.Setenv("CARDEX_HOME", t.TempDir())
+		t.Setenv("GOCACHE", t.TempDir())
+		t.Setenv("GOTMPDIR", t.TempDir())
+		t.Setenv("GOMODCACHE", t.TempDir())
+		dir := t.TempDir()
+		writeModuleFile(t, dir, "go.mod", "module example\n\ngo 1.24\n")
+		writeModuleFile(t, dir, "p/p_test.go", `package p
+
+import "testing"
+
+func TestSkip(t *testing.T) { t.Skip("nope") }
+
+func BenchmarkQuiet(b *testing.B) {
+	for b.Loop() {
+		_ = 1
+	}
+}
+
+func BenchmarkLog(b *testing.B) {
+	b.Log("panic: not a crash")
+	for b.Loop() {
+		_ = 1
+	}
+}
+`)
+		writeModuleFile(t, dir, "q/q_test.go", `package q
+
+import "testing"
+
+func TestFail(t *testing.T) { t.Fatal("ordinary") }
+`)
+		writeModuleFile(t, dir, "r/r_test.go", `package r
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"time"
+)
+
+func markOnce() bool {
+	path := os.Getenv("MARKER")
+	if _, err := os.Stat(path); err != nil {
+		if err := os.WriteFile(path, []byte("1"), 0o644); err != nil {
+			panic(err)
+		}
+		return true
+	}
+	return false
+}
+
+func TestPanicThenFatal(t *testing.T) {
+	if markOnce() {
+		fmt.Println("panic: recovered in log")
+		return
+	}
+	t.Fatal("ordinary")
+}
+
+func TestPanicThenExit(t *testing.T) {
+	if markOnce() {
+		fmt.Println("panic: recovered in log")
+		return
+	}
+	os.Exit(1)
+}
+
+func TestPanicThenTimeout(t *testing.T) {
+	if markOnce() {
+		return
+	}
+	time.Sleep(5 * time.Second)
+}
+`)
+		quietOut, quietExit := runGoTestJSON(t, dir, "-count=1", "-bench=.", "-benchtime=1x", "-run=^$", "./p")
+		quiet := parseGoTestOutput(quietOut, quietExit)
+		if quietExit != 0 || !quiet.ok || quiet.crash != "" {
+			t.Fatalf("bench package exit=%d parsed=%+v", quietExit, quiet)
+		}
+		if bl := compareParsed(quiet, quiet, quietExit, true); bl.Status != "compared" {
+			t.Fatalf("bench baseline %+v", bl)
+		}
+		skipOut, skipExit := runGoTestJSON(t, dir, "-count=1", "-bench=.", "-benchtime=1x", "-run=TestSkip", "./p")
+		skip := parseGoTestOutput(skipOut, skipExit)
+		if skipExit != 0 || !skip.ok || skip.crash != "" || skip.passed != 0 || skip.skipped != 1 {
+			t.Fatalf("skip+bench exit=%d parsed=%+v", skipExit, skip)
+		}
+		checks := acceptanceResults(t.Context(), "", "", "", []commandRun{{
+			Command: "go test -json -bench=. ./p", Output: []byte(skipOut), Exit: skipExit,
+		}}, nil, "", false)
+		if len(checks) != 1 || !checks[0].AllSkipped() {
+			t.Fatalf("skip+bench counts %+v", checks)
+		}
+		if bl := compareParsed(skip, skip, skipExit, true); bl.Status != "compared" {
+			t.Fatalf("skip+bench baseline %+v", bl)
+		}
+		multiOut, multiExit := runGoTestJSON(t, dir, "-count=1", "-bench=.", "-benchtime=1x", "./p", "./q")
+		multi := parseGoTestOutput(multiOut, multiExit)
+		if multiExit == 0 || !multi.ok || multi.crash != "" || len(multi.names) != 1 || !strings.HasSuffix(multi.names[0], "/TestFail") {
+			t.Fatalf("multi exit=%d parsed=%+v", multiExit, multi)
+		}
+		if bl := compareParsed(multi, multi, multiExit, true); bl.Status != "compared" || len(bl.Still) != 1 || len(bl.New) != 0 {
+			t.Fatalf("multi baseline %+v", bl)
+		}
+
+		fatalOut, fatalExit := runCounted(t, dir, "TestPanicThenFatal", "")
+		fatal := parseGoTestOutput(fatalOut, fatalExit)
+		base := parseGoTestOutput(strings.Join([]string{
+			`{"Action":"run","Package":"example/r","Test":"TestPanicThenFatal"}`,
+			`{"Action":"output","Package":"example/r","Test":"TestPanicThenFatal","Output":"    r_test.go:1: ordinary\n"}`,
+			`{"Action":"fail","Package":"example/r","Test":"TestPanicThenFatal"}`,
+			`{"Action":"fail","Package":"example/r"}`,
+		}, "\n"), 1)
+		if fatalExit == 0 || !fatal.ok || fatal.crash != "" || fatal.passed != 1 || fatal.failed != 1 {
+			t.Fatalf("panic-then-fatal exit=%d parsed=%+v", fatalExit, fatal)
+		}
+		if bl := compareParsed(fatal, base, 1, true); bl.Status != "compared" || len(bl.New) != 0 || len(bl.Still) != 1 {
+			t.Fatalf("panic-then-fatal baseline %+v parsed=%+v", bl, fatal)
+		}
+		exitOut, exitCode := runCounted(t, dir, "TestPanicThenExit", "")
+		exited := parseGoTestOutput(exitOut, exitCode)
+		if exitCode == 0 || exited.ok || strings.Count(exited.crash, "TestPanicThenExit") != 1 || !strings.Contains(exited.crash, "unfinished test") {
+			t.Fatalf("os.Exit exit=%d parsed=%+v", exitCode, exited)
+		}
+		timeOut, timeExit := runCounted(t, dir, "TestPanicThenTimeout", "1s")
+		timed := parseGoTestOutput(timeOut, timeExit)
+		if timeExit == 0 || timed.ok || !strings.Contains(timed.crash, "panic: test timed out after") || strings.Contains(timed.crash, "unfinished") || strings.Count(timed.crash, "TestPanicThenTimeout") > 1 {
+			t.Fatalf("timeout exit=%d parsed=%+v", timeExit, timed)
+		}
+		if runtime.GOOS != "windows" {
+			writeModuleFile(t, dir, "k/k_test.go", `package k
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+	"testing"
+)
+
+func TestPanicThenKill(t *testing.T) {
+	path := os.Getenv("MARKER")
+	if _, err := os.Stat(path); err != nil {
+		fmt.Println("panic: recovered in log")
+		if err := os.WriteFile(path, []byte("1"), 0o644); err != nil {
+			panic(err)
+		}
+		return
+	}
+	_ = syscall.Kill(os.Getpid(), syscall.SIGSEGV)
+	select {}
+}
+`)
+			killOut, killExit := runCounted(t, dir, "TestPanicThenKill", "")
+			killed := parseGoTestOutput(killOut, killExit)
+			if killExit == 0 || killed.ok || !strings.Contains(killed.crash, "SIGSEGV:") || strings.Contains(killed.crash, "unfinished") || strings.Contains(killed.crash, "recovered in log") || strings.Count(killed.crash, "TestPanicThenKill") > 1 {
+				t.Fatalf("sigsegv exit=%d parsed=%+v", killExit, killed)
+			}
+		}
+	})
+}
+
+func runCounted(t *testing.T, dir, testName, timeout string) (string, int) {
+	t.Helper()
+	marker := filepath.Join(t.TempDir(), "marker")
+	t.Setenv("MARKER", marker)
+	args := []string{"-count=2", "-run", testName}
+	if timeout != "" {
+		args = append(args, "-timeout", timeout)
+	}
+	pkg := "./r"
+	if testName == "TestPanicThenKill" {
+		pkg = "./k"
+	}
+	args = append(args, pkg)
+	return runGoTestJSON(t, dir, args...)
+}
+
+func runGoTestJSON(t *testing.T, dir string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", append([]string{"test", "-json"}, args...)...)
+	cmd.Dir = dir
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	if err == nil {
+		return buf.String(), 0
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("go test %v: %v\n%s", args, err, buf.String())
+	}
+	return buf.String(), exitErr.ExitCode()
+}
+
+func writeModuleFile(t *testing.T, dir, name, body string) {
+	t.Helper()
+	path := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

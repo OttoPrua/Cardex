@@ -985,6 +985,30 @@ type commandClass struct {
 	mayRunTests bool
 }
 
+// AcceptanceCommand is the timing evidence from one executed summary entry.
+// A nil duration distinguishes absent evidence from a measured zero.
+type AcceptanceCommand struct {
+	Command    string `json:"command"`
+	DurationMS *int64 `json:"duration_ms"`
+}
+
+// AcceptanceDurations returns the recorded total and the independently
+// timed test subset. Never prorate a mixed command or assume an empty test set
+// measures zero executor testing.
+func AcceptanceDurations(commands []AcceptanceCommand) (total, tests *int64) {
+	var all, test tokenSum
+	for _, cmd := range commands {
+		all.observe(cmd.DurationMS)
+		cls := classifyCommandString(cmd.Command, 0)
+		if cls.category == catTest && !cls.mayRunTests {
+			test.observe(cmd.DurationMS)
+		}
+	}
+	total, _ = all.values()
+	tests, _ = test.values()
+	return total, tests
+}
+
 const maxShellUnwrapDepth = 6
 
 func commandCategory(cmd string) string {

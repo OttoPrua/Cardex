@@ -33,6 +33,9 @@ type TaskUsage struct {
 	KnownTestSeconds       *float64 `json:"known_test_seconds,omitempty"`
 	TestCoverage           Coverage `json:"test_coverage"`
 
+	// Only Total has a manager rollup. Objective reads cannot be apportioned to roots.
+	Manager *ManagerAttribution `json:"manager,omitempty"`
+
 	fields      fieldSet
 	acceptance  durationSum
 	test        durationSum
@@ -43,9 +46,10 @@ type TaskUsage struct {
 // TaskReport contains only completed original tasks. Total is their aggregate;
 // shared design/research and unattributed costs are not copied onto them.
 type TaskReport struct {
-	CompletedTasks int         `json:"completed_tasks"`
-	Tasks          []TaskUsage `json:"tasks"`
-	Total          TaskUsage   `json:"total"`
+	CompletedTasks     int                           `json:"completed_tasks"`
+	Tasks              []TaskUsage                   `json:"tasks"`
+	Total              TaskUsage                     `json:"total"`
+	ManagerByObjective map[string]ManagerAttribution `json:"manager_by_objective,omitempty"`
 }
 
 // SummarizeTasks builds an operator report from the same deduplicated lineage
@@ -83,7 +87,42 @@ func SummarizeTasks(g Graph) TaskReport {
 		out.CompletedTasks++
 		out.Total.add(task)
 	}
+	if len(g.Managers) > 0 && out.CompletedTasks > 0 {
+		out.addManagers(g.Managers)
+	}
 	return out
+}
+
+func (r *TaskReport) addManagers(managers map[string]ManagerAttribution) {
+	completed := make(map[string]int)
+	for _, task := range r.Tasks {
+		completed[task.ObjectiveID]++
+	}
+	r.ManagerByObjective = make(map[string]ManagerAttribution, len(completed))
+	var reads, polls, wakes tokenSum
+	for id, count := range completed {
+		m := managers[id]
+		m.Coverage = CoveragePartial
+		m.PollsPerCompletedTask = pollsPerTask(m.PollCalls, count)
+		r.ManagerByObjective[id] = m
+		reads.observe(m.ReadCalls)
+		polls.observe(m.PollCalls)
+		wakes.observe(m.WakeCount)
+	}
+	m := &ManagerAttribution{Coverage: CoveragePartial}
+	m.ReadCalls, _ = reads.values()
+	m.PollCalls, _ = polls.values()
+	m.WakeCount, _ = wakes.values()
+	m.PollsPerCompletedTask = pollsPerTask(m.PollCalls, r.CompletedTasks)
+	r.Total.Manager = m
+}
+
+func pollsPerTask(polls *int64, completed int) *float64 {
+	if polls == nil || completed == 0 {
+		return nil
+	}
+	n := float64(*polls) / float64(completed)
+	return &n
 }
 
 func coverage(known, total int) Coverage {
@@ -104,6 +143,17 @@ func nonCacheOf(a AttemptView) *int64 {
 }
 
 func testDuration(a AttemptView) *int64 {
+	// Keep measured executor tests authoritative. A missing stream or a
+	// stream with no tests can still have separately timed acceptance tests.
+	// The sources have no shared command IDs, so never sum both.
+	ms := toolTestDuration(a)
+	if (ms == nil || *ms == 0) && a.acceptanceTestMS != nil {
+		return a.acceptanceTestMS
+	}
+	return ms
+}
+
+func toolTestDuration(a AttemptView) *int64 {
 	if a.Tools == nil || a.Tools.Coverage == CoverageUnknown || a.Tools.interrupted || a.Tools.streamUnclosed || a.Tools.mayHaveUncountedTests {
 		return nil
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/runner"
+	"github.com/OttoPrua/Cardex/internal/stallwake"
 	"github.com/OttoPrua/Cardex/internal/store"
 	usagepkg "github.com/OttoPrua/Cardex/internal/usage"
 )
@@ -107,6 +108,127 @@ func TestUsageReportCompletedChainAndReadOnly(t *testing.T) {
 	if code != 0 || stderr != "" || !strings.Contains(text, "completed_tasks=1") || !strings.Contains(text, "non_cache_coverage=100% (4/4)") {
 		t.Fatalf("text report: %d %s\n%s", code, stderr, text)
 	}
+}
+
+func TestUsageReportManagerAttribution(t *testing.T) {
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	for _, id := range []string{"o1", "o2"} {
+		mustHome(t, home, "objective", "add", "--id", id, "--project", "p1", "--title", "cost")
+	}
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	for id, objective := range map[string]string{"a": "o1", "b": "o1", "c": "o2"} {
+		card := model.Card{ID: id, Objective: objective, Kind: model.KindDev, Status: model.CardMerged}
+		if err := db.CreateCard(ctx, &card); err != nil {
+			t.Fatal(err)
+		}
+		createUsageReportAttempt(t, ctx, db, model.Attempt{ID: id + "-run", Card: id, Outcome: model.OutcomePassed, StartedAt: start}, knownUsageReceipt(10, 1))
+	}
+	createUsageReportAttempt(t, ctx, db, model.Attempt{ID: "a-retry", Card: "a", Index: 1, Outcome: model.OutcomePassed, StartedAt: start}, knownUsageReceipt(10, 1))
+	mustHome(t, home, "wait", "a", "--until", "merged", "--timeout", "1s", "--origin", "file:private-manager")
+	for _, command := range []string{"card-list", "card-list", "objective-show"} {
+		if err := db.AddReads(ctx, "file:other-manager", command, []string{"a", "b", "c"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.CreateQuestion(ctx, &model.Question{
+		ID: "q1", Objective: "o1", Kind: model.QuestionCustom,
+		Deliveries: []model.Delivery{
+			{At: start, Adapter: "sched", Destination: "private-manager"},
+			{At: start, Adapter: "file", StallEpisode: "marker"},
+			{At: end, Adapter: "notify"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	event := func(entity, kind string, data any, at time.Time) {
+		t.Helper()
+		body, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{Entity: entity, Type: kind, Data: body, TS: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event("notice:n", "notice_due", map[string]string{"objective": "o2", "episode": "one"}, start)
+	event("notice:n", "notice_delivered", map[string]string{"episode": "one"}, end)
+	event("notice:n", "notice_due", map[string]string{"objective": "o2", "episode": "two"}, end)
+	pins := []string{strings.Repeat("a", 64)}
+	notice := model.StallNotice{Objective: "o1", Node: "n", Question: "stall", Episode: "ep", Destinations: pins}
+	queued := start.Add(-time.Hour)
+	batch := stallwake.Batch{Objective: "o1", Destinations: pins, Items: []stallwake.Item{{StallNotice: notice, At: queued}}}
+	batch.ID = stallwake.BatchID(batch)
+	event(model.StallNoticeEntity, model.EventStallNotice, notice, queued)
+	event(model.StallNoticeEntity, stallwake.EventBatched, batch, queued)
+	event(model.StallNoticeEntity, stallwake.EventDelivered, batch.ID, start)
+	event(model.StallNoticeEntity, stallwake.EventDelivered, batch.ID, end)
+	digest := store.LifecycleDigestBatch{Objective: "o2", Group: "merged", Pin: pins[0], Members: []int64{10, 11}}
+	if err := db.ClaimLifecycleDigestBatch(ctx, &digest, end); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishLifecycleDigestBatch(ctx, digest, store.LifecycleDelivered, start); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotHome(t, home)
+	read := func(flags ...string) usagepkg.TaskReport {
+		t.Helper()
+		code, raw, stderr := callCLI(t, append([]string{"--home", home, "--json", "usage", "report"}, flags...))
+		if code != 0 || stderr != "" || strings.Contains(raw, "private-manager") {
+			t.Fatalf("manager output: %d %s", code, stderr)
+		}
+		var wire struct {
+			Total struct{ Manager map[string]json.RawMessage }
+		}
+		if err := json.Unmarshal([]byte(raw), &wire); err != nil || string(wire.Total.Manager["uncached_input"]) != "null" {
+			t.Fatalf("manager tokens must be explicitly null: %v %s", err, wire.Total.Manager["uncached_input"])
+		}
+		var report usagepkg.TaskReport
+		if err := json.Unmarshal([]byte(raw), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	all := read()
+	if len(all.ManagerByObjective) != 2 || all.Total.Manager == nil || all.Tasks[0].Manager != nil {
+		t.Fatalf("manager scope: %+v", all)
+	}
+	o1, o2 := all.ManagerByObjective["o1"], all.ManagerByObjective["o2"]
+	requireUsageInt(t, "o1 reads", o1.ReadCalls, 7)
+	requireUsageInt(t, "o1 polls", o1.PollCalls, 1)
+	requireUsageInt(t, "o1 notifications", o1.WakeCount, 3)
+	requireUsageInt(t, "o2 reads", o2.ReadCalls, 3)
+	requireUsageInt(t, "o2 notifications", o2.WakeCount, 2)
+	total := all.Total.Manager
+	requireUsageInt(t, "total reads", total.ReadCalls, 10)
+	requireUsageInt(t, "total notifications", total.WakeCount, 5)
+	if total.UncachedInput != nil || total.ManagerTurns != nil || total.Coverage != usagepkg.CoveragePartial ||
+		o1.PollsPerCompletedTask == nil || *o1.PollsPerCompletedTask != 0.5 ||
+		total.PollsPerCompletedTask == nil || *total.PollsPerCompletedTask != 1.0/3 {
+		t.Fatalf("manager totals: %+v %+v", total, o1)
+	}
+	single := read("--objective", "o1")
+	if len(single.ManagerByObjective) != 1 || single.Total.Manager == nil {
+		t.Fatalf("objective filter: %+v", single)
+	}
+	requireUsageInt(t, "filtered reads", single.Total.Manager.ReadCalls, 7)
+	window := read("--since", start.Format(time.RFC3339), "--until", end.Format(time.RFC3339)).Total.Manager
+	if window == nil || window.ReadCalls != nil || window.PollCalls != nil || window.PollsPerCompletedTask != nil {
+		t.Fatalf("window included undated reads: %+v", window)
+	}
+	requireUsageInt(t, "timestamped notifications", window.WakeCount, 3)
+	code, out, stderr := callCLI(t, []string{"--home", home, "usage", "report", "--objective", "o1"})
+	if code != 0 || stderr != "" || !strings.Contains(out, "manager\tobjective=o1\tread_calls=7\tpoll_calls=1\tpolls_per_completed_task=0.5\twake_count=3\tuncached_input=unknown") {
+		t.Fatalf("text: %d %s %s", code, stderr, out)
+	}
+	assertHomeUnchanged(t, before, snapshotHome(t, home))
 }
 
 func TestUsageReportReviewBindingSources(t *testing.T) {
@@ -224,7 +346,69 @@ func TestUsageReportPartialUnknownStaysUnknown(t *testing.T) {
 	}
 }
 
+func TestUsageReportAcceptanceFallback(t *testing.T) {
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	for i, tc := range []struct {
+		id     string
+		engine runner.Runner
+		raw    string
+		runs   []harvest.AcceptanceResult
+	}{
+		{"no-output", runner.Codex{}, `{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":9}}`,
+			[]harvest.AcceptanceResult{{Command: "go vet ./...", DurationMS: 500}, {Command: "go test ./...", DurationMS: 1250}, {Command: "pytest -q", Exit: 1, DurationMS: 750}}},
+		{"no-tool-tests", runner.Claude{}, `{"type":"result","usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":25}}`,
+			[]harvest.AcceptanceResult{{Command: "npx vitest run", DurationMS: 1500}}},
+	} {
+		a := model.Attempt{ID: tc.id, Card: card.ID, Index: i, Outcome: model.OutcomePassed, StartedAt: start.Add(time.Duration(i) * time.Hour)}
+		raw := []byte(tc.raw)
+		receipt := runner.DescribeUsage(tc.engine, raw, tc.engine.ParseUsage(raw))
+		if runner.NonCacheFromReceipt(receipt) != nil {
+			t.Fatal("reporting changed strict settlement")
+		}
+		createUsageReportAttempt(t, ctx, db, a, receipt)
+		writeUsageReportSummaryResults(t, home, a, tc.runs)
+		if i == 1 {
+			path := filepath.Join(filepath.Dir(harvest.SummaryPath(home, a)), "output.log")
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("usage report: %d %s", code, stderr)
+	}
+	var report usagepkg.TaskReport
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	requireUsageInt(t, "reported non-cache", report.Total.NonCacheTokens, 245)
+	requireUsageSeconds(t, "all acceptance", report.Total.AcceptanceSeconds, 4)
+	requireUsageSeconds(t, "test subset", report.Total.TestSeconds, 3.5)
+	requireUsageSeconds(t, "known test subset", report.Tasks[0].KnownTestSeconds, 3.5)
+	if report.Total.TestCoverage.KnownAttempts != 2 || report.Total.NonCacheCoverage.KnownAttempts != 2 {
+		t.Fatalf("incomplete coverage: %+v", report.Total)
+	}
+}
+
 func TestUsageReportAcceptanceSummarySemantics(t *testing.T) {
+	recordedAcceptanceDuration := func(home string, attempt model.Attempt, card model.Card) *int64 {
+		total, _ := recordedAcceptanceDurations(home, attempt, card)
+		return total
+	}
 	home := usageReportTestHome(t)
 	attempt := model.Attempt{ID: "review-attempt", Card: "review"}
 	writeUsageReportSummaryResults(t, home, attempt, []harvest.AcceptanceResult{})

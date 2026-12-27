@@ -24,7 +24,11 @@ func ReceiptFromUsage(r UsageReceipt) usage.Receipt {
 	}
 }
 
-// NonCacheFromReceipt returns a verified non-cache count, or nil when unknown.
+// NonCacheFromReceipt is the strict settlement and card usage path. Reporting
+// conventions for optional buckets do not certify them for budget settlement.
 func NonCacheFromReceipt(r UsageReceipt) *int64 {
+	if r.CacheWrite != nil || r.Reasoning != nil {
+		return nil
+	}
 	return usage.NonCacheTokens(ReceiptFromUsage(r))
 }

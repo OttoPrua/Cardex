@@ -150,8 +150,8 @@ func TestTaskReportNonCacheRequiresVerifiedTerminalReceipt(t *testing.T) {
 		name   string
 		mutate func(*Receipt)
 	}{
-		{name: "cache write", mutate: func(r *Receipt) { r.CacheWrite = n(0) }},
-		{name: "reasoning", mutate: func(r *Receipt) { r.Reasoning = n(0) }},
+		{name: "missing cache read", mutate: func(r *Receipt) { r.InputSemantics = SemanticsIncludesCacheRead }},
+		{name: "reasoning exceeds output", mutate: func(r *Receipt) { r.Reasoning = n(2) }},
 		{name: "non-terminal", mutate: func(r *Receipt) { r.Terminal = false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,6 +189,25 @@ func TestTaskReportExcludesStrictAndSyntheticEvidence(t *testing.T) {
 	requireSeconds(t, "ordinary test", task.TestSeconds, 1)
 	requireCoverage(t, "ordinary tokens", task.TokenCoverage, 1, 1, 100)
 	requireCoverage(t, "ordinary tests", task.TestCoverage, 1, 1, 100)
+}
+
+func TestUsageAcceptanceTestEvidence(t *testing.T) {
+	for name, cmds := range map[string][]AcceptanceCommand{
+		"non-tests": {{"go test -c", n(500)}, {"pytest --collect-only", n(500)}, {"go build ./...", n(500)}},
+		"mixed":     {{"go build ./... && go test ./...", n(1000)}},
+		"opaque":    {{"./run_tests.sh", n(1000)}},
+		"missing":   {{"go test ./...", n(500)}, {"pytest", nil}},
+		"negative":  {{"go test ./...", n(-1)}},
+		"overflow":  {{"go test ./...", n(math.MaxInt64)}, {"pytest", n(1)}},
+	} {
+		if _, tests := AcceptanceDurations(cmds); tests != nil {
+			t.Errorf("%s reported %d ms", name, *tests)
+		}
+	}
+	total, tests := AcceptanceDurations([]AcceptanceCommand{{"go vet ./...", nil}, {"env CI=1 go test ./...", n(0)}})
+	if total != nil || tests == nil || *tests != 0 {
+		t.Fatalf("independent zero test: total=%v tests=%v", total, tests)
+	}
 }
 
 func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T) {

@@ -348,6 +348,7 @@ type resolved struct {
 	totalTokens          *int64
 	nonCacheTokens       *int64
 	acceptanceDurationMS *int64
+	acceptanceTestMS     *int64
 }
 
 func resolveAttempt(a Attempt) resolved {
@@ -357,6 +358,7 @@ func resolveAttempt(a Attempt) resolved {
 		Index:                a.Index,
 		Quality:              QualityUnknown,
 		acceptanceDurationMS: cloneIntPtr(a.AcceptanceDurationMS),
+		acceptanceTestMS:     cloneIntPtr(a.AcceptanceTestMS),
 	}
 	combined := combineReadings(readingsOf(a))
 	receipt := combined.receipt
@@ -471,10 +473,12 @@ func clearTrusted(item *resolved) {
 	item.totalTokens = nil
 	item.nonCacheTokens = nil
 	item.acceptanceDurationMS = nil
+	item.acceptanceTestMS = nil
 }
 
 func attemptEqual(a, b Attempt) bool {
-	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) || !intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) || !reviewPinEqual(a.ReviewPin, b.ReviewPin) {
+	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) ||
+		!intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) || !intEqual(a.AcceptanceTestMS, b.AcceptanceTestMS) || !reviewPinEqual(a.ReviewPin, b.ReviewPin) {
 		return false
 	}
 	if !legacyEqual(a.Legacy, b.Legacy) {
@@ -599,6 +603,12 @@ func sumNonCache(in []Reading) *int64 {
 	}
 	var total int64
 	for _, reading := range in {
+		// A bucket reported in only some increments is incomplete, even
+		// when its observed values are all zero.
+		if (reading.Receipt.CacheWrite == nil) != (in[0].Receipt.CacheWrite == nil) ||
+			(reading.Receipt.Reasoning == nil) != (in[0].Receipt.Reasoning == nil) {
+			return nil
+		}
 		part := NonCacheTokens(reading.Receipt)
 		if part == nil || *part < 0 || *part > math.MaxInt64-total {
 			return nil
@@ -1295,6 +1305,7 @@ func views(items []resolved) []AttemptView {
 			totalTokens:          cloneIntPtr(item.totalTokens),
 			nonCacheTokens:       cloneIntPtr(item.nonCacheTokens),
 			acceptanceDurationMS: cloneIntPtr(item.acceptanceDurationMS),
+			acceptanceTestMS:     cloneIntPtr(item.acceptanceTestMS),
 		}
 		out = append(out, view)
 	}

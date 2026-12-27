@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/runner"
+	"github.com/OttoPrua/Cardex/internal/stallwake"
 	"github.com/OttoPrua/Cardex/internal/store"
 	usagepkg "github.com/OttoPrua/Cardex/internal/usage"
 )
@@ -231,7 +234,7 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		}
 	}
 	for _, attempt := range attempts {
-		if (objective != "" && !includedAttempts[attempt.ID]) || !included[attempt.Card] || !usageAttemptInRange(attempt.StartedAt, since, until) {
+		if (objective != "" && !includedAttempts[attempt.ID]) || !included[attempt.Card] || !usageInRange(attempt.StartedAt, since, until) {
 			continue
 		}
 		events, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
@@ -240,11 +243,11 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		}
 		item := usagepkg.Attempt{
 			ID: attempt.ID, CardID: attempt.Card, Index: attempt.Index, Outcome: string(attempt.Outcome),
-			Legacy:               &usagepkg.LegacyUsage{Tokens: attempt.Usage.Tokens, Source: attempt.Usage.Source, Confidence: attempt.Usage.Confidence},
-			AcceptanceDurationMS: recordedAcceptanceDuration(home, attempt, cardsByID[attempt.Card]),
-			ToolStream:           string(readUsageAttemptFile(home, attempt, "output.log")),
-			ReviewPin:            attemptPins[attempt.ID].toUsagePin(),
+			Legacy:     &usagepkg.LegacyUsage{Tokens: attempt.Usage.Tokens, Source: attempt.Usage.Source, Confidence: attempt.Usage.Confidence},
+			ToolStream: string(readUsageAttemptFile(home, attempt, "output.log")),
+			ReviewPin:  attemptPins[attempt.ID].toUsagePin(),
 		}
+		item.AcceptanceDurationMS, item.AcceptanceTestMS = recordedAcceptanceDurations(home, attempt, cardsByID[attempt.Card])
 		if attempt.StrictComparison() {
 			item.Evidence = usagepkg.EvidenceStrict
 		}
@@ -255,7 +258,162 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 		}
 		graph.Attempts = append(graph.Attempts, item)
 	}
-	return graph, nil
+	graph.Managers, err = loadUsageManagers(ctx, db, cardsByID, objective, since, until)
+	return graph, err
+}
+
+func loadUsageManagers(ctx context.Context, db *store.Store, cards map[string]model.Card, objective string, since, until *time.Time) (map[string]usagepkg.ManagerAttribution, error) {
+	wakes, err := usageWakeCounts(ctx, db, objective, since, until)
+	if err != nil {
+		return nil, err
+	}
+	managers := map[string]usagepkg.ManagerAttribution{}
+	allTime := since == nil && until == nil
+	for _, c := range cards {
+		if _, ok := managers[c.Objective]; ok || (objective != "" && c.Objective != objective) {
+			continue
+		}
+		count := wakes[c.Objective]
+		m := usagepkg.ManagerAttribution{WakeCount: &count}
+		if allTime {
+			m.ReadCalls, m.PollCalls = new(int64), new(int64)
+		}
+		managers[c.Objective] = m
+	}
+	// mgmt_reads has no timestamps. A multi-card command increments each
+	// card once, irrespective of how many attempts or timer ticks it had.
+	if allTime {
+		reads, err := db.ListReads(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		for _, read := range reads {
+			id := cards[read.CardID].Objective
+			m, ok := managers[id]
+			if !ok || read.Origin == "" {
+				continue
+			}
+			m.ReadCalls = addUsageCount(m.ReadCalls, read.Count)
+			if read.Command == "wait" {
+				m.PollCalls = addUsageCount(m.PollCalls, read.Count)
+			}
+			managers[id] = m
+		}
+	}
+	return managers, nil
+}
+
+func addUsageCount(sum *int64, n int) *int64 {
+	if sum == nil || n < 0 || int64(n) > math.MaxInt64-*sum {
+		return nil
+	}
+	*sum += int64(n)
+	return sum
+}
+
+func usageWakeCounts(ctx context.Context, db *store.Store, objective string, since, until *time.Time) (map[string]int64, error) {
+	counts := map[string]int64{}
+	questions, err := db.ListQuestions(ctx, objective)
+	if err != nil {
+		return nil, err
+	}
+	for _, q := range questions {
+		for _, d := range q.Deliveries {
+			// The loop writes file markers before delivery. Count the actual
+			// notice receipt below, never a provenance marker or a queued wake.
+			if d.Adapter != "" && d.Adapter != "file" && d.StallEpisode == "" && !d.UrgentBreaker && usageInRange(d.At, since, until) {
+				counts[q.Objective]++
+			}
+		}
+	}
+	window := since != nil || until != nil
+	types := []string{"notice_due", "notice_delivered"}
+	if window {
+		types = append(types, "lifecycle_hop_delivered")
+	}
+	events, err := db.ListEventsByTypes(ctx, types...)
+	if err != nil {
+		return nil, err
+	}
+	type noticeKey struct{ entity, episode string }
+	notices := map[noticeKey]string{}
+	delivered := map[noticeKey]time.Time{}
+	lifecycle := map[int64]time.Time{}
+	for _, e := range events {
+		var data struct{ Objective, Episode, Hop string }
+		if json.Unmarshal(e.Data, &data) != nil {
+			continue
+		}
+		if e.Type == "lifecycle_hop_delivered" {
+			id, err := strconv.ParseInt(strings.TrimPrefix(e.Entity, "lifecycle:"), 10, 64)
+			if err == nil && data.Hop != "" && lifecycle[id].IsZero() {
+				lifecycle[id] = e.TS
+			}
+			continue
+		}
+		if !strings.HasPrefix(e.Entity, "notice:") {
+			continue
+		}
+		key := noticeKey{e.Entity, data.Episode}
+		if e.Type == "notice_due" {
+			notices[key] = data.Objective
+		} else if _, seen := delivered[key]; !seen {
+			delivered[key] = e.TS
+		}
+	}
+	for key, id := range notices {
+		if at, ok := delivered[key]; ok && usageInRange(at, since, until) {
+			counts[id]++
+		}
+	}
+	if window {
+		// Delivered digests record their own completion time instead of a hop.
+		batches, err := db.LifecycleDigestBatches(ctx, objective, time.Time{})
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range batches {
+			if b.Done == store.LifecycleDelivered {
+				lifecycle[b.ID] = b.At
+			}
+		}
+	}
+	rows, err := db.ListLifecycle(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		// Digest sources can be retired without a send. Only the delivered
+		// batch counts. The outbox itself has no ordinary delivery timestamp.
+		var payload store.LifecyclePayload
+		if row.Done != store.LifecycleDelivered || json.Unmarshal([]byte(row.Payload), &payload) != nil || payload.Digest != nil {
+			continue
+		}
+		if usageInRange(lifecycle[row.ID], since, until) {
+			counts[row.Objective]++
+		}
+	}
+	stalls, err := db.ListEvents(ctx, model.StallNoticeEntity)
+	if err != nil {
+		return nil, err
+	}
+	// Settled also includes obsolete batches. Match only explicit deliveries
+	// to validated manifests, once per batch even across retries.
+	index, _ := stallwake.Parse(stalls)
+	batches := map[string]string{}
+	for _, b := range index.Batches {
+		batches[b.ID] = b.Objective
+	}
+	for _, e := range stalls {
+		var id string
+		if e.Type == stallwake.EventDelivered && json.Unmarshal(e.Data, &id) == nil && batches[id] != "" {
+			if usageInRange(e.TS, since, until) {
+				counts[batches[id]]++
+			}
+			delete(batches, id)
+		}
+	}
+	return counts, nil
 }
 
 func usageIncludedCards(cardsByID map[string]model.Card, binds []usagepkg.ReviewBind, attempts []model.Attempt, attemptPins map[string]*usageReviewPin, objective string) (map[string]bool, map[string]bool) {
@@ -374,7 +532,7 @@ func uniqueUsageStrings(in []string) []string {
 	return out
 }
 
-func usageAttemptInRange(at time.Time, since, until *time.Time) bool {
+func usageInRange(at time.Time, since, until *time.Time) bool {
 	if since == nil && until == nil {
 		return true
 	}
@@ -466,9 +624,9 @@ func readUsageAttemptFile(home string, attempt model.Attempt, name string) []byt
 	return body
 }
 
-func recordedAcceptanceDuration(home string, attempt model.Attempt, card model.Card) *int64 {
+func recordedAcceptanceDurations(home string, attempt model.Attempt, card model.Card) (*int64, *int64) {
 	if !cardSafeID(attempt.ID) {
-		return nil
+		return nil, nil
 	}
 	path := harvest.SummaryPath(home, attempt)
 	body, err := os.ReadFile(path)
@@ -476,31 +634,23 @@ func recordedAcceptanceDuration(home string, attempt model.Attempt, card model.C
 		body, err = os.ReadFile(filepath.Join(home, "attempts", attempt.ID, "summary.json"))
 	}
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var summary struct {
-		Acceptance *[]struct {
-			DurationMS *int64 `json:"duration_ms"`
-		} `json:"acceptance"`
+		AttemptID  string                       `json:"attempt_id"`
+		Acceptance []usagepkg.AcceptanceCommand `json:"acceptance"`
 	}
-	if json.Unmarshal(body, &summary) != nil || summary.Acceptance == nil {
-		return nil
+	if json.Unmarshal(body, &summary) != nil || summary.Acceptance == nil ||
+		(summary.AttemptID != "" && summary.AttemptID != attempt.ID) {
+		return nil, nil
 	}
-	results := *summary.Acceptance
-	if len(results) == 0 {
+	if len(summary.Acceptance) == 0 {
 		if !hasUsageAcceptanceCommands(card.Acceptance) {
-			return new(int64)
+			return new(int64), nil
 		}
-		return nil
+		return nil, nil
 	}
-	var total int64
-	for _, result := range results {
-		if result.DurationMS == nil || *result.DurationMS < 0 || *result.DurationMS > math.MaxInt64-total {
-			return nil
-		}
-		total += *result.DurationMS
-	}
-	return &total
+	return usagepkg.AcceptanceDurations(summary.Acceptance)
 }
 
 func hasUsageAcceptanceCommands(commands []string) bool {
@@ -534,9 +684,21 @@ func usageReportReadMessage(err error) string {
 
 func writeUsageReport(stdout io.Writer, report usagepkg.TaskReport) {
 	writeUsageTask(stdout, "total", report.Total, report.CompletedTasks)
+	if report.Total.Manager != nil {
+		writeUsageManager(stdout, "-", *report.Total.Manager)
+	}
+	for _, id := range slices.Sorted(maps.Keys(report.ManagerByObjective)) {
+		writeUsageManager(stdout, id, report.ManagerByObjective[id])
+	}
 	for _, task := range report.Tasks {
 		writeUsageTask(stdout, "task", task, 0)
 	}
+}
+
+func writeUsageManager(stdout io.Writer, id string, m usagepkg.ManagerAttribution) {
+	fmt.Fprintf(stdout, "manager\tobjective=%s\tread_calls=%s\tpoll_calls=%s\tpolls_per_completed_task=%s\twake_count=%s\tuncached_input=%s\tcoverage=%s\n",
+		id, formatUsageInt(m.ReadCalls), formatUsageInt(m.PollCalls), formatUsageFloat(m.PollsPerCompletedTask),
+		formatUsageInt(m.WakeCount), formatUsageInt(m.UncachedInput), m.Coverage)
 }
 
 func writeUsageTask(stdout io.Writer, label string, task usagepkg.TaskUsage, completed int) {
@@ -557,8 +719,9 @@ func writeUsageTask(stdout io.Writer, label string, task usagepkg.TaskUsage, com
 	line += fmt.Sprintf("\tnon_cache=%s\tknown_non_cache=%s\tnon_cache_coverage=%s",
 		formatUsageInt(task.NonCacheTokens), formatUsageInt(task.KnownNonCacheTokens), formatUsageCoverage(task.NonCacheCoverage))
 	line += fmt.Sprintf("\tacceptance_seconds=%s\tknown_acceptance_seconds=%s\ttest_seconds=%s\tknown_test_seconds=%s",
-		formatUsageSeconds(task.AcceptanceSeconds), formatUsageSeconds(task.KnownAcceptanceSeconds),
-		formatUsageSeconds(task.TestSeconds), formatUsageSeconds(task.KnownTestSeconds))
+		formatUsageFloat(task.AcceptanceSeconds), formatUsageFloat(task.KnownAcceptanceSeconds),
+		formatUsageFloat(task.TestSeconds), formatUsageFloat(task.KnownTestSeconds))
+	line += "\ttest_coverage=" + formatUsageCoverage(task.TestCoverage)
 	fmt.Fprintln(stdout, line)
 }
 
@@ -577,7 +740,7 @@ func formatUsageInt(v *int64) string {
 	return strconv.FormatInt(*v, 10)
 }
 
-func formatUsageSeconds(v *float64) string {
+func formatUsageFloat(v *float64) string {
 	if v == nil {
 		return "unknown"
 	}

@@ -187,8 +187,10 @@ func (c Config) BudgetFor(kind model.CardKind) model.Budget {
 	return model.Budget{SoftTokens: defaultDesignSoft, HardTokens: defaultDesignHard}
 }
 
-// A nil map distinguishes a missing file from an existing JSON object so
-// first activation can publish without replacing a concurrent creation.
+// A nil map means config.json is absent, so the first activation can publish
+// with os.Link instead of replacing a file created concurrently. An empty map
+// is an empty or whitespace-only file: it loads as defaults, and writers must
+// leave those bytes untouched.
 func readConfigTop(home string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(filepath.Join(home, "config.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -196,6 +198,9 @@ func readConfigTop(home string) (map[string]json.RawMessage, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("config.json unreadable: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return map[string]json.RawMessage{}, nil
 	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil || top == nil {

@@ -3,6 +3,10 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -10,9 +14,47 @@ import (
 )
 
 // LockConfig serializes config.json and workflow writers across processes.
-// The lock file stays in place because OpenFile denies delete sharing.
+// A named mutex keeps the lock out of home, so a failed apply cannot leave
+// .config.lock behind. The name is Local\cardex-config-lock- plus the first
+// 32 hex characters of sha256(filepath.Clean(absHome)).
 func LockConfig(home string) (func(), error) {
-	return lockExclusive(filepath.Join(home, ".config.lock"))
+	if _, err := os.Stat(home); err != nil {
+		return nil, err
+	}
+	abs, err := filepath.Abs(home)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
+	name := `Local\cardex-config-lock-` + hex.EncodeToString(sum[:])[:32]
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateMutex(nil, false, namePtr)
+	if handle == 0 {
+		if err == nil {
+			err = fmt.Errorf("config lock mutex was not created")
+		}
+		return nil, err
+	}
+	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	status, err := windows.WaitForSingleObject(handle, windows.INFINITE)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	if status != windows.WAIT_OBJECT_0 && status != windows.WAIT_ABANDONED {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("config lock wait status %d", status)
+	}
+	return func() {
+		_ = windows.ReleaseMutex(handle)
+		_ = windows.CloseHandle(handle)
+	}, nil
 }
 
 func lockExclusive(path string) (func(), error) {

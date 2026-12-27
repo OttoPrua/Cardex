@@ -2,6 +2,8 @@ package store
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -47,5 +49,22 @@ func TestLockConfigConcurrentWriters(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+	files, err := os.ReadDir(home)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("LockConfig left files in home: %v %v", files, err)
+	}
+}
+
+func TestLockConfigMissingHome(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
+	_, err := LockConfig(home)
+	if !os.IsNotExist(err) {
+		t.Fatalf("LockConfig err=%v, want not exist", err)
+	}
+	if _, statErr := os.Stat(home); !os.IsNotExist(statErr) {
+		t.Fatalf("LockConfig created home: %v", statErr)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -110,13 +111,14 @@ func (c Config) EffectiveProfile(ctx context.Context, db *store.Store, objective
 // SetActiveProfile validates and patches the same config snapshot. Only an
 // explicit set/clear writes the file, never expiry or profile resolution.
 func SetActiveProfile(home, name string) error {
-	if name == "" {
-		if _, err := os.Stat(home); os.IsNotExist(err) {
-			return nil
-		}
-	}
 	unlock, err := store.LockConfig(home)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if name == "" {
+				return nil
+			}
+			return fmt.Errorf("unknown dispatch profile %q", name)
+		}
 		return err
 	}
 	defer unlock()
@@ -160,6 +162,17 @@ func patchActiveProfile(home, name string, top map[string]json.RawMessage, befor
 			return err
 		}
 		top["active_profile"] = active
+	}
+	// An existing empty or whitespace-only file is not a JSON object. Leave
+	// its bytes in place instead of publishing over them.
+	if replace {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return fmt.Errorf("config.json unparsable")
+		}
 	}
 	data, err := json.MarshalIndent(top, "", "  ")
 	if err != nil {

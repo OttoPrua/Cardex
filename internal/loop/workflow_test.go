@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,8 +132,6 @@ func TestWorkflowSingleSource(t *testing.T) {
 func TestWorkflowInvalidConfig(t *testing.T) {
 	for _, tc := range []struct{ name, body, warning string }{
 		{"unreadable", "", "config.json unreadable"},
-		{"empty", "", "config.json unparsable"},
-		{"whitespace", " \n\t\r ", "config.json unparsable"},
 		{"broken", `{"dispatch_profiles":{"test":`, "config.json unparsable"},
 		{"array", `{"dispatch_profiles":[]}`, "invalid dispatch_profiles"},
 		{"null", `{"dispatch_profiles":null}`, "invalid dispatch_profiles"},
@@ -251,6 +250,59 @@ func TestDispatchProfileClearMissingHome(t *testing.T) {
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
 		t.Fatalf("clear created home: %v", err)
 	}
+	err := SetActiveProfile(home, "missing")
+	if err == nil || !strings.Contains(err.Error(), `unknown dispatch profile "missing"`) {
+		t.Fatalf("set missing home: %v", err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("set created home: %v", err)
+	}
+}
+
+func TestWorkflowApplyRejectsEmptyExistingConfig(t *testing.T) {
+	for _, body := range []string{"", " \n\t\r "} {
+		t.Run(strconv.Quote(body), func(t *testing.T) {
+			home := workflowHome(t)
+			src := filepath.Join(home, "test.json")
+			putWorkflow(t, src, validWorkflow)
+			if _, err := ImportWorkflow(home, src, false); err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(home, "config.json")
+			putWorkflow(t, config, body)
+			cfg := LoadConfig(home)
+			if len(cfg.Warnings) != 0 || cfg.DispatchProfile("test") == nil {
+				t.Fatalf("empty config did not load: profiles=%v warnings=%v", cfg.DispatchProfiles, cfg.Warnings)
+			}
+			if _, _, err := ApplyWorkflow(home, "test", time.Now()); err == nil {
+				t.Fatal("apply overwrote empty config")
+			}
+			if err := SetActiveProfile(home, "test"); err == nil {
+				t.Fatal("set overwrote empty config")
+			}
+			raw, err := os.ReadFile(config)
+			if err != nil || string(raw) != body {
+				t.Fatalf("config bytes changed: %q %v", raw, err)
+			}
+		})
+	}
+	t.Run("empty object", func(t *testing.T) {
+		home := workflowHome(t)
+		src := filepath.Join(home, "test.json")
+		putWorkflow(t, src, validWorkflow)
+		if _, err := ImportWorkflow(home, src, false); err != nil {
+			t.Fatal(err)
+		}
+		config := filepath.Join(home, "config.json")
+		putWorkflow(t, config, "{}")
+		if _, _, err := ApplyWorkflow(home, "test", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(config)
+		if err != nil || !strings.Contains(string(raw), `"active_profile"`) {
+			t.Fatalf("valid object was not updated: %s %v", raw, err)
+		}
+	})
 }
 
 func TestWorkflowApplySerializesPublication(t *testing.T) {

@@ -1,6 +1,12 @@
 package harvest
 
-import "github.com/OttoPrua/Cardex/internal/model"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/textclip"
+)
 
 type resultState int
 
@@ -26,6 +32,64 @@ type facts struct {
 	Result       resultState
 	Class        model.ErrorClass
 	Exit         int
+}
+
+// Both initial harvest and resume decide from the same parsed evidence.
+// A skipped suite affects the decision. A baseline only explains a failure.
+func decideAcceptance(in Input, f facts, checks []AcceptanceResult, output string) (model.Outcome, acceptState, string) {
+	var skipped []string
+	for _, check := range checks {
+		if check.AllSkipped() {
+			skipped = append(skipped, fmt.Sprintf("%s passed=0 skipped=%d", check.Command, *check.Skipped))
+		}
+	}
+	if len(skipped) > 0 && f.Acceptance == acceptOK {
+		f.Acceptance = acceptFailed
+	}
+	outcome := decide(f)
+	if in.SingleShot {
+		outcome = decideSingleShot(in, f, len(checks))
+	}
+	if outcome != model.OutcomeTestsFailed {
+		return outcome, f.Acceptance, output
+	}
+	var details []string
+	if len(skipped) > 0 {
+		details = append(details, model.AcceptanceAllSkippedMarker+" "+strings.Join(skipped, "; "))
+	}
+	if identical := identicalFailures(checks); len(identical) > 0 {
+		details = append(details, model.BaselineEnvBlockedMarker+" "+strings.Join(identical, "; "))
+	}
+	if len(details) > 0 {
+		output = textclip.TruncateHead(strings.Join(details, "\n"), 2000)
+	} else {
+		// Reserve the markers for harvest. A failed command can print them
+		// literally (for example, a regression test of this very decision).
+		if output == "" {
+			output = tail(string(in.Output))
+		}
+		for _, marker := range []string{model.BaselineEnvBlockedMarker, model.AcceptanceAllSkippedMarker} {
+			output = strings.ReplaceAll(output, marker, strings.TrimSuffix(marker, ":")+" :")
+		}
+	}
+	return outcome, f.Acceptance, output
+}
+
+func identicalFailures(checks []AcceptanceResult) []string {
+	var failures []string
+	for _, check := range checks {
+		if check.Exit == 0 {
+			continue
+		}
+		b := check.Baseline
+		if b == nil || b.Status != "compared" || b.Exit == nil || *b.Exit == 0 ||
+			len(b.New) != 0 || len(b.Gone) != 0 || len(b.Still) == 0 {
+			return nil
+		}
+		failures = append(failures, fmt.Sprintf("%s exit=%d baseline_exit=%d still=%s",
+			check.Command, check.Exit, *b.Exit, strings.Join(b.Still, ", ")))
+	}
+	return failures
 }
 
 // decide applies design §5. Violation wins. An acceptance timeout is timeout.

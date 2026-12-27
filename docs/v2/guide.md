@@ -180,6 +180,17 @@ macOS、Windows 等其他平台或缺少必要内核保护时，应先由正常�
 备份要包含数据库和原有锁文件，且读取时不能被替换或写入。此路径不要求
 `O_NOATIME`，备份自身的访问时间可能变化。不要单独复制使用中的主文件，也不要手工删除 WAL/SHM 绕过检查。
 
+## 主机和浏览器验收
+
+需要浏览器的卡用 `cardex card add … --require browser`。在 macOS 上，主机会在 Seatbelt 外启动 Chrome，保留 Chrome 自身的沙箱。测试通过 `CARDEX_BROWSER_CDP` 连接。需要人工确认的主机或浏览器行为写入 `cardex objective add … --check "检查项"`，可执行命令用 `--acceptance`。
+
+用 `cardex card show <id> --summary` 查看验收详情。`go test -json` 或 `-v` 输出单项测试结果时，摘要显示 `passed`、`failed`、`skipped`。只有包级 `ok` 时不推断测试数。
+
+以下情况保留候选提交，卡进入 `needs_input`，不消耗返工次数。
+
+- `baseline_env_blocked` 表示每条失败命令在基线上也失败，失败用例完全一致。先检查基线和主机环境。失败的基线缓存会重新验证。
+- `acceptance_all_skipped` 表示某条 Go 测试命令退出码为零，但只观察到跳过、没有通过的用例。检查跳过条件和所需资源后再验收。
+
 ## 查验卡片的运行记录
 
 `cardex verify <card-id> [--json]` 核对最新一次尝试与其摘要、当前卡面声明的完整验收命令顺序及结果。如果是复核卡，也要求明确记录的复核结论和 P0/P1 列表，并额外输出 `review_state`（`current` / `stale` / `unknown`）区分「历史存档证据可核」与「该结论相对当前候选是否已过期」（不改变退出码）。它核对已有记录，不是防篡改证明。命令不重新跑测试、不启动执行器、不用旧尝试顶替最新一次；缺证据会说未核实并返回非零状态。普通卡没有验收命令时结果是未完成，不能当成已经跑过项目测试。

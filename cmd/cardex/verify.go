@@ -148,7 +148,7 @@ func verifyAttempt(home string, card model.Card, a model.Attempt) verifyView {
 			v.AcceptanceMissing++
 			continue
 		}
-		if check.Exit != 0 || (check.Baseline != nil && len(check.Baseline.New) > 0) {
+		if check.Exit != 0 || check.AllSkipped() || (check.Baseline != nil && len(check.Baseline.New) > 0) {
 			v.AcceptanceFailed++
 		} else {
 			v.acceptancePassed++

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -3441,7 +3442,7 @@ func acceptancePasses(ctx context.Context, repo, branch string, commands []strin
 		}
 		cmd.Env = append(cmdEnv, "GIT_TERMINAL_PROMPT=0")
 		prepareAcceptanceCmdGroup(cmd)
-		if err := cmd.Run(); err != nil {
+		if err := host.RunAcceptanceCommand(cmd, nil); err != nil {
 			if ctx.Err() != nil {
 				return false, ctx.Err()
 			}

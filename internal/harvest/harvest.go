@@ -199,10 +199,8 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 		Class:        in.ErrorClass,
 		Exit:         in.Exit,
 	}
-	outcome := decide(f)
-	if in.SingleShot {
-		outcome = decideSingleShot(in, f, len(runs))
-	}
+	acceptance := acceptanceResults(ctx, in.Home, dir, base, runs, env, scratchRoot, !in.SingleShot)
+	outcome, acc, accOut := decideAcceptance(in, f, acceptance, accOut)
 	spikeDiagnostic := ""
 	if !in.SingleShot && in.Card.Kind == model.KindSpike && (outcome == model.OutcomePassed || outcome == model.OutcomeResultUnparsable) {
 		report := ParseSpikeResult(raw)
@@ -260,7 +258,6 @@ func Harvest(ctx context.Context, in Input) (Result, error) {
 	if werr := writeEvidence(in.Home, in.Attempt.ID, in.Attempt.PromptPath, accLog, result != resultMissing, []byte(raw)); werr != nil {
 		res.EvidenceErr = werr
 	}
-	acceptance := acceptanceResults(ctx, in.Home, dir, base, runs, env, scratchRoot, !in.SingleShot)
 	sum := buildSummary(ctx, in, dir, base, acceptance, raw, result != resultMissing)
 	sum.TimeoutSource = timeoutSource
 	sum.CleanReviewCheckout = cleanReviewCheckout
@@ -441,8 +438,9 @@ func runAcceptanceCommand(ctx context.Context, dir, command string, env []string
 		return host.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
 	}
 	start := time.Now()
-	out, err := cmd.CombinedOutput()
-	return commandRun{Command: command, Exit: exitCode(err), Duration: time.Since(start), Output: out}, err
+	var out bytes.Buffer
+	err := host.RunAcceptanceCommand(cmd, &out)
+	return commandRun{Command: command, Exit: exitCode(err), Duration: time.Since(start), Output: out.Bytes()}, err
 }
 
 func exitCode(err error) int {

@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
 
 // TestFailure is one failed test. Context is set only for a new failure, and is at most 10 lines.
@@ -24,19 +26,30 @@ type TestBaseline struct {
 }
 
 var (
-	failLineRE = regexp.MustCompile(`^\s*--- FAIL: (\S+)`)
+	testLineRE = regexp.MustCompile(`^\s*--- (FAIL|PASS|SKIP): (\S+)`)
 	signalRE   = regexp.MustCompile(`^\s*--- (FAIL|PASS|SKIP): |^(ok|FAIL|\?)\s+`)
 )
 
 type parsedTests struct {
-	ok      bool
-	names   []string
-	context map[string]string
+	ok                      bool
+	names                   []string
+	context                 map[string]string
+	passed, failed, skipped int
 }
 
 func isGoTest(command string) bool {
-	fields := strings.Fields(command)
-	return len(fields) >= 2 && fields[0] == "go" && fields[1] == "test"
+	return model.IsGoTestAcceptance(command)
+}
+
+func (p *parsedTests) count(action string) {
+	switch action {
+	case "pass":
+		p.passed++
+	case "fail":
+		p.failed++
+	case "skip":
+		p.skipped++
+	}
 }
 
 func parseGoTestOutput(out string, exit int) parsedTests {
@@ -64,8 +77,11 @@ func parseGoTestOutput(out string, exit int) parsedTests {
 			pkg, _, _ = strings.Cut(pkg, "\t")
 			flush(pkg)
 		}
-		if match := failLineRE.FindStringSubmatch(line); match != nil {
-			failures = append(failures, TestFailure{Name: match[1], Context: failureContext(lines[i:], 10)})
+		if match := testLineRE.FindStringSubmatch(line); match != nil {
+			parsed.count(strings.ToLower(match[1]))
+			if match[1] == "FAIL" {
+				failures = append(failures, TestFailure{Name: match[2], Context: failureContext(lines[i:], 10)})
+			}
 		}
 	}
 	flush("")
@@ -108,6 +124,7 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 				}
 			}
 			if event.Test != "" {
+				parsed.count(event.Action)
 				delete(contexts, testName(event.Package, event.Test))
 			}
 		case "output":

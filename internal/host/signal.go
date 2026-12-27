@@ -3,8 +3,11 @@ package host
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"syscall"
+	"time"
 )
 
 // signalKill is the only process-signal syscall. Tests replace it.
@@ -30,6 +33,47 @@ func SignalGroup(pgid int, sig syscall.Signal) error {
 		return err
 	}
 	return signalKill(-pgid, sig)
+}
+
+// CleanupProcessGroup stops descendants of a just-waited group leader.
+// Probe first so a clean exit needs neither a grace period nor taskkill.
+func CleanupProcessGroup(pgid int, grace time.Duration) {
+	if !processGroupAlive(pgid) || SignalGroup(pgid, syscall.SIGTERM) != nil {
+		return
+	}
+	if !waitGroupGone(pgid, grace) {
+		_ = SignalGroup(pgid, syscall.SIGKILL)
+	}
+}
+
+// RunAcceptanceCommand waits for a shell prepared with proc.NewGroup and
+// group cancellation. Attach the Windows job before the shell can fork:
+// taskkill cannot find descendants once their parent has exited.
+func RunAcceptanceCommand(cmd *exec.Cmd, output io.Writer) error {
+	cmd.Stdout, cmd.Stderr = output, output
+	suspendExecutorStart(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
+	release, err := joinGroup(pid)
+	defer release()
+	defer CleanupProcessGroup(pid, 100*time.Millisecond)
+	if err == nil {
+		err = resumeExecutor(pid)
+	}
+	if err != nil {
+		_ = stopDirectProcess(cmd.Process)
+		_ = cmd.Wait()
+		return err
+	}
+	err = cmd.Wait()
+	// A successful shell may leave a descendant holding the output pipe.
+	// Preserve real exit errors and cancellation.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
+		return nil
+	}
+	return err
 }
 
 func refuseTarget(id int) error {

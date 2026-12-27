@@ -28,9 +28,8 @@ type baselineCache struct {
 	Names   []string `json:"names"`
 }
 
-func compareBaseline(ctx context.Context, home, repo, base string, run commandRun, env []string, scratchRoot string) *TestBaseline {
-	current := parseGoTestOutput(string(run.Output), run.Exit)
-	parsed, exit, ran := loadOrRunBaseline(ctx, home, repo, base, run.Command, env, scratchRoot)
+func compareBaseline(ctx context.Context, home, repo, base, command string, current parsedTests, env []string, scratchRoot string) *TestBaseline {
+	parsed, exit, ran := loadOrRunBaseline(ctx, home, repo, base, command, env, scratchRoot)
 	return compareParsed(current, parsed, exit, ran)
 }
 
@@ -39,7 +38,8 @@ func loadOrRunBaseline(ctx context.Context, home, repo, base, command string, en
 	if base == "" || strings.TrimSpace(repo) == "" || ctx.Err() != nil {
 		return parsedTests{}, 0, false
 	}
-	if cache, ok := readBaselineCache(ctx, home, base, command); ok {
+	// A cached failure can outlive the environment that caused it.
+	if cache, ok := readBaselineCache(ctx, home, base, command); ok && cache.Exit == 0 {
 		return parsedTests{ok: cache.Parsed, names: cache.Names, context: map[string]string{}}, cache.Exit, true
 	}
 	scratchDir, cleanup, err := roots.PrepareAttemptScratch(scratchRoot, "baseline")

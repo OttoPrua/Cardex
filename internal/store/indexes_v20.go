@@ -5,6 +5,10 @@ import "context"
 // v20Indexes installs additive partial and composite indexes on existing v20
 // tables without changing latestSchema or schema_migrations.
 var v20Indexes = []string{
+	`CREATE INDEX IF NOT EXISTS design_nodes_objective_id_v20 ON design_nodes(objective_id,id)`,
+	`CREATE INDEX IF NOT EXISTS questions_objective_id_v20 ON questions(objective_id,id)`,
+	`CREATE INDEX IF NOT EXISTS claims_card_id_v20 ON claims(card_id,id)`,
+	`CREATE INDEX IF NOT EXISTS attempts_card_index_id_v20 ON attempts(card_id,attempt_index DESC,id)`,
 	`CREATE INDEX IF NOT EXISTS attempts_open_v20
 	ON attempts(channel, card_id, id)
 	WHERE outcome = '' AND exited = 0 AND ended_at = ''`,

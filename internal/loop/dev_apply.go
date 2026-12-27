@@ -37,11 +37,8 @@ type harvested struct {
 func (st *step) disposeAll() error {
 	var todo []harvested
 	for _, card := range st.snap.cards {
-		if card.StrictComparison() {
-			continue
-		}
 		for _, attempt := range st.snap.attempts[card.ID] {
-			if attempt.StrictComparison() || attempt.Outcome == "" || attempt.HistoricalCompatibleHoldQuarantine() || st.snap.disposed(attempt.ID) {
+			if !st.snap.pendingDisposition(card, attempt) {
 				continue
 			}
 			todo = append(todo, harvested{cardID: card.ID, attemptID: attempt.ID})
@@ -2509,7 +2506,8 @@ func (st *step) pauseNode(nodeID string) error {
 		return err
 	}
 	for _, card := range append([]model.Card{}, st.snap.cards...) {
-		if card.Node != nodeID || card.Kind == model.KindReplan {
+		// Inside this writer, recovery can only restore unstarted work.
+		if card.Node != nodeID || card.Kind == model.KindReplan || TerminalCard(card.Status) || card.Status == model.CardRunning || (card.Status == model.CardPaused && !protected[card.ID]) {
 			continue
 		}
 		fresh, err := st.db.GetCard(st.ctx, card.ID)

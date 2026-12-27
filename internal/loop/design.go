@@ -57,7 +57,16 @@ func designStep(ctx context.Context, d Deps, objectiveID string) error {
 	if err != nil {
 		return err
 	}
-	if err := d.settleFrozenResearch(ctx, obj); err != nil {
+	nodes, err := d.Store.ListNodes(ctx, obj.ID)
+	if err != nil {
+		return err
+	}
+	// Bootstrap only after terminal inventory results have been absorbed.
+	// None of the intervening node passes can do work without a node.
+	if len(nodes) == 0 {
+		return d.ensureDirection(ctx, obj)
+	}
+	if err := d.settleResearchNodes(ctx, obj, nodes); err != nil {
 		return err
 	}
 	if err := d.dispatchResearch(ctx, obj); err != nil {
@@ -66,10 +75,7 @@ func designStep(ctx context.Context, d Deps, objectiveID string) error {
 	if err := d.advanceNodes(ctx, obj); err != nil {
 		return err
 	}
-	if err := d.progressNodes(ctx, obj, researched); err != nil {
-		return err
-	}
-	return d.ensureDirection(ctx, obj)
+	return d.progressNodes(ctx, obj, researched)
 }
 
 func (d Deps) questions() question.Service {
@@ -78,35 +84,45 @@ func (d Deps) questions() question.Service {
 
 func (d Deps) absorbTerminal(ctx context.Context, obj model.Objective) (map[string]bool, error) {
 	researched := map[string]bool{}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
+	terminals, err := d.Store.ListDesignTerminals(ctx, obj.ID, evAbsorbed, normalizeBlockedEvent, evContinued, evUnanswered)
 	if err != nil {
 		return nil, err
 	}
-	for i := range cards {
-		if !neverMerge(cards[i].Kind) {
+	// Normalize never-merge cards before absorbing any results. Only the
+	// exceptional rows being rewritten need a complete definition.
+	for _, item := range terminals {
+		if !neverMerge(item.Kind) || (item.Status != model.CardMergeQueued && item.Status != model.CardMerged) {
 			continue
 		}
-		if cards[i].Status != model.CardMergeQueued && cards[i].Status != model.CardMerged {
-			continue
-		}
-		if shot, err := d.Store.SingleShot(ctx, cards[i].ID); err != nil {
+		if shot, err := d.Store.SingleShot(ctx, item.ID); err != nil {
 			return nil, err
 		} else if shot.Enabled() {
 			continue
 		}
-		cards[i].Status = model.CardDone
-		if err := d.Store.UpdateCard(ctx, &cards[i]); err != nil {
+		card, err := d.Store.GetCard(ctx, item.ID)
+		if err != nil {
+			return nil, err
+		}
+		if card.Objective != obj.ID || !neverMerge(card.Kind) || (card.Status != model.CardMergeQueued && card.Status != model.CardMerged) {
+			continue
+		}
+		card.Status = model.CardDone
+		if err := d.Store.UpdateCard(ctx, &card); err != nil {
 			return nil, err
 		}
 	}
-	cards, err = d.Store.ListCards(ctx, obj.ID)
-	if err != nil {
-		return nil, err
-	}
-	for _, card := range cards {
-		if card.StrictComparison() || !terminalCard(card.Status) {
+	for _, item := range terminals {
+		if item.Consumed && (item.Kind != model.KindResearch || item.Unanswered || !skippedOutcome(item.Outcome, item.Status)) {
 			continue
 		}
+		card, err := d.Store.GetCard(ctx, item.ID)
+		if err != nil {
+			return nil, err
+		}
+		if card.Objective != obj.ID || card.StrictComparison() || !terminalCard(card.Status) {
+			continue
+		}
+		// An earlier absorption in this pass may have handled this card.
 		consumed, err := d.currentAttemptConsumed(ctx, card)
 		if err != nil {
 			return nil, err
@@ -509,10 +525,10 @@ func (d Deps) createChild(ctx context.Context, obj model.Objective, parent model
 
 func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched map[string]bool) error {
 	nodes, err := d.Store.ListNodes(ctx, obj.ID)
-	if err != nil {
+	if err != nil || len(nodes) == 0 {
 		return err
 	}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
+	cards, err := d.Store.ListDesignCards(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
@@ -533,7 +549,7 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 					if err := d.createSpike(ctx, obj, node, q); err != nil {
 						return err
 					}
-					cards, err = d.Store.ListCards(ctx, obj.ID)
+					cards, err = d.Store.ListDesignCards(ctx, obj.ID)
 					if err != nil {
 						return err
 					}
@@ -554,7 +570,7 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 			if err := d.createWorkCard(ctx, obj, node, model.KindPlan, workTitle(model.KindPlan)); err != nil {
 				return err
 			}
-			cards, err = d.Store.ListCards(ctx, obj.ID)
+			cards, err = d.Store.ListDesignCards(ctx, obj.ID)
 			if err != nil {
 				return err
 			}
@@ -571,7 +587,7 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 		if err := d.createWorkCard(ctx, obj, node, kind, workTitle(kind)); err != nil {
 			return err
 		}
-		cards, err = d.Store.ListCards(ctx, obj.ID)
+		cards, err = d.Store.ListDesignCards(ctx, obj.ID)
 		if err != nil {
 			return err
 		}
@@ -636,7 +652,7 @@ func (d Deps) advanceNodes(ctx context.Context, obj model.Objective) error {
 	}
 	// Share one ordered list for this pass. Card writers update the slice
 	// in place or replace it after insertion before the next node reads it.
-	cards, err := d.Store.ListCards(ctx, obj.ID)
+	cards, err := d.Store.ListDesignCards(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
@@ -726,7 +742,7 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 			// created a checkpoint since advanceNodes loaded the shared list.
 			var snapshot []model.Card
 			err = d.Store.WithWriteTx(ctx, func(tx context.Context) error {
-				current, err := d.Store.ListCards(tx, obj.ID)
+				current, err := d.Store.ListDesignCards(tx, obj.ID)
 				if err != nil {
 					return err
 				}
@@ -798,6 +814,9 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 }
 
 func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.DesignNode, questions []model.Question, cards *[]model.Card) error {
+	if _, ok := reopenUnused(nil, questions, node.ID); !ok {
+		return nil
+	}
 	notes, err := d.reopenNotes(ctx, node.ID)
 	if err != nil {
 		return err
@@ -805,6 +824,11 @@ func (d Deps) applyReopen(ctx context.Context, obj model.Objective, node *model.
 	q, ok := reopenUnused(notes, questions, node.ID)
 	if !ok {
 		return nil
+	}
+	// Pausing unstarted work writes whole cards. Never persist a projection.
+	*cards, err = d.Store.ListCards(ctx, obj.ID)
+	if err != nil {
+		return err
 	}
 	replanID, inFlight := replanInFlight(*cards, node.ID)
 	node.Status = model.NodeReopened
@@ -898,16 +922,18 @@ func (d Deps) ensureDirection(ctx context.Context, obj model.Objective) error {
 	if obj.Mode != model.ModeAuto {
 		return nil
 	}
-	nodes, err := d.Store.ListNodes(ctx, obj.ID)
+	cards, err := d.Store.ListStepCards(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
-	if len(nodes) > 0 {
-		return nil
-	}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
-	if err != nil {
-		return err
+	// Only a node-less research card can carry the legacy Q0 marker.
+	for i, c := range cards {
+		if c.Kind == model.KindResearch && c.Node == "" && !c.StrictComparison() {
+			cards[i], err = d.Store.GetCard(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	inv := inventoryCard(cards)
 	if inv == nil {
@@ -967,7 +993,7 @@ func (d Deps) createInventory(ctx context.Context, obj model.Objective) error {
 }
 
 func (d Deps) inventoryQ0(ctx context.Context, cardID string) (model.OpenQuestion, bool, error) {
-	ev, err := d.Store.ListEvents(ctx, "card:"+cardID)
+	ev, err := d.Store.ListEntityEvents(ctx, "card:"+cardID, evAbsorbed)
 	if err != nil {
 		return model.OpenQuestion{}, false, err
 	}
@@ -1003,7 +1029,7 @@ func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node mo
 	if obj.Mode != model.ModeAuto {
 		return nil
 	}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
+	cards, err := d.Store.ListDesignCards(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
@@ -1072,7 +1098,7 @@ func (d Deps) createWorkCardTx(ctx context.Context, obj model.Objective, node mo
 	// Keep the pre-insert checks under the writer lock. Reuse the post-insert
 	// read for both node advancement and settled research.
 	if snapshot != nil || kind == model.KindPlan {
-		cards, err = d.Store.ListCards(ctx, obj.ID)
+		cards, err = d.Store.ListDesignCards(ctx, obj.ID)
 		if err != nil {
 			return err
 		}
@@ -1168,16 +1194,7 @@ func hasKind(cards []model.Card, nodeID string, kind model.CardKind) bool {
 }
 
 func (d Deps) hasEvent(ctx context.Context, entity, typ string) (bool, error) {
-	ev, err := d.Store.ListEvents(ctx, entity)
-	if err != nil {
-		return false, err
-	}
-	for _, e := range ev {
-		if e.Type == typ {
-			return true, nil
-		}
-	}
-	return false, nil
+	return d.Store.HasEvent(ctx, entity, typ)
 }
 
 func (d Deps) noteEvent(ctx context.Context, entity, typ string, data []byte) error {
@@ -1230,7 +1247,7 @@ func (d Deps) noteFreezable(ctx context.Context, nodeID, cardID string, reopened
 }
 
 func (d Deps) reopenNotes(ctx context.Context, nodeID string) ([]reopenNote, error) {
-	ev, err := d.Store.ListEvents(ctx, "node:"+nodeID)
+	ev, err := d.Store.ListEntityEvents(ctx, "node:"+nodeID, evReopenUsed)
 	if err != nil {
 		return nil, err
 	}
@@ -1353,7 +1370,7 @@ func (d Deps) promoteReopened(ctx context.Context, node *model.DesignNode) error
 }
 
 func (d Deps) freezableForGen(ctx context.Context, nodeID string, gen int) (string, error) {
-	ev, err := d.Store.ListEvents(ctx, "node:"+nodeID)
+	ev, err := d.Store.ListEntityEvents(ctx, "node:"+nodeID, evFreezable)
 	if err != nil {
 		return "", err
 	}
@@ -1374,7 +1391,7 @@ func (d Deps) freezableForGen(ctx context.Context, nodeID string, gen int) (stri
 }
 
 func (d Deps) latestFreezableCard(ctx context.Context, nodeID string) (string, error) {
-	ev, err := d.Store.ListEvents(ctx, "node:"+nodeID)
+	ev, err := d.Store.ListEntityEvents(ctx, "node:"+nodeID, evFreezable)
 	if err != nil {
 		return "", err
 	}
@@ -1397,7 +1414,7 @@ func (d Deps) boundReview(ctx context.Context, cards []model.Card, nodeID, desig
 		if c.Node != nodeID || c.Kind != model.KindReview {
 			continue
 		}
-		ev, err := d.Store.ListEvents(ctx, "card:"+c.ID)
+		ev, err := d.Store.ListEntityEvents(ctx, "card:"+c.ID, evReviewBind)
 		if err != nil {
 			return model.Card{}, false, err
 		}
@@ -1525,7 +1542,7 @@ func designUnusable(result string, outcome model.Outcome) bool {
 // currentAttemptConsumed is true when this card's current attempt was already
 // absorbed. A card-level loop.absorbed mark applies only when the card has no attempt.
 func (d Deps) currentAttemptConsumed(ctx context.Context, card model.Card) (bool, error) {
-	_, _, _, attemptID, err := d.harvested(ctx, card)
+	attemptID, err := d.currentAttemptID(ctx, card.ID)
 	if err != nil {
 		return false, err
 	}
@@ -1729,7 +1746,7 @@ func (d Deps) recordedPlanSplit(ctx context.Context, planID string) (planSplitBo
 	if d.Store == nil || strings.TrimSpace(planID) == "" {
 		return planSplitBody{}, false, nil
 	}
-	evs, err := d.Store.ListEvents(ctx, "card:"+planID)
+	evs, err := d.Store.ListEntityEvents(ctx, "card:"+planID, "plan_split")
 	if err != nil {
 		return planSplitBody{}, false, err
 	}
@@ -1843,7 +1860,7 @@ func (d Deps) protectRecoveredNormalizes(ctx context.Context, objectiveID, nodeI
 	if err != nil || !due {
 		return map[string]bool{}, err
 	}
-	cards, err := d.Store.ListCards(ctx, objectiveID)
+	cards, err := d.Store.ListStepCards(ctx, objectiveID)
 	if err != nil {
 		return nil, err
 	}
@@ -2042,7 +2059,7 @@ func (d Deps) nodePauseOpen(ctx context.Context, cardID string) (bool, error) {
 }
 
 func (d Deps) nodePauseMarks(ctx context.Context, cardID string) ([]nodePauseMark, error) {
-	events, err := d.Store.ListEvents(ctx, "card:"+cardID)
+	events, err := d.Store.ListEntityEvents(ctx, "card:"+cardID, nodePauseEvent)
 	if err != nil {
 		return nil, err
 	}
@@ -2580,7 +2597,14 @@ func (d Deps) settleFrozenResearch(ctx context.Context, obj model.Objective) err
 	if err != nil {
 		return err
 	}
-	cards, err := d.Store.ListCards(ctx, obj.ID)
+	return d.settleResearchNodes(ctx, obj, nodes)
+}
+
+func (d Deps) settleResearchNodes(ctx context.Context, obj model.Objective, nodes []model.DesignNode) error {
+	if !slices.ContainsFunc(nodes, func(n model.DesignNode) bool { return n.Status == model.NodeFrozen }) {
+		return nil
+	}
+	cards, err := d.Store.ListDesignCards(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
@@ -2597,13 +2621,6 @@ func (d Deps) settleFrozenResearch(ctx context.Context, obj model.Objective) err
 		if len(research) == 0 || unfinishedResearch(cards, node.ID) {
 			continue
 		}
-		settled, err := d.researchSettled(ctx, research)
-		if err != nil {
-			return err
-		}
-		if !settled {
-			continue
-		}
 		pending := false
 		for _, c := range research {
 			continued, err := d.hasEvent(ctx, "card:"+c.ID, evContinued)
@@ -2618,6 +2635,13 @@ func (d Deps) settleFrozenResearch(ctx context.Context, obj model.Objective) err
 		if !pending {
 			continue
 		}
+		settled, err := d.researchSettled(ctx, research)
+		if err != nil {
+			return err
+		}
+		if !settled {
+			continue
+		}
 		if !readyFollow(cards, node.ID, model.KindPlan) {
 			blocked, err := d.unmergedDesignFile(ctx, obj, node, cards)
 			if err != nil {
@@ -2629,7 +2653,7 @@ func (d Deps) settleFrozenResearch(ctx context.Context, obj model.Objective) err
 			if err := d.createWorkCard(ctx, obj, node, model.KindPlan, workTitle(model.KindPlan)); err != nil {
 				return err
 			}
-			cards, err = d.Store.ListCards(ctx, obj.ID)
+			cards, err = d.Store.ListDesignCards(ctx, obj.ID)
 			if err != nil {
 				return err
 			}

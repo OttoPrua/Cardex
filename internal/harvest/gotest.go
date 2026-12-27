@@ -99,6 +99,11 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 	contexts := map[string][]string{}
 	failedPackages := map[string]bool{}
 	namedFailures := map[string]bool{}
+	unfinished := map[string]struct{}{}
+	var started []string
+	terminal := map[string]string{}
+	crashLine := map[string]string{}
+	var crashOrder []string
 	recognized, invalid := false, false
 	for _, line := range lines {
 		if !strings.HasPrefix(line, "{") {
@@ -117,6 +122,16 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 		switch event.Action {
 		case "build-fail":
 			recognized, invalid = true, true
+		case "run":
+			if event.Test == "" {
+				break
+			}
+			recognized = true
+			name := testName(event.Package, event.Test)
+			if _, ok := unfinished[name]; !ok {
+				started = append(started, name)
+			}
+			unfinished[name] = struct{}{}
 		case "pass", "skip", "fail":
 			recognized = true
 			if event.Action == "fail" {
@@ -129,16 +144,32 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 				}
 			}
 			if event.Test != "" {
+				name := testName(event.Package, event.Test)
+				terminal[name] = event.Action
+				delete(unfinished, name)
 				parsed.count(event.Action)
-				delete(contexts, testName(event.Package, event.Test))
+				delete(contexts, name)
 			}
 		case "output":
-			if event.Test == "" {
-				// TestMain can crash after m.Run has already reported all
-				// named failures. The package rollup still just says fail.
-				if exit != 0 && parsed.crash == "" {
-					parsed.crash = crashRE.FindString(event.Output)
+			// t.Log and t.Error indent with spaces. crashRE is anchored at
+			// column 0, so those lines do not match. A runtime header is
+			// unindented and may be attributed to the running test.
+			if match := crashRE.FindString(event.Output); match != "" {
+				if event.Test == "" {
+					// TestMain can crash after m.Run has already reported all
+					// named failures. The package rollup still just says fail.
+					if exit != 0 && parsed.crash == "" {
+						parsed.crash = match
+					}
+				} else {
+					name := testName(event.Package, event.Test)
+					if _, ok := crashLine[name]; !ok {
+						crashOrder = append(crashOrder, name)
+						crashLine[name] = match
+					}
 				}
+			}
+			if event.Test == "" {
 				continue
 			}
 			name := testName(event.Package, event.Test)
@@ -155,7 +186,34 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 			invalid = true
 		}
 	}
-	parsed.ok = recognized && !invalid && exit >= 0 && (exit == 0 || len(parsed.names) > 0)
+	// A passing test may print "panic:" while recovering. That is a log line.
+	// A header counts when this test failed or never reached pass/fail/skip.
+	inTestCrash := ""
+	for _, name := range crashOrder {
+		switch terminal[name] {
+		case "pass", "skip":
+			continue
+		}
+		inTestCrash = crashLine[name]
+		break
+	}
+	aborted := false
+	if inTestCrash != "" {
+		aborted = true
+		parsed.crash = inTestCrash
+	} else if len(unfinished) > 0 {
+		aborted = true
+		if parsed.crash == "" {
+			var names []string
+			for _, name := range started {
+				if _, ok := unfinished[name]; ok {
+					names = append(names, name)
+				}
+			}
+			parsed.crash = "unfinished test " + strings.Join(names, ", ")
+		}
+	}
+	parsed.ok = recognized && !invalid && !aborted && exit >= 0 && (exit == 0 || len(parsed.names) > 0)
 	return parsed, recognized
 }
 

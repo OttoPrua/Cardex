@@ -164,6 +164,214 @@ func TestShared(t *testing.T) { t.Fail() }
 	}
 }
 
+func TestCX33InTestCrashNotEnvBlocked(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	t.Setenv("GOTMPDIR", t.TempDir())
+	t.Setenv("GOMODCACHE", t.TempDir())
+	const shared = "package a\n\nimport \"testing\"\n\nfunc TestShared(t *testing.T) { t.Fatal(\"shared\") }\n"
+	const indented = "package a\n\nimport \"testing\"\n\nfunc TestShared(t *testing.T) { t.Errorf(\"expected panic: msg\") }\n"
+	cases := []struct {
+		name, base, candidate, excerpt string
+		blocked                        bool
+	}{
+		{
+			name:      "other panics",
+			base:      shared,
+			candidate: shared + "func TestOther(t *testing.T) { panic(\"boom\") }\n",
+			excerpt:   "panic:",
+		},
+		{
+			name:      "shared panics",
+			base:      shared,
+			candidate: "package a\n\nimport \"testing\"\n\nfunc TestShared(t *testing.T) { panic(\"boom\") }\n",
+			excerpt:   "panic:",
+		},
+		{
+			name:      "other exits",
+			base:      shared,
+			candidate: "package a\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestShared(t *testing.T) { t.Fatal(\"shared\") }\n\nfunc TestOther(t *testing.T) { os.Exit(1) }\n",
+			excerpt:   "unfinished test",
+		},
+		{
+			name:      "indented panic log",
+			base:      indented,
+			candidate: indented,
+			excerpt:   model.BaselineEnvBlockedMarker,
+			blocked:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := newRepo(t)
+			write(t, dir, "go.mod", "module example\n\ngo 1.24\n")
+			write(t, dir, "a_test.go", tc.base)
+			runGit(t, dir, "add", "go.mod", "a_test.go")
+			runGit(t, dir, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base failure")
+			base := strings.TrimSpace(runGitOut(t, dir, "rev-parse", "HEAD"))
+			write(t, dir, "a_test.go", tc.candidate)
+			if tc.candidate == tc.base {
+				write(t, dir, "changed.txt", "candidate edit\n")
+			}
+			in := Input{
+				Home: t.TempDir(), Repo: dir,
+				Attempt: model.Attempt{ID: "cx33", Card: "dev", Worktree: dir, BaseCommit: base},
+				Card:    model.Card{ID: "dev", Kind: model.KindDev, Acceptance: []string{"go test -json ."}},
+			}
+			res, err := Harvest(t.Context(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := readSummary(t, in.Home, in.Attempt.ID).Acceptance[0]
+			b := check.Baseline
+			blocked := model.IsBaselineEnvBlockedExcerpt(res.Excerpt)
+			status := "unparsed"
+			if tc.blocked {
+				status = "compared"
+			}
+			if res.Outcome != model.OutcomeTestsFailed || b == nil || b.Status != status || blocked != tc.blocked ||
+				!strings.Contains(res.Excerpt, tc.excerpt) || (tc.name == "other exits" && !strings.Contains(res.Excerpt, "TestOther")) {
+				t.Fatalf("outcome=%s blocked=%t baseline=%+v excerpt=%q", res.Outcome, blocked, b, res.Excerpt)
+			}
+		})
+	}
+}
+
+func TestParseGoTestJSONCrashAndUnfinished(t *testing.T) {
+	sharedFail := strings.Join([]string{
+		`{"Action":"run","Package":"example","Test":"TestShared"}`,
+		`{"Action":"output","Package":"example","Test":"TestShared","Output":"    a_test.go:3: shared\n"}`,
+		`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+		`{"Action":"fail","Package":"example"}`,
+	}, "\n")
+	base := parseGoTestOutput(sharedFail, 1)
+	if !base.ok || base.crash != "" || len(base.names) != 1 {
+		t.Fatalf("baseline parse %+v", base)
+	}
+	cases := []struct {
+		name, output, crash string
+		ok                  bool
+		status              string
+	}{
+		{
+			name: "other panics",
+			output: sharedFail + "\n" + strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestOther"}`,
+				`{"Action":"output","Package":"example","Test":"TestOther","Output":"panic: boom [recovered, repanicked]\n"}`,
+				`{"Action":"fail","Package":"example","Test":"TestOther"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: false, crash: "panic: boom", status: "unparsed",
+		},
+		{
+			name: "shared panics",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestShared"}`,
+				`{"Action":"output","Package":"example","Test":"TestShared","Output":"panic: boom [recovered, repanicked]\n"}`,
+				`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: false, crash: "panic: boom", status: "unparsed",
+		},
+		{
+			name: "other exits",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestShared"}`,
+				`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+				`{"Action":"run","Package":"example","Test":"TestOther"}`,
+				`{"Action":"output","Package":"example","Output":"FAIL\texample\t0.01s\n"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: false, crash: "unfinished test example/TestOther", status: "unparsed",
+		},
+		{
+			name: "timeout header",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestShared"}`,
+				`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+				`{"Action":"run","Package":"example","Test":"TestOther"}`,
+				`{"Action":"output","Package":"example","Test":"TestOther","Output":"panic: test timed out after 1s\n"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: false, crash: "panic: test timed out after 1s", status: "unparsed",
+		},
+		{
+			name: "fatal error",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestOther"}`,
+				`{"Action":"output","Package":"example","Test":"TestOther","Output":"fatal error: all goroutines are asleep - deadlock!\n"}`,
+				`{"Action":"fail","Package":"example","Test":"TestOther"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: false, crash: "fatal error:", status: "unparsed",
+		},
+		{
+			name: "sigsegv",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestShared"}`,
+				`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+				`{"Action":"run","Package":"example","Test":"TestOther"}`,
+				`{"Action":"output","Package":"example","Test":"TestOther","Output":"SIGSEGV: segmentation violation\n"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: false, crash: "SIGSEGV:", status: "unparsed",
+		},
+		{
+			name: "indented panic log",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestShared"}`,
+				`{"Action":"output","Package":"example","Test":"TestShared","Output":"    a_test.go:3: expected panic: msg\n"}`,
+				`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+				`{"Action":"output","Package":"example","Output":"FAIL\n"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: true, status: "compared",
+		},
+		{
+			name: "passing test prints panic",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestOK"}`,
+				`{"Action":"output","Package":"example","Test":"TestOK","Output":"panic: not a crash\n"}`,
+				`{"Action":"pass","Package":"example","Test":"TestOK"}`,
+				`{"Action":"run","Package":"example","Test":"TestShared"}`,
+				`{"Action":"output","Package":"example","Test":"TestShared","Output":"    a_test.go:3: shared\n"}`,
+				`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: true, status: "compared",
+		},
+		{
+			name: "package panic keeps counts",
+			output: strings.Join([]string{
+				`{"Action":"run","Package":"example","Test":"TestShared"}`,
+				`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+				`{"Action":"output","Package":"example","Output":"panic: after shared test\n"}`,
+				`{"Action":"fail","Package":"example"}`,
+			}, "\n"),
+			ok: true, crash: "panic: after shared test", status: "unparsed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseGoTestOutput(tc.output, 1)
+			if got.ok != tc.ok || (tc.crash != "" && !strings.Contains(got.crash, tc.crash)) || (tc.crash == "" && got.crash != "") {
+				t.Fatalf("parsed ok=%t crash=%q names=%v", got.ok, got.crash, got.names)
+			}
+			if tc.name == "package panic keeps counts" && got.failed != 1 {
+				t.Fatalf("failed=%d", got.failed)
+			}
+			baseParsed := base
+			if tc.name == "indented panic log" {
+				baseParsed = got
+			}
+			bl := compareParsed(got, baseParsed, 1, true)
+			if bl.Status != tc.status {
+				t.Fatalf("baseline %+v", bl)
+			}
+		})
+	}
+}
+
 func TestCX33GoTestCounts(t *testing.T) {
 	for _, output := range []string{
 		"--- PASS: TestA\n  --- SKIP: TestA/sub\n--- FAIL: TestB\nFAIL\texample\n",

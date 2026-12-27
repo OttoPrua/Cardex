@@ -127,6 +127,69 @@ func TestWorkflowSingleSource(t *testing.T) {
 	}
 }
 
+func TestWorkflowInvalidConfig(t *testing.T) {
+	for _, tc := range []struct{ name, body, warning string }{
+		{"unreadable", "", "config.json unreadable"},
+		{"broken", `{"dispatch_profiles":{"test":`, "config.json unparsable"},
+		{"array", `{"dispatch_profiles":[]}`, "invalid dispatch_profiles"},
+		{"null", `{"dispatch_profiles":null}`, "invalid dispatch_profiles"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := workflowHome(t)
+			src := filepath.Join(home, "test.json")
+			putWorkflow(t, src, validWorkflow)
+			if _, err := ImportWorkflow(home, src, false); err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(home, "config.json")
+			if tc.name == "unreadable" {
+				if err := os.Mkdir(config, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				putWorkflow(t, config, tc.body)
+			}
+			cfg := LoadConfig(home)
+			if len(cfg.Workflows) != 0 || cfg.DispatchProfile("test") != nil || !strings.Contains(strings.Join(cfg.Warnings, " "), tc.warning) {
+				t.Errorf("unexpected profiles %v, warnings %v", cfg.DispatchProfiles, cfg.Warnings)
+			}
+			if err := SetActiveProfile(home, "test"); err == nil {
+				t.Error("activated workflow despite invalid config")
+			}
+			if _, err := ImportWorkflow(home, src, true); err == nil {
+				t.Error("imported workflow despite invalid config")
+			}
+		})
+	}
+}
+
+func TestWorkflowConcurrentImport(t *testing.T) {
+	home := workflowHome(t)
+	src := filepath.Join(home, "test.json")
+	putWorkflow(t, src, validWorkflow)
+	start := make(chan struct{})
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() {
+			<-start
+			_, err := ImportWorkflow(home, src, false)
+			results <- err
+		}()
+	}
+	close(start)
+	successes := 0
+	for range cap(results) {
+		if err := <-results; err == nil {
+			successes++
+		} else if !strings.Contains(err.Error(), "--force") {
+			t.Errorf("unexpected import error: %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("got %d successful imports, want 1", successes)
+	}
+}
+
 func TestWorkflowSymlinks(t *testing.T) {
 	home := workflowHome(t)
 	src := filepath.Join(home, "test.json")

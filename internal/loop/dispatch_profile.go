@@ -41,23 +41,24 @@ func (p *DispatchProfileConfig) normalize() []model.CardKind {
 func explicitProfiles(top map[string]json.RawMessage) (map[string]json.RawMessage, error) {
 	var profiles map[string]json.RawMessage
 	if raw := top["dispatch_profiles"]; len(raw) != 0 {
-		if err := json.Unmarshal(raw, &profiles); err != nil {
+		if err := json.Unmarshal(raw, &profiles); err != nil || profiles == nil {
 			return nil, fmt.Errorf("invalid dispatch_profiles")
 		}
 	}
 	return profiles, nil
 }
 
-func applyDispatchProfiles(cfg *Config, home string, top map[string]json.RawMessage) {
+func applyDispatchProfiles(cfg *Config, home string, top map[string]json.RawMessage) error {
+	profiles, err := explicitProfiles(top)
+	if err != nil {
+		// Without the explicit names we cannot tell which workflows are shadowed.
+		return err
+	}
 	if raw := top["active_profile"]; len(raw) != 0 {
 		if err := json.Unmarshal(raw, &cfg.ActiveProfile); err != nil {
 			cfg.Warnings = append(cfg.Warnings, "invalid active_profile")
 		}
 		cfg.ActiveProfile = strings.TrimSpace(cfg.ActiveProfile)
-	}
-	profiles, err := explicitProfiles(top)
-	if err != nil {
-		cfg.Warnings = append(cfg.Warnings, err.Error())
 	}
 	if profiles != nil {
 		cfg.DispatchProfiles = make(map[string]DispatchProfileConfig, len(profiles))
@@ -79,6 +80,7 @@ func applyDispatchProfiles(cfg *Config, home string, top map[string]json.RawMess
 	if cfg.ActiveProfile != "" && cfg.DispatchProfile(cfg.ActiveProfile) == nil {
 		cfg.Warnings = append(cfg.Warnings, "unknown active_profile "+cfg.ActiveProfile)
 	}
+	return nil
 }
 
 func (c Config) DispatchProfile(name string) *route.DispatchProfile {
@@ -126,7 +128,9 @@ func SetActiveProfile(home, name string) error {
 		delete(top, "active_profile")
 	} else {
 		var cfg Config
-		applyDispatchProfiles(&cfg, home, top)
+		if err := applyDispatchProfiles(&cfg, home, top); err != nil {
+			return err
+		}
 		if cfg.DispatchProfile(name) == nil {
 			return fmt.Errorf("unknown dispatch profile %q", name)
 		}
@@ -139,10 +143,10 @@ func SetActiveProfile(home, name string) error {
 	if err != nil {
 		return err
 	}
-	return writeProfileFile(path, append(data, '\n'), mode)
+	return writeProfileFile(path, append(data, '\n'), mode, true)
 }
 
-func writeProfileFile(path string, data []byte, mode os.FileMode) error {
+func writeProfileFile(path string, data []byte, mode os.FileMode, replace bool) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".profile-*")
 	if err != nil {
 		return err
@@ -156,5 +160,9 @@ func writeProfileFile(path string, data []byte, mode os.FileMode) error {
 	} else if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(tmp.Name(), path)
+	if replace {
+		return os.Rename(tmp.Name(), path)
+	}
+	// Publish the complete file only if the destination is still absent.
+	return os.Link(tmp.Name(), path)
 }

@@ -180,15 +180,18 @@ func ImportWorkflow(home, path string, force bool) (string, error) {
 		return "", err
 	}
 	dst := filepath.Join(dir, w.Name+".json")
-	if info, err := os.Lstat(dst); err == nil {
-		if !info.Mode().IsRegular() {
+	if force {
+		if info, err := os.Lstat(dst); err == nil && !info.Mode().IsRegular() {
 			return "", fmt.Errorf("refusing to replace non-regular workflow %q", w.Name)
+		} else if err != nil && !os.IsNotExist(err) {
+			return "", err
 		}
-		if !force {
+	}
+	if err := writeProfileFile(dst, data, 0600, force); err != nil {
+		if !force && os.IsExist(err) {
 			return "", fmt.Errorf("workflow %q already exists (use --force to replace)", w.Name)
 		}
-	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	return w.Name, writeProfileFile(dst, data, 0600)
+	return w.Name, nil
 }

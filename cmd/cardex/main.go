@@ -321,11 +321,15 @@ func openStore(home string) (*store.Store, error) {
 	return store.Open(filepath.Join(dir, "cardex.db"))
 }
 
-func writeJSON(w io.Writer, v any) int {
+func encodeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	return enc.Encode(v)
+}
+
+func writeJSON(w io.Writer, v any) int {
+	if err := encodeJSON(w, v); err != nil {
 		fmt.Fprintln(w, err)
 		return 1
 	}

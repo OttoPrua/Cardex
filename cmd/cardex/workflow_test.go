@@ -117,6 +117,7 @@ func TestWorkflowCLI(t *testing.T) {
 	show("expired")
 	path := filepath.Join(t.TempDir(), "local-test.json")
 	mustHome(t, home, "workflow", "export", "local-test", "--out", path)
+	workflowMustFail(t, home, "workflow", "export", "local-test", "--out", path)
 	mustHome(t, home, "workflow", "import", path, "--force")
 	show("inactive")
 	if _, err := os.Stat(filepath.Join(home, "cardex.db")); !os.IsNotExist(err) {
@@ -166,6 +167,41 @@ func TestWorkflowObjectiveAdd(t *testing.T) {
 	}
 }
 
+func TestWorkflowInvalidConfig(t *testing.T) {
+	for name, body := range map[string]string{
+		"unreadable": "",
+		"broken":     `{"dispatch_profiles":{"local-test":`,
+		"wrong type": `{"dispatch_profiles":false}`,
+		"null":       `{"dispatch_profiles":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, src := workflowCLIHome(t)
+			mustHome(t, home, "workflow", "import", src)
+			mustHome(t, home, "project", "add", "--id", "p", "--repo", t.TempDir())
+			config := filepath.Join(home, "config.json")
+			if name == "unreadable" {
+				if err := os.Mkdir(config, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(config, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			workflowMustFail(t, home, "workflow", "apply", "local-test")
+			workflowMustFail(t, home, "objective", "add", "--project", "p", "--title", "work", "--id", "bad", "--workflow", "local-test")
+			db := openBriefDB(t, home)
+			t.Cleanup(func() { _ = db.Close() })
+			if _, err := db.GetObjective(t.Context(), "bad"); err == nil {
+				t.Fatal("invalid config allowed workflow binding")
+			}
+			if body != "" {
+				if raw, err := os.ReadFile(config); err != nil || string(raw) != body {
+					t.Fatalf("unexpected config change: %s %v", raw, err)
+				}
+			}
+		})
+	}
+}
+
 func TestWorkflowConflictAndInvalidImport(t *testing.T) {
 	home, path := workflowCLIHome(t)
 	mustHome(t, home, "workflow", "import", path)
@@ -174,12 +210,25 @@ func TestWorkflowConflictAndInvalidImport(t *testing.T) {
 	}
 	workflowMustFail(t, home, "workflow", "import", path, "--force")
 	mustHome(t, home, "workflow", "show", "local-test")
-	const config = `{"dispatch_profiles":{"local-test":{"review_focus":"explicit"}}}`
+	const config = `{"dispatch_profiles":{"local-test":{"review_focus":"explicit"},"other":{}}}`
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
 	workflowMustFail(t, home, "workflow", "apply", "local-test")
 	workflowMustFail(t, home, "workflow", "import", filepath.Join(home, "workflows", "local-test.json"), "--force")
+	mustHome(t, home, "project", "add", "--id", "p", "--repo", t.TempDir())
+	add := []string{"objective", "add", "--project", "p", "--title", "work", "--workflow", "local-test", "--id", "shadowed"}
+	workflowMustFail(t, home, add...)
+	mustHome(t, home, append(add, "--profile", "other")...)
+	db := openBriefDB(t, home)
+	t.Cleanup(func() { _ = db.Close() })
+	o, err := db.GetObjective(t.Context(), "shadowed")
+	if err != nil || o.Mode != "manual" || o.FreezeMode != "fast" || o.Review != "batch" || !slices.Equal(o.HardRules, []string{"first", "second"}) {
+		t.Fatalf("missing workflow defaults: %+v %v", o, err)
+	}
+	if profile, err := db.ObjectiveProfile(t.Context(), "shadowed"); err != nil || profile != "other" {
+		t.Fatalf("explicit profile %q: %v", profile, err)
+	}
 	if raw, err := os.ReadFile(filepath.Join(home, "config.json")); err != nil || string(raw) != config {
 		t.Fatalf("unexpected config change: %s %v", raw, err)
 	}

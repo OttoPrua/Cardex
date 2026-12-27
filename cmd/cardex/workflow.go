@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -129,20 +131,11 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		if workflowStatus(w, cfg.ActiveProfile, now) == "expired" {
 			w.Profile.ExpiresAt = nil
 		}
-		if out == "" {
-			return writeJSON(stdout, w)
-		}
-		f, err := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
+		if err := exportWorkflow(stdout, out, w); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		code := writeJSON(f, w)
-		if err := f.Close(); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return code
+		return 0
 	}
 	status := workflowStatus(w, cfg.ActiveProfile, now)
 	if asJSON {
@@ -156,4 +149,23 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		return writeJSON(stdout, w)
 	}
 	return 0
+}
+
+func exportWorkflow(stdout io.Writer, path string, w loop.WorkflowConfig) error {
+	if path == "" {
+		return encodeJSON(stdout, w)
+	}
+	var buf bytes.Buffer
+	if err := encodeJSON(&buf, w); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := buf.WriteTo(f)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }

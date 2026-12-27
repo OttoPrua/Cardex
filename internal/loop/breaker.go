@@ -211,8 +211,11 @@ func LoadConfig(home string) Config {
 	top, err := readConfigTop(home)
 	if err != nil {
 		cfg.Warnings = append(cfg.Warnings, err.Error())
+		return cfg
 	}
-	applyDispatchProfiles(&cfg, home, top)
+	if err := applyDispatchProfiles(&cfg, home, top); err != nil {
+		cfg.Warnings = append(cfg.Warnings, err.Error())
+	}
 	if len(top) == 0 {
 		return cfg
 	}

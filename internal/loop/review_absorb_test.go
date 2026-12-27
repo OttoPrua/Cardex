@@ -418,6 +418,34 @@ func TestAbsorbPassedRepairsStuckCard(t *testing.T) {
 	}
 }
 
+func TestReviewAbsorbDependencyPassUnknownHead(t *testing.T) {
+	f := newFx(t, model.ModeManual)
+	reviewCandidate(t, f.home) // Known candidate, but no reviewer base or bound evidence.
+	mkCard(t, f, model.Card{ID: "dev", Kind: model.KindDev, Status: model.CardReviewing})
+	mkCard(t, f, model.Card{ID: "review", Kind: model.KindReview, Status: model.CardRunning, Deps: []string{"dev"}})
+	disposeReviewText(t, f, "review", "## 复核结论\npass\n")
+
+	if got := rvCardStatus(t, f, "dev"); got != model.CardMergeQueued {
+		t.Fatalf("dev status = %s, want merge_queued", got)
+	}
+	if got := rvCardStatus(t, f, "review"); got != model.CardDone || hasCardEvent(t, f, "review", "review_candidate_mismatch") {
+		t.Fatalf("unknown reviewed head triggered a mismatch or requeue, review status = %s", got)
+	}
+	events := f.events("review_verdict")
+	if len(events) != 1 || events[0].Entity != "card:dev" {
+		t.Fatalf("expected one verdict on dev, got %+v", events)
+	}
+	var receipt struct {
+		Verdict    string                    `json:"verdict"`
+		Attempt    string                    `json:"review_attempt_id"`
+		Coordinate harvest.VerdictCoordinate `json:"verdict_coordinate"`
+	}
+	if err := json.Unmarshal(events[0].Data, &receipt); err != nil || receipt.Verdict != "pass" ||
+		receipt.Attempt != "a-review" || receipt.Coordinate.Status != harvest.VerdictUnknown || receipt.Coordinate.Head != "" {
+		t.Fatalf("unexpected verdict %s: %v", events[0].Data, err)
+	}
+}
+
 func TestAutoDepReviewLatePassOnOldHeadRejected(t *testing.T) {
 	t.Run("late pass on old head is rejected and requeued", func(t *testing.T) {
 		repo := t.TempDir()

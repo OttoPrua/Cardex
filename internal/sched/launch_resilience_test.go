@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/notify"
 	"github.com/OttoPrua/Cardex/internal/prompt"
@@ -109,6 +110,32 @@ func TestLaunchResilienceNeitherPrimaryAndSibling(t *testing.T) {
 	qs, err := db.ListQuestions(ctx, "bado")
 	if err != nil || len(qs) != 0 {
 		t.Fatalf("question %+v %v", qs, err)
+	}
+}
+
+func TestLaunchFailureBudgetMatchesLoop(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r := &Runner{Home: t.TempDir(), Now: func() time.Time { return now }}
+	base := loop.LoadConfig(r.Home).RetryBackoff
+	for prior, tc := range []struct {
+		wait   time.Duration
+		action loop.Action
+	}{
+		{base, loop.ActionLaunchBackoff},
+		{2 * base, loop.ActionLaunchBackoff},
+		{2 * base, loop.ActionQuestion},
+		{2 * base, loop.ActionQuestion},
+	} {
+		card := model.Card{Kind: model.KindDev, Status: model.CardReady, ReworkCount: 1}
+		dec := loop.Decide(card, model.OutcomeLaunchFailed, "prompt down", 2, 2, true, loop.History{LaunchFailures: prior})
+		ask := r.applyLaunchBackoff(&card, prior)
+		if dec.Action != tc.action || ask != (dec.Action == loop.ActionQuestion) || ask != dec.NeedsInput || dec.SetRework {
+			t.Fatalf("prior=%d: scheduler ask=%v, loop=%+v, want %s", prior, ask, dec, tc.action)
+		}
+		// The scheduler keeps the wait even when the loop would block on the question.
+		if card.Status != model.CardWaiting || card.WaitReason != "backoff:"+now.Add(tc.wait).Format(time.RFC3339Nano) || card.ReworkCount != 1 {
+			t.Fatalf("prior=%d: scheduler card=%+v, want wait %v", prior, card, tc.wait)
+		}
 	}
 }
 

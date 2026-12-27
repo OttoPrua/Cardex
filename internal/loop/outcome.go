@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -44,6 +45,31 @@ type History struct {
 	SameChannelRetries int
 	BudgetLimited      int
 	LaunchFailures     int
+}
+
+const launchQuestionThreshold = 3
+
+// LaunchFailureDecision keeps the question threshold separate from the wait.
+// The scheduler still backs off when it asks. Harvested failures block instead.
+type LaunchFailureDecision struct {
+	Ask        bool
+	multiplier int
+}
+
+// DecideLaunchFailure counts consecutive failures before the current one.
+func DecideLaunchFailure(prior int) LaunchFailureDecision {
+	if prior < 1 {
+		return LaunchFailureDecision{multiplier: 1}
+	}
+	return LaunchFailureDecision{multiplier: 2, Ask: prior+1 >= launchQuestionThreshold}
+}
+
+func (d LaunchFailureDecision) Backoff(base time.Duration, now func() time.Time) (model.CardStatus, string) {
+	wait := base * time.Duration(d.multiplier)
+	if wait <= 0 {
+		return model.CardReady, ""
+	}
+	return model.CardWaiting, "backoff:" + now().UTC().Add(wait).Format(time.RFC3339Nano)
 }
 
 // Decision is the pure disposition for one attempt. Applying it is DevStep's job.
@@ -163,8 +189,8 @@ func Decide(card model.Card, outcome model.Outcome, excerpt string, reworkLimit,
 			NeedsInput:   true,
 		}
 	case model.OutcomeLaunchFailed:
-		if hist.LaunchFailures+1 >= 3 {
-			text := "launch failed 3 consecutive times"
+		if DecideLaunchFailure(hist.LaunchFailures).Ask {
+			text := fmt.Sprintf("launch failed %d consecutive times", launchQuestionThreshold)
 			if s := strings.TrimSpace(excerpt); s != "" {
 				text += ": " + s
 			}

@@ -168,7 +168,8 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 		}
 		return st.dispose(attempt)
 	}
-	dec := Decide(card, attempt.Outcome, attempt.ErrorExcerpt, st.cfg.ReworkLimit, st.cfg.TransportRetries, st.budgetLeft(), historyBefore(st.snap.attempts[card.ID], attempt))
+	hist := historyBefore(st.snap.attempts[card.ID], attempt)
+	dec := Decide(card, attempt.Outcome, attempt.ErrorExcerpt, st.cfg.ReworkLimit, st.cfg.TransportRetries, st.budgetLeft(), hist)
 	if dec.QuestionText == noOutputQuestion {
 		dec.QuestionText = noOutputDetail(st.snap.attempts[card.ID], attempt)
 	}
@@ -285,18 +286,7 @@ func (st *step) apply(card model.Card, attempt model.Attempt) error {
 			return err
 		}
 	case ActionLaunchBackoff:
-		hist := historyBefore(st.snap.attempts[card.ID], attempt)
-		wait := st.cfg.RetryBackoff
-		if hist.LaunchFailures >= 1 {
-			wait *= 2
-		}
-		if wait <= 0 {
-			card.Status = model.CardReady
-			card.WaitReason = ""
-		} else {
-			card.Status = model.CardWaiting
-			card.WaitReason = "backoff:" + time.Now().UTC().Add(wait).Format(time.RFC3339Nano)
-		}
+		card.Status, card.WaitReason = DecideLaunchFailure(hist.LaunchFailures).Backoff(st.cfg.RetryBackoff, time.Now)
 		if err := st.saveCard(card); err != nil {
 			return err
 		}

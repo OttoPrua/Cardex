@@ -74,9 +74,12 @@ func TestBalanceUnknownPolicyDefaults(t *testing.T) {
 		{"id":"mixed","match":{"channels":["b"]},"unknown_policy":"","windows":[
 			{"period":"daily","reserve":0,"estimated_cost":0.05},
 			{"period":"weekly","reserve":0.20,"tail_reserve":0,"estimated_cost":0.05}]},
-		{"id":"override","match":{"channels":["c"]},"unknown_policy":"fallback_only","windows":[{"period":"weekly","reserve":0.20,"estimated_cost":0.05}]},
-		{"id":"zero","match":{"channels":["d"]},"windows":[{"period":"weekly","reserve":0,"estimated_cost":0.05}]},
-		{"id":"strict","match":{"channels":["e"]},"unknown_policy":"exclude","windows":[{"period":"weekly","estimated_cost":0.05}]}
+		{"id":"override","match":{"channels":["c"]},"unknown_policy":"fallback_only","windows":[
+			{"period":"weekly","reserve":0.20,"estimated_cost":0.05},
+			{"period":"daily","reserve":0.10,"estimated_cost":0.05}]},
+		{"id":"zero","match":{"channels":["d"]},"unknown_policy":"fallback_only","windows":[{"period":"weekly","reserve":0,"estimated_cost":0.05}]},
+		{"id":"strict","match":{"channels":["e"]},"unknown_policy":"exclude","windows":[{"period":"weekly","estimated_cost":0.05}]},
+		{"id":"ignored","match":{"channels":["f"]},"fallback_only":true,"windows":[{"period":"weekly","reserve":0.20,"estimated_cost":0.05}]}
 	]}}}`
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
 		t.Fatal(err)
@@ -84,8 +87,12 @@ func TestBalanceUnknownPolicyDefaults(t *testing.T) {
 	cfg := LoadConfig(home)
 	pools := cfg.SubscriptionRouting.Balance.Pools
 	policy := SubscriptionPolicyFor(home, nil, time.Now(), cfg.SubscriptionRouting)
-	want := []string{"exclude", "exclude", "fallback_only", "fallback_only", "exclude"}
-	if len(cfg.Warnings) != 0 || len(pools) != len(want) || policy == nil || policy.Balance == nil || len(policy.Balance.Pools) != len(want) {
+	if len(cfg.Warnings) != 2 || !strings.Contains(cfg.Warnings[0], "pools[2].unknown_policy=fallback_only") ||
+		!strings.Contains(cfg.Warnings[0], "reserve") || !strings.Contains(cfg.Warnings[1], "pools[5].fallback_only=true is ignored") {
+		t.Fatalf("want one warning per reserved fallback pool, got %v", cfg.Warnings)
+	}
+	want := []string{"exclude", "exclude", "fallback_only", "fallback_only", "exclude", "exclude"}
+	if cfg.SubscriptionRouting.Balance.Mode != "balanced" || len(pools) != len(want) || policy == nil || policy.Balance == nil || len(policy.Balance.Pools) != len(want) {
 		t.Fatalf("unexpected balance config: %v, warnings %v", pools, cfg.Warnings)
 	}
 	for i, expected := range want {

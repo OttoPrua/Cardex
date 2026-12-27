@@ -102,13 +102,30 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 	unfinished := map[string]struct{}{}
 	var started []string
 	startedOnce := map[string]struct{}{}
-	// Benchmarks record which package started them. A package pass/skip
-	// completes those runs; go test -json never emits a test-level pass for them.
+	// Benchmarks record which package started them. go test -json emits
+	// Action "run" and no test-level pass, fail, or bench when the benchmark
+	// itself succeeds. A package pass/skip completes those runs. A package
+	// that finishes with named failures prints Output "FAIL\n" and completes
+	// them too. os.Exit and -timeout never print that line.
 	benchmarks := map[string]string{}
+	packageFailLine := map[string]bool{}
 	terminal := map[string]string{}
 	crashLine := map[string]string{}
 	var crashOrder []string
 	recognized, invalid := false, false
+	finishBenchmarks := func(pkg string) {
+		for name, benchPkg := range benchmarks {
+			if benchPkg != pkg {
+				continue
+			}
+			if _, ok := unfinished[name]; !ok {
+				continue
+			}
+			delete(unfinished, name)
+			delete(crashLine, name)
+			terminal[name] = "pass"
+		}
+	}
 	for _, line := range lines {
 		if !strings.HasPrefix(line, "{") {
 			continue
@@ -171,23 +188,12 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 				delete(unfinished, name)
 				delete(contexts, name)
 			} else if event.Action == "pass" || event.Action == "skip" {
-				// A passing benchmark emits Action "run" and no test-level
-				// pass/fail/skip. The package result is what completes it.
-				// A package failure leaves the run unfinished: os.Exit and
-				// -timeout never reach this branch.
-				for name, pkg := range benchmarks {
-					if pkg != event.Package {
-						continue
-					}
-					if _, ok := unfinished[name]; !ok {
-						continue
-					}
-					delete(unfinished, name)
-					delete(crashLine, name)
-					terminal[name] = "pass"
-				}
+				finishBenchmarks(event.Package)
 			}
 		case "output":
+			if event.Test == "" && event.Output == "FAIL\n" {
+				packageFailLine[event.Package] = true
+			}
 			// t.Log and t.Error indent with spaces. crashRE is anchored at
 			// column 0, so those lines do not match. A runtime header is
 			// unindented and may be attributed to the running test.
@@ -221,6 +227,16 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 	for pkg := range failedPackages {
 		if !namedFailures[pkg] {
 			invalid = true
+		}
+	}
+	// "FAIL\n" is the testing harness summary. It is present when a benchmark
+	// failed with b.Fatal or b.Error and absent when os.Exit or -timeout kills
+	// the binary. Only the former may retire passing benchmarks that never
+	// received a terminal event. A normal test still has to emit its own
+	// pass, fail, or skip.
+	for pkg := range packageFailLine {
+		if namedFailures[pkg] {
+			finishBenchmarks(pkg)
 		}
 	}
 	// A passing test may print "panic:" while recovering. That is a log line.

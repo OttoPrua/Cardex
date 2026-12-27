@@ -483,6 +483,80 @@ func TestParseGoTestJSONBenchAndCount(t *testing.T) {
 		if benchExit.ok || !strings.Contains(benchExit.crash, "unfinished test example/BenchmarkExit") {
 			t.Fatalf("package fail must keep an unfinished benchmark %+v", benchExit)
 		}
+		passThenFatal := strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"BenchmarkAPass"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkAPass","Output":"panic: printed by a passing benchmark\n"}`,
+			`{"Action":"run","Package":"example","Test":"BenchmarkBFatal"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkBFatal","Output":"    b_test.go:8: ordinary\n"}`,
+			`{"Action":"fail","Package":"example","Test":"BenchmarkBFatal"}`,
+			`{"Action":"output","Package":"example","Output":"FAIL\n"}`,
+			`{"Action":"output","Package":"example","Output":"exit status 1\n"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n")
+		errorThenPass := strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"BenchmarkAError"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkAError","Output":"    b_test.go:4: ordinary error\n"}`,
+			`{"Action":"fail","Package":"example","Test":"BenchmarkAError"}`,
+			`{"Action":"run","Package":"example","Test":"BenchmarkBPass"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkBPass","Output":"BenchmarkBPass-8\t1\t10 ns/op\n"}`,
+			`{"Action":"output","Package":"example","Output":"FAIL\n"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n")
+		subFail := strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"BenchmarkSubFail"}`,
+			`{"Action":"run","Package":"example","Test":"BenchmarkSubFail/pass"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkSubFail/pass","Output":"BenchmarkSubFail/pass-8\t1\t10 ns/op\n"}`,
+			`{"Action":"run","Package":"example","Test":"BenchmarkSubFail/fail"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkSubFail/fail","Output":"    sub_test.go:9: ordinary\n"}`,
+			`{"Action":"fail","Package":"example","Test":"BenchmarkSubFail/fail"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkSubFail","Output":"--- FAIL: BenchmarkSubFail\n"}`,
+			`{"Action":"fail","Package":"example","Test":"BenchmarkSubFail"}`,
+			`{"Action":"output","Package":"example","Output":"FAIL\n"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n")
+		for _, tc := range []struct {
+			name, output string
+			names        []string
+		}{
+			{"pass then fatal", passThenFatal, []string{"example/BenchmarkBFatal"}},
+			{"error then pass", errorThenPass, []string{"example/BenchmarkAError"}},
+			{"sub fail", subFail, []string{"example/BenchmarkSubFail/fail", "example/BenchmarkSubFail"}},
+		} {
+			got := parseGoTestOutput(tc.output, 1)
+			if !got.ok || got.crash != "" || len(got.names) != len(tc.names) {
+				t.Fatalf("%s %+v", tc.name, got)
+			}
+			for i, name := range tc.names {
+				if got.names[i] != name {
+					t.Fatalf("%s name[%d]=%s", tc.name, i, got.names[i])
+				}
+			}
+			if bl := compareParsed(got, got, 1, true); bl.Status != "compared" || len(bl.Still) != len(tc.names) || len(bl.New) != 0 {
+				t.Fatalf("%s baseline %+v", tc.name, bl)
+			}
+		}
+		benchThenExit := parseGoTestOutput(strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"BenchmarkAFail"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkAFail","Output":"    q_test.go:8: ordinary\n"}`,
+			`{"Action":"fail","Package":"example","Test":"BenchmarkAFail"}`,
+			`{"Action":"run","Package":"example","Test":"BenchmarkBExit"}`,
+			`{"Action":"output","Package":"example","Test":"BenchmarkBExit","Output":"exit status 1\n"}`,
+			`{"Action":"output","Package":"example","Output":"FAIL\texample\t0.01s\n"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n"), 1)
+		if benchThenExit.ok || benchThenExit.crash != "unfinished test example/BenchmarkBExit" || len(benchThenExit.names) != 1 || benchThenExit.names[0] != "example/BenchmarkAFail" {
+			t.Fatalf("failed benchmark then os.Exit %+v", benchThenExit)
+		}
+		failLineKeepsTest := parseGoTestOutput(strings.Join([]string{
+			`{"Action":"run","Package":"example","Test":"TestShared"}`,
+			`{"Action":"fail","Package":"example","Test":"TestShared"}`,
+			`{"Action":"run","Package":"example","Test":"TestOther"}`,
+			`{"Action":"output","Package":"example","Output":"FAIL\n"}`,
+			`{"Action":"fail","Package":"example"}`,
+		}, "\n"), 1)
+		if failLineKeepsTest.ok || failLineKeepsTest.crash != "unfinished test example/TestOther" {
+			t.Fatalf("FAIL line must not finish a normal test %+v", failLineKeepsTest)
+		}
 	})
 
 	t.Run("go test -json", func(t *testing.T) {
@@ -643,6 +717,91 @@ func TestPanicThenKill(t *testing.T) {
 			if killExit == 0 || killed.ok || !strings.Contains(killed.crash, "SIGSEGV:") || strings.Contains(killed.crash, "unfinished") || strings.Contains(killed.crash, "recovered in log") || strings.Count(killed.crash, "TestPanicThenKill") > 1 {
 				t.Fatalf("sigsegv exit=%d parsed=%+v", killExit, killed)
 			}
+		}
+		writeModuleFile(t, dir, "s/s_test.go", `package s
+
+import "testing"
+
+func BenchmarkAPass(b *testing.B) {
+	for b.Loop() {
+		_ = 1
+	}
+}
+
+func BenchmarkBFatal(b *testing.B) {
+	b.Fatal("ordinary")
+}
+`)
+		writeModuleFile(t, dir, "u/u_test.go", `package u
+
+import "testing"
+
+func BenchmarkAError(b *testing.B) {
+	b.Error("ordinary error")
+}
+
+func BenchmarkBPass(b *testing.B) {
+	for b.Loop() {
+		_ = 1
+	}
+}
+`)
+		writeModuleFile(t, dir, "v/v_test.go", `package v
+
+import "testing"
+
+func BenchmarkSubFail(b *testing.B) {
+	b.Run("pass", func(b *testing.B) {
+		for b.Loop() {
+			_ = 1
+		}
+	})
+	b.Run("fail", func(b *testing.B) {
+		b.Fatal("ordinary")
+	})
+}
+`)
+		writeModuleFile(t, dir, "w/w_test.go", `package w
+
+import (
+	"os"
+	"testing"
+)
+
+func BenchmarkAFail(b *testing.B) {
+	b.Fatal("ordinary")
+}
+
+func BenchmarkBExit(b *testing.B) {
+	os.Exit(1)
+}
+`)
+		assertComparedBench := func(pkg string, names ...string) {
+			t.Helper()
+			out, code := runGoTestJSON(t, dir, "-count=1", "-bench=.", "-benchtime=1x", "-run=^$", pkg)
+			got := parseGoTestOutput(out, code)
+			if code == 0 || !got.ok || got.crash != "" || len(got.names) != len(names) {
+				t.Fatalf("%s exit=%d parsed=%+v\n%s", pkg, code, got, out)
+			}
+			for i, name := range names {
+				if !strings.HasSuffix(got.names[i], "/"+name) {
+					t.Fatalf("%s name[%d]=%s", pkg, i, got.names[i])
+				}
+			}
+			if bl := compareParsed(got, got, code, true); bl.Status != "compared" || len(bl.Still) != len(names) || len(bl.New) != 0 {
+				t.Fatalf("%s baseline %+v", pkg, bl)
+			}
+		}
+		assertComparedBench("./s", "BenchmarkBFatal")
+		assertComparedBench("./u", "BenchmarkAError")
+		assertComparedBench("./v", "BenchmarkSubFail/fail", "BenchmarkSubFail")
+		benchExitOut, benchExitCode := runGoTestJSON(t, dir, "-count=1", "-bench=.", "-benchtime=1x", "-run=^$", "./w")
+		benchExited := parseGoTestOutput(benchExitOut, benchExitCode)
+		if benchExitCode == 0 || benchExited.ok || benchExited.crash != "unfinished test example/w/BenchmarkBExit" || len(benchExited.names) != 1 || !strings.HasSuffix(benchExited.names[0], "/BenchmarkAFail") {
+			t.Fatalf("bench then os.Exit exit=%d parsed=%+v\n%s", benchExitCode, benchExited, benchExitOut)
+		}
+		if bl := compareParsed(benchExited, benchExited, benchExitCode, true); bl.Status != "unparsed" {
+			t.Fatalf("bench then os.Exit baseline %+v", bl)
 		}
 	})
 }

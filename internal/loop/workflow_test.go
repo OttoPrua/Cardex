@@ -177,7 +177,11 @@ func TestWorkflowApplyChangedSnapshot(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			home := workflowHome(t)
 			src := filepath.Join(home, "test.json")
-			putWorkflow(t, src, validWorkflow)
+			body := validWorkflow
+			if change == "expired" {
+				body = strings.Replace(validWorkflow, `"kinds"`, `"expires_at":"2999-01-01T00:00:00Z","kinds"`, 1)
+			}
+			putWorkflow(t, src, body)
 			if _, err := ImportWorkflow(home, src, false); err != nil {
 				t.Fatal(err)
 			}
@@ -191,12 +195,17 @@ func TestWorkflowApplyChangedSnapshot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg := configFromTop(home, top); len(cfg.Workflows) != 1 || cfg.Workflows[0].Shadowed || cfg.Workflows[0].Profile.ExpiresAt != nil {
+			if cfg := configFromTop(home, top); len(cfg.Workflows) != 1 || cfg.Workflows[0].Shadowed ||
+				change != "expired" && cfg.Workflows[0].Profile.ExpiresAt != nil {
 				t.Fatal("expected an applicable workflow before replacement")
 			}
 			want := prior
 			if change == "expired" {
-				putWorkflow(t, src, strings.Replace(validWorkflow, `"kinds"`, `"expires_at":"2000-01-01T00:00:00Z","kinds"`, 1))
+				expired := strings.Replace(body, "2999-", "2000-", 1)
+				if len(expired) != len(body) {
+					t.Fatal("expired replacement must preserve file size")
+				}
+				putWorkflow(t, src, expired)
 				if _, err := ImportWorkflow(home, src, true); err != nil {
 					t.Fatal(err)
 				}
@@ -214,6 +223,33 @@ func TestWorkflowApplyChangedSnapshot(t *testing.T) {
 				t.Fatalf("changed previous selection: %q %v", raw, err)
 			}
 		})
+	}
+}
+
+func TestWorkflowApplyMissing(t *testing.T) {
+	root := workflowHome(t)
+	homes := []string{filepath.Join(root, "missing"), root}
+	withDir := filepath.Join(root, "with-workflows")
+	if err := os.MkdirAll(filepath.Join(withDir, "workflows"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	homes = append(homes, withDir)
+	for _, home := range homes {
+		_, _, err := ApplyWorkflow(home, "test", time.Now())
+		want := `unknown or invalid workflow "test" (see workflow list for warnings)`
+		if err == nil || err.Error() != want {
+			t.Errorf("home %q: got %v, want %q", home, err, want)
+		}
+	}
+}
+
+func TestDispatchProfileClearMissingHome(t *testing.T) {
+	home := filepath.Join(workflowHome(t), "missing")
+	if err := SetActiveProfile(home, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("clear created home: %v", err)
 	}
 }
 

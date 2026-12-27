@@ -10,17 +10,9 @@ import (
 )
 
 // LockConfig serializes config.json and workflow writers across processes.
-// OpenFile denies delete sharing, so a waiting writer keeps the lock file alive.
+// The lock file stays in place because OpenFile denies delete sharing.
 func LockConfig(home string) (func(), error) {
-	path := filepath.Join(home, ".config.lock")
-	unlock, err := lockExclusive(path)
-	if err != nil {
-		return nil, err
-	}
-	return func() {
-		unlock()
-		_ = os.Remove(path)
-	}, nil
+	return lockExclusive(filepath.Join(home, ".config.lock"))
 }
 
 func lockExclusive(path string) (func(), error) {

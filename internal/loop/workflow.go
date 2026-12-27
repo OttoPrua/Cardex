@@ -174,11 +174,17 @@ func applyWorkflow(home, name string, now func() time.Time) (WorkflowConfig, []s
 	// Keep the file checks to detect outside edits during snapshot loading.
 	unlock, err := store.LockConfig(home)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return WorkflowConfig{}, nil, unknownWorkflow(name)
+		}
 		return WorkflowConfig{}, nil, err
 	}
 	defer unlock()
 	check, err := workflowFileCheck(home, name)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return WorkflowConfig{}, nil, unknownWorkflow(name)
+		}
 		return WorkflowConfig{}, nil, err
 	}
 	top, err := readConfigTop(home)
@@ -207,11 +213,15 @@ func applyWorkflow(home, name string, now func() time.Time) (WorkflowConfig, []s
 		}
 		return w, cfg.Warnings, nil
 	}
-	return WorkflowConfig{}, nil, fmt.Errorf("unknown or invalid workflow %q (see workflow list for warnings)", name)
+	return WorkflowConfig{}, nil, unknownWorkflow(name)
 }
 
-// Capture file identities before loading and check again immediately before
-// publication. A missing config is protected by the exclusive link operation.
+func unknownWorkflow(name string) error {
+	return fmt.Errorf("unknown or invalid workflow %q (see workflow list for warnings)", name)
+}
+
+// Capture file identities through open handles before loading and check again
+// immediately before publication. A missing config is protected by os.Link.
 func workflowFileCheck(home, name string) (func() error, error) {
 	dir, err := workflowDir(home)
 	if err != nil {
@@ -219,11 +229,11 @@ func workflowFileCheck(home, name string) (func() error, error) {
 	}
 	template := filepath.Join(dir, name+".json")
 	config := filepath.Join(home, "config.json")
-	w, err := os.Lstat(template)
+	w, err := snapshotFileInfo(template, true)
 	if err != nil {
 		return nil, err
 	}
-	c, err := os.Stat(config)
+	c, err := snapshotFileInfo(config, false)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -232,10 +242,10 @@ func workflowFileCheck(home, name string) (func() error, error) {
 			before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 	}
 	return func() error {
-		if after, err := os.Lstat(template); err != nil || !unchanged(w, after) {
+		if after, err := snapshotFileInfo(template, true); err != nil || !unchanged(w, after) {
 			return fmt.Errorf("workflow %q changed while applying", name)
 		}
-		after, err := os.Stat(config)
+		after, err := snapshotFileInfo(config, false)
 		if c == nil && os.IsNotExist(err) {
 			return nil
 		}
@@ -244,6 +254,21 @@ func workflowFileCheck(home, name string) (func() error, error) {
 		}
 		return nil
 	}, nil
+}
+
+func snapshotFileInfo(path string, regular bool) (os.FileInfo, error) {
+	if regular {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return info, err
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
 }
 
 // ImportWorkflow installs the exact bytes validated above, never re-opening

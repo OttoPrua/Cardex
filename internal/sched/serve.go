@@ -202,8 +202,9 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 			break
 		}
 		elapsed := now().Sub(start)
-		// Do not publish partial sweeps or samples from a non-advancing clock.
-		if elapsed > 0 {
+		// Fast ticks can finish within one clock interval. Dropping those
+		// zero-duration samples would bias the percentiles upward.
+		if elapsed >= 0 {
 			reporter.timing[tickTotal] = elapsed
 			history.add(reporter.timing)
 			if elapsed >= serveSlowTick {

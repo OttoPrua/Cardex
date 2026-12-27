@@ -261,10 +261,14 @@ func (s *Store) ListDispatchCards(ctx context.Context) ([]model.Card, error) {
 	) ORDER BY id`)
 }
 
+// Select ready IDs from the covering index before reading kind and channel.
+const readyChannelsQuery = `SELECT DISTINCT channel FROM cards
+	WHERE id IN (SELECT id FROM cards WHERE status='ready') AND kind<>'backlog'`
+
 // ReadyChannels preserves the global demand check for backlog fill, including
 // ready cards outside the dispatch set. An empty channel claims any channel.
 func (s *Store) ReadyChannels(ctx context.Context) (map[string]bool, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, `SELECT DISTINCT channel FROM cards WHERE status='ready' AND kind<>'backlog'`)
+	rows, err := s.q(ctx).QueryContext(ctx, readyChannelsQuery)
 	if err != nil {
 		return nil, err
 	}

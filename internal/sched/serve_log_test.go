@@ -348,7 +348,7 @@ func TestServeFakeClockIdleWriteBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	writes := strings.Count(string(raw), "\n") - 1
-	if writes != 2 || !strings.Contains(string(raw), "heartbeat tick=0\n") || !strings.Contains(string(raw), "heartbeat tick=401\n") {
+	if writes != 2 || !strings.Contains(string(raw), "heartbeat tick=0\n") || !strings.Contains(string(raw), "heartbeat tick=401 total_p50_ms=0 total_p95_ms=0 ") {
 		t.Fatalf("idle budget: %q", raw)
 	}
 	t.Logf("actual idle tick calls=%d journal writes=%d total bytes=%d", rounds, writes, len(raw))

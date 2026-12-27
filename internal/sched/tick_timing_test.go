@@ -31,6 +31,34 @@ func TestTickTimingWindow(t *testing.T) {
 	}
 }
 
+func TestTickTimingCoarseClock(t *testing.T) {
+	r := idleTickRunner(t, 0)
+	start := time.Now()
+	now, setNow := serveTestClock(t, r.Home, start)
+	completed := 0
+	r.Engine = func(context.Context, string) error {
+		// Only one of ten completed ticks crosses a clock boundary.
+		if completed == 0 {
+			setNow(now().Add(15 * time.Millisecond))
+		}
+		return nil
+	}
+	var out strings.Builder
+	err := serveTicks(WithLog(t.Context(), &out), r, now, func(context.Context) bool {
+		completed++
+		if completed == 9 {
+			setNow(start.Add(serveHeartbeat))
+		}
+		return completed < 10
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), " heartbeat tick=10 total_p50_ms=0 total_p95_ms=15 harvest_p50_ms=0 harvest_p95_ms=0 design_p50_ms=0 design_p95_ms=15 ") {
+		t.Fatalf("coarse clock heartbeat: %q", out.String())
+	}
+}
+
 func TestTickTimingServeLogs(t *testing.T) {
 	r := idleTickRunner(t, 0)
 	now, setNow := serveTestClock(t, r.Home, time.Now())

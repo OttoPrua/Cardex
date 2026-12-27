@@ -99,6 +99,11 @@ func TestPR9IndexesAndExplainQueryPlan(t *testing.T) {
 			wantIndex: "cards_objective_status_v20",
 		},
 		{
+			name:      "ready_channels",
+			query:     readyChannelsQuery,
+			wantIndex: "COVERING INDEX cards_objective_status_v20",
+		},
+		{
 			name:      "events_type_entity",
 			query:     `SELECT entity, data FROM events WHERE event_type = ? AND entity IN ('card:c1','card:c2') ORDER BY ts, id`,
 			args:      []any{eventManualPin},

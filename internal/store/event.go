@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -271,6 +272,22 @@ WHERE entity = ? OR event_type = ?` + eventTimeOrder
 // later closing event. An empty cardID selects every existing card. Results are
 // grouped by card ID and keep the operation's original causal append order.
 func (s *Store) ListOpenMergeIntents(ctx context.Context, cardID string) ([]model.Event, error) {
+	// Only a committed snapshot can certify an append-only prefix. Recheck
+	// its unique last event in SQLite on every sweep, including after CLI writes.
+	if cardID == "" && ctx.Value(txKey{}) == nil {
+		last := s.mergeClosedThrough.Load()
+		var id string
+		err := s.q(ctx).QueryRowContext(ctx, mergeClosedThroughSQL, last).Scan(&id)
+		if err == nil {
+			if last == nil || *last != id {
+				s.mergeClosedThrough.Store(&id)
+			}
+			return []model.Event{}, nil
+		}
+		if err != sql.ErrNoRows {
+			return nil, err
+		}
+	}
 	q := listOpenMergeIntentsSQL
 	var args []any
 	if cardID != "" {
@@ -286,23 +303,36 @@ const listOpenMergeIntentsOrderSQL = ` ORDER BY e.entity, (SELECT MIN(first.rowi
 	AND json_valid(first.data)
 	AND json_extract(first.data,'$.operation_id')=json_extract(e.data,'$.operation_id')), e.rowid`
 
-const listOpenMergeIntentsSQL = `SELECT e.id, e.ts, e.entity, e.event_type, e.data
-FROM events AS e
-JOIN cards AS c ON c.id=substr(e.entity,6) AND e.entity='card:' || c.id
-WHERE e.event_type='merge_intent'
-AND json_valid(e.data)
-AND json_type(e.data,'$.operation_id')='text'
-AND trim(json_extract(e.data,'$.operation_id'))<>''
+// Keep historical payloads out of the anti-join. The partial indexes
+// materialize the operation ID only for valid intents and terminal receipts.
+const mergeIntentFilter = `event_type='merge_intent'
+	AND json_valid(data) AND json_type(data,'$.operation_id')='text'
+	AND trim(json_extract(data,'$.operation_id'))<>''`
+
+const mergeClosedFilter = `event_type IN ('merge_success','merge_reconciled')
+	AND json_valid(data) AND json_type(data,'$.operation_id')='text'
+	AND (event_type='merge_success' OR json_extract(data,'$.status') IN ('aborted','reconciliation_required'))`
+
+const unclosedMergeIntent = mergeIntentFilter + `
 AND NOT EXISTS (
-	SELECT 1 FROM events AS closing
-	WHERE closing.entity=e.entity AND closing.rowid>e.rowid
-	AND closing.event_type IN ('merge_success','merge_reconciled')
-	AND json_valid(closing.data)
-	AND json_type(closing.data,'$.operation_id')='text'
+	SELECT 1 FROM events AS closing INDEXED BY events_merge_closed_v20
+	WHERE ` + mergeClosedFilter + `
+	AND closing.entity=e.entity AND closing.rowid>e.rowid
 	AND json_extract(closing.data,'$.operation_id')=json_extract(e.data,'$.operation_id')
-	AND (closing.event_type='merge_success'
-		OR json_extract(closing.data,'$.status') IN ('aborted','reconciliation_required'))
 )`
+
+// Deliberately include orphan intents in this proof. A card can appear
+// without appending an event, making an old orphan actionable. CASE avoids
+// walking historical operations when SQLite still has the same event tail.
+const mergeClosedThroughSQL = `SELECT id FROM events WHERE rowid=(SELECT max(rowid) FROM events)
+	AND CASE WHEN id=? THEN 1 ELSE NOT EXISTS (
+		SELECT 1 FROM events AS e INDEXED BY events_merge_intent_v20
+		WHERE ` + unclosedMergeIntent + `) END`
+
+const listOpenMergeIntentsSQL = `SELECT e.id, e.ts, e.entity, e.event_type, e.data
+FROM events AS e INDEXED BY events_merge_intent_v20
+JOIN cards AS c ON c.id=substr(e.entity,6) AND e.entity='card:' || c.id
+WHERE ` + unclosedMergeIntent
 
 // EntityEventSequence reads a single entity's events in causal append order.
 func (s *Store) EntityEventSequence(ctx context.Context, entity string) ([]model.Event, error) {

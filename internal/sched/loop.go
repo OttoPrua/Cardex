@@ -1258,6 +1258,7 @@ func (r *Runner) familyOf(ctx context.Context, db *store.Store, channelID string
 }
 
 func (r *Runner) advance(ctx context.Context, db *store.Store) error {
+	ctx = loop.WithNoticeSweep(ctx)
 	objs, err := db.ListSchedulingObjectives(ctx)
 	if err != nil {
 		return err
@@ -1314,7 +1315,7 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			return err
 		}
 	}
-	objs, err := db.ListSchedulingObjectives(ctx)
+	objs, err := db.ListMergeObjectives(ctx)
 	if err != nil {
 		return err
 	}
@@ -3138,7 +3139,7 @@ func cardFinished(ctx context.Context, db *store.Store, q model.Question) bool {
 }
 
 func (r *Runner) notify(ctx context.Context, db *store.Store) error {
-	questions, err := db.ListQuestions(ctx, "")
+	questions, err := db.ListNotificationQuestions(ctx)
 	if err != nil {
 		return err
 	}

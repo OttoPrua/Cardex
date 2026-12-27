@@ -150,11 +150,13 @@ func (s *Store) LifecycleDigestSources(ctx context.Context, objective string) ([
 	return sources, rows.Err()
 }
 
+const pendingLifecycleDigestSQL = `SELECT EXISTS(SELECT 1 FROM lifecycle_outbox
+		WHERE done=0 AND json_extract(payload,'$.lifecycle_digest_event') IS NOT NULL
+		AND (?='' OR objective_id=?))`
+
 func (s *Store) HasPendingLifecycleDigest(ctx context.Context, objective string) (bool, error) {
 	var pending bool
-	err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lifecycle_outbox
-		WHERE done=0 AND json_extract(payload,'$.lifecycle_digest_event') IS NOT NULL
-		AND (?='' OR objective_id=?))`, objective, objective).Scan(&pending)
+	err := s.q(ctx).QueryRowContext(ctx, pendingLifecycleDigestSQL, objective, objective).Scan(&pending)
 	return pending, err
 }
 

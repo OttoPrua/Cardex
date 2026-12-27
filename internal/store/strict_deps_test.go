@@ -148,6 +148,7 @@ func TestStrictDepsV13MigratesBothV12ShapesAndFresh(t *testing.T) {
 func dropStrictRuntimeFixture(t *testing.T, db *Store) {
 	t.Helper()
 	for _, stmt := range []string{
+		`DROP INDEX IF EXISTS cards_step_v20`, // Older fixtures drop strict_deps.
 		`DROP TRIGGER strict_card_insert`, `DROP TRIGGER strict_card_update`,
 		`DROP TRIGGER strict_attempt_insert`, `DROP TRIGGER strict_attempt_update`,
 		`DROP TRIGGER IF EXISTS single_shot_attempt_fence`, `DROP TRIGGER IF EXISTS single_shot_host_fence`,

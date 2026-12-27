@@ -532,7 +532,7 @@ func (d Deps) progressNodes(ctx context.Context, obj model.Objective, researched
 	if err != nil {
 		return err
 	}
-	questions, err := d.Store.ListQuestions(ctx, obj.ID)
+	questions, err := d.Store.ListStepQuestions(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
@@ -669,7 +669,7 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 	if err != nil {
 		return err
 	}
-	questions, err := d.Store.ListQuestions(ctx, obj.ID)
+	questions, err := d.Store.ListStepQuestions(ctx, obj.ID)
 	if err != nil {
 		return err
 	}
@@ -701,7 +701,7 @@ func (d Deps) advanceNode(ctx context.Context, obj model.Objective, nodeID strin
 	if node.Status != model.NodeFreezable {
 		return nil
 	}
-	questions, err = d.Store.ListQuestions(ctx, obj.ID)
+	questions, err = d.Store.ListStepQuestions(ctx, obj.ID)
 	if err != nil {
 		return err
 	}

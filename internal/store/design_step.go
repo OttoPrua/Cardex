@@ -46,6 +46,41 @@ func (s *Store) ListDesignCards(ctx context.Context, objective string) ([]model.
 	return cards, s.loadClaimsForCards(ctx, cards)
 }
 
+const stepAttemptsSQL = `SELECT a.id,a.card_id,a.attempt_index,a.base_commit,a.started_at,a.ended_at,
+    a.usage,a.outcome,a.error_class,a.error_excerpt FROM attempts a
+    JOIN cards c ON c.id=a.card_id WHERE c.objective_id=? ORDER BY a.card_id,a.id`
+
+// ListStepAttempts reads breaker, spend and batch-verdict inputs without
+// decoding historical routing decisions. The caller upgrades to full attempts
+// before acting on any possible pending disposition or subscription retry.
+func (s *Store) ListStepAttempts(ctx context.Context, objective string) ([]model.Attempt, error) {
+	rows, err := s.q(ctx).QueryContext(ctx, stepAttemptsSQL, objective)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Attempt
+	for rows.Next() {
+		var a model.Attempt
+		var started, ended, usage string
+		if err := rows.Scan(&a.ID, &a.Card, &a.Index, &a.BaseCommit, &started, &ended, &usage,
+			&a.Outcome, &a.ErrorClass, &a.ErrorExcerpt); err != nil {
+			return nil, err
+		}
+		if err := parseJSON(usage, &a.Usage); err != nil {
+			return nil, err
+		}
+		if a.StartedAt, err = parseTime(started); err != nil {
+			return nil, err
+		}
+		if a.EndedAt, err = parseTime(ended); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // DesignTerminal identifies work that may need absorption. The first ID
 // at the highest attempt index wins, just as in ListAttempts + currentAttempt.
 type DesignTerminal struct {
@@ -114,25 +149,29 @@ func (s *Store) NodeMergeTimes(ctx context.Context, objective, node string) ([]m
 }
 
 // Advance only uses existence for attempt dispositions and objective markers,
-// and timestamps for merges. Keep global notice redelivery, stall history and
-// orphan plan splits, without probing every other objective's event ranges.
+// and timestamps for merges. Orphan plan splits still belong to this pass.
 const stepEventsSQL = `SELECT id,ts,entity,event_type,
-    CASE WHEN event_type IN ('plan_split','replan_consumed','notice_due','notice_delivered') OR entity=?3
+    CASE WHEN event_type IN ('plan_split','replan_consumed')
         THEN data ELSE '{}' END
     FROM events WHERE
         (entity='objective:'||?1 AND event_type IN ('config_warning','budget_reminder',?2))
         OR (event_type='merge_success' AND entity IN (SELECT 'card:'||id FROM cards WHERE objective_id=?1))
         OR (event_type IN ('reopen_gap','replan_consumed') AND entity IN (SELECT 'node:'||id FROM design_nodes WHERE objective_id=?1))
-        OR (event_type IN (?4,?5,?6,?7,?8,?9) AND entity IN (
+        OR (event_type IN (?3,?4,?5,?6,?7,?8) AND entity IN (
             SELECT 'attempt:'||a.id FROM cards c JOIN attempts a ON a.card_id=c.id WHERE c.objective_id=?1))
-        OR (event_type IN ('notice_due','notice_delivered') AND entity >= 'notice:' AND entity < 'notice;')
-        OR entity=?3
         OR (event_type='plan_split' AND entity >= 'card:' AND entity < 'card;'
             AND NOT EXISTS (SELECT 1 FROM cards WHERE id=substr(events.entity,6) AND objective_id<>?1))` + eventTimeOrder
 
 func (s *Store) ListStepEvents(ctx context.Context, objective string, dispositions [6]string) ([]model.Event, error) {
-	return s.listEvents(ctx, stepEventsSQL, objective, model.EventOptionalComparisonCompletion, model.StallNoticeEntity,
+	return s.listEvents(ctx, stepEventsSQL, objective, model.EventOptionalComparisonCompletion,
 		dispositions[0], dispositions[1], dispositions[2], dispositions[3], dispositions[4], dispositions[5])
+}
+
+const noticeEventsSQL = `SELECT id,ts,entity,event_type,data FROM events
+    WHERE event_type IN ('notice_due','notice_delivered') AND entity >= 'notice:' AND entity < 'notice;'` + eventTimeOrder
+
+func (s *Store) ListNoticeEvents(ctx context.Context) ([]model.Event, error) {
+	return s.listEvents(ctx, noticeEventsSQL)
 }
 
 // A negative answer only skips work. A positive answer still needs the full,

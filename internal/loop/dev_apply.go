@@ -1249,10 +1249,28 @@ func (st *step) openFreshQuestionWithWake(kind model.QuestionKind, scope, scopeK
 	return question.ID, nil
 }
 
+// New notices must check durable episode receipts even after another
+// objective already swept the global backlog.
+func (st *step) loadNotices() error {
+	if !st.snap.needNotices {
+		return nil
+	}
+	events, err := st.db.ListNoticeEvents(st.ctx)
+	if err != nil {
+		return err
+	}
+	st.snap.events = append(st.snap.events, events...)
+	st.snap.needNotices = false
+	return nil
+}
+
 // queueRedelivery sends notices whose delivery never succeeded for this fault.
 // A notice already queued in this step is not added again.
 // A successful delivery of an earlier fault does not retire a later one.
 func (st *step) queueRedelivery() error {
+	if err := st.loadNotices(); err != nil {
+		return err
+	}
 	type dueNotice struct {
 		kind      string
 		text      string
@@ -1314,6 +1332,9 @@ func (st *step) notice(id, kind, text string) error {
 func (st *step) noticeEpisode(id, kind, text, episode string) error {
 	episode = strings.TrimSpace(episode)
 	if id != "" {
+		if err := st.loadNotices(); err != nil {
+			return err
+		}
 		for _, n := range st.notices {
 			if n.QuestionID == id && n.Episode == episode {
 				return nil
@@ -2155,6 +2176,14 @@ func (st *step) advance() error {
 		reason, ok := EvaluateBreaker(in)
 		if !ok {
 			continue
+		}
+		if st.snap.needStalls {
+			events, err := st.db.ListEvents(st.ctx, model.StallNoticeEntity)
+			if err != nil {
+				return err
+			}
+			st.snap.events = append(st.snap.events, events...)
+			st.snap.needStalls = false
 		}
 		fired[node.ID] = reason
 		if err := st.pauseNode(node.ID); err != nil {

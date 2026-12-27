@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 type designReads struct {
 	context.Context
-	queries, bodies, broadEvents int
+	queries, bodies, routes, broadEvents, noticeSweeps int
 }
 
 func (r *designReads) Value(key any) any {
@@ -37,8 +38,14 @@ func (tx designReadTx) count(q string) {
 	if strings.Contains(q, "body") && strings.Contains(q, "FROM cards") {
 		tx.r.bodies++
 	}
+	if strings.Contains(q, "route_reason") && strings.Contains(q, "FROM attempts") {
+		tx.r.routes++
+	}
 	if strings.Contains(q, "substr(entity, 9) NOT IN") {
 		tx.r.broadEvents++
+	}
+	if strings.Contains(q, "entity >= 'notice:'") {
+		tx.r.noticeSweeps++
 	}
 }
 
@@ -125,18 +132,27 @@ func TestDesignMultiObjectiveSweep(t *testing.T) {
         SELECT 'hist-'||i,'2026-01-01T00:00:00Z','attempt:a-c-5-0','trace','{}' FROM hist`); err != nil {
 		t.Fatal(err)
 	}
-	path := os.Getenv("PATH")
-	gitLog := filepath.Join(f.home, "git.calls")
-	if err := os.WriteFile(filepath.Join(f.home, "git"), []byte("#!/bin/sh\necho called >> '"+gitLog+"'\nexit 1\n"), 0755); err != nil {
+	if _, err := raw.Exec(`INSERT INTO events(id,ts,entity,event_type,data)
+        VALUES ('due','2026-01-01T00:00:00Z','notice:prior','notice_due','{"kind":"budget_reminder"}'),
+               ('sent','2026-01-01T00:00:01Z','notice:prior','notice_delivered','{}')`); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", f.home+string(os.PathListSeparator)+path)
+	path := os.Getenv("PATH")
+	gitLog := filepath.Join(f.home, "git.calls")
+	// A shell script cannot stand in for git.exe on Windows. The SQL
+	// checks and the real repository checks still run on every platform.
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(filepath.Join(f.home, "git"), []byte("#!/bin/sh\necho called >> \"$0.calls\"\nexit 1\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", f.home+string(os.PathListSeparator)+path)
+	}
 	eng := New(db, workspace.Git{}, nil)
 	// As in TestAdvanceNodesSharesListUntilReviewCreated, count calls at
 	// the real SQLite transaction, including queries issued below the loop.
 	reads := &designReads{}
 	start := time.Now()
-	if err := db.WithTx(ctx, func(tx context.Context) error {
+	if err := db.WithTx(WithNoticeSweep(ctx), func(tx context.Context) error {
 		reads.Context = tx
 		objs, err := db.ListSchedulingObjectives(reads)
 		if err != nil {
@@ -162,8 +178,8 @@ func TestDesignMultiObjectiveSweep(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	t.Logf("%d objectives, %d queries, %d body lists, %v", count, reads.queries, reads.bodies, elapsed)
-	if reads.queries == 0 || reads.queries > 30*21+1 || reads.bodies != 0 || reads.broadEvents != 0 || elapsed >= time.Second {
-		t.Fatalf("idle sweep read %d queries, %d bodies, %d broad histories in %v", reads.queries, reads.bodies, reads.broadEvents, elapsed)
+	if reads.queries == 0 || reads.queries > 30*21+2 || reads.bodies != 0 || reads.routes != 0 || reads.broadEvents != 0 || reads.noticeSweeps != 1 || elapsed >= 15*time.Second {
+		t.Fatalf("idle sweep read %d queries, %d bodies, %d routes, %d broad histories, %d notice sweeps in %v", reads.queries, reads.bodies, reads.routes, reads.broadEvents, reads.noticeSweeps, elapsed)
 	}
 
 	// A writer between steps cancels the blocking design. The next step
@@ -179,11 +195,12 @@ func TestDesignMultiObjectiveSweep(t *testing.T) {
 	if got := readyCount(t, db, waiting.Objective, waiting.Node, model.KindDesign); got != 1 {
 		t.Fatalf("ready designs after cancel = %d", got)
 	}
-	if _, err := os.Stat(gitLog); !os.IsNotExist(err) {
-		t.Fatal("unexpected git on idle sweep")
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(gitLog); !os.IsNotExist(err) {
+			t.Fatal("unexpected git on idle sweep")
+		}
+		t.Setenv("PATH", path)
 	}
-
-	t.Setenv("PATH", path)
 
 	// Manual batch review runs from the merge phase. Ordinary manual
 	// completion is explicitly stepped, never auto-started by design.

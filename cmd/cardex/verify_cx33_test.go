@@ -33,4 +33,7 @@ func TestVerifyCX33AllSkipped(t *testing.T) {
 	if got := verifyAttempt(home, card, a); got.Result != "failed" || got.AcceptanceFailed != 1 {
 		t.Fatalf("verification %+v", got)
 	}
+	if got := oneLineHarvestSummary(sum); got != "match acceptance=0/1" {
+		t.Fatalf("objective brief %q", got)
+	}
 }

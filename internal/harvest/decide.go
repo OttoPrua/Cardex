@@ -38,7 +38,11 @@ type facts struct {
 // A skipped suite affects the decision. A baseline only explains a failure.
 func decideAcceptance(in Input, f facts, checks []AcceptanceResult, output string) (model.Outcome, acceptState, string) {
 	var skipped []string
+	hasNonzero := false
 	for _, check := range checks {
+		if check.Exit != 0 {
+			hasNonzero = true
+		}
 		if check.AllSkipped() {
 			skipped = append(skipped, fmt.Sprintf("%s passed=0 skipped=%d", check.Command, *check.Skipped))
 		}
@@ -54,10 +58,12 @@ func decideAcceptance(in Input, f facts, checks []AcceptanceResult, output strin
 		return outcome, f.Acceptance, output
 	}
 	var details []string
-	if len(skipped) > 0 {
+	identical := identicalFailures(checks)
+	// A skipped suite must not hide a regression or an invalid command.
+	if len(skipped) > 0 && (!hasNonzero || len(identical) > 0) {
 		details = append(details, model.AcceptanceAllSkippedMarker+" "+strings.Join(skipped, "; "))
 	}
-	if identical := identicalFailures(checks); len(identical) > 0 {
+	if len(identical) > 0 {
 		details = append(details, model.BaselineEnvBlockedMarker+" "+strings.Join(identical, "; "))
 	}
 	if len(details) > 0 {

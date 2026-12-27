@@ -93,6 +93,11 @@ esac
 	if res.Outcome != model.OutcomePassed || check.Passed != nil || check.Failed != nil || check.Skipped != nil {
 		t.Fatalf("plain package: %+v %+v", res, check)
 	}
+	res, _ = run(true, "go test -v .", skipped)
+	if res.Outcome != model.OutcomeTestsFailed || !model.IsAcceptanceAllSkippedExcerpt(res.Excerpt) ||
+		!model.IsBaselineEnvBlockedExcerpt(res.Excerpt) {
+		t.Fatalf("skipped with identical failure: outcome=%s excerpt=%q", res.Outcome, res.Excerpt)
+	}
 	write(t, dir, "fails.txt", "TestStay\n")
 	res, sum = run(false, "go test -v .")
 	b := sum.Acceptance[0].Baseline
@@ -112,6 +117,17 @@ esac
 	if !ok || cache.Exit != 0 || res.Outcome != model.OutcomeTestsFailed || model.IsBaselineEnvBlockedExcerpt(res.Excerpt) ||
 		b == nil || len(b.New) != 1 || b.New[0].Name != "TestStay" {
 		t.Fatalf("stale baseline: %+v %+v cache=%+v", res, b, cache)
+	}
+	for _, tc := range []struct{ command, diagnostic string }{
+		{fixed, "--- FAIL: TestStay"},
+		{"echo regression; false", "regression"},
+		{"cx33-command-does-not-exist", model.InvalidAcceptanceMarker},
+	} {
+		res, _ := run(false, skipped, tc.command)
+		if res.Outcome != model.OutcomeTestsFailed || model.IsAcceptanceAllSkippedExcerpt(res.Excerpt) ||
+			model.IsBaselineEnvBlockedExcerpt(res.Excerpt) || !strings.Contains(res.Excerpt, tc.diagnostic) {
+			t.Errorf("skipped with %q: outcome=%s excerpt=%q", tc.command, res.Outcome, res.Excerpt)
+		}
 	}
 }
 

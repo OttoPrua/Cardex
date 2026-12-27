@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const validWorkflow = `{"schema_version":1,"name":"test","description":"  sample  ",
@@ -130,6 +131,8 @@ func TestWorkflowSingleSource(t *testing.T) {
 func TestWorkflowInvalidConfig(t *testing.T) {
 	for _, tc := range []struct{ name, body, warning string }{
 		{"unreadable", "", "config.json unreadable"},
+		{"empty", "", "config.json unparsable"},
+		{"whitespace", " \n\t\r ", "config.json unparsable"},
 		{"broken", `{"dispatch_profiles":{"test":`, "config.json unparsable"},
 		{"array", `{"dispatch_profiles":[]}`, "invalid dispatch_profiles"},
 		{"null", `{"dispatch_profiles":null}`, "invalid dispatch_profiles"},
@@ -156,8 +159,59 @@ func TestWorkflowInvalidConfig(t *testing.T) {
 			if err := SetActiveProfile(home, "test"); err == nil {
 				t.Error("activated workflow despite invalid config")
 			}
+			if tc.name != "unreadable" {
+				if raw, err := os.ReadFile(config); err != nil || string(raw) != tc.body {
+					t.Fatalf("changed invalid config: %q %v", raw, err)
+				}
+			}
 			if _, err := ImportWorkflow(home, src, true); err == nil {
 				t.Error("imported workflow despite invalid config")
+			}
+		})
+	}
+}
+
+func TestWorkflowApplyChangedSnapshot(t *testing.T) {
+	const prior = `{"active_profile":"prior","dispatch_profiles":{"prior":{}}}`
+	for _, change := range []string{"expired", "shadowed"} {
+		t.Run(change, func(t *testing.T) {
+			home := workflowHome(t)
+			src := filepath.Join(home, "test.json")
+			putWorkflow(t, src, validWorkflow)
+			if _, err := ImportWorkflow(home, src, false); err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(home, "config.json")
+			putWorkflow(t, config, prior)
+			check, err := workflowFileCheck(home, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			top, err := readConfigTop(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg := configFromTop(home, top); len(cfg.Workflows) != 1 || cfg.Workflows[0].Shadowed || cfg.Workflows[0].Profile.ExpiresAt != nil {
+				t.Fatal("expected an applicable workflow before replacement")
+			}
+			want := prior
+			if change == "expired" {
+				putWorkflow(t, src, strings.Replace(validWorkflow, `"kinds"`, `"expires_at":"2000-01-01T00:00:00Z","kinds"`, 1))
+				if _, err := ImportWorkflow(home, src, true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				want = `{"active_profile":"prior","dispatch_profiles":{"prior":{},"test":{}}}`
+				putWorkflow(t, config, want)
+			}
+			if err := patchActiveProfile(home, "test", top, check); err == nil || !strings.Contains(err.Error(), "changed") {
+				t.Fatalf("stale write: %v", err)
+			}
+			if _, _, err := ApplyWorkflow(home, "test", time.Now()); err == nil || !strings.Contains(err.Error(), change) {
+				t.Fatalf("fresh apply: %v", err)
+			}
+			if raw, err := os.ReadFile(config); err != nil || string(raw) != want {
+				t.Fatalf("changed previous selection: %q %v", raw, err)
 			}
 		})
 	}
@@ -178,7 +232,7 @@ func TestWorkflowConcurrentConfigCreation(t *testing.T) {
 	config := filepath.Join(home, "config.json")
 	const other = `{"loop":{"rework_limit":3}}`
 	putWorkflow(t, config, other)
-	if err := patchActiveProfile(home, "test", top); !os.IsExist(err) {
+	if err := patchActiveProfile(home, "test", top, nil); !os.IsExist(err) {
 		t.Errorf("expected concurrent creation conflict, got %v", err)
 	}
 	if data, err := os.ReadFile(config); err != nil || string(data) != other {

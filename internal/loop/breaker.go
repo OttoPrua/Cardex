@@ -4,6 +4,7 @@ package loop
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -186,18 +187,15 @@ func (c Config) BudgetFor(kind model.CardKind) model.Budget {
 	return model.Budget{SoftTokens: defaultDesignSoft, HardTokens: defaultDesignHard}
 }
 
-// A nil map distinguishes a missing file from an existing empty config so
+// A nil map distinguishes a missing file from an existing JSON object so
 // first activation can publish without replacing a concurrent creation.
 func readConfigTop(home string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(filepath.Join(home, "config.json"))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("config.json unreadable: %w", err)
-	}
-	if len(bytesTrim(data)) == 0 {
-		return make(map[string]json.RawMessage), nil
 	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil || top == nil {
@@ -209,15 +207,20 @@ func readConfigTop(home string) (map[string]json.RawMessage, error) {
 // LoadConfig reads config.json and local workflows afresh, even in a
 // workflow-only home. Invalid settings are reported as warnings.
 func LoadConfig(home string) Config {
-	cfg := DefaultConfig()
 	if home == "" {
-		return cfg
+		return DefaultConfig()
 	}
 	top, err := readConfigTop(home)
 	if err != nil {
+		cfg := DefaultConfig()
 		cfg.Warnings = append(cfg.Warnings, err.Error())
 		return cfg
 	}
+	return configFromTop(home, top)
+}
+
+func configFromTop(home string, top map[string]json.RawMessage) Config {
+	cfg := DefaultConfig()
 	if err := applyDispatchProfiles(&cfg, home, top); err != nil {
 		cfg.Warnings = append(cfg.Warnings, err.Error())
 	}

@@ -91,8 +91,22 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		return emit(stdout, asJSON, map[string]string{"name": name}, "imported "+name)
 	}
 
-	cfg := loop.LoadConfig(dir)
+	var cfg loop.Config
+	var w loop.WorkflowConfig
 	now := time.Now()
+	if verb == "apply" {
+		w, cfg.Warnings, err = loop.ApplyWorkflow(dir, fs.Arg(0), now)
+		cfg.ActiveProfile = w.Name
+	} else {
+		cfg = loop.LoadConfig(dir)
+		if verb != "list" {
+			w, err = findWorkflow(cfg, fs.Arg(0))
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	if verb == "list" {
 		views := make([]workflowView, 0, len(cfg.Workflows))
 		for _, w := range cfg.Workflows {
@@ -112,27 +126,7 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		return 0
 	}
 
-	w, err := findWorkflow(cfg, fs.Arg(0))
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	switch verb {
-	case "apply":
-		if w.Shadowed {
-			fmt.Fprintf(stderr, "workflow %q is shadowed by config.json dispatch_profiles\n", w.Name)
-			return 1
-		}
-		if workflowStatus(w, cfg.ActiveProfile, now) == "expired" {
-			fmt.Fprintf(stderr, "workflow %q has expired\n", w.Name)
-			return 1
-		}
-		if err := loop.SetActiveProfile(dir, w.Name); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		cfg.ActiveProfile = w.Name
-	case "export":
+	if verb == "export" {
 		if workflowStatus(w, cfg.ActiveProfile, now) == "expired" {
 			w.Profile.ExpiresAt = nil
 		}

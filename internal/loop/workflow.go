@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -155,6 +156,75 @@ func mergeWorkflows(cfg *Config, home string, explicit map[string]json.RawMessag
 	}
 }
 
+// ApplyWorkflow validates and publishes one snapshot and returns the same
+// workflow and warnings for display. A profile with the same name is not enough.
+func ApplyWorkflow(home, name string, now time.Time) (WorkflowConfig, []string, error) {
+	if !workflowName.MatchString(name) {
+		return WorkflowConfig{}, nil, fmt.Errorf("invalid workflow name %q", name)
+	}
+	check, err := workflowFileCheck(home, name)
+	if err != nil {
+		return WorkflowConfig{}, nil, err
+	}
+	top, err := readConfigTop(home)
+	if err != nil {
+		return WorkflowConfig{}, nil, err
+	}
+	cfg := configFromTop(home, top)
+	for _, w := range cfg.Workflows {
+		if w.Name != name {
+			continue
+		}
+		if w.Shadowed {
+			return WorkflowConfig{}, nil, fmt.Errorf("workflow %q is shadowed by config.json dispatch_profiles", name)
+		}
+		if w.Profile.ExpiresAt != nil && !now.Before(*w.Profile.ExpiresAt) {
+			return WorkflowConfig{}, nil, fmt.Errorf("workflow %q has expired", name)
+		}
+		if err := patchActiveProfile(home, name, top, check); err != nil {
+			return WorkflowConfig{}, nil, err
+		}
+		return w, cfg.Warnings, nil
+	}
+	return WorkflowConfig{}, nil, fmt.Errorf("unknown or invalid workflow %q (see workflow list for warnings)", name)
+}
+
+// Capture file identities before loading and check again immediately before
+// publication. A missing config is protected by the exclusive link operation.
+func workflowFileCheck(home, name string) (func() error, error) {
+	dir, err := workflowDir(home)
+	if err != nil {
+		return nil, err
+	}
+	template := filepath.Join(dir, name+".json")
+	config := filepath.Join(home, "config.json")
+	w, err := os.Lstat(template)
+	if err != nil {
+		return nil, err
+	}
+	c, err := os.Stat(config)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	unchanged := func(before, after os.FileInfo) bool {
+		return before != nil && after != nil && os.SameFile(before, after) &&
+			before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+	}
+	return func() error {
+		if after, err := os.Lstat(template); err != nil || !unchanged(w, after) {
+			return fmt.Errorf("workflow %q changed while applying", name)
+		}
+		after, err := os.Stat(config)
+		if c == nil && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil || !unchanged(c, after) {
+			return fmt.Errorf("config.json changed while applying workflow")
+		}
+		return nil
+	}, nil
+}
+
 // ImportWorkflow installs the exact bytes validated above, never re-opening
 // the source or copying its profile into config.json.
 func ImportWorkflow(home, path string, force bool) (string, error) {
@@ -188,7 +258,7 @@ func ImportWorkflow(home, path string, force bool) (string, error) {
 			return "", err
 		}
 	}
-	if err := writeProfileFile(dst, data, 0600, force); err != nil {
+	if err := writeProfileFile(dst, data, 0600, force, nil); err != nil {
 		if !force && os.IsExist(err) {
 			return "", fmt.Errorf("workflow %q already exists (use --force to replace)", w.Name)
 		}

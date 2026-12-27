@@ -114,10 +114,19 @@ func SetActiveProfile(home, name string) error {
 	if err != nil {
 		return err
 	}
-	return patchActiveProfile(home, name, top)
+	if name != "" {
+		var cfg Config
+		if err := applyDispatchProfiles(&cfg, home, top); err != nil {
+			return err
+		}
+		if cfg.DispatchProfile(name) == nil {
+			return fmt.Errorf("unknown dispatch profile %q", name)
+		}
+	}
+	return patchActiveProfile(home, name, top, nil)
 }
 
-func patchActiveProfile(home, name string, top map[string]json.RawMessage) error {
+func patchActiveProfile(home, name string, top map[string]json.RawMessage, beforePublish func() error) error {
 	path := filepath.Join(home, "config.json")
 	mode := os.FileMode(0600)
 	replace := top != nil
@@ -136,13 +145,6 @@ func patchActiveProfile(home, name string, top map[string]json.RawMessage) error
 		}
 		delete(top, "active_profile")
 	} else {
-		var cfg Config
-		if err := applyDispatchProfiles(&cfg, home, top); err != nil {
-			return err
-		}
-		if cfg.DispatchProfile(name) == nil {
-			return fmt.Errorf("unknown dispatch profile %q", name)
-		}
 		active, err := json.Marshal(name)
 		if err != nil {
 			return err
@@ -153,10 +155,10 @@ func patchActiveProfile(home, name string, top map[string]json.RawMessage) error
 	if err != nil {
 		return err
 	}
-	return writeProfileFile(path, append(data, '\n'), mode, replace)
+	return writeProfileFile(path, append(data, '\n'), mode, replace, beforePublish)
 }
 
-func writeProfileFile(path string, data []byte, mode os.FileMode, replace bool) error {
+func writeProfileFile(path string, data []byte, mode os.FileMode, replace bool, beforePublish func() error) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".profile-*")
 	if err != nil {
 		return err
@@ -169,6 +171,11 @@ func writeProfileFile(path string, data []byte, mode os.FileMode, replace bool) 
 		return err
 	} else if closeErr != nil {
 		return closeErr
+	}
+	if beforePublish != nil {
+		if err := beforePublish(); err != nil {
+			return err
+		}
 	}
 	if replace {
 		return os.Rename(tmp.Name(), path)

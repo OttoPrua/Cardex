@@ -75,7 +75,12 @@ func TestWorkflowCLI(t *testing.T) {
 		}
 	}
 	show("inactive")
-	mustHome(t, home, "workflow", "apply", "local-test")
+	applied := mustHome(t, home, "workflow", "apply", "local-test", "--json")
+	var view workflowView
+	if err := json.Unmarshal([]byte(applied), &view); err != nil || view.Status != "active" || view.Name != "local-test" ||
+		view.Profile == nil || view.Profile.Kinds["dev"].Model != "one" {
+		t.Fatalf("applied workflow: %s (%v)", applied, err)
+	}
 	show("active")
 	var route struct {
 		Active string `json:"active_profile"`
@@ -239,6 +244,8 @@ func TestWorkflowObjectiveAdd(t *testing.T) {
 func TestWorkflowInvalidConfig(t *testing.T) {
 	for name, body := range map[string]string{
 		"unreadable": "",
+		"empty":      "",
+		"whitespace": " \n\t\r ",
 		"broken":     `{"dispatch_profiles":{"local-test":`,
 		"wrong type": `{"dispatch_profiles":false}`,
 		"null":       `{"dispatch_profiles":null}`,
@@ -262,7 +269,7 @@ func TestWorkflowInvalidConfig(t *testing.T) {
 			if _, err := db.GetObjective(t.Context(), "bad"); err == nil {
 				t.Fatal("invalid config allowed workflow binding")
 			}
-			if body != "" {
+			if name != "unreadable" {
 				if raw, err := os.ReadFile(config); err != nil || string(raw) != body {
 					t.Fatalf("unexpected config change: %s %v", raw, err)
 				}
@@ -279,7 +286,7 @@ func TestWorkflowConflictAndInvalidImport(t *testing.T) {
 	}
 	workflowMustFail(t, home, "workflow", "import", path, "--force")
 	mustHome(t, home, "workflow", "show", "local-test")
-	const config = `{"dispatch_profiles":{"local-test":{"review_focus":"explicit"},"other":{}}}`
+	const config = `{"active_profile":"other","dispatch_profiles":{"local-test":{"review_focus":"explicit"},"other":{}}}`
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}

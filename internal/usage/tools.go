@@ -993,9 +993,9 @@ type AcceptanceCommand struct {
 	DurationMS *int64 `json:"duration_ms"`
 }
 
-// AcceptanceDurations returns the recorded total and the test time only if
-// every potential test has an isolated duration. An empty test set is unknown.
-func AcceptanceDurations(commands []AcceptanceCommand) (total, tests *int64) {
+// AcceptanceDurations sums total and test time independently. When tests is
+// nil, testUnknown distinguishes unmeasurable tests from a test-free list.
+func AcceptanceDurations(commands []AcceptanceCommand) (total, tests *int64, testUnknown bool) {
 	var all, test tokenSum
 	for _, cmd := range commands {
 		all.observe(cmd.DurationMS)
@@ -1008,7 +1008,7 @@ func AcceptanceDurations(commands []AcceptanceCommand) (total, tests *int64) {
 	}
 	total, _ = all.values()
 	tests, _ = test.values()
-	return total, tests
+	return total, tests, test.observed && tests == nil
 }
 
 const maxShellUnwrapDepth = 6

@@ -450,9 +450,61 @@ func TestUsageReportAcceptanceFallback(t *testing.T) {
 	}
 }
 
+func TestUsageReportAcceptanceWithoutExecutorTests(t *testing.T) {
+	home := usageReportTestHome(t)
+	mustHome(t, home, "project", "add", "--id", "p1", "--repo", t.TempDir())
+	mustHome(t, home, "objective", "add", "--id", "o1", "--project", "p1", "--title", "cost")
+	db, err := store.Open(filepath.Join(home, "cardex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	card := model.Card{ID: "dev", Objective: "o1", Kind: model.KindDev, Status: model.CardMerged}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	a := model.Attempt{ID: "run", Card: card.ID, Outcome: model.OutcomePassed, StartedAt: time.Now()}
+	createUsageReportAttempt(t, ctx, db, a, knownUsageReceipt(10, 1))
+	writeUsageReportSummaryResults(t, home, a, []harvest.AcceptanceResult{
+		{Command: "go vet ./...", DurationMS: 500}, {Command: "go build ./...", DurationMS: 1000},
+	})
+	check := func(known int) {
+		t.Helper()
+		code, raw, stderr := callCLI(t, []string{"--home", home, "--json", "usage", "report"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("usage report: %d %s", code, stderr)
+		}
+		var report usagepkg.TaskReport
+		if err := json.Unmarshal([]byte(raw), &report); err != nil {
+			t.Fatal(err)
+		}
+		task := report.Total
+		if task.TestCoverage.KnownAttempts != known || task.TestCoverage.TotalAttempts != 1 {
+			t.Fatalf("test coverage=%+v, want %d/1", task.TestCoverage, known)
+		}
+		if known == 1 {
+			requireUsageSeconds(t, "no tests", task.TestSeconds, 0)
+			requireUsageSeconds(t, "known no tests", task.KnownTestSeconds, 0)
+		} else if task.TestSeconds != nil || task.KnownTestSeconds != nil {
+			t.Fatalf("unknown test seconds were filled: %+v", task)
+		}
+	}
+	check(0) // Missing output.log.
+	path := harvest.SummaryPath(home, a)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "output.log"), []byte(`{"type":"turn.completed"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if err := os.WriteFile(path, []byte(`{"acceptance":[{"command":"go test ./...","duration_ms":null}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
+
 func TestUsageReportAcceptanceSummarySemantics(t *testing.T) {
 	recordedAcceptanceDuration := func(home string, attempt model.Attempt, card model.Card) *int64 {
-		total, _ := recordedAcceptanceDurations(home, attempt, card)
+		total, _, _ := recordedAcceptanceDurations(home, attempt, card)
 		return total
 	}
 	home := usageReportTestHome(t)

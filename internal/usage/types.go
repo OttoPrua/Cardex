@@ -122,6 +122,8 @@ type Attempt struct {
 	AcceptanceDurationMS *int64 `json:"acceptance_duration_ms,omitempty"`
 	// AcceptanceTestMS is the timed test subset, absent if none was recorded.
 	AcceptanceTestMS *int64 `json:"acceptance_test_ms,omitempty"`
+	// AcceptanceTestUnknown marks possible tests without an isolated duration.
+	AcceptanceTestUnknown bool `json:"acceptance_test_unknown,omitempty"`
 	// ReviewPin overrides card-level ReviewBinds for a review attempt. Nil
 	// preserves the historical card-level ReviewBinds compatibility path.
 	ReviewPin *ReviewPin `json:"review_pin,omitempty"`
@@ -241,11 +243,12 @@ type AttemptView struct {
 	LegacyMatch   *bool       `json:"legacy_match,omitempty"`
 	Tools         *ToolReport `json:"tools,omitempty"`
 
-	overflow             bool
-	totalTokens          *int64
-	nonCacheTokens       *int64
-	acceptanceDurationMS *int64
-	acceptanceTestMS     *int64
+	overflow              bool
+	totalTokens           *int64
+	nonCacheTokens        *int64
+	acceptanceDurationMS  *int64
+	acceptanceTestMS      *int64
+	acceptanceTestUnknown bool
 }
 
 // Root is one original task. Repair, review, and rebase cards in the chain

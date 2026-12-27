@@ -345,20 +345,22 @@ type resolved struct {
 	Overflow     bool
 	Tools        *ToolReport
 
-	totalTokens          *int64
-	nonCacheTokens       *int64
-	acceptanceDurationMS *int64
-	acceptanceTestMS     *int64
+	totalTokens           *int64
+	nonCacheTokens        *int64
+	acceptanceDurationMS  *int64
+	acceptanceTestMS      *int64
+	acceptanceTestUnknown bool
 }
 
 func resolveAttempt(a Attempt) resolved {
 	item := resolved{
-		ID:                   strings.TrimSpace(a.ID),
-		Evidence:             evidenceOf(a.Evidence),
-		Index:                a.Index,
-		Quality:              QualityUnknown,
-		acceptanceDurationMS: cloneIntPtr(a.AcceptanceDurationMS),
-		acceptanceTestMS:     cloneIntPtr(a.AcceptanceTestMS),
+		ID:                    strings.TrimSpace(a.ID),
+		Evidence:              evidenceOf(a.Evidence),
+		Index:                 a.Index,
+		Quality:               QualityUnknown,
+		acceptanceDurationMS:  cloneIntPtr(a.AcceptanceDurationMS),
+		acceptanceTestMS:      cloneIntPtr(a.AcceptanceTestMS),
+		acceptanceTestUnknown: a.AcceptanceTestUnknown,
 	}
 	combined := combineReadings(readingsOf(a))
 	receipt := combined.receipt
@@ -474,11 +476,13 @@ func clearTrusted(item *resolved) {
 	item.nonCacheTokens = nil
 	item.acceptanceDurationMS = nil
 	item.acceptanceTestMS = nil
+	item.acceptanceTestUnknown = false
 }
 
 func attemptEqual(a, b Attempt) bool {
 	if strings.TrimSpace(a.CardID) != strings.TrimSpace(b.CardID) || a.Index != b.Index || a.Outcome != b.Outcome || evidenceOf(a.Evidence) != evidenceOf(b.Evidence) || strings.TrimSpace(a.ToolStream) != strings.TrimSpace(b.ToolStream) ||
-		!intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) || !intEqual(a.AcceptanceTestMS, b.AcceptanceTestMS) || !reviewPinEqual(a.ReviewPin, b.ReviewPin) {
+		!intEqual(a.AcceptanceDurationMS, b.AcceptanceDurationMS) || !intEqual(a.AcceptanceTestMS, b.AcceptanceTestMS) ||
+		a.AcceptanceTestUnknown != b.AcceptanceTestUnknown || !reviewPinEqual(a.ReviewPin, b.ReviewPin) {
 		return false
 	}
 	if !legacyEqual(a.Legacy, b.Legacy) {
@@ -1301,11 +1305,12 @@ func views(items []resolved) []AttemptView {
 			LegacyMatch:   item.LegacyMatch,
 			Tools:         item.Tools,
 
-			overflow:             item.Overflow,
-			totalTokens:          cloneIntPtr(item.totalTokens),
-			nonCacheTokens:       cloneIntPtr(item.nonCacheTokens),
-			acceptanceDurationMS: cloneIntPtr(item.acceptanceDurationMS),
-			acceptanceTestMS:     cloneIntPtr(item.acceptanceTestMS),
+			overflow:              item.Overflow,
+			totalTokens:           cloneIntPtr(item.totalTokens),
+			nonCacheTokens:        cloneIntPtr(item.nonCacheTokens),
+			acceptanceDurationMS:  cloneIntPtr(item.acceptanceDurationMS),
+			acceptanceTestMS:      cloneIntPtr(item.acceptanceTestMS),
+			acceptanceTestUnknown: item.acceptanceTestUnknown,
 		}
 		out = append(out, view)
 	}

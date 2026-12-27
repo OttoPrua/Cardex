@@ -197,29 +197,34 @@ func TestUsageAcceptanceTestEvidence(t *testing.T) {
 		"./run_tests.sh",
 		"tmp=$(mktemp -d); CARDEX_HOME=$tmp go test ./b",
 	} {
-		total, tests := AcceptanceDurations([]AcceptanceCommand{
+		total, tests, unknown := AcceptanceDurations([]AcceptanceCommand{
 			{"go test ./a", n(500)}, {command, n(1000)}, {"pytest", n(250)},
 		})
 		requireInt(t, command, total, 1750)
-		if tests != nil {
-			t.Errorf("%q allowed a partial test sum of %d ms", command, *tests)
+		if tests != nil || !unknown {
+			t.Errorf("%q: tests=%v unknown=%t, want unknown", command, tests, unknown)
 		}
+	}
+	_, tests, unknown := AcceptanceDurations([]AcceptanceCommand{
+		{"go test -c", n(500)}, {"pytest --collect-only", n(500)}, {"go build ./...", n(500)},
+	})
+	if tests != nil || unknown {
+		t.Errorf("non-tests: tests=%v unknown=%t, want no tests", tests, unknown)
 	}
 	for name, cmds := range map[string][]AcceptanceCommand{
-		"non-tests": {{"go test -c", n(500)}, {"pytest --collect-only", n(500)}, {"go build ./...", n(500)}},
-		"mixed":     {{"go build ./... && go test ./...", n(1000)}},
-		"opaque":    {{"./run_tests.sh", n(1000)}},
-		"missing":   {{"go test ./...", n(500)}, {"pytest", nil}},
-		"negative":  {{"go test ./...", n(-1)}},
-		"overflow":  {{"go test ./...", n(math.MaxInt64)}, {"pytest", n(1)}},
+		"mixed":    {{"go build ./... && go test ./...", n(1000)}},
+		"opaque":   {{"./run_tests.sh", n(1000)}},
+		"missing":  {{"go test ./...", n(500)}, {"pytest", nil}},
+		"negative": {{"go test ./...", n(-1)}},
+		"overflow": {{"go test ./...", n(math.MaxInt64)}, {"pytest", n(1)}},
 	} {
-		if _, tests := AcceptanceDurations(cmds); tests != nil {
-			t.Errorf("%s reported %d ms", name, *tests)
+		if _, tests, unknown := AcceptanceDurations(cmds); tests != nil || !unknown {
+			t.Errorf("%s: tests=%v unknown=%t, want unknown", name, tests, unknown)
 		}
 	}
-	total, tests := AcceptanceDurations([]AcceptanceCommand{{"go vet ./...", nil}, {"env CI=1 go test ./...", n(0)}})
-	if total != nil || tests == nil || *tests != 0 {
-		t.Fatalf("independent zero test: total=%v tests=%v", total, tests)
+	total, tests, unknown := AcceptanceDurations([]AcceptanceCommand{{"go vet ./...", nil}, {"env CI=1 go test ./...", n(0)}})
+	if total != nil || tests == nil || *tests != 0 || unknown {
+		t.Fatalf("independent zero test: total=%v tests=%v unknown=%t", total, tests, unknown)
 	}
 }
 
@@ -247,15 +252,35 @@ func TestUsageAcceptanceFallbackRespectsExecutorEvidence(t *testing.T) {
 		requireCoverage(t, name, got.TestCoverage, 0, 1, 0)
 	}
 	a.ToolStream = `{"type":"turn.completed"}`
-	a.AcceptanceDurationMS, a.AcceptanceTestMS = AcceptanceDurations([]AcceptanceCommand{
-		{"go test ./a", n(500)}, {"./run_tests.sh", n(1000)},
+	for name, cmds := range map[string][]AcceptanceCommand{
+		"mixed acceptance":       {{"go test ./a", n(500)}, {"./run_tests.sh", n(1000)}},
+		"untimed test":           {{"go test ./...", nil}},
+		"untimed vet and script": {{"go vet ./...", nil}, {"./run_tests.sh", n(1000)}},
+		"zero duration script":   {{"./run_tests.sh", n(0)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a.AcceptanceDurationMS, a.AcceptanceTestMS, a.AcceptanceTestUnknown = AcceptanceDurations(cmds)
+			got := report(a)
+			if got.TestSeconds != nil || got.KnownTestSeconds != nil {
+				t.Fatal("empty executor stream masked uncertain acceptance test time")
+			}
+			requireCoverage(t, name, got.TestCoverage, 0, 1, 0)
+		})
+	}
+	a.AcceptanceDurationMS, a.AcceptanceTestMS, a.AcceptanceTestUnknown = AcceptanceDurations([]AcceptanceCommand{
+		{"go vet ./...", n(500)}, {"go build ./...", n(1000)},
 	})
 	got := report(a)
-	requireSeconds(t, "mixed acceptance", got.AcceptanceSeconds, 1.5)
+	requireSeconds(t, "non-test acceptance", got.AcceptanceSeconds, 1.5)
+	requireSeconds(t, "no tests", got.TestSeconds, 0)
+	requireSeconds(t, "known no tests", got.KnownTestSeconds, 0)
+	requireCoverage(t, "no tests", got.TestCoverage, 1, 1, 100)
+	a.ToolStream = ""
+	got = report(a)
 	if got.TestSeconds != nil || got.KnownTestSeconds != nil {
-		t.Fatal("empty executor stream masked uncertain acceptance test time")
+		t.Fatal("non-test acceptance cannot establish zero without executor evidence")
 	}
-	requireCoverage(t, "mixed acceptance", got.TestCoverage, 0, 1, 0)
+	requireCoverage(t, "no executor", got.TestCoverage, 0, 1, 0)
 }
 
 func TestTaskReportStructuredStreamDistinguishesZeroAndUnknownTests(t *testing.T) {

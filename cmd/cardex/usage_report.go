@@ -247,7 +247,7 @@ func loadUsageGraph(ctx context.Context, db *store.Store, home, objective string
 			ToolStream: string(readUsageAttemptFile(home, attempt, "output.log")),
 			ReviewPin:  attemptPins[attempt.ID].toUsagePin(),
 		}
-		item.AcceptanceDurationMS, item.AcceptanceTestMS = recordedAcceptanceDurations(home, attempt, cardsByID[attempt.Card])
+		item.AcceptanceDurationMS, item.AcceptanceTestMS, item.AcceptanceTestUnknown = recordedAcceptanceDurations(home, attempt, cardsByID[attempt.Card])
 		if attempt.StrictComparison() {
 			item.Evidence = usagepkg.EvidenceStrict
 		}
@@ -640,9 +640,9 @@ func readUsageAttemptFile(home string, attempt model.Attempt, name string) []byt
 	return body
 }
 
-func recordedAcceptanceDurations(home string, attempt model.Attempt, card model.Card) (*int64, *int64) {
+func recordedAcceptanceDurations(home string, attempt model.Attempt, card model.Card) (total, tests *int64, testUnknown bool) {
 	if !cardSafeID(attempt.ID) {
-		return nil, nil
+		return nil, nil, false
 	}
 	path := harvest.SummaryPath(home, attempt)
 	body, err := os.ReadFile(path)
@@ -650,7 +650,7 @@ func recordedAcceptanceDurations(home string, attempt model.Attempt, card model.
 		body, err = os.ReadFile(filepath.Join(home, "attempts", attempt.ID, "summary.json"))
 	}
 	if err != nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	var summary struct {
 		AttemptID  string                       `json:"attempt_id"`
@@ -658,13 +658,13 @@ func recordedAcceptanceDurations(home string, attempt model.Attempt, card model.
 	}
 	if json.Unmarshal(body, &summary) != nil || summary.Acceptance == nil ||
 		(summary.AttemptID != "" && summary.AttemptID != attempt.ID) {
-		return nil, nil
+		return nil, nil, false
 	}
 	if len(summary.Acceptance) == 0 {
 		if !hasUsageAcceptanceCommands(card.Acceptance) {
-			return new(int64), nil
+			return new(int64), nil, false
 		}
-		return nil, nil
+		return nil, nil, false
 	}
 	return usagepkg.AcceptanceDurations(summary.Acceptance)
 }

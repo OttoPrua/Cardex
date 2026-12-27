@@ -165,9 +165,9 @@ func testDuration(a AttemptView) *int64 {
 	if tools.Coverage != CoverageComplete {
 		return nil
 	}
-	// A test-free executor cannot establish zero test time for separately
-	// recorded acceptance work whose test portion is unknown.
-	if a.acceptanceTestMS != nil || (a.acceptanceDurationMS != nil && *a.acceptanceDurationMS > 0) {
+	// Only a complete, test-free executor can establish zero, and only
+	// when acceptance has no possible tests left unmeasured.
+	if a.acceptanceTestMS != nil || a.acceptanceTestUnknown {
 		return a.acceptanceTestMS
 	}
 	return cloneInt(0)

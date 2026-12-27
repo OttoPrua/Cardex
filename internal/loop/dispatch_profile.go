@@ -110,6 +110,11 @@ func (c Config) EffectiveProfile(ctx context.Context, db *store.Store, objective
 // SetActiveProfile validates and patches the same config snapshot. Only an
 // explicit set/clear writes the file, never expiry or profile resolution.
 func SetActiveProfile(home, name string) error {
+	unlock, err := store.LockConfig(home)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	top, err := readConfigTop(home)
 	if err != nil {
 		return err

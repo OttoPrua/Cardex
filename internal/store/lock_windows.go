@@ -4,9 +4,24 @@ package store
 
 import (
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
+
+// LockConfig serializes config.json and workflow writers across processes.
+// OpenFile denies delete sharing, so a waiting writer keeps the lock file alive.
+func LockConfig(home string) (func(), error) {
+	path := filepath.Join(home, ".config.lock")
+	unlock, err := lockExclusive(path)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		unlock()
+		_ = os.Remove(path)
+	}, nil
+}
 
 func lockExclusive(path string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)

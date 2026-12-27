@@ -217,6 +217,46 @@ func TestWorkflowApplyChangedSnapshot(t *testing.T) {
 	}
 }
 
+func TestWorkflowApplySerializesPublication(t *testing.T) {
+	home := workflowHome(t)
+	src := filepath.Join(home, "test.json")
+	dated := strings.Replace(validWorkflow, `"kinds"`, `"expires_at":"2999-01-01T00:00:00Z","kinds"`, 1)
+	putWorkflow(t, src, dated)
+	if _, err := ImportWorkflow(home, src, false); err != nil {
+		t.Fatal(err)
+	}
+	putWorkflow(t, filepath.Join(home, "config.json"), `{"active_profile":"prior","dispatch_profiles":{"prior":{}}}`)
+	putWorkflow(t, src, strings.Replace(dated, "2999-", "2000-", 1))
+
+	// The clock is sampled after the final file check, before the rename.
+	done := make(chan error, 2)
+	w, _, err := applyWorkflow(home, "test", func() time.Time {
+		go func() {
+			_, err := ImportWorkflow(home, src, true)
+			done <- err
+		}()
+		go func() { done <- SetActiveProfile(home, "") }()
+		select {
+		case err := <-done:
+			t.Fatalf("writer finished inside publication: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		return time.Now()
+	})
+	if err != nil || w.Name != "test" || w.Profile.ExpiresAt.Year() != 2999 {
+		t.Fatalf("applied workflow: %+v %v", w, err)
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := LoadConfig(home)
+	if cfg.ActiveProfile != "" || len(cfg.Workflows) != 1 || cfg.Workflows[0].Profile.ExpiresAt.Year() != 2000 {
+		t.Fatalf("lost concurrent write: active=%q workflows=%+v", cfg.ActiveProfile, cfg.Workflows)
+	}
+}
+
 func TestWorkflowConcurrentConfigCreation(t *testing.T) {
 	home := workflowHome(t)
 	src := filepath.Join(home, "test.json")

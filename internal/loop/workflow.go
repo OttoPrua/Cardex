@@ -158,10 +158,25 @@ func mergeWorkflows(cfg *Config, home string, explicit map[string]json.RawMessag
 
 // ApplyWorkflow validates and publishes one snapshot and returns the same
 // workflow and warnings for display. A profile with the same name is not enough.
+// A zero time selects the live clock at publication.
 func ApplyWorkflow(home, name string, now time.Time) (WorkflowConfig, []string, error) {
+	if now.IsZero() {
+		return applyWorkflow(home, name, time.Now)
+	}
+	return applyWorkflow(home, name, func() time.Time { return now })
+}
+
+func applyWorkflow(home, name string, now func() time.Time) (WorkflowConfig, []string, error) {
 	if !workflowName.MatchString(name) {
 		return WorkflowConfig{}, nil, fmt.Errorf("invalid workflow name %q", name)
 	}
+	// Hold the same lock as import and config writers through rename/link.
+	// Keep the file checks to detect outside edits during snapshot loading.
+	unlock, err := store.LockConfig(home)
+	if err != nil {
+		return WorkflowConfig{}, nil, err
+	}
+	defer unlock()
 	check, err := workflowFileCheck(home, name)
 	if err != nil {
 		return WorkflowConfig{}, nil, err
@@ -178,10 +193,16 @@ func ApplyWorkflow(home, name string, now time.Time) (WorkflowConfig, []string, 
 		if w.Shadowed {
 			return WorkflowConfig{}, nil, fmt.Errorf("workflow %q is shadowed by config.json dispatch_profiles", name)
 		}
-		if w.Profile.ExpiresAt != nil && !now.Before(*w.Profile.ExpiresAt) {
-			return WorkflowConfig{}, nil, fmt.Errorf("workflow %q has expired", name)
+		beforePublish := func() error {
+			if err := check(); err != nil {
+				return err
+			}
+			if w.Profile.ExpiresAt != nil && !now().Before(*w.Profile.ExpiresAt) {
+				return fmt.Errorf("workflow %q has expired", name)
+			}
+			return nil
 		}
-		if err := patchActiveProfile(home, name, top, check); err != nil {
+		if err := patchActiveProfile(home, name, top, beforePublish); err != nil {
 			return WorkflowConfig{}, nil, err
 		}
 		return w, cfg.Warnings, nil
@@ -232,6 +253,14 @@ func ImportWorkflow(home, path string, force bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return "", err
+	}
+	unlock, err := store.LockConfig(home)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	top, err := readConfigTop(home)
 	if err != nil {
 		return "", err

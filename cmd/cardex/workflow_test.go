@@ -8,8 +8,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/loop"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 const workflowFixture = `{"schema_version":1,"name":"local-test",
@@ -148,6 +150,39 @@ func TestWorkflowApplyExpired(t *testing.T) {
 	}
 	if data, err := os.ReadFile(config); err != nil || string(data) != previous {
 		t.Fatalf("changed previous selection: %s %v", data, err)
+	}
+}
+
+func TestWorkflowApplyExpiresDuringLoad(t *testing.T) {
+	home, src := workflowCLIHome(t)
+	mustHome(t, home, "workflow", "import", src)
+	config := filepath.Join(home, "config.json")
+	const prior = `{"active_profile":"prior","dispatch_profiles":{"prior":{}}}`
+	if err := os.WriteFile(config, []byte(prior), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Start apply before expiry, but keep the snapshot unavailable until expiry.
+	expires := time.Now().Add(150 * time.Millisecond)
+	body := strings.Replace(workflowFixture, `"kinds"`, `"expires_at":"`+expires.Format(time.RFC3339Nano)+`","kinds"`, 1)
+	if err := os.WriteFile(filepath.Join(home, "workflows", "local-test.json"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.LockConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	time.AfterFunc(time.Until(expires), func() {
+		unlock()
+		close(released)
+	})
+	code, out, stderr := callCLI(t, []string{"--home", home, "workflow", "apply", "local-test", "--json"})
+	<-released
+	if code == 0 || out != "" || !strings.Contains(stderr, "expired") {
+		t.Fatalf("apply exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	if raw, err := os.ReadFile(config); err != nil || string(raw) != prior {
+		t.Fatalf("changed previous selection: %s %v", raw, err)
 	}
 }
 

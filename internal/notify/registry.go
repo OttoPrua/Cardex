@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 // Scope is who a receiver proactively subscribes to.
@@ -380,6 +381,14 @@ func mutateReceivers(home string, fn func([]json.RawMessage) ([]json.RawMessage,
 	if strings.TrimSpace(home) == "" {
 		return errors.New("notify: home is empty")
 	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return err
+	}
+	unlock, err := store.LockConfig(home)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	doc, _, err := readConfigDoc(home)
 	if err != nil {
 		return err
@@ -425,9 +434,6 @@ func setReceivers(home string, doc map[string]json.RawMessage, list []json.RawMe
 }
 
 func writeConfigDoc(home string, doc map[string]json.RawMessage) error {
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err

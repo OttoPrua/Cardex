@@ -93,9 +93,8 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 
 	var cfg loop.Config
 	var w loop.WorkflowConfig
-	now := time.Now()
 	if verb == "apply" {
-		w, cfg.Warnings, err = loop.ApplyWorkflow(dir, fs.Arg(0), now)
+		w, cfg.Warnings, err = loop.ApplyWorkflow(dir, fs.Arg(0), time.Time{})
 		cfg.ActiveProfile = w.Name
 	} else {
 		cfg = loop.LoadConfig(dir)
@@ -107,6 +106,7 @@ func cmdWorkflow(home string, asJSON bool, args []string, stdout, stderr io.Writ
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	now := time.Now()
 	if verb == "list" {
 		views := make([]workflowView, 0, len(cfg.Workflows))
 		for _, w := range cfg.Workflows {

@@ -143,9 +143,10 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 	var n uint64
 	var failed, writeFailed, degraded bool
 	var next, nextProgress time.Time
+	var history tickHistory
 	w := serveWriter(ctx)
-	write := func(event string) {
-		record := fmt.Sprintf("%s %s tick=%d\n", now().UTC().Format(time.RFC3339Nano), event, n)
+	writeRecord := func(event, fields string) {
+		record := fmt.Sprintf("%s %s tick=%d%s\n", now().UTC().Format(time.RFC3339Nano), event, n, fields)
 		if err := journal.append(record); err != nil {
 			if !writeFailed {
 				// Do not echo path names or caller-supplied strings.
@@ -159,13 +160,15 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 			fmt.Fprintf(w, "serve loop %s", record)
 		}
 	}
+	write := func(event string) { writeRecord(event, "") }
 	heartbeat := func(current time.Time) {
-		write("heartbeat")
+		writeRecord("heartbeat", history.summary())
 		next = current.Add(serveHeartbeat)
 	}
 	heartbeat(now()) // tick 0, before the first sweep
 	faults := make(serveFaultLimiter)
-	ctx = context.WithValue(ctx, serveEventKey{}, &serveReporter{
+	reporter := &serveReporter{
+		now:   now,
 		event: write,
 		progress: func() {
 			if current := now(); !current.Before(nextProgress) {
@@ -185,15 +188,28 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 				degraded = true
 			}
 		},
-	})
+	}
+	ctx = context.WithValue(ctx, serveEventKey{}, reporter)
 	for ctx.Err() == nil {
 		n++
 		failed = false
 		// Short ticks keep the normal idle cadence, even with active objectives.
-		nextProgress = now().Add(serveAdvanceHeartbeat)
+		start := now()
+		nextProgress = start.Add(serveAdvanceHeartbeat)
+		reporter.mark, reporter.timing = start, tickTiming{}
 		err := runner.Tick(ctx)
 		if ctx.Err() != nil {
 			break
+		}
+		elapsed := now().Sub(start)
+		// Fast ticks can finish within one clock interval. Dropping those
+		// zero-duration samples would bias the percentiles upward.
+		if elapsed >= 0 {
+			reporter.timing[tickTotal] = elapsed
+			history.add(reporter.timing)
+			if elapsed >= serveSlowTick {
+				writeRecord("slow_tick", reporter.timing.breakdown())
+			}
 		}
 		if err != nil && !failed {
 			reportServeError(ctx, "tick", err)

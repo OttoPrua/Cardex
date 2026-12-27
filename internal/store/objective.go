@@ -120,13 +120,26 @@ func (s *Store) DeleteObjective(ctx context.Context, id string) error {
 }
 
 func (s *Store) ListObjectives(ctx context.Context, projectID string) ([]model.Objective, error) {
-	q := `SELECT id, project_id, title, acceptance, soft_tokens, hard_tokens, priority, mode, freeze_mode, origin, status, integration_branch, channel, model, review, events, hard_rules FROM objectives`
-	var args []any
 	if projectID != "" {
-		q += ` WHERE project_id=?`
-		args = append(args, projectID)
+		return s.listObjectives(ctx, " WHERE project_id=?", projectID)
 	}
-	q += ` ORDER BY id`
+	return s.listObjectives(ctx, "")
+}
+
+// ListSchedulingObjectives omits historical acceptance and hard-rule payloads.
+// Re-read between scheduler phases since the preceding phase may change status.
+func (s *Store) ListSchedulingObjectives(ctx context.Context) ([]model.Objective, error) {
+	return s.listObjectives(ctx, " WHERE status IN (?,?)", model.ObjectiveActive, model.ObjectiveDoneCandidate)
+}
+
+func (s *Store) HasObjectives(ctx context.Context) (bool, error) {
+	var found bool
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM objectives)`).Scan(&found)
+	return found, err
+}
+
+func (s *Store) listObjectives(ctx context.Context, where string, args ...any) ([]model.Objective, error) {
+	q := `SELECT id, project_id, title, acceptance, soft_tokens, hard_tokens, priority, mode, freeze_mode, origin, status, integration_branch, channel, model, review, events, hard_rules FROM objectives` + where + ` ORDER BY id`
 	rows, err := s.q(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

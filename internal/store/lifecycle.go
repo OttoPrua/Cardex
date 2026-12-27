@@ -137,7 +137,17 @@ func scanCardWaitState(row scanner) (model.Card, error) {
 
 // ListCardWaitStates avoids fetching claims and card bodies on each wait check.
 func (s *Store) ListCardWaitStates(ctx context.Context, objectiveID string) ([]model.Card, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, cardWaitSelect+` WHERE objective_id=? ORDER BY id`, objectiveID)
+	return s.listCardWaitStates(ctx, " WHERE objective_id=?", objectiveID)
+}
+
+// ListBackoffWaits keeps the deadline check global without reading payloads.
+func (s *Store) ListBackoffWaits(ctx context.Context) ([]model.Card, error) {
+	return s.listCardWaitStates(ctx, ` WHERE id IN (SELECT id FROM cards WHERE status='waiting')
+		AND wait_reason GLOB 'backoff:*'`)
+}
+
+func (s *Store) listCardWaitStates(ctx context.Context, where string, args ...any) ([]model.Card, error) {
+	rows, err := s.q(ctx).QueryContext(ctx, cardWaitSelect+where+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}

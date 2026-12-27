@@ -159,6 +159,29 @@ func (s *Store) ListQuestions(ctx context.Context, objectiveID string) ([]model.
 		args = append(args, objectiveID)
 	}
 	q += ` ORDER BY id`
+	return s.listQuestions(ctx, q, args...)
+}
+
+// An unanswered member can still require its answered peers for a pinned
+// wake retry. Both wake protocols bind every member to the same objective.
+// Keep that snapshot intact while omitting entirely settled objectives.
+const notificationQuestionsSQL = questionSelect + ` WHERE objective_id IN
+	(SELECT objective_id FROM questions WHERE answer='') ORDER BY id`
+
+func (s *Store) ListNotificationQuestions(ctx context.Context) ([]model.Question, error) {
+	return s.listQuestions(ctx, notificationQuestionsSQL)
+}
+
+// Keep answers to node decisions (including reopen, freeze and old stall
+// episodes). Disposition and completion use the full question history.
+const stepQuestionsSQL = questionSelect + ` WHERE objective_id=?1 AND
+	(answer='' OR scope IN (SELECT id FROM design_nodes WHERE objective_id=?1)) ORDER BY id`
+
+func (s *Store) ListStepQuestions(ctx context.Context, objective string) ([]model.Question, error) {
+	return s.listQuestions(ctx, stepQuestionsSQL, objective)
+}
+
+func (s *Store) listQuestions(ctx context.Context, q string, args ...any) ([]model.Question, error) {
 	rows, err := s.q(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

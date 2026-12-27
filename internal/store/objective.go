@@ -57,7 +57,7 @@ func (s *Store) CreateObjective(ctx context.Context, o *model.Objective) error {
 }
 
 func (s *Store) GetObjective(ctx context.Context, id string) (model.Objective, error) {
-	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, project_id, title, acceptance, soft_tokens, hard_tokens, priority, mode, freeze_mode, origin, status, integration_branch, channel, model, review, events, hard_rules FROM objectives WHERE id=?`, id)
+	row := s.q(ctx).QueryRowContext(ctx, objectiveSelect+` WHERE id=?`, id)
 	return scanObjective(row)
 }
 
@@ -129,7 +129,25 @@ func (s *Store) ListObjectives(ctx context.Context, projectID string) ([]model.O
 // ListSchedulingObjectives omits historical acceptance and hard-rule payloads.
 // Re-read between scheduler phases since the preceding phase may change status.
 func (s *Store) ListSchedulingObjectives(ctx context.Context) ([]model.Objective, error) {
-	return s.listObjectives(ctx, " WHERE status IN (?,?)", model.ObjectiveActive, model.ObjectiveDoneCandidate)
+	return s.listObjectives(ctx, schedulingObjectivesWhere, model.ObjectiveActive, model.ObjectiveDoneCandidate)
+}
+
+const schedulingObjectivesWhere = " WHERE status IN (?,?)"
+
+// PersistentMergeWaitReason identifies isolated cards awaiting approval.
+const PersistentMergeWaitReason = "persistent_merge_error"
+const mergeWork = `status='merge_queued'
+	OR (status='needs_input' AND wait_reason='` + PersistentMergeWaitReason + `')
+	OR (status='merged' AND kind IN ('repair','rebase'))`
+
+const mergeObjectivesWhere = ` WHERE status IN ('active','done_candidate') AND id IN (
+	SELECT objective_id FROM cards WHERE status IN ('merge_queued','needs_input','merged') AND (` + mergeWork + `)
+	UNION ALL SELECT id FROM objectives WHERE status='active' AND mode='manual' AND review='batch')`
+
+// ListMergeObjectives includes isolated approvals and interrupted repair
+// chains even with an empty queue. Manual batches also need a review step.
+func (s *Store) ListMergeObjectives(ctx context.Context) ([]model.Objective, error) {
+	return s.listObjectives(ctx, mergeObjectivesWhere)
 }
 
 func (s *Store) HasObjectives(ctx context.Context) (bool, error) {
@@ -138,8 +156,10 @@ func (s *Store) HasObjectives(ctx context.Context) (bool, error) {
 	return found, err
 }
 
+const objectiveSelect = `SELECT id, project_id, title, acceptance, soft_tokens, hard_tokens, priority, mode, freeze_mode, origin, status, integration_branch, channel, model, review, events, hard_rules FROM objectives`
+
 func (s *Store) listObjectives(ctx context.Context, where string, args ...any) ([]model.Objective, error) {
-	q := `SELECT id, project_id, title, acceptance, soft_tokens, hard_tokens, priority, mode, freeze_mode, origin, status, integration_branch, channel, model, review, events, hard_rules FROM objectives` + where + ` ORDER BY id`
+	q := objectiveSelect + where + ` ORDER BY id`
 	rows, err := s.q(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

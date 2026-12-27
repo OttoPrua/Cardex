@@ -400,10 +400,12 @@ const lifecycleOrdinary = `json_extract(payload,'$.lifecycle_digest_event') IS N
 	AND json_extract(payload,'$.lifecycle_digest_batch') IS NULL`
 
 const lifecycleDue = `done=0 AND attempts < ? AND available_at <= ? AND ` + lifecycleOrdinary + ` AND ` + lifecycleCanDeliver
+const dueLifecycleSQL = `SELECT id FROM lifecycle_outbox WHERE ` + lifecycleDue + ` ORDER BY id`
+const stuckLifecycleSQL = lifecycleStateSelect + ` WHERE done=0 AND attempts>=? AND available_at<=? AND ` + lifecycleOrdinary + ` ORDER BY id`
 
 // DueLifecycle lists pending events available for delivery or retry.
 func (s *Store) DueLifecycle(ctx context.Context, now time.Time) ([]int64, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, `SELECT id FROM lifecycle_outbox WHERE `+lifecycleDue+` ORDER BY id`,
+	rows, err := s.q(ctx).QueryContext(ctx, dueLifecycleSQL,
 		LifecycleMaxAttempts, now.UnixMilli())
 	if err != nil {
 		return nil, err
@@ -464,7 +466,7 @@ func (s *Store) ListLifecycle(ctx context.Context) ([]LifecycleState, error) {
 // clock, so this check does too. An in-flight final attempt still owns the
 // lease; failing it blocks FinishLifecycle, which records a result only while done=0.
 func (s *Store) StuckLifecycle(ctx context.Context) ([]LifecycleState, error) {
-	return s.listLifecycle(ctx, lifecycleStateSelect+` WHERE done=0 AND attempts>=? AND available_at<=? AND `+lifecycleOrdinary+` ORDER BY id`,
+	return s.listLifecycle(ctx, stuckLifecycleSQL,
 		LifecycleMaxAttempts, time.Now().UnixMilli())
 }
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
@@ -42,6 +43,7 @@ type Store struct {
 	path                 string
 	singleShotProjection bool
 	lifecycleWake        func()
+	mergeClosedThrough   atomic.Pointer[string]
 }
 
 // SetLifecycleWake installs a non-blocking callback fired after a transaction

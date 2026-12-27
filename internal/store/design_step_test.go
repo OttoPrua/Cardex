@@ -29,13 +29,17 @@ func TestDesignStepQueryPlans(t *testing.T) {
             WHERE entity=? AND event_type IN (?,?,?,?,?,?,?) ORDER BY rowid`, 8, "INDEX events"},
 		{"nodes", nodeSelect + " WHERE objective_id=? ORDER BY id", 1, "design_nodes_objective_id_v20"},
 		{"questions", questionSelect + " WHERE objective_id=? ORDER BY id", 1, "questions_objective_id_v20"},
+		{"step-questions", stepQuestionsSQL, 1, "questions_objective_id_v20"},
+		{"scheduled", objectiveSelect + schedulingObjectivesWhere + " ORDER BY id", 2, "objectives_scheduling_v20"},
 		{"claims", "SELECT id,card_id,path,symbol FROM claims WHERE card_id IN (?,?) ORDER BY card_id,id", 2, "claims_card_id_v20"},
-		{"cards", stepCardsSQL, 1, "idx_cards_obj_created_id_v20"},
+		{"cards", stepCardsSQL, 1, "COVERING INDEX cards_step_v20"},
 		{"absorb", designTerminalsSQL, 5, "attempts_card_index_id_v20"},
 		{"has-event", hasEventSQL, 2, "COVERING INDEX events"},
 		{"merge-times", nodeMergeTimesSQL, 2, "INDEX events"},
 		{"entity-events", entityEventsSQL, 2, "INDEX events"},
-		{"step-events", stepEventsSQL, 9, "events_type_entity_v20"},
+		{"step-events", stepEventsSQL, 8, "events_type_entity_v20"},
+		{"step-attempts", stepAttemptsSQL, 1, "attempts_card"},
+		{"notice-events", noticeEventsSQL, 0, "events_type_entity_v20"},
 		{"completion", mayCompleteSQL, 7, "design_nodes_objective_id_v20"},
 		{"attempts", attemptSelectAliased + " JOIN cards AS c ON c.id = a.card_id WHERE c.objective_id = ? ORDER BY a.card_id, a.id", 1, "attempts_card"},
 		{"fact", "SELECT answer FROM objective_facts WHERE objective_id=? AND fact_key=?", 2, "sqlite_autoindex_objective_facts"},
@@ -47,7 +51,7 @@ func TestDesignStepQueryPlans(t *testing.T) {
 				args[i] = "id"
 			}
 			plan := explainPlan(t, db, tc.sql, args...)
-			if strings.HasSuffix(tc.index, "_id_v20") && strings.Contains(plan, "TEMP B-TREE") {
+			if (tc.name == "cards" || strings.HasSuffix(tc.index, "_id_v20")) && strings.Contains(plan, "TEMP B-TREE") {
 				t.Fatalf("unexpected temporary sort for %s:\n%s", tc.name, plan)
 			}
 			if !strings.Contains(plan, tc.index) || strings.Contains(strings.ReplaceAll(plan, "SCAN CONSTANT ROW", ""), "SCAN ") {

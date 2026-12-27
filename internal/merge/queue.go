@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -51,7 +52,7 @@ const (
 	// persistentMergeFailureLimit is identical non-conflict failures before
 	// the card leaves the queue for one operator question.
 	persistentMergeFailureLimit = 3
-	persistentMergeWaitReason   = "persistent_merge_error"
+	persistentMergeWaitReason   = store.PersistentMergeWaitReason
 	// isolateBackoffCapShift bounds the wait at 4x the configured base.
 	isolateBackoffCapShift = 2
 )
@@ -445,10 +446,22 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 	mu := q.mutex(lockRepo, lockBranch)
 	mu.Lock()
 	defer mu.Unlock()
-	if err := q.resumeApprovedIsolatedCards(ctx, objectiveID); err != nil {
+	cards, err := q.DB.ListStepCards(ctx, objectiveID)
+	if err != nil {
 		return err
 	}
-	cards, err := q.DB.ListCards(ctx, objectiveID)
+	if err := q.resumeApprovedIsolatedCards(ctx, cards); err != nil {
+		return err
+	}
+	// A tail needs only IDs, kinds, statuses and dependencies. Load whole
+	// cards only when there is work to merge, including a fresh approval.
+	if !slices.ContainsFunc(cards, func(c model.Card) bool { return c.Status == model.CardMergeQueued }) {
+		if tail := q.interruptedTail(ctx, cards); tail != nil {
+			return q.closePredecessors(ctx, tail)
+		}
+		return nil
+	}
+	cards, err = q.DB.ListCards(ctx, objectiveID)
 	if err != nil {
 		return err
 	}
@@ -1054,11 +1067,7 @@ func (q *Service) questionAnswered(ctx context.Context, questionID string) (stri
 	return ans, ans != "", nil
 }
 
-func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, objectiveID string) error {
-	cards, err := q.DB.ListCards(ctx, objectiveID)
-	if err != nil {
-		return err
-	}
+func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, cards []model.Card) error {
 	for i := range cards {
 		c := cards[i]
 		if c.Status != model.CardNeedsInput || c.WaitReason != persistentMergeWaitReason {
@@ -1107,7 +1116,11 @@ func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, objectiveID s
 			fresh.Status = model.CardMergeQueued
 			fresh.WaitReason = ""
 			fresh.WaitQuestionID = ""
-			return q.DB.UpdateCard(ctx, &fresh)
+			if err := q.DB.UpdateCard(ctx, &fresh); err != nil {
+				return err
+			}
+			cards[i] = fresh
+			return nil
 		}); err != nil {
 			return err
 		}

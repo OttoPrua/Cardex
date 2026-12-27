@@ -203,6 +203,14 @@ func RestoreQuota(ctx context.Context, led *quota.Ledger, events []model.Event) 
 	return nil
 }
 
+type noticeSweepKey struct{}
+
+// WithNoticeSweep shares only the completion of the global redelivery pass
+// within one serial advance. Each new tick starts with a fresh SQLite read.
+func WithNoticeSweep(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noticeSweepKey{}, new(bool))
+}
+
 func devStep(ctx context.Context, objectiveID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -225,6 +233,7 @@ func devStep(ctx context.Context, objectiveID string) error {
 	cfg := LoadConfig(home)
 	var notices []Notice
 	var batch batchHistory
+	swept, _ := ctx.Value(noticeSweepKey{}).(*bool)
 	runOrdinary := func(ctx context.Context, s *snap, diffs map[string]preparedAttemptDiff, candidates map[string]preparedReviewCandidate) error {
 		st := &step{
 			ctx:              ctx,
@@ -262,8 +271,10 @@ func devStep(ctx context.Context, objectiveID string) error {
 		if err != nil {
 			return err
 		}
-		if err := st.queueRedelivery(); err != nil {
-			return err
+		if swept == nil || !*swept {
+			if err := st.queueRedelivery(); err != nil {
+				return err
+			}
 		}
 		notices = append(notices, st.notices...)
 		return nil
@@ -403,6 +414,9 @@ func devStep(ctx context.Context, objectiveID string) error {
 			}
 			noticeErr = errors.Join(noticeErr, fmt.Errorf("deliver notice %s: %w", label, err))
 		}
+	}
+	if swept != nil && noticeErr == nil {
+		*swept = true
 	}
 	if batchErr != nil {
 		return errors.Join(batchErr, noticeErr)
@@ -1102,6 +1116,8 @@ type snap struct {
 	channels    []model.Channel
 	events      []model.Event
 	eventIdx    snapEventIndex
+	needNotices bool
+	needStalls  bool
 	receipts    []model.Event // optional completion history in database append order
 	positioning []model.Positioning
 }
@@ -1123,15 +1139,15 @@ func loadObjectiveState(ctx context.Context, db *store.Store, objectiveID string
 	if err != nil {
 		return nil, err
 	}
+	cards, attempts, questions := db.ListCards, db.ListAttemptsForObjective, db.ListQuestions
 	if projected {
-		s.cards, err = db.ListStepCards(ctx, objectiveID)
-	} else {
-		s.cards, err = db.ListCards(ctx, objectiveID)
+		cards, attempts, questions = db.ListStepCards, db.ListStepAttempts, db.ListStepQuestions
 	}
+	s.cards, err = cards(ctx, objectiveID)
 	if err != nil {
 		return nil, err
 	}
-	allAttempts, err := db.ListAttemptsForObjective(ctx, objectiveID)
+	allAttempts, err := attempts(ctx, objectiveID)
 	if err != nil {
 		return nil, err
 	}
@@ -1143,7 +1159,7 @@ func loadObjectiveState(ctx context.Context, db *store.Store, objectiveID string
 			s.attempts[card.ID] = []model.Attempt{}
 		}
 	}
-	s.questions, err = db.ListQuestions(ctx, objectiveID)
+	s.questions, err = questions(ctx, objectiveID)
 	if err != nil {
 		return nil, err
 	}
@@ -1153,6 +1169,7 @@ func loadObjectiveState(ctx context.Context, db *store.Store, objectiveID string
 // Under the ordinary step's writer, first read only the fields used by
 // budgets, backoff, breakers, batch checks and notices. Disposition and
 // rerouting can rewrite complete cards, so upgrade before either can run.
+// Omitted attempt route evidence can only cause an extra upgrade here.
 func loadStepSnap(ctx context.Context, db *store.Store, objectiveID string) (*snap, error) {
 	s, err := loadObjectiveState(ctx, db, objectiveID, true)
 	if err != nil {
@@ -1162,6 +1179,7 @@ func loadStepSnap(ctx context.Context, db *store.Store, objectiveID string) (*sn
 	if err != nil {
 		return nil, err
 	}
+	s.needNotices, s.needStalls = true, true
 	if s.hasEvent("objective:"+objectiveID, model.EventOptionalComparisonCompletion) {
 		return loadSnap(ctx, db, objectiveID)
 	}

@@ -658,6 +658,7 @@ func TestObjectiveBriefFollowsCurrentPlanBlockerAfterRetry(t *testing.T) {
 func TestBriefLatestEventUsesParsedTime(t *testing.T) {
 	home := t.TempDir()
 	db := openBriefDB(t, home)
+	t.Cleanup(func() { _ = db.Close() })
 	ctx := t.Context()
 	if err := db.CreateProject(ctx, &model.Project{ID: "p", RepoPath: home}); err != nil {
 		t.Fatal(err)
@@ -673,10 +674,14 @@ func TestBriefLatestEventUsesParsedTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	whole := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	// In RFC3339Nano text order, the latest instant (.5Z) comes before the whole second (Z).
 	events := []model.Event{
-		{ID: "e-a", TS: whole.Add(500 * time.Millisecond), Entity: "card:" + card.ID, Type: "late", Data: json.RawMessage(`{"opinion":"later"}`)},
 		{ID: "e-0", TS: whole.Add(-time.Hour), Entity: "card:" + card.ID, Type: "older", Data: json.RawMessage(`{"opinion":"older"}`)},
+		{ID: "e-a", TS: whole.Add(500 * time.Millisecond), Entity: "card:" + card.ID, Type: "late", Data: json.RawMessage(`{"opinion":"later"}`)},
 		{ID: "e-z", TS: whole, Entity: "card:" + card.ID, Type: "early", Data: json.RawMessage(`{"opinion":"earlier"}`)},
+	}
+	if got := latestBriefEvent(events); got == nil || got.ID != "e-a" {
+		t.Fatalf("latestBriefEvent in text order = %+v, want e-a", got)
 	}
 	for i := range events {
 		if err := db.AppendEvent(ctx, &events[i]); err != nil {
@@ -687,15 +692,15 @@ func TestBriefLatestEventUsesParsedTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != 3 || listed[0].Type != "older" || listed[len(listed)-1].Type != "early" {
-		t.Fatalf("text order %+v", listed)
+	if len(listed) != 3 || listed[0].ID != "e-0" || listed[1].ID != "e-z" || listed[2].ID != "e-a" {
+		t.Fatalf("ListEvents = %+v, want chronological order e-0, e-z, e-a", listed)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	view := decodeBrief(t, mustHome(t, home, "--json", "card", "show", card.ID, "--brief"))
-	if view.Event == nil || view.Event.Type != "late" || view.Event.Data.Opinion != "later" {
+	if view.Event == nil || view.Event.ID != "e-a" || view.Event.Type != "late" || view.Event.Data.Opinion != "later" {
 		t.Fatalf("event %+v", view.Event)
 	}
 	text := mustHome(t, home, "card", "show", card.ID, "--brief")
@@ -976,6 +981,7 @@ type briefPayload struct {
 		ID string `json:"id"`
 	} `json:"attempts"`
 	Event *struct {
+		ID   string `json:"id"`
 		Type string `json:"type"`
 		Data struct {
 			Opinion string `json:"opinion"`

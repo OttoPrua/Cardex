@@ -41,6 +41,7 @@ type AcceptanceResult struct {
 	Stop         string        `json:"stop,omitempty"`
 	Baseline     *TestBaseline `json:"baseline,omitempty"`
 	exitReported bool
+	crash        string // keep the diagnostic if the stack exceeds the excerpt limit
 }
 
 // HasExitCode distinguishes a reported exit 0 from missing or null evidence.
@@ -309,6 +310,7 @@ func acceptanceResults(ctx context.Context, home, dir, base string, runs []comma
 		}
 		if isGoTest(run.Command) {
 			current := parseGoTestOutput(string(run.Output), run.Exit)
+			item.crash = current.crash
 			if current.ok && current.passed+current.failed+current.skipped > 0 {
 				item.Passed, item.Failed, item.Skipped = &current.passed, &current.failed, &current.skipped
 			}

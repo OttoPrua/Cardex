@@ -74,6 +74,12 @@ func decideAcceptance(in Input, f facts, checks []AcceptanceResult, output strin
 		if output == "" {
 			output = tail(string(in.Output))
 		}
+		for _, check := range checks {
+			if check.crash != "" && !strings.Contains(output, check.crash) {
+				output = textclip.TruncateHead(check.crash+"\n"+output, 2000)
+				break
+			}
+		}
 		for _, marker := range []string{model.BaselineEnvBlockedMarker, model.AcceptanceAllSkippedMarker} {
 			output = strings.ReplaceAll(output, marker, strings.TrimSuffix(marker, ":")+" :")
 		}

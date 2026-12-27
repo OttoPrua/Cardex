@@ -131,6 +131,39 @@ esac
 	}
 }
 
+func TestCX33TestMainPanicAfterSharedFailure(t *testing.T) {
+	dir, _ := newRepo(t)
+	write(t, dir, "go.mod", "module example\n\ngo 1.24\n")
+	const shared = `package a
+import "testing"
+func TestShared(t *testing.T) { t.Fail() }
+`
+	write(t, dir, "a_test.go", shared)
+	runGit(t, dir, "add", "go.mod", "a_test.go")
+	runGit(t, dir, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "shared failure")
+	base := strings.TrimSpace(runGitOut(t, dir, "rev-parse", "HEAD"))
+	// Keep the panic header outside the normal 2000-byte output tail.
+	write(t, dir, "a_test.go", shared+`func TestMain(m *testing.M) { m.Run(); panic("after shared test`+strings.Repeat("!", 2100)+`") }
+`)
+	in := Input{
+		Home: t.TempDir(), Repo: dir,
+		Attempt: model.Attempt{ID: "panic", Card: "dev", Worktree: dir, BaseCommit: base},
+		Card:    model.Card{ID: "dev", Kind: model.KindDev, Acceptance: []string{"go test -json ."}},
+	}
+	res, err := Harvest(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := readSummary(t, in.Home, in.Attempt.ID).Acceptance[0]
+	b := check.Baseline
+	if check.Exit != 1 || b == nil || b.Exit == nil || *b.Exit != check.Exit || b.Status != "unparsed" ||
+		check.Failed == nil || *check.Failed != 1 ||
+		res.Outcome != model.OutcomeTestsFailed || model.IsBaselineEnvBlockedExcerpt(res.Excerpt) ||
+		!strings.Contains(res.Excerpt, "panic: after shared test") {
+		t.Fatalf("exit=%d baseline=%+v outcome=%s excerpt=%q", check.Exit, b, res.Outcome, res.Excerpt)
+	}
+}
+
 func TestCX33GoTestCounts(t *testing.T) {
 	for _, output := range []string{
 		"--- PASS: TestA\n  --- SKIP: TestA/sub\n--- FAIL: TestB\nFAIL\texample\n",

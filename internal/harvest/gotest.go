@@ -28,12 +28,14 @@ type TestBaseline struct {
 var (
 	testLineRE = regexp.MustCompile(`^\s*--- (FAIL|PASS|SKIP): (\S+)`)
 	signalRE   = regexp.MustCompile(`^\s*--- (FAIL|PASS|SKIP): |^(ok|FAIL|\?)\s+`)
+	crashRE    = regexp.MustCompile(`(?m)^(panic:|fatal error:|signal:|SIG[A-Z]+:|exit status ([2-9]|[1-9][0-9]+)\b).*`)
 )
 
 type parsedTests struct {
 	ok                      bool
 	names                   []string
 	context                 map[string]string
+	crash                   string
 	passed, failed, skipped int
 }
 
@@ -66,6 +68,9 @@ func parseGoTestOutput(out string, exit int) parsedTests {
 		failures = failures[:0]
 	}
 	for i, line := range lines {
+		if exit != 0 && parsed.crash == "" {
+			parsed.crash = crashRE.FindString(line)
+		}
 		if line == "PASS" || line == "FAIL" || signalRE.MatchString(line) {
 			parsed.ok = true
 		}
@@ -129,6 +134,11 @@ func parseGoTestJSON(lines []string, exit int) (parsedTests, bool) {
 			}
 		case "output":
 			if event.Test == "" {
+				// TestMain can crash after m.Run has already reported all
+				// named failures. The package rollup still just says fail.
+				if exit != 0 && parsed.crash == "" {
+					parsed.crash = crashRE.FindString(event.Output)
+				}
 				continue
 			}
 			name := testName(event.Package, event.Test)
@@ -182,7 +192,7 @@ func failureContext(lines []string, limit int) string {
 
 func compareParsed(current, base parsedTests, baseExit int, baseRan bool) *TestBaseline {
 	out := &TestBaseline{Status: "unparsed"}
-	if !current.ok || !baseRan || !base.ok {
+	if !current.ok || !baseRan || !base.ok || current.crash != "" || base.crash != "" {
 		if baseRan {
 			exit := baseExit
 			out.Exit = &exit

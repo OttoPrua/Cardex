@@ -57,6 +57,9 @@ func clipSummary(s string) string {
 // The attempt outcome, the disposition marker, and the card backoff commit
 // together. A handled launch failure returns ("", nil) so the tick can continue.
 func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt, step string, cause error, rt model.Route, scratch launchScratch) (string, error) {
+	if attempt != nil {
+		r.releaseAttemptRechecks(ctx, db, attempt.ID)
+	}
 	if card == nil {
 		return "", fmt.Errorf("sched: launch card required")
 	}

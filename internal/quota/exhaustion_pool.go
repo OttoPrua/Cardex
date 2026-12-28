@@ -22,6 +22,8 @@ type ExhaustionPool struct {
 }
 
 type exhaustionObservation struct {
+	Probe      string               `json:"probe,omitempty"`
+	Lease      time.Time            `json:"lease,omitzero"`
 	Scope      string               `json:"scope"`
 	At         time.Time            `json:"at"`
 	Reset      time.Time            `json:"reset,omitzero"`
@@ -52,8 +54,12 @@ func exhaustionPoolPath(home string, pool ExhaustionPool) string {
 }
 
 func readPool(home string, pool ExhaustionPool) (map[string]exhaustionObservation, error) {
+	return readPoolFile(exhaustionPoolPath(home, pool))
+}
+
+func readPoolFile(path string) (map[string]exhaustionObservation, error) {
 	records := map[string]exhaustionObservation{}
-	f, err := os.Open(exhaustionPoolPath(home, pool))
+	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return records, nil
 	}
@@ -289,7 +295,13 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 	if reset.IsZero() && !at.IsZero() {
 		observation.RetryAfter = at.Add(ExhaustionRecheckCooldown)
 	}
-	if !putPoolObservation(records, "runtime:"+scope, observation) {
+	id := "runtime:" + scope
+	// Preserve the evidence watermark, but never strand a re-exhausted probe
+	// when the reporting clock is behind it.
+	if prev := records[id]; prev.Probe != "" && !at.IsZero() && !at.After(prev.At) {
+		observation.At = prev.At
+		records[id] = observation
+	} else if !putPoolObservation(records, id, observation) {
 		return nil
 	}
 	if replaceRecheck {
@@ -446,7 +458,21 @@ func ActiveExhaustion(home string, pool ExhaustionPool, now time.Time) Exhaustio
 	return activePoolScopes(records, now)
 }
 
+const PoolProbeLeaseTTL = 15 * time.Minute
+
+func (o exhaustionObservation) due(now time.Time) bool {
+	retry := o.RetryAfter
+	if retry.IsZero() && !o.At.IsZero() {
+		retry = o.At.Add(ExhaustionRecheckCooldown)
+	}
+	return o.Empty && o.Reset.IsZero() && !retry.After(now)
+}
+
 func activePoolScopes(records map[string]exhaustionObservation, now time.Time) ExhaustionScopes {
+	return blockedScopes(records, now, "")
+}
+
+func blockedScopes(records map[string]exhaustionObservation, now time.Time, owner string) ExhaustionScopes {
 	var scopes ExhaustionScopes
 	for _, o := range records {
 		if !o.Empty {
@@ -454,11 +480,7 @@ func activePoolScopes(records map[string]exhaustionObservation, now time.Time) E
 		}
 		active := o.Reset.After(now)
 		if o.Reset.IsZero() {
-			retryAfter := o.RetryAfter
-			if retryAfter.IsZero() && !o.At.IsZero() {
-				retryAfter = o.At.Add(ExhaustionRecheckCooldown)
-			}
-			active = retryAfter.After(now)
+			active = !o.due(now) || (o.Probe != "" && o.Probe != owner && o.Lease.After(now))
 		}
 		if active {
 			if scopes == nil {
@@ -468,6 +490,126 @@ func activePoolScopes(records map[string]exhaustionObservation, now time.Time) E
 		}
 	}
 	return scopes
+}
+
+// ActiveExhaustionForAttempt exempts only the caller's own probe records.
+// Other overlapping scopes (including newer evidence) still apply.
+func ActiveExhaustionForAttempt(home string, pool ExhaustionPool, attempt string, now time.Time) ExhaustionScopes {
+	records, _ := readPool(home, pool)
+	return blockedScopes(records, now, attempt)
+}
+
+// ClaimPoolProbe requires the store write transaction, like other pool writers.
+// Match the routed model against every scope before publishing a single rename.
+func ClaimPoolProbe(home string, pool ExhaustionPool, name, attempt string, now time.Time) (claimed, held bool, err error) {
+	records, err := readPool(home, pool)
+	if err != nil {
+		return false, false, err
+	}
+	for id, o := range records {
+		if !o.due(now) || !(ExhaustionScopes{o.Scope: true}).Blocks(pool, name) {
+			continue
+		}
+		if o.Probe != "" && o.Probe != attempt && o.Lease.After(now) {
+			return false, true, nil
+		}
+		if attempt == "" {
+			return false, false, errors.New("pool probe requires attempt ID")
+		}
+		o.Probe, o.Lease = attempt, now.Add(PoolProbeLeaseTTL)
+		records[id] = o
+		claimed = true
+	}
+	if !claimed {
+		return false, false, nil
+	}
+	err = writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
+	return err == nil, false, err
+}
+
+func OwnsPoolProbe(home string, pool ExhaustionPool, attempt string, now time.Time) bool {
+	records, _ := readPool(home, pool)
+	for _, o := range records {
+		if attempt != "" && o.Probe == attempt && o.Lease.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func ReleasePoolProbe(home string, pool ExhaustionPool, attempt string) error {
+	return ObservePoolProbeResult(home, pool, attempt, false, time.Time{})
+}
+
+func ObservePoolProbeResult(home string, pool ExhaustionPool, attempt string, succeeded bool, now time.Time) error {
+	records, err := readPool(home, pool)
+	if err != nil || attempt == "" {
+		return err
+	}
+	changed := false
+	for id, o := range records {
+		if o.Probe != attempt {
+			continue
+		}
+		o.Probe, o.Lease = "", time.Time{}
+		if succeeded {
+			// Keep a tombstone so an older snapshot cannot resurrect exhaustion.
+			if now.After(o.At) {
+				o.At = now
+			}
+			o.Empty, o.RetryAfter = false, time.Time{}
+		}
+		records[id] = o
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records)
+}
+
+// ReleasePoolProbeAll also covers canceled attempts whose channel was removed
+// or remapped after admission. Caller holds the store write transaction.
+func ReleasePoolProbeAll(home, attempt string) error {
+	if attempt == "" || home == "" {
+		return nil
+	}
+	dir := filepath.Join(home, "subscription-usage")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var result error
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "pool-") || !strings.HasSuffix(entry.Name(), ".json") || !entry.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		records, err := readPoolFile(path)
+		if err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		changed := false
+		for id, o := range records {
+			if o.Probe == attempt {
+				o.Probe, o.Lease = "", time.Time{}
+				records[id] = o
+				changed = true
+			}
+			if s := o.Suspect; s != nil && s.Probe == attempt {
+				s.Probe, s.Lease = "", time.Time{}
+				changed = true
+			}
+		}
+		if changed {
+			result = errors.Join(result, writeSubscriptionRecord(path, ".pool-*", records))
+		}
+	}
+	return result
 }
 
 func (s ExhaustionScopes) Blocks(pool ExhaustionPool, modelName string) bool {

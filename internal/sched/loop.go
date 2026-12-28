@@ -424,6 +424,7 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 	if !closed {
 		return false, nil
 	}
+	r.releaseAttemptRechecks(ctx, db, attempt.ID)
 	if mutated {
 		// Best-effort, and only after commit. A failed transaction must keep
 		// the pending file so a revived card can still resume acceptance.
@@ -1791,9 +1792,12 @@ func (r *Runner) deliverResolved(ctx context.Context, db *store.Store, card *mod
 	if r == nil || r.Dispose == nil {
 		return fmt.Errorf("sched: harvest disposition is not installed")
 	}
+	observation := *attempt
+	observation.Outcome = res.Outcome
+	if err := r.observePoolProbeResult(ctx, db, observation); err != nil {
+		return err
+	}
 	if observeSuspected {
-		observation := *attempt
-		observation.Outcome = res.Outcome
 		if res.ErrorClass != "" {
 			observation.ErrorClass = res.ErrorClass
 		}
@@ -2759,7 +2763,6 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			return r.failLaunch(ctx, db, &strictView.card, nil, launchStepPrompt, err, rt, scratch)
 		}
 	}
-	releaseRecheck = nil
 	prepared := attempt
 	if err := r.writePrompt(ctx, db, card, obj, project, &attempt); err != nil {
 		if errors.Is(err, errStrictAdmissionChanged) {
@@ -2791,12 +2794,17 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if started, err := r.startAttempt(ctx, db, &attempt, card.StrictDeps || shot.Enabled()); err != nil {
 		return r.failLaunch(ctx, db, &card, &attempt, launchStepHost, err, rt, scratch)
 	} else if !started {
-		if inUse != nil && rt.Channel != "" && r.nativeLaunchPending(attempt.ID) {
+		if r.nativeLaunchPending(attempt.ID) {
+			releaseRecheck = nil
+			if inUse == nil || rt.Channel == "" {
+				return "", nil
+			}
 			inUse[rt.Channel]++
 			r.noteBalanceLaunch(policy, card, rt, reason, channels)
 		}
 		return "", nil
 	}
+	releaseRecheck = nil
 	reportServeEvent(ctx, "transition state=attempt_started")
 	r.recordBalanceShadowDiverged(ctx, db, card.ID, attempt.ID, reason)
 	if shadow := reason.Shadow; shadow != nil && shadow.Baseline != shadow.Chosen {
@@ -2989,14 +2997,24 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 	if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
 		return "", err
 	}
-	if allowed, err := r.claimPoolRecheck(ctx, db, *attempt); err != nil || !allowed {
+	allowed, release, err := r.reservePoolRecheck(ctx, db, *attempt)
+	if err != nil || !allowed {
 		return "", err
 	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if started, err := r.startAttempt(ctx, db, attempt, card.StrictDeps); err != nil {
 		return r.failLaunch(ctx, db, &card, attempt, launchStepHost, err, attempt.Route, scratch)
 	} else if !started {
+		if r.nativeLaunchPending(attempt.ID) {
+			release = nil
+		}
 		return "", nil
 	}
+	release = nil
 	reportServeEvent(ctx, "transition state=attempt_resumed")
 	return attempt.Route.Channel, nil
 }

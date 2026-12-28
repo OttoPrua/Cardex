@@ -135,6 +135,19 @@ func (a *asyncChecks) InFlightMerge(lockKey string) bool {
 	return ok
 }
 
+// InFlightMergeOwner reports the objective that currently holds lockKey.
+// The lock is per (repo, branch), so the owner can be a different objective
+// than the one mergeStep is visiting.
+func (a *asyncChecks) InFlightMergeOwner(lockKey string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	job, ok := a.mergeJobs[lockKey]
+	if !ok {
+		return "", false
+	}
+	return job.meta.objID, true
+}
+
 func (a *asyncChecks) Cancel(key string) {
 	a.mu.Lock()
 	job, ok := a.jobs[key]

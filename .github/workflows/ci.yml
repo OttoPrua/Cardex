@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Isolate test directories
+        run: |
+          temp="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            temp=$(cygpath -am "$temp")
+          fi
+          root=$(mktemp -d "$temp/cardex.XXXXXXXX")
+          mkdir -p "$root/cardex" "$root/go-build" "$root/home"
+          # Keep setup-go's module cache available after switching home.
+          modcache=$(go env GOMODCACHE)
+          {
+            echo "GOMODCACHE=$modcache"
+            echo "CARDEX_HOME=$root/cardex"
+            echo "GOCACHE=$root/go-build"
+            echo "HOME=$root/home"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              echo "USERPROFILE=$root/home"
+            fi
+          } >> "$GITHUB_ENV"
+
+      - run: go version && go env GOOS GOARCH CGO_ENABLED
+      - if: runner.os == 'Linux'
+        run: bash -n scripts/release.sh
+      - run: go vet -mod=readonly ./...
+      - run: go test -mod=readonly -count=1 ./...
+      - if: runner.os != 'Windows'
+        run: >-
+          CGO_ENABLED=1 go test -mod=readonly -race -count=1
+          ./internal/store ./internal/sched ./internal/loop ./internal/merge
+          ./internal/notify ./internal/board ./internal/quota ./internal/route
+          ./internal/claims ./internal/host
+      - if: runner.os == 'macOS'
+        run: env -u CARDEX_OUTER_SANDBOX go test -mod=readonly -count=1 -v ./internal/sandbox -run '^TestWrap'

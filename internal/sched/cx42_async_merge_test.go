@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -405,6 +406,13 @@ func TestCX42AsyncMergeCancelKillsCheckAndShutdownDrains(t *testing.T) {
 	if after := rev(t, repo, "main"); after != before {
 		t.Fatalf("main advanced on shutdown: %s -> %s", before, after)
 	}
+	tickErrs, err := db.ListEventsByTypes(ctx, model.EventTickError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tickErrs) != 0 {
+		t.Fatalf("canceled/shutdown merges recorded %d tick_error events, want 0", len(tickErrs))
+	}
 }
 
 func TestCX42StandaloneMergeTickRemainsSynchronous(t *testing.T) {
@@ -452,5 +460,403 @@ func TestCX42StandaloneMergeTickRemainsSynchronous(t *testing.T) {
 	}
 	if after := rev(t, repo, "main"); after == before {
 		t.Fatalf("main did not advance in synchronous Tick: %s", before)
+	}
+}
+
+func TestCX42AsyncMergeCancelActiveCardFreesBranchForNextCard(t *testing.T) {
+	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	ctx := context.Background()
+	cx42InitRepo(t, repo)
+
+	proj := model.Project{ID: "p", RepoPath: repo, WorktreeRoot: filepath.Join(filepath.Dir(repo), "wt"), TestCmd: "true"}
+	if err := db.CreateProject(ctx, &proj); err != nil {
+		t.Fatal(err)
+	}
+	obj := model.Objective{ID: "o-active", Project: proj.ID, Title: "active", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+	if err := db.CreateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	before := rev(t, repo, "main")
+
+	gate1 := filepath.Join(t.TempDir(), "gate-c1")
+	cx42SeedMergeCard(t, db, repo, obj.ID, "c-1", "one.txt", "one\n", []string{cx42GateCmd(t, gate1)})
+	cx42SeedMergeCard(t, db, repo, obj.ID, "c-2", "two.txt", "two\n", []string{"true"})
+
+	r := New(home)
+	r.Engine = func(context.Context, string) error { return nil }
+	r.bindStore(db)
+	runCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	r.enableAsyncChecks(runCtx, 2, 2)
+	t.Cleanup(r.shutdownAsyncChecks)
+
+	cx42PromptTick(t, r)
+	pid1 := cx42WaitPID(t, gate1)
+	lockKey := merge.MergeLockKey(repo, "main")
+
+	// Cancel only the active merging card under an active objective.
+	c1, err := db.GetCard(ctx, "c-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.Status = model.CardCanceled
+	if err := db.UpdateCard(ctx, &c1); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	cx42PromptTick(t, r)
+	cx42Wait(t, "canceled active card drain", func() bool {
+		return !r.async.InFlightMerge(lockKey) && !processAlive(pid1)
+	})
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("canceling active card did not cancel slow merge check promptly")
+	}
+	if got1, err := db.GetCard(ctx, "c-1"); err != nil || got1.Status != model.CardCanceled {
+		t.Fatalf("c-1 status=%q err=%v", got1.Status, err)
+	}
+	if _, err := db.GetCard(ctx, "rp-c-1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("canceled active card created repair card: err=%v", err)
+	}
+	if tickErrs, err := db.ListEventsByTypes(ctx, model.EventTickError); err != nil || len(tickErrs) != 0 {
+		t.Fatalf("canceled active card recorded tick_error: n=%d err=%v", len(tickErrs), err)
+	}
+
+	// Next tick immediately advances the remaining queued card c-2 on the same branch.
+	cx42PromptTick(t, r)
+	cx42Wait(t, "c-2 merge after c-1 cancel", func() bool {
+		c, err := db.GetCard(ctx, "c-2")
+		return err == nil && c.Status == model.CardMerged
+	})
+	if after := rev(t, repo, "main"); after == before {
+		t.Fatalf("main did not advance for c-2 after c-1 cancel: %s", before)
+	}
+}
+
+func TestCX42AsyncMergeBlockedPrefixDoesNotStarveLaterObjectives(t *testing.T) {
+	seedBlocked := func(t *testing.T, ctx context.Context, db *store.Store, repo, objID, prefix, mode string) {
+		t.Helper()
+		cardID := "c-" + prefix
+		switch mode {
+		case "dep_held":
+			dep := model.Card{
+				ID:        "c-" + prefix + "-dep",
+				Objective: objID,
+				Kind:      model.KindDev,
+				Title:     "unfinished dep",
+				Tier:      model.TierT2,
+				Status:    model.CardReady,
+			}
+			if err := db.CreateCard(ctx, &dep); err != nil {
+				t.Fatal(err)
+			}
+			branch(t, repo, objID, cardID, prefix+".txt", prefix+"\n")
+			card := model.Card{
+				ID:         cardID,
+				Objective:  objID,
+				Kind:       model.KindDev,
+				Title:      cardID,
+				Tier:       model.TierT2,
+				Status:     model.CardMergeQueued,
+				Deps:       []string{dep.ID},
+				Acceptance: []string{"true"},
+			}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+		case "merge_backoff":
+			cx42SeedMergeCard(t, db, repo, objID, cardID, prefix+".txt", prefix+"\n", []string{"true"})
+			payload, err := json.Marshal(map[string]any{
+				"fingerprint": "persistent error",
+				"detail":      "persistent error",
+				"count":       1,
+				"until":       time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(ctx, &model.Event{
+				Entity: "card:" + cardID,
+				Type:   "merge_isolate",
+				TS:     time.Now().UTC(),
+				Data:   payload,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		case "isolated_pending_card_question", "isolated_pending_budget_question":
+			branch(t, repo, objID, cardID, prefix+".txt", prefix+"\n")
+			card := model.Card{
+				ID:         cardID,
+				Objective:  objID,
+				Kind:       model.KindDev,
+				Title:      cardID,
+				Tier:       model.TierT2,
+				Status:     model.CardNeedsInput,
+				WaitReason: store.PersistentMergeWaitReason,
+				Acceptance: []string{"true"},
+			}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			isoQ := model.Question{
+				Objective: objID,
+				Scope:     cardID,
+				ScopeKind: "card",
+				Kind:      model.QuestionCustom,
+				Text:      "persistent merge error",
+				Options:   []string{"approve", "reject"},
+				Answer:    "approve",
+			}
+			if err := db.CreateQuestion(ctx, &isoQ); err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(map[string]any{
+				"fingerprint": "persistent error",
+				"detail":      "persistent error",
+				"count":       3,
+				"until":       time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano),
+				"question_id": isoQ.ID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AppendEvent(ctx, &model.Event{
+				Entity: "card:" + cardID,
+				Type:   "merge_isolate",
+				TS:     time.Now().UTC(),
+				Data:   payload,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "isolated_pending_card_question" {
+				blocker := model.Question{
+					Objective: objID,
+					Scope:     cardID,
+					ScopeKind: "card",
+					Kind:      model.QuestionCustom,
+					Text:      "other unresolved card question",
+				}
+				if err := db.CreateQuestion(ctx, &blocker); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				blocker := model.Question{
+					Objective: objID,
+					Scope:     objID,
+					ScopeKind: "objective",
+					Kind:      model.QuestionBudget,
+					Text:      "unresolved budget question",
+				}
+				if err := db.CreateQuestion(ctx, &blocker); err != nil {
+					t.Fatal(err)
+				}
+			}
+		default:
+			t.Fatalf("unknown mode %q", mode)
+		}
+	}
+
+	modes := []string{
+		"dep_held",
+		"merge_backoff",
+		"isolated_pending_card_question",
+		"isolated_pending_budget_question",
+	}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			home, db, repoAB := newHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			ctx := context.Background()
+
+			baseDir := filepath.Dir(repoAB)
+			repoA2 := filepath.Join(baseDir, "repo-a2")
+			repoC := filepath.Join(baseDir, "repo-c")
+			cx42InitRepo(t, repoAB)
+			cx42InitRepo(t, repoA2)
+			cx42InitRepo(t, repoC)
+
+			projAB := model.Project{ID: "p-ab", RepoPath: repoAB, WorktreeRoot: filepath.Join(baseDir, "wt-ab"), TestCmd: "true"}
+			projA2 := model.Project{ID: "p-a2", RepoPath: repoA2, WorktreeRoot: filepath.Join(baseDir, "wt-a2"), TestCmd: "true"}
+			projC := model.Project{ID: "p-c", RepoPath: repoC, WorktreeRoot: filepath.Join(baseDir, "wt-c"), TestCmd: "true"}
+			for _, p := range []*model.Project{&projAB, &projA2, &projC} {
+				if err := db.CreateProject(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Lexicographic ORDER BY id puts o-a and o-a2 ahead of o-b (same branch
+			// as o-a) and o-c (cross-project). With maxMerge=2, if o-a and o-a2
+			// falsely reported pending work they would hold (repoAB, main) and
+			// exhaust all 2 merge slots on every tick, starving both o-b and o-c.
+			objA := model.Objective{ID: "o-a", Project: projAB.ID, Title: "blocked A", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+			objA2 := model.Objective{ID: "o-a2", Project: projA2.ID, Title: "blocked A2", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+			objB := model.Objective{ID: "o-b", Project: projAB.ID, Title: "runnable B", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+			objC := model.Objective{ID: "o-c", Project: projC.ID, Title: "runnable C", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+			for _, o := range []*model.Objective{&objA, &objA2, &objB, &objC} {
+				if err := db.CreateObjective(ctx, o); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			beforeAB := rev(t, repoAB, "main")
+			beforeC := rev(t, repoC, "main")
+
+			seedBlocked(t, ctx, db, repoAB, objA.ID, "a", mode)
+			seedBlocked(t, ctx, db, repoA2, objA2.ID, "a2", mode)
+			cx42SeedMergeCard(t, db, repoAB, objB.ID, "c-b", "b.txt", "from-b\n", []string{"true"})
+			cx42SeedMergeCard(t, db, repoC, objC.ID, "c-c", "c.txt", "from-c\n", []string{"true"})
+
+			r := New(home)
+			r.Engine = func(context.Context, string) error { return nil }
+			r.bindStore(db)
+			runCtx, cancel := context.WithCancel(ctx)
+			t.Cleanup(cancel)
+			r.enableAsyncChecks(runCtx, 2, 2)
+			t.Cleanup(r.shutdownAsyncChecks)
+
+			svc := r.mergeService(db)
+			for _, id := range []string{objA.ID, objA2.ID} {
+				pending, err := svc.HasPendingWork(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pending {
+					t.Fatalf("HasPendingWork(%s) = true for %s, want false", id, mode)
+				}
+			}
+
+			// A single tick must skip o-a and o-a2 and immediately merge both o-b and o-c.
+			cx42PromptTick(t, r)
+			cx42Wait(t, "o-b and o-c merge", func() bool {
+				cb, errB := db.GetCard(ctx, "c-b")
+				cc, errC := db.GetCard(ctx, "c-c")
+				return errB == nil && errC == nil && cb.Status == model.CardMerged && cc.Status == model.CardMerged
+			})
+			if afterAB := rev(t, repoAB, "main"); afterAB == beforeAB {
+				t.Fatalf("repoAB main did not advance for o-b: %s", beforeAB)
+			}
+			if afterC := rev(t, repoC, "main"); afterC == beforeC {
+				t.Fatalf("repoC main did not advance for o-c: %s", beforeC)
+			}
+			gotA, err := db.GetCard(ctx, "c-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotA.Status == model.CardMerged {
+				t.Fatalf("blocked card c-a unexpectedly merged in mode %s", mode)
+			}
+		})
+	}
+}
+
+func TestCX42AsyncMergeRecordsThrottledTickError(t *testing.T) {
+	home, db, _ := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	ctx := context.Background()
+
+	// Empty RepoPath causes mergeOne to return a deterministic non-canceled
+	// error without mutating card status or entering backoff.
+	proj := model.Project{ID: "p-bad", RepoPath: "", TestCmd: "true"}
+	if err := db.CreateProject(ctx, &proj); err != nil {
+		t.Fatal(err)
+	}
+	obj := model.Objective{
+		ID:                "o-err",
+		Project:           proj.ID,
+		Title:             "merge error",
+		Mode:              model.ModeManual,
+		FreezeMode:        model.FreezeFast,
+		Status:            model.ObjectiveActive,
+		IntegrationBranch: "main",
+	}
+	if err := db.CreateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{
+		ID:         "c-err",
+		Objective:  obj.ID,
+		Kind:       model.KindDev,
+		Title:      "c-err",
+		Tier:       model.TierT2,
+		Status:     model.CardMergeQueued,
+		Acceptance: []string{"true"},
+	}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	r := New(home)
+	r.Engine = func(context.Context, string) error { return nil }
+	r.Now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceNow := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	r.bindStore(db)
+	runCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	r.enableAsyncChecks(runCtx, 2, 2)
+	t.Cleanup(r.shutdownAsyncChecks)
+
+	lockKey := mergeObjectiveLockKey(ctx, db, obj)
+	runMergeTick := func() {
+		t.Helper()
+		cx42PromptTick(t, r)
+		cx42Wait(t, "async merge failure", func() bool {
+			return !r.async.InFlightMerge(lockKey)
+		})
+	}
+
+	runMergeTick()
+	events, err := db.ListEventsByTypes(ctx, model.EventTickError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 tick_error event, got %d", len(events))
+	}
+	if events[0].Entity != "objective:"+obj.ID {
+		t.Fatalf("entity = %q, want %q", events[0].Entity, "objective:"+obj.ID)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(events[0].Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["step"] != "merge" || payload["objective"] != obj.ID || !strings.Contains(payload["error"], "no repo or integration branch") {
+		t.Fatalf("unexpected tick_error payload: %v", payload)
+	}
+
+	// Within tickErrorWindow, repeated failures must be throttled.
+	advanceNow(tickErrorWindow - time.Second)
+	runMergeTick()
+	events, err = db.ListEventsByTypes(ctx, model.EventTickError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected throttled tick_error count 1, got %d", len(events))
+	}
+
+	// Once tickErrorWindow elapses, a new tick_error is recorded.
+	advanceNow(2 * time.Second)
+	runMergeTick()
+	events, err = db.ListEventsByTypes(ctx, model.EventTickError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 tick_error events after window, got %d", len(events))
+	}
+
+	got, err := db.GetCard(ctx, card.ID)
+	if err != nil || got.Status != model.CardMergeQueued {
+		t.Fatalf("failed merge card status=%q err=%v", got.Status, err)
 	}
 }

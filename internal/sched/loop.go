@@ -1991,7 +1991,7 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 	return first
 }
 
-func mergeJobObsolete(ctx context.Context, db *store.Store, job mergeJobMeta) (bool, error) {
+func mergeJobObsolete(ctx context.Context, db *store.Store, svc *merge.Service, job mergeJobMeta) (bool, error) {
 	if job.objID == "" {
 		return false, nil
 	}
@@ -2002,7 +2002,24 @@ func mergeJobObsolete(ctx context.Context, db *store.Store, job mergeJobMeta) (b
 		}
 		return false, err
 	}
-	return obj.Status == model.ObjectiveCanceled, nil
+	if obj.Status == model.ObjectiveCanceled {
+		return true, nil
+	}
+	if svc != nil {
+		if cardID := svc.ActiveCard(job.lockKey, job.objID); cardID != "" {
+			card, err := db.GetCard(ctx, cardID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return true, nil
+				}
+				return false, err
+			}
+			if card.Status != model.CardMergeQueued {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func mergeObjectiveLockKey(ctx context.Context, db *store.Store, obj model.Objective) string {
@@ -2017,7 +2034,7 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 	var first error
 	if r.async != nil {
 		for _, job := range r.async.SnapshotMergeJobs() {
-			obsolete, err := mergeJobObsolete(ctx, db, job)
+			obsolete, err := mergeJobObsolete(ctx, db, q, job)
 			if obsolete {
 				r.async.Cancel(job.lockKey)
 			} else if err != nil {

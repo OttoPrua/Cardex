@@ -35,12 +35,18 @@ import (
 type Service struct {
 	DB                          *store.Store
 	locks                       sync.Map // repo + "\x00" + branch → *sync.Mutex
+	activeCards                 sync.Map // lockKey → activeMergeCard (pre-commit merge work)
 	afterReviewCheck            func(cardID, targetSHA string)
 	afterMergeChecks            func(cardID string)
 	beforeUpdateRef             func(cardID, opID string) error
 	afterUpdateRef              func(cardID, opID string) error
 	beforeClosePredecessor      func(parentID string)
 	beforeHoldInvalidAcceptance func(cardID string)
+}
+
+type activeMergeCard struct {
+	objID  string
+	cardID string
 }
 
 const (
@@ -448,10 +454,25 @@ func (q *Service) Enqueue(ctx context.Context, cardID string) error {
 	return q.DB.UpdateCard(ctx, &card)
 }
 
+// ActiveCard returns the card ID currently running pre-commit merge work for
+// (lockKey, objectiveID), or "" when none is active.
+func (q *Service) ActiveCard(lockKey, objectiveID string) string {
+	v, ok := q.activeCards.Load(lockKey)
+	if !ok {
+		return ""
+	}
+	active, ok := v.(activeMergeCard)
+	if !ok || active.objID != objectiveID {
+		return ""
+	}
+	return active.cardID
+}
+
 // HasPendingWork reports whether objectiveID currently has merge work that
-// Step needs to process (a queued card, an approved isolated card awaiting
-// resume, or an unclosed merged repair/rebase chain). It does not acquire the
-// branch mutex or run external commands.
+// Step can advance (a runnable queued card that is not dependency-held or in
+// merge backoff, an approved isolated card not blocked by pending card or
+// budget questions, or an unclosed merged repair/rebase chain). It does not
+// acquire the branch mutex or run external commands.
 func (q *Service) HasPendingWork(ctx context.Context, objectiveID string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -460,24 +481,70 @@ func (q *Service) HasPendingWork(ctx context.Context, objectiveID string) (bool,
 	if err != nil {
 		return false, err
 	}
+	var (
+		hasQueued     bool
+		budgetChecked bool
+		budgetPending bool
+	)
 	for i := range cards {
 		if cards[i].Status == model.CardMergeQueued {
-			return true, nil
+			hasQueued = true
+			continue
 		}
-		if cards[i].Status == model.CardNeedsInput && cards[i].WaitReason == persistentMergeWaitReason {
-			payload, ok, err := q.latestIsolatePayload(ctx, cards[i].ID)
+		if cards[i].Status != model.CardNeedsInput || cards[i].WaitReason != persistentMergeWaitReason {
+			continue
+		}
+		payload, ok, err := q.latestIsolatePayload(ctx, cards[i].ID)
+		if err != nil {
+			return false, err
+		}
+		if !ok || strings.TrimSpace(payload.QuestionID) == "" {
+			continue
+		}
+		ans, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+		if err != nil {
+			return false, err
+		}
+		if !answered || ans != "approve" {
+			continue
+		}
+		if other, err := q.DB.FindPendingCardQuestion(ctx, cards[i].ID); err != nil {
+			return false, err
+		} else if other != nil {
+			continue
+		}
+		if !budgetChecked {
+			budgetPending, err = q.hasPendingBudgetQuestion(ctx, objectiveID)
 			if err != nil {
 				return false, err
 			}
-			if ok && strings.TrimSpace(payload.QuestionID) != "" {
-				ans, answered, err := q.questionAnswered(ctx, payload.QuestionID)
-				if err != nil {
-					return false, err
-				}
-				if answered && ans == "approve" {
-					return true, nil
-				}
+			budgetChecked = true
+		}
+		if !budgetPending {
+			return true, nil
+		}
+	}
+	if hasQueued {
+		byID := make(map[string]model.Card, len(cards))
+		for i := range cards {
+			byID[cards[i].ID] = cards[i]
+		}
+		held := q.heldMergeSet(ctx, cards, byID)
+		for i := range cards {
+			if cards[i].Status != model.CardMergeQueued {
+				continue
 			}
+			if cardDependsOnHeld(ctx, q.DB, cards[i], byID, held) {
+				continue
+			}
+			active, err := q.mergeBackoffActive(ctx, cards[i].ID)
+			if err != nil {
+				return false, err
+			}
+			if active {
+				continue
+			}
+			return true, nil
 		}
 	}
 	return q.interruptedTail(ctx, cards) != nil, nil
@@ -634,6 +701,11 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		}
 		defer os.RemoveAll(tmp)
 	}
+	lockKey := MergeLockKey(repo, branch)
+	active := activeMergeCard{objID: obj.ID, cardID: card.ID}
+	q.activeCards.Store(lockKey, active)
+	defer q.activeCards.CompareAndDelete(lockKey, active)
+
 	wt := filepath.Join(tmp, "wt")
 	if _, err := gitOut(ctx, repo, "worktree", "add", "--detach", wt, oldHead); err != nil {
 		return err
@@ -644,6 +716,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 
 	mergeOut, mergeErr := gitCombined(ctx, wt, mergeArgs(mergeTarget)...)
 	if mergeErr != nil {
+		q.activeCards.CompareAndDelete(lockKey, active)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -656,6 +729,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	}
 	preparedSHA, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
+		q.activeCards.CompareAndDelete(lockKey, active)
 		if ctx.Err() != nil {
 			return err
 		}
@@ -665,7 +739,9 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	// deduplicate_appended_test is off unless config.json sets it. An old or
 	// empty config keeps the appended project test.
 	dedup := cfg.DeduplicateAppendedTest
-	if out, failed := runMergeChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch, dedup); failed {
+	out, failed := runMergeChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch, dedup)
+	q.activeCards.CompareAndDelete(lockKey, active)
+	if failed {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -1137,6 +1213,19 @@ func (q *Service) questionAnswered(ctx context.Context, questionID string) (stri
 	return ans, ans != "", nil
 }
 
+func (q *Service) hasPendingBudgetQuestion(ctx context.Context, objectiveID string) (bool, error) {
+	questions, err := q.DB.ListQuestions(ctx, objectiveID)
+	if err != nil {
+		return false, err
+	}
+	for _, other := range questions {
+		if other.Kind == model.QuestionBudget && other.Scope == objectiveID && strings.TrimSpace(other.Answer) == "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, cards []model.Card) error {
 	for i := range cards {
 		c := cards[i]
@@ -1174,14 +1263,10 @@ func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, cards []model
 			} else if other != nil {
 				return nil
 			}
-			questions, err := q.DB.ListQuestions(ctx, fresh.Objective)
-			if err != nil {
+			if budgetPending, err := q.hasPendingBudgetQuestion(ctx, fresh.Objective); err != nil {
 				return err
-			}
-			for _, other := range questions {
-				if other.Kind == model.QuestionBudget && other.Scope == fresh.Objective && strings.TrimSpace(other.Answer) == "" {
-					return nil
-				}
+			} else if budgetPending {
+				return nil
 			}
 			fresh.Status = model.CardMergeQueued
 			fresh.WaitReason = ""

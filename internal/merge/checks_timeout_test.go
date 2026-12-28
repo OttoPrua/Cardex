@@ -229,24 +229,21 @@ func TestMergeCheckCancelDoesNotFailCard(t *testing.T) {
 
 func recordedPID(t *testing.T, path string) int {
 	t.Helper()
-	deadline := time.Now().Add(200 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
 	var raw []byte
 	var err error
 	for {
 		raw, err = os.ReadFile(path)
-		if err == nil && strings.TrimSpace(string(raw)) != "" {
-			break
+		if err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 1 {
+				return pid
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("sleeper pid file: %v %q", err, raw)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 1 {
-		t.Fatalf("sleeper pid %q: %v", raw, err)
-	}
-	return pid
 }
 
 func processAlive(pid int) bool {

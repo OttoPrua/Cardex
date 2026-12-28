@@ -230,8 +230,17 @@ func TestPR3LoadRelocations(t *testing.T) {
 		t.Fatalf("missing config: rels=%v err=%v", rels, err)
 	}
 	volTarget := string(os.PathSeparator) + "Volumes" + "/Storage/b"
-	cfg := `{"sandbox":{"approved_relocations":[{"source":"/a/b","target":"` + volTarget + `"}]}}`
-	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(cfg), 0o600); err != nil {
+	cfg, err := json.Marshal(map[string]any{
+		"sandbox": map[string]any{
+			"approved_relocations": []map[string]string{
+				{"source": "/a/b", "target": volTarget},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), cfg, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rels, err := LoadRelocations(home)

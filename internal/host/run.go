@@ -750,7 +750,7 @@ func run(ctx context.Context, home, attemptID string) error {
 				n, rerr := session.Master.Read(tmp)
 				if n > 0 {
 					if idle != nil {
-						idle.lastActivity.Store(time.Now().UnixNano())
+						idle.touch()
 					}
 					_, _ = sink.Write(tmp[:n])
 					if forward {

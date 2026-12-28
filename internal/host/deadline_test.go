@@ -1,6 +1,8 @@
 package host
 
 import (
+	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,4 +101,72 @@ func TestWaitCopyAfterKillBoundsStuckCapture(t *testing.T) {
 	if got := polls.Load(); got > 2 {
 		t.Fatalf("group waited again after the capture bound: %d polls", got)
 	}
+}
+
+func TestIdleTimeoutWaitForStopContextDeadlineVsCancel(t *testing.T) {
+	newIdle := func() *idleWatch {
+		w := &idleWatch{timeout: 10 * time.Second}
+		w.touch()
+		return w
+	}
+
+	t.Run("context_with_timeout", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		got := waitForStop(ctx, make(chan struct{}), time.Time{}, newIdle())
+		if got != stopHardLimit {
+			t.Fatalf("waitForStop(WithTimeout) = %v, want %v", got, stopHardLimit)
+		}
+	})
+
+	t.Run("deadline_cause", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		timer := time.AfterFunc(20*time.Millisecond, func() { cancel(context.DeadlineExceeded) })
+		defer timer.Stop()
+		got := waitForStop(ctx, make(chan struct{}), time.Time{}, newIdle())
+		if got != stopHardLimit {
+			t.Fatalf("waitForStop(WithCancelCause DeadlineExceeded) = %v, want %v", got, stopHardLimit)
+		}
+	})
+
+	t.Run("already_expired", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		got := waitForStop(ctx, make(chan struct{}), time.Time{}, newIdle())
+		if got != stopHardLimit {
+			t.Fatalf("waitForStop(already expired) = %v, want %v", got, stopHardLimit)
+		}
+	})
+
+	t.Run("context_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		timer := time.AfterFunc(20*time.Millisecond, cancel)
+		defer timer.Stop()
+		got := waitForStop(ctx, make(chan struct{}), time.Time{}, newIdle())
+		if got != stopCanceled {
+			t.Fatalf("waitForStop(WithCancel) = %v, want %v", got, stopCanceled)
+		}
+	})
+
+	t.Run("non_deadline_cause", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		timer := time.AfterFunc(20*time.Millisecond, func() { cancel(errors.New("user stop")) })
+		defer timer.Stop()
+		got := waitForStop(ctx, make(chan struct{}), time.Time{}, newIdle())
+		if got != stopCanceled {
+			t.Fatalf("waitForStop(WithCancelCause non-deadline) = %v, want %v", got, stopCanceled)
+		}
+	})
+
+	t.Run("already_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got := waitForStop(ctx, make(chan struct{}), time.Time{}, newIdle())
+		if got != stopCanceled {
+			t.Fatalf("waitForStop(already canceled) = %v, want %v", got, stopCanceled)
+		}
+	})
 }

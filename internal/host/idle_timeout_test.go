@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,22 +97,57 @@ func TestIdleTimeoutDisabled(t *testing.T) {
 	}
 }
 
+func runHostAsync(t *testing.T, ctx context.Context, cancel context.CancelFunc, home, id string) (<-chan struct{}, func() error) {
+	t.Helper()
+	var (
+		mu     sync.Mutex
+		runErr error
+	)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		err := host.Run(ctx, home, id)
+		mu.Lock()
+		runErr = err
+		mu.Unlock()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return done, func() error {
+		<-done
+		mu.Lock()
+		defer mu.Unlock()
+		return runErr
+	}
+}
+
+func waitForOutputReady(t *testing.T, home, id string, done <-chan struct{}, waitErr func() error, timeout time.Duration) {
+	t.Helper()
+	logPath := filepath.Join(home, "attempts", id, "output.log")
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(logPath); err == nil && strings.Contains(string(b), "ready") {
+			return
+		}
+		select {
+		case <-done:
+			t.Fatalf("host.Run exited before output was ready: %v", waitErr())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	b, _ := os.ReadFile(logPath)
+	t.Fatalf("timed out after %s waiting for ready output (got %q)", timeout, string(b))
+}
+
 func TestIdleTimeoutCancel(t *testing.T) {
 	home, id := idleAttempt(t, `"10s"`, false, map[string]any{"output": "ready", "hold": "20s"})
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- host.Run(ctx, home, id) }()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		b, _ := os.ReadFile(filepath.Join(home, "attempts", id, "output.log"))
-		if strings.Contains(string(b), "ready") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	done, waitErr := runHostAsync(t, ctx, cancel, home, id)
+	waitForOutputReady(t, home, id, done, waitErr, 10*time.Second)
 	cancel()
-	if err := <-done; err != nil {
+	if err := waitErr(); err != nil {
 		t.Fatal(err)
 	}
 	a := idleResult(t, home, id, "canceled")
@@ -130,4 +166,36 @@ func TestIdleTimeoutHardLimitFirst(t *testing.T) {
 	if a.ErrorClass != model.ErrorTimeout || !strings.Contains(a.ErrorExcerpt, "hard-limit timeout") {
 		t.Fatalf("%q: %q", a.ErrorClass, a.ErrorExcerpt)
 	}
+}
+
+func TestIdleTimeoutContextDeadlineVsCancel(t *testing.T) {
+	t.Run("deadline_exceeded", func(t *testing.T) {
+		home, id := idleAttempt(t, `"10s"`, false, map[string]any{"output": "ready", "hold": "20s"})
+		ctx, cancel := context.WithCancelCause(context.Background())
+		done, waitErr := runHostAsync(t, ctx, func() { cancel(nil) }, home, id)
+		waitForOutputReady(t, home, id, done, waitErr, 10*time.Second)
+		cancel(context.DeadlineExceeded)
+		if err := waitErr(); err != nil {
+			t.Fatal(err)
+		}
+		a := idleResult(t, home, id, "hard_limit_timeout")
+		if a.ErrorClass != model.ErrorTimeout || !strings.Contains(a.ErrorExcerpt, "hard-limit timeout") {
+			t.Fatalf("deadline classified as %q: %q", a.ErrorClass, a.ErrorExcerpt)
+		}
+	})
+
+	t.Run("context_canceled", func(t *testing.T) {
+		home, id := idleAttempt(t, `"10s"`, false, map[string]any{"output": "ready", "hold": "20s"})
+		ctx, cancel := context.WithCancel(context.Background())
+		done, waitErr := runHostAsync(t, ctx, cancel, home, id)
+		waitForOutputReady(t, home, id, done, waitErr, 10*time.Second)
+		cancel()
+		if err := waitErr(); err != nil {
+			t.Fatal(err)
+		}
+		a := idleResult(t, home, id, "canceled")
+		if a.ErrorClass == model.ErrorTimeout || strings.Contains(a.ErrorExcerpt, "timeout") {
+			t.Fatalf("cancel classified as timeout: %q: %q", a.ErrorClass, a.ErrorExcerpt)
+		}
+	})
 }

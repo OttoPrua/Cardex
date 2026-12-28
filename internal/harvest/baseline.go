@@ -5,9 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/roots"
@@ -84,12 +88,38 @@ func baselineCachePath(ctx context.Context, home, base, command string) (string,
 	return filepath.Join(dir, hex.EncodeToString(sum[:])+".json"), true
 }
 
+const baselineRetryAttempts = 20
+
+func isRetryableBaselineFS(err error) bool {
+	if err == nil || errors.Is(err, os.ErrNotExist) || runtime.GOOS != "windows" {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	// Windows ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+	return errors.As(err, &errno) && (errno == 5 || errno == 32 || errno == 33)
+}
+
+func sleepBaselineRetry(attempt int) {
+	time.Sleep(time.Duration(min(2+2*attempt, 20)) * time.Millisecond)
+}
+
 func readBaselineCache(ctx context.Context, home, base, command string) (baselineCache, bool) {
 	path, ok := baselineCachePath(ctx, home, base, command)
 	if !ok {
 		return baselineCache{}, false
 	}
-	body, err := os.ReadFile(path)
+	var body []byte
+	var err error
+	for attempt := 0; attempt < baselineRetryAttempts; attempt++ {
+		body, err = os.ReadFile(path)
+		if err == nil || !isRetryableBaselineFS(err) {
+			break
+		}
+		sleepBaselineRetry(attempt)
+	}
 	if err != nil {
 		return baselineCache{}, false
 	}
@@ -126,11 +156,19 @@ func writeBaselineCache(ctx context.Context, home, base, command string, cache b
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	var renameErr error
+	for attempt := 0; attempt < baselineRetryAttempts; attempt++ {
+		renameErr = os.Rename(tmp.Name(), path)
+		if renameErr == nil || !isRetryableBaselineFS(renameErr) {
+			break
+		}
+		sleepBaselineRetry(attempt)
+	}
+	if renameErr != nil {
 		// Another writer or an open reader on Windows can prevent replacement.
 		// An existing complete entry is sufficient for this best-effort cache.
 		if _, ok := readBaselineCache(ctx, home, base, command); !ok {
-			return err
+			return renameErr
 		}
 	}
 	return nil

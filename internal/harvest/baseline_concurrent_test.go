@@ -3,6 +3,7 @@ package harvest
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -42,4 +43,20 @@ func TestBaselineCacheConcurrentWritesAtomic(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+
+	path, ok := baselineCachePath(ctx, home, base, command)
+	if !ok {
+		t.Fatal("missing baseline cache path")
+	}
+	got, ok := readBaselineCache(ctx, home, base, command)
+	if !ok || len(got.Names) != 2 || got.Names[0] != got.Names[1] {
+		t.Fatalf("final baseline invalid: ok=%v got=%+v", ok, got)
+	}
+	orphans, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".baseline-*.tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(orphans) != 0 {
+		t.Fatalf("orphan temp files left behind: %v", orphans)
+	}
 }

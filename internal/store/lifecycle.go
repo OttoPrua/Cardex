@@ -193,22 +193,41 @@ func (s *Store) queueCardNote(ctx context.Context, note cardNote) {
 const effectiveEvents = `CASE o.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' WHEN 'off' THEN 'off'
     ELSE CASE p.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' ELSE 'off' END END`
 
-// Both delivery paths prefer a card origin over the objective origin.
-// Only the current binding can extend deduplication across objectives.
-// Keep the unbound fallback local for recordNoChannel and legacy questions.
+// Only same-objective questions cover the whole row, including unbound
+// recordNoChannel and legacy questions. Shared origins cover just one address.
 const lifecycleQuestion = `EXISTS (
-    SELECT 1 FROM questions q
-    WHERE c.wait_question_id<>'' AND q.id=c.wait_question_id AND q.answer=''
-      AND q.scope=c.id AND q.scope_kind='card'
-      AND (q.objective_id=o.id
-        OR EXISTS (SELECT 1 FROM objectives r WHERE r.id=q.objective_id AND r.origin=o.origin)
-        OR EXISTS (SELECT 1 FROM events e WHERE e.entity='card:'||c.id AND e.event_type='origin'
-            AND CASE WHEN json_valid(e.data) THEN json_type(e.data,'$.origin')='text'
-                AND trim(json_extract(e.data,'$.origin'))<>'' END))
-    ) OR EXISTS (
     SELECT 1 FROM questions q WHERE q.objective_id=o.id AND q.scope=c.id
       AND q.answer='' AND q.scope_kind IN ('card','')
     )`
+
+// LifecycleQuestionTarget resolves the current cross-objective binding for
+// blocker delivery. A queued row can predate the binding or a policy change.
+func (s *Store) LifecycleQuestionTarget(ctx context.Context, claim LifecycleDelivery) (model.Question, string, error) {
+	var q model.Question
+	var pulse Pulse
+	if json.Unmarshal([]byte(claim.Payload), &pulse) != nil || pulse.ID == "" {
+		return q, "", nil
+	}
+	switch pulse.Status {
+	case string(model.CardNeedsInput), eventReworkLimit, string(model.CardFailed):
+	default:
+		return q, "", nil
+	}
+	var origin string
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT q.id, q.objective_id, q.kind, r.origin
+		FROM cards c JOIN objectives o ON o.id=c.objective_id
+		LEFT JOIN projects p ON p.id=o.project_id
+		JOIN questions q ON q.id=c.wait_question_id
+		JOIN objectives r ON r.id=q.objective_id
+		WHERE o.id=? AND c.id=? AND c.wait_question_id<>'' AND q.objective_id<>o.id
+		  AND q.answer='' AND q.scope_kind='card' AND q.scope=c.id
+		  AND `+effectiveEvents+`='blockers'`, claim.Objective, pulse.ID).
+		Scan(&q.ID, &q.Objective, &q.Kind, &origin)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return q, origin, err
+}
 
 func (s *Store) hasLifecycleQuestion(ctx context.Context, card model.Card) (bool, error) {
 	var pending bool

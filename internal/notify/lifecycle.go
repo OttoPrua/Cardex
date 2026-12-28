@@ -170,7 +170,8 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 	// The outbox keeps the objective origin so the due-row gate still matches.
 	// Questions prefer a card origin event; lifecycle delivery follows that hop.
 	origin := claim.Origin
-	if _, cardOrigin := lifecycleCardOrigin(ctx, db, claim.Payload); cardOrigin != "" {
+	_, cardOrigin := lifecycleCardOrigin(ctx, db, claim.Payload)
+	if cardOrigin != "" {
 		origin = cardOrigin
 	}
 	msg := Message{
@@ -189,6 +190,27 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 		msg.Receivers = receivers
 	}
 	hops, skips, problems := Resolve(msg)
+	covered := make(map[string]bool)
+	if db != nil {
+		q, questionOrigin, err := db.LifecycleQuestionTarget(ctx, claim)
+		if err != nil {
+			return skips, err
+		}
+		if q.ID != "" {
+			if cardOrigin != "" {
+				questionOrigin = cardOrigin
+			}
+			question := Message{
+				QuestionID: q.ID, Objective: q.Objective, Kind: string(q.Kind),
+				Origin: questionOrigin, Home: home, Receivers: msg.Receivers, Fallback: msg.Fallback,
+			}
+			fillLifecycleScope(ctx, db, &question)
+			targets, _, _ := Resolve(question)
+			for _, target := range targets {
+				covered[target.Address] = true
+			}
+		}
+	}
 	svc := New(lifecycleExec, nil)
 	var errs []error
 	for _, problem := range problems {
@@ -219,7 +241,7 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 		}
 	}
 	for _, hop := range hops {
-		if hop.Kind != "hermes" && delivered[hop.Key] {
+		if covered[hop.Address] || (hop.Kind != "hermes" && delivered[hop.Key]) {
 			continue
 		}
 		// Sending precedes the receipt, so a crash between them can repeat a hop.

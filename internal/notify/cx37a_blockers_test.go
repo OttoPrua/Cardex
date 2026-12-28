@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -262,9 +263,6 @@ func TestCX37CrossObjectiveQuestion(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := 2
-			if tc.suppress && !tc.late {
-				want = 0
-			}
 			rows, err := db.ListLifecycle(ctx)
 			if err != nil || len(rows) != want {
 				t.Fatalf("queued=%v want %d err=%v", rows, want, err)
@@ -281,6 +279,74 @@ func TestCX37CrossObjectiveQuestion(t *testing.T) {
 			if err := flushLifecycle(ctx, db, time.Now().Add(time.Hour)); err != nil || len(*calls) != want {
 				t.Fatalf("calls=%v want %d err=%v", *calls, want, err)
 			}
+			rows, err = db.ListLifecycle(ctx)
+			if err != nil || len(rows) != 2 || rows[0].Done != store.LifecycleDelivered || rows[1].Done != store.LifecycleDelivered {
+				t.Fatalf("expected completed rows, got %v err=%v", rows, err)
+			}
 		})
+	}
+}
+
+func TestCX37CrossObjectiveBlockerReceivers(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	db := openLifeDB(t, home)
+	seedLife(t, db, "blockers", "")
+	review, err := db.GetObjective(ctx, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	review.ID, review.IntegrationBranch = "review", "cardex/review/main"
+	if err := db.CreateObjective(ctx, &review); err != nil {
+		t.Fatal(err)
+	}
+	receivers := []Receiver{
+		{ID: "shared", Adapter: "codex", Target: "shared-thread", Enabled: true, Scope: Scope{All: true}},
+		{ID: "dev", Adapter: "codex", Target: "dev-thread", Enabled: true, Scope: Scope{Objectives: []string{"o1"}}},
+	}
+	for _, rec := range receivers {
+		if err := AddReceiver(home, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := model.Question{ID: "q", Objective: review.ID, Scope: "c1", ScopeKind: "card", Kind: model.QuestionCustom, Text: "review"}
+	if err := db.CreateQuestion(ctx, &q); err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string][]string{}
+	old := lifecycleExec
+	t.Cleanup(func() { lifecycleExec = old })
+	lifecycleExec = func(_ context.Context, argv []string) error {
+		calls[argv[3]] = append(calls[argv[3]], argv[len(argv)-1])
+		return nil
+	}
+	if err := New(lifecycleExec, nil).Deliver(ctx, Message{
+		Home: home, QuestionID: q.ID, Objective: review.ID, Origin: review.Origin,
+		Kind: string(q.Kind), Text: q.Text, Receivers: receivers,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := mustLifeCard(t, db)
+	c.Status, c.WaitQuestionID = model.CardNeedsInput, q.ID
+	if err := db.UpdateCard(ctx, &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := FlushLifecycle(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"thread-1", "shared-thread"} {
+		if got := calls[target]; len(got) != 1 || got[0] != q.Text {
+			t.Fatalf("expected only question at %s, calls=%v", target, calls)
+		}
+	}
+	if body := mustReadLifecycleInbox(t, home); !strings.Contains(body, "question_id: "+q.ID+"\n") {
+		t.Fatalf("expected only the review question in inbox, got %q", body)
+	}
+	if len(calls["dev-thread"]) != 1 {
+		t.Fatalf("expected one dev blocker, calls=%v", calls)
+	}
+	payload := mustLifecyclePayload(t, calls["dev-thread"][0])
+	if payload.CardID != c.ID || payload.Status != string(c.Status) {
+		t.Fatalf("unexpected dev blocker: %+v", payload)
 	}
 }

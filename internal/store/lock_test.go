@@ -3,6 +3,7 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -351,13 +352,15 @@ type configLockProc struct {
 	stdin    io.WriteCloser
 	lines    chan string
 	stderr   *bytes.Buffer
+	stop     func()
 	waitOnce sync.Once
 	waitErr  error
 }
 
 func startConfigLockChild(t *testing.T, home, gocache, tmp string, extraEnv ...string) *configLockProc {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLockConfigDifferentTemp$")
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLockConfigDifferentTemp$")
 	baseEnv := []string{
 		"TMP=" + tmp,
 		"TEMP=" + tmp,
@@ -388,11 +391,9 @@ func startConfigLockChild(t *testing.T, home, gocache, tmp string, extraEnv ...s
 			lines <- sc.Text()
 		}
 	}()
-	proc := &configLockProc{cmd: cmd, stdin: stdin, lines: lines, stderr: stderr}
+	proc := &configLockProc{cmd: cmd, stdin: stdin, lines: lines, stderr: stderr, stop: cancel}
 	t.Cleanup(func() {
-		if proc.cmd.Process != nil {
-			_ = proc.cmd.Process.Kill()
-		}
+		proc.stop()
 		_ = proc.wait()
 	})
 	return proc
@@ -425,9 +426,7 @@ func (p *configLockProc) waitFor(t *testing.T, want string) {
 				return
 			}
 		case <-timer.C:
-			if p.cmd.Process != nil {
-				_ = p.cmd.Process.Kill()
-			}
+			p.stop()
 			_ = p.wait()
 			t.Fatalf("timed out waiting for %s stderr=%s", want, p.stderr.String())
 		}

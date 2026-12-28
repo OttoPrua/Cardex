@@ -101,7 +101,7 @@ const objectiveGroupUsage = `objective — read and update objective records
 purpose: add, list, show, brief, budget, set, pause, resume, or cancel an objective
 
 parameters:
-  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --profile <name> --review --events on|off|inherit
+  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --profile <name> --workflow <name> --review --events on|off|inherit
   list    --project --status --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> [--pending | --node-tree] --json

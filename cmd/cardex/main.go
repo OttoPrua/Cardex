@@ -44,6 +44,7 @@ commands:
   question list|show|answer
   channel list|show|set|check
   route explain|simulate|profile|shadow-report|shadow
+  workflow list|show|import|export|apply
   positioning show|propose|proposals|approve|reject
   schedule list|run <name>
   scorecard
@@ -116,6 +117,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	if isChannelSubscriptionRecord(rest) {
 		return cmdChannel(home, asJSON, rest[1:], stdout, stderr)
+	}
+	if rest[0] == "workflow" {
+		return cmdWorkflow(home, asJSON, rest[1:], stdout, stderr)
 	}
 	if rest[0] == "route" {
 		return cmdRoute(home, asJSON, rest[1:], stdout, stderr)
@@ -317,11 +321,15 @@ func openStore(home string) (*store.Store, error) {
 	return store.Open(filepath.Join(dir, "cardex.db"))
 }
 
-func writeJSON(w io.Writer, v any) int {
+func encodeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	return enc.Encode(v)
+}
+
+func writeJSON(w io.Writer, v any) int {
+	if err := encodeJSON(w, v); err != nil {
 		fmt.Fprintln(w, err)
 		return 1
 	}

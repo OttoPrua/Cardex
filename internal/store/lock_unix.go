@@ -7,6 +7,20 @@ import (
 	"syscall"
 )
 
+// LockConfig serializes config.json and workflow writers across processes.
+// Lock the stable home directory because both files are replaced by rename.
+func LockConfig(home string) (func(), error) {
+	dir, err := os.Open(home)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
+	return func() { _ = dir.Close() }, nil
+}
+
 func lockExclusive(path string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {

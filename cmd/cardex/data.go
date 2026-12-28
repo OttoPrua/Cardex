@@ -302,6 +302,7 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	branch := fs.String("integration-branch", "", "integration branch")
 	channel := fs.String("channel", "", "explicit channel")
 	modelName := fs.String("model", "", "explicit model")
+	workflow := fs.String("workflow", "", "inherit a workflow's profile and objective defaults (explicit flags override, hard rules append)")
 	profile := fs.String("profile", "", "dispatch profile name, or clear to inherit the global setting")
 	objReview := fs.String("review", "", "review mode: auto, off, check, review, batch, or inherit (see docs/review-policy.md)")
 	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (defaults to on with --origin; otherwise inherits the project)")
@@ -320,6 +321,44 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	if *project == "" {
 		fmt.Fprintln(stderr, "--project is required")
 		return 2
+	}
+	useWorkflow := flagSeen(fs, "workflow")
+	explicitProfile := flagSeen(fs, "profile")
+	if useWorkflow {
+		dir, err := resolveHome(home)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		w, err := findWorkflow(loop.LoadConfig(dir), *workflow)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		if !explicitProfile {
+			if w.Shadowed {
+				fmt.Fprintf(stderr, "workflow %q is shadowed by config.json dispatch_profiles; specify --profile explicitly\n", w.Name)
+				return 2
+			}
+			*profile = w.Name
+		}
+		if d := w.ObjectiveDefaults; d != nil {
+			if !flagSeen(fs, "mode") && d.Mode != "" {
+				*mode = d.Mode
+			}
+			if !flagSeen(fs, "freeze-mode") && d.FreezeMode != "" {
+				*freeze = d.FreezeMode
+			}
+			if !flagSeen(fs, "review") {
+				*objReview = d.Review
+			}
+			if flagSeen(fs, "hard-rule") {
+				// CreateObjective normalizes the combined list in the transaction.
+				rules = append(d.HardRules, rules...)
+			} else {
+				rules = d.HardRules
+			}
+		}
 	}
 	modeVal, modeOK := normalizeObjectiveMode(*mode)
 	freezeVal, freezeOK := normalizeFreezeMode(*freeze)
@@ -386,16 +425,20 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		return 1
 	}
 	defer db.Close()
-	profileName, err := objectiveProfileName(db.Home(), *profile)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
+	profileName := *profile
+	if explicitProfile {
+		// Only an explicit --profile interprets "clear" as a sentinel.
+		profileName, err = objectiveProfileName(db.Home(), *profile)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
 	}
 	err = db.WithTx(context.Background(), func(ctx context.Context) error {
 		if err := db.CreateObjective(ctx, &o); err != nil {
 			return err
 		}
-		if flagSeen(fs, "profile") {
+		if explicitProfile || useWorkflow {
 			if err := db.SetObjectiveProfile(ctx, o.ID, profileName); err != nil {
 				return err
 			}

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "name": "design-review-dual-model",
+  "description": "Use separate models for design and review, with batch review of integrated code.",
+  "profile": {
+    "kinds": {
+      "design": { "channel": "codex", "model": "gpt-6.3-astra" },
+      "replan": { "channel": "codex", "model": "gpt-6.3-astra" },
+      "plan":   { "channel": "codex", "model": "gpt-6.3-astra" },
+      "dev":    { "channel": "codex", "model": "gpt-6.3-astra" },
+      "review": { "channel": "agy", "model": "gemini-4-neon-high" }
+    },
+    "review_focus": "Before freeze, challenge assumptions about interfaces, failure recovery and testability. At batch review, trace the integrated changes across module boundaries and identify missing regression coverage."
+  },
+  "objective_defaults": { "mode": "auto", "review": "batch", "freeze_mode": "safe" }
+}

@@ -4,6 +4,7 @@ package loop
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,6 +55,7 @@ type Config struct {
 	ScheduledJobs        ScheduledJobsConfig
 	ReviewModelSelection ReviewModelSelectionConfig
 	ActiveProfile        string
+	Workflows            []WorkflowConfig `json:"-"`
 	DispatchProfiles     map[string]DispatchProfileConfig
 	ObjectiveCompletion  ObjectiveCompletionConfig
 	UnknownQuota         string
@@ -185,27 +187,49 @@ func (c Config) BudgetFor(kind model.CardKind) model.Budget {
 	return model.Budget{SoftTokens: defaultDesignSoft, HardTokens: defaultDesignHard}
 }
 
-// LoadConfig reads $CARDEX_HOME/config.json. A missing file uses defaults.
-// Unknown keys are ignored and returned as warnings. Invalid JSON uses defaults.
-func LoadConfig(home string) Config {
-	cfg := DefaultConfig()
-	if home == "" {
-		return cfg
-	}
+// A nil map means config.json is absent, so the first activation can publish
+// with os.Link instead of replacing a file created concurrently. An empty map
+// is an empty or whitespace-only file: it loads as defaults, and writers must
+// leave those bytes untouched.
+func readConfigTop(home string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(filepath.Join(home, "config.json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return cfg
-		}
-		cfg.Warnings = append(cfg.Warnings, "config.json unreadable")
-		return cfg
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	if len(bytesTrim(data)) == 0 {
-		return cfg
+	if err != nil {
+		return nil, fmt.Errorf("config.json unreadable: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return map[string]json.RawMessage{}, nil
 	}
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(data, &top); err != nil {
-		cfg.Warnings = append(cfg.Warnings, "config.json unparsable")
+	if err := json.Unmarshal(data, &top); err != nil || top == nil {
+		return nil, fmt.Errorf("config.json unparsable")
+	}
+	return top, nil
+}
+
+// LoadConfig reads config.json and local workflows afresh, even in a
+// workflow-only home. Invalid settings are reported as warnings.
+func LoadConfig(home string) Config {
+	if home == "" {
+		return DefaultConfig()
+	}
+	top, err := readConfigTop(home)
+	if err != nil {
+		cfg := DefaultConfig()
+		cfg.Warnings = append(cfg.Warnings, err.Error())
+		return cfg
+	}
+	return configFromTop(home, top)
+}
+
+func configFromTop(home string, top map[string]json.RawMessage) Config {
+	cfg := DefaultConfig()
+	if err := applyDispatchProfiles(&cfg, home, top); err != nil {
+		cfg.Warnings = append(cfg.Warnings, err.Error())
+	}
+	if len(top) == 0 {
 		return cfg
 	}
 	for key := range top {
@@ -219,7 +243,6 @@ func LoadConfig(home string) Config {
 	applyObjectiveCompletion(&cfg, top["objective_completion"])
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyReviewModelSelection(&cfg, top["review_model_selection"])
-	applyDispatchProfiles(&cfg, top)
 	applyDeduplicateAppendedTest(&cfg, top["deduplicate_appended_test"])
 	applyBlockedReviewRecovery(&cfg, top["blocked_review_recovery"])
 	applyScheduledJobs(&cfg, top["scheduled_jobs"])

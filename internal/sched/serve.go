@@ -126,6 +126,46 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 	return tickErr
 }
 
+// nextBusyHeartbeat is the next in-tick heartbeat.
+// It is the last send plus one interval, and never earlier than the tick start,
+// so a tick that begins after a missed check does not wait another full period.
+func nextBusyHeartbeat(tickStart, lastBeat time.Time, interval time.Duration) time.Time {
+	due := lastBeat.Add(interval)
+	if due.Before(tickStart) {
+		return tickStart
+	}
+	return due
+}
+
+// waitUntilBeat reports whether due has been reached. A wake means the tick
+// clock or the tick itself changed and the caller must recompute the deadline.
+// False means ctx is done.
+func waitUntilBeat(ctx context.Context, due time.Time, now func() time.Time, wake, extra <-chan struct{}) bool {
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if !now().Before(due) {
+			return true
+		}
+		delay := due.Sub(now())
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-wake:
+			timer.Stop()
+			return true
+		case <-extra:
+			timer.Stop()
+			return true
+		case <-timer.C:
+			return true
+		}
+	}
+}
+
 func waitServeTick(ctx context.Context) bool {
 	timer := time.NewTimer(150 * time.Millisecond)
 	defer timer.Stop()
@@ -148,8 +188,16 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 	var mu sync.Mutex
 	w := serveWriter(ctx)
 	interval := serveHeartbeat
-	if runner != nil && runner.heartbeatEvery > 0 {
-		interval = runner.heartbeatEvery
+	beatNow := time.Now
+	var beatWake <-chan struct{}
+	if runner != nil {
+		if runner.heartbeatEvery > 0 {
+			interval = runner.heartbeatEvery
+		}
+		if runner.heartbeatNow != nil {
+			beatNow = runner.heartbeatNow
+		}
+		beatWake = runner.heartbeatWake
 	}
 	// Caller holds mu. Journal methods take their own lock.
 	writeRecordLocked := func(event, fields string) {
@@ -172,31 +220,52 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 		defer mu.Unlock()
 		writeRecordLocked("heartbeat", history.summary())
 		next = current.Add(serveHeartbeat)
-		lastBeat = time.Now()
+		lastBeat = beatNow()
 	}
 	loopCtx, stopLoop := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	resync := make(chan struct{}, 1)
+	kick := func() {
+		select {
+		case resync <- struct{}{}:
+		default:
+		}
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 		for {
-			select {
-			case <-loopCtx.Done():
-				return
-			case <-ticker.C:
-				mu.Lock()
-				// Fast ticks finish before the interval, so they keep the
-				// idle cadence. A tick that is still running emits the same
-				// heartbeat line the watchdog already watches.
-				if busy && !tickStart.IsZero() && time.Since(tickStart) >= interval && time.Since(lastBeat) >= interval {
-					writeRecordLocked("heartbeat", " busy=1"+history.summary())
-					next = now().Add(serveHeartbeat)
-					lastBeat = time.Now()
-				}
-				mu.Unlock()
+			mu.Lock()
+			armed := busy && !tickStart.IsZero()
+			var due time.Time
+			if armed {
+				due = nextBusyHeartbeat(tickStart, lastBeat, interval)
 			}
+			mu.Unlock()
+			if !armed {
+				select {
+				case <-loopCtx.Done():
+					return
+				case <-resync:
+				}
+				continue
+			}
+			// A tick that started after the last deadline is already due.
+			// Waiting for the next global period would skip that whole tick.
+			if !waitUntilBeat(loopCtx, due, beatNow, resync, beatWake) {
+				return
+			}
+			mu.Lock()
+			if busy && !tickStart.IsZero() {
+				emitted := beatNow()
+				due = nextBusyHeartbeat(tickStart, lastBeat, interval)
+				if !emitted.Before(due) {
+					lastBeat = emitted
+					writeRecordLocked("heartbeat", " busy=1"+history.summary())
+					next = emitted.Add(serveHeartbeat)
+				}
+			}
+			mu.Unlock()
 		}
 	}()
 	defer func() {
@@ -240,7 +309,8 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 		n++
 		failed = false
 		busy = true
-		tickStart = time.Now()
+		tickStart = beatNow()
+		kick()
 		// Short ticks keep the normal idle cadence, even with active objectives.
 		start := now()
 		nextProgress = start.Add(serveAdvanceHeartbeat)
@@ -276,7 +346,7 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 		if current := now(); !current.Before(next) {
 			writeRecordLocked("heartbeat", history.summary())
 			next = current.Add(serveHeartbeat)
-			lastBeat = time.Now()
+			lastBeat = beatNow()
 		}
 		mu.Unlock()
 		if !wait(ctx) {

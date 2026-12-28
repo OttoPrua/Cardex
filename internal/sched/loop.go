@@ -108,6 +108,13 @@ type Runner struct {
 	// heartbeatEvery is the wall-clock interval for heartbeats emitted while
 	// Tick is still running. Zero uses serveHeartbeat. Tests set a short value.
 	heartbeatEvery time.Duration
+	// heartbeatNow is the clock for in-tick heartbeat deadlines. Nil uses time.Now.
+	// heartbeatWake is signaled when that clock jumps; a nil channel is idle.
+	heartbeatNow  func() time.Time
+	heartbeatWake <-chan struct{}
+	// beforeCloseCanceled runs after harvest loaded the card and before the
+	// close transaction. Tests commit a concurrent card edit here.
+	beforeCloseCanceled func()
 }
 
 // bindStore attaches a caller-owned store (e.g. from Serve) so Tick,
@@ -311,9 +318,49 @@ func (r *Runner) acceptanceSuppressed(ctx context.Context, db *store.Store, card
 // A terminal card, including one already canceled, stays on that status and
 // goes through Dispose. A live card under a canceled objective is closed the
 // same way after it is marked canceled, so a later tick cannot harvest it.
-func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt) error {
+// closed is false when the card and objective are no longer canceled; the
+// attempt stays open for the normal harvest path.
+func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt) (bool, error) {
+	if r.beforeCloseCanceled != nil {
+		r.beforeCloseCanceled()
+	}
+	// Re-read inside the writer. A CLI edit committed after harvest loaded the
+	// card must survive; only the cancel status and wait reason may change.
+	var fresh model.Card
+	confirmed := false
+	err := db.WithWriteTx(ctx, func(txCtx context.Context) error {
+		current, err := db.GetCard(txCtx, card.ID)
+		if err != nil {
+			return err
+		}
+		suppressed, err := r.acceptanceSuppressed(txCtx, db, current)
+		if err != nil {
+			return err
+		}
+		if !suppressed {
+			fresh = current
+			return nil
+		}
+		if !isTerminalCardStatus(current.Status) {
+			current.Status = model.CardCanceled
+			current.WaitReason = ""
+			if err := db.UpdateCard(txCtx, &current); err != nil {
+				return err
+			}
+		}
+		fresh = current
+		confirmed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	*card = fresh
+	if !confirmed {
+		return false, nil
+	}
 	if err := removeAcceptancePendingFile(r.Home, *attempt); err != nil {
-		return err
+		return false, err
 	}
 	if attempt.EndedAt.IsZero() {
 		attempt.EndedAt = r.now().UTC()
@@ -322,14 +369,10 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 	if attempt.ErrorExcerpt != "" {
 		res.Excerpt = attempt.ErrorExcerpt
 	}
-	if !isTerminalCardStatus(card.Status) {
-		card.Status = model.CardCanceled
-		card.WaitReason = ""
-		if err := db.UpdateCard(ctx, card); err != nil {
-			return err
-		}
+	if err := r.deliver(ctx, db, card, attempt, res); err != nil {
+		return false, err
 	}
-	return r.deliver(ctx, db, card, attempt, res)
+	return true, nil
 }
 
 func removeAcceptancePendingFile(home string, attempt model.Attempt) error {
@@ -623,12 +666,17 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			continue
 		}
 		if suppressed {
-			if err := r.closeCanceledAttempt(ctx, db, &card, &attempt); err != nil {
+			closed, err := r.closeCanceledAttempt(ctx, db, &card, &attempt)
+			if err != nil {
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 					return err
 				}
+				continue
 			}
-			continue
+			if closed {
+				continue
+			}
+			input = r.harvestInput(ctx, db, card, attempt, exitCode, output)
 		}
 		var res harvest.Result
 		usedCache := false

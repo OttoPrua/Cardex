@@ -150,7 +150,16 @@ func TestApplyTempEnvPreservesExplicitKeys(t *testing.T) {
 	if envValue(out, "TMPDIR") != "" || envValue(out, "GOTMPDIR") != "keep" || envValue(out, "GOCACHE") != "set" {
 		t.Fatalf("explicit keys changed: %v", out)
 	}
-	if len(out) != len(base) {
+	if runtime.GOOS == "windows" {
+		if len(out) != len(base)+2 || envValue(out, "TMP") != filepath.Join(dir, "tmp") || envValue(out, "TEMP") != filepath.Join(dir, "tmp") {
+			t.Fatalf("windows temp keys: %v", out)
+		}
+		winBase := append(append([]string(nil), base...), "TMP=t1", "TEMP=t2")
+		winOut := ApplyTempEnv(winBase, dir)
+		if len(winOut) != len(winBase) || envValue(winOut, "TMP") != "t1" || envValue(winOut, "TEMP") != "t2" {
+			t.Fatalf("explicit windows keys changed: %v", winOut)
+		}
+	} else if len(out) != len(base) {
 		t.Fatalf("extra keys added: %v", out)
 	}
 	fresh := ApplyTempEnv([]string{"PATH=/bin"}, dir)

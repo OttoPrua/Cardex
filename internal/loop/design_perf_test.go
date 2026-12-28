@@ -22,14 +22,14 @@ type designReads struct {
 
 func (r *designReads) Value(key any) any {
 	value := r.Context.Value(key)
-	if tx, ok := value.(*sql.Tx); ok {
+	if tx, ok := value.(sqlExecer); ok {
 		return designReadTx{tx, r}
 	}
 	return value
 }
 
 type designReadTx struct {
-	*sql.Tx
+	sqlExecer
 	r *designReads
 }
 
@@ -51,12 +51,12 @@ func (tx designReadTx) count(q string) {
 
 func (tx designReadTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
 	tx.count(q)
-	return tx.Tx.QueryContext(ctx, q, args...)
+	return tx.sqlExecer.QueryContext(ctx, q, args...)
 }
 
 func (tx designReadTx) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
 	tx.count(q)
-	return tx.Tx.QueryRowContext(ctx, q, args...)
+	return tx.sqlExecer.QueryRowContext(ctx, q, args...)
 }
 
 func TestDesignMultiObjectiveSweep(t *testing.T) {

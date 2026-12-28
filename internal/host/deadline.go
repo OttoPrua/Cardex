@@ -178,7 +178,26 @@ func (s *stopSignal) Reason() stopReason { return stopReason(s.reason.Load()) }
 
 type idleWatch struct {
 	timeout      time.Duration
-	lastActivity atomic.Int64
+	lastActivity atomic.Int64 // monotonic nanoseconds since monotonicBase
+}
+
+var monotonicBase = time.Now()
+
+func (w *idleWatch) touch() {
+	now := int64(time.Since(monotonicBase))
+	for {
+		prev := w.lastActivity.Load()
+		if now <= prev {
+			return
+		}
+		if w.lastActivity.CompareAndSwap(prev, now) {
+			return
+		}
+	}
+}
+
+func (w *idleWatch) deadline() time.Time {
+	return monotonicBase.Add(time.Duration(w.lastActivity.Load()) + w.timeout)
 }
 
 type activityReader struct {
@@ -189,9 +208,16 @@ type activityReader struct {
 func (r activityReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if n > 0 {
-		r.watch.lastActivity.Store(time.Now().UnixNano())
+		r.watch.touch()
 	}
 	return n, err
+}
+
+func ctxStopReason(ctx context.Context) stopReason {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		return stopHardLimit
+	}
+	return stopCanceled
 }
 
 // Only the watcher resets the timer. Output can move the idle deadline
@@ -201,12 +227,12 @@ func waitForStop(ctx context.Context, done <-chan struct{}, hard time.Time, idle
 	var wake <-chan time.Time
 	for {
 		if ctx.Err() != nil {
-			return stopCanceled
+			return ctxStopReason(ctx)
 		}
 		now := time.Now()
 		next, reason := hard, stopHardLimit
 		if idle != nil {
-			deadline := time.Unix(0, idle.lastActivity.Load()).Add(idle.timeout)
+			deadline := idle.deadline()
 			if next.IsZero() || deadline.Before(next) {
 				next, reason = deadline, stopIdleTimeout
 			}
@@ -227,7 +253,7 @@ func waitForStop(ctx context.Context, done <-chan struct{}, hard time.Time, idle
 		case <-done:
 			return stopNone
 		case <-ctx.Done():
-			return stopCanceled
+			return ctxStopReason(ctx)
 		case <-wake:
 		}
 	}
@@ -256,7 +282,7 @@ func armGroupWithIdentity(ctx context.Context, pgid int, recorded *processIdenti
 	var idle *idleWatch
 	if len(watches) > 0 && watches[0] != nil && watches[0].timeout > 0 {
 		idle = watches[0]
-		idle.lastActivity.Store(start.UnixNano())
+		idle.touch()
 	}
 	noop := func() {}
 	if pgid <= 1 || (hard.IsZero() && idle == nil && ctx.Done() == nil) {

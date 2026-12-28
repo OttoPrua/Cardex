@@ -212,6 +212,12 @@ func TestManualCreatesNothing(t *testing.T) {
 
 // Wrap the transaction supplied by Store.WithTx so we count real card
 // queries, including any issued by helpers below advanceNode.
+type sqlExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 type advanceReads struct {
 	context.Context
 	lists int
@@ -219,14 +225,14 @@ type advanceReads struct {
 
 func (r *advanceReads) Value(key any) any {
 	value := r.Context.Value(key)
-	if tx, ok := value.(*sql.Tx); ok {
+	if tx, ok := value.(sqlExecer); ok {
 		return advanceReadTx{tx, r}
 	}
 	return value
 }
 
 type advanceReadTx struct {
-	*sql.Tx
+	sqlExecer
 	reads *advanceReads
 }
 
@@ -234,7 +240,7 @@ func (tx advanceReadTx) QueryContext(ctx context.Context, query string, args ...
 	if strings.Contains(query, " FROM cards WHERE objective_id") {
 		tx.reads.lists++
 	}
-	return tx.Tx.QueryContext(ctx, query, args...)
+	return tx.sqlExecer.QueryContext(ctx, query, args...)
 }
 
 func TestAdvanceNodesSharesListUntilReviewCreated(t *testing.T) {

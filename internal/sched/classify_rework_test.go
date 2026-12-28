@@ -273,9 +273,11 @@ exit 0
 // five seconds.
 func cancelClassifyAfterAnswer(production classify.Call, home string) classify.Call {
 	return func(ctx context.Context, channelID, prompt string) (string, error) {
-		callCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-		defer stop()
-		go stopClassifyOnceAnswered(callCtx, stop, home)
+		timeoutCtx, stopTimeout := context.WithTimeout(ctx, 5*time.Second)
+		defer stopTimeout()
+		callCtx, stopCause := context.WithCancelCause(timeoutCtx)
+		defer stopCause(nil)
+		go stopClassifyOnceAnswered(callCtx, func() { stopCause(context.DeadlineExceeded) }, home)
 		return production(callCtx, channelID, prompt)
 	}
 }

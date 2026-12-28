@@ -131,3 +131,42 @@ func TestIdleTimeoutHardLimitFirst(t *testing.T) {
 		t.Fatalf("%q: %q", a.ErrorClass, a.ErrorExcerpt)
 	}
 }
+
+func TestIdleTimeoutContextDeadlineVsCancel(t *testing.T) {
+	t.Run("deadline_exceeded", func(t *testing.T) {
+		home, id := idleAttempt(t, `"10s"`, false, map[string]any{"sleep": "20s"})
+		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		defer cancel()
+		if err := host.Run(ctx, home, id); err != nil {
+			t.Fatal(err)
+		}
+		a := idleResult(t, home, id, "hard_limit_timeout")
+		if a.ErrorClass != model.ErrorTimeout || !strings.Contains(a.ErrorExcerpt, "hard-limit timeout") {
+			t.Fatalf("deadline classified as %q: %q", a.ErrorClass, a.ErrorExcerpt)
+		}
+	})
+
+	t.Run("context_canceled", func(t *testing.T) {
+		home, id := idleAttempt(t, `"10s"`, false, map[string]any{"output": "ready", "hold": "20s"})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- host.Run(ctx, home, id) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			b, _ := os.ReadFile(filepath.Join(home, "attempts", id, "output.log"))
+			if strings.Contains(string(b), "ready") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		a := idleResult(t, home, id, "canceled")
+		if a.ErrorClass == model.ErrorTimeout || strings.Contains(a.ErrorExcerpt, "timeout") {
+			t.Fatalf("cancel classified as timeout: %q: %q", a.ErrorClass, a.ErrorExcerpt)
+		}
+	})
+}

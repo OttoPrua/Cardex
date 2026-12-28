@@ -861,8 +861,16 @@ func TestCX36ObjectiveCanceledRunningCardReturnsReady(t *testing.T) {
 	if !seen {
 		t.Fatalf("resumed objective did not offer the card: %+v", listed)
 	}
+	var launched []string
+	r.Launch = func(_ context.Context, _, id string) (int, error) {
+		launched = append(launched, id)
+		return 41, nil
+	}
 	if _, err := r.dispatch(ctx, db); err != nil {
 		t.Fatalf("resume dispatch: %v", err)
+	}
+	if len(launched) != 1 || launched[0] == attempt.ID {
+		t.Fatalf("launched attempts = %v, want 1 fresh attempt != %s", launched, attempt.ID)
 	}
 	again, err := db.GetAttempt(ctx, attempt.ID)
 	if err != nil || again.Outcome != model.OutcomeNoOutput {

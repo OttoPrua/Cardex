@@ -2,6 +2,8 @@ package merge
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -154,26 +156,94 @@ func TestMergeCheckCancelIsNotAPass(t *testing.T) {
 	}
 }
 
+func TestMergeCheckCancelDoesNotFailCard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hanging child is a POSIX process-group fixture")
+	}
+	ctx := context.Background()
+	db, repo := openFixture(t)
+	proj := seedProject(t, db, repo, "p", "true")
+	obj := seedObjective(t, db, repo, proj, "o-cancel", "main")
+	card := commitCard(t, db, repo, obj, "main", "c-cancel", "a.txt", "cancel\n")
+
+	pidFile := filepath.Join(t.TempDir(), "sleeper.pid")
+	hang := fmt.Sprintf("set +m; sh -c 'echo $$ > %q; exec sleep 120' & wait", pidFile)
+	card.Card.Acceptance = []string{hang}
+	if err := db.UpdateCard(ctx, &card.Card); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopRecordedProcess(pidFile) })
+
+	q := New(db)
+	if err := q.Enqueue(ctx, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	before, err := gitRev(repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stepCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- q.Step(stepCtx, obj)
+	}()
+
+	pid := recordedPID(t, pidFile)
+	start := time.Now()
+	cancel()
+
+	var stepErr error
+	select {
+	case stepErr = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Step did not return promptly after ctx cancel")
+	}
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("Step took %s after cancel", elapsed)
+	}
+	if !errors.Is(stepErr, context.Canceled) {
+		t.Fatalf("Step err = %v, want context.Canceled", stepErr)
+	}
+	if processAlive(pid) {
+		t.Fatalf("sleeper %d still alive after cancel", pid)
+	}
+	after, err := gitRev(repo, "main")
+	if err != nil || after != before {
+		t.Fatalf("integration branch moved %s -> %s (%v)", before, after, err)
+	}
+	got, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.CardMergeQueued {
+		t.Fatalf("canceled merge changed card status to %q (want %q)", got.Status, model.CardMergeQueued)
+	}
+	if _, err := db.GetCard(ctx, "rp-"+card.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("canceled merge created repair card: err=%v", err)
+	}
+	if n := len(mergeSuccesses(t, db, card.ID)); n != 0 {
+		t.Fatalf("merge_success events: %d", n)
+	}
+}
+
 func recordedPID(t *testing.T, path string) int {
 	t.Helper()
-	deadline := time.Now().Add(200 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
 	var raw []byte
 	var err error
 	for {
 		raw, err = os.ReadFile(path)
-		if err == nil && strings.TrimSpace(string(raw)) != "" {
-			break
+		if err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 1 {
+				return pid
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("sleeper pid file: %v %q", err, raw)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 1 {
-		t.Fatalf("sleeper pid %q: %v", raw, err)
-	}
-	return pid
 }
 
 func processAlive(pid int) bool {

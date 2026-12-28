@@ -35,12 +35,18 @@ import (
 type Service struct {
 	DB                          *store.Store
 	locks                       sync.Map // repo + "\x00" + branch → *sync.Mutex
+	activeCards                 sync.Map // lockKey → activeMergeCard (pre-commit merge work)
 	afterReviewCheck            func(cardID, targetSHA string)
 	afterMergeChecks            func(cardID string)
 	beforeUpdateRef             func(cardID, opID string) error
 	afterUpdateRef              func(cardID, opID string) error
 	beforeClosePredecessor      func(parentID string)
 	beforeHoldInvalidAcceptance func(cardID string)
+}
+
+type activeMergeCard struct {
+	objID  string
+	cardID string
 }
 
 const (
@@ -127,8 +133,17 @@ func New(db *store.Store) *Service {
 	return &Service{DB: db}
 }
 
+// MergeLockKey returns the canonical serialization key for a (repo, branch) pair.
+func MergeLockKey(repo, branch string) string {
+	repo = strings.TrimSpace(repo)
+	if repo != "" {
+		repo = filepath.Clean(repo)
+	}
+	return repo + "\x00" + branch
+}
+
 func (q *Service) mutex(repo, branch string) *sync.Mutex {
-	key := repo + "\x00" + branch
+	key := MergeLockKey(repo, branch)
 	v, _ := q.locks.LoadOrStore(key, &sync.Mutex{})
 	return v.(*sync.Mutex)
 }
@@ -142,6 +157,14 @@ func (q *Service) mutex(repo, branch string) *sync.Mutex {
 // except that a canceled card whose landing cannot yet be verified against Git
 // keeps its merge_intent open for retry.
 func (q *Service) ReconcilePending(ctx context.Context) error {
+	return q.ReconcilePendingSkipping(ctx, nil)
+}
+
+// ReconcilePendingSkipping is like ReconcilePending, except any open intent
+// whose canonical MergeLockKey satisfies skip(lockKey) is skipped without
+// acquiring that branch mutex so an in-flight async merge does not block
+// the caller.
+func (q *Service) ReconcilePendingSkipping(ctx context.Context, skip func(lockKey string) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -158,6 +181,9 @@ func (q *Service) ReconcilePending(ctx context.Context) error {
 		}
 		cardID := strings.TrimPrefix(entity, "card:")
 		for _, intent := range openMergeIntentsFromEvents(events[i:j]) {
+			if skip != nil && skip(MergeLockKey(intent.Repo, intent.Branch)) {
+				continue
+			}
 			if err := q.reconcileOne(ctx, cardID, intent); err != nil && first == nil {
 				first = err
 			}
@@ -428,6 +454,102 @@ func (q *Service) Enqueue(ctx context.Context, cardID string) error {
 	return q.DB.UpdateCard(ctx, &card)
 }
 
+// ActiveCard returns the card ID currently running pre-commit merge work for
+// (lockKey, objectiveID), or "" when none is active.
+func (q *Service) ActiveCard(lockKey, objectiveID string) string {
+	v, ok := q.activeCards.Load(lockKey)
+	if !ok {
+		return ""
+	}
+	active, ok := v.(activeMergeCard)
+	if !ok || active.objID != objectiveID {
+		return ""
+	}
+	return active.cardID
+}
+
+// HasPendingWork reports whether objectiveID currently has merge work that
+// Step can advance (a runnable queued card that is not dependency-held or in
+// merge backoff, an approved isolated card not blocked by pending card or
+// budget questions, or an unclosed merged repair/rebase chain). It does not
+// acquire the branch mutex or run external commands.
+func (q *Service) HasPendingWork(ctx context.Context, objectiveID string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	cards, err := q.DB.ListStepCards(ctx, objectiveID)
+	if err != nil {
+		return false, err
+	}
+	var (
+		hasQueued     bool
+		budgetChecked bool
+		budgetPending bool
+	)
+	for i := range cards {
+		if cards[i].Status == model.CardMergeQueued {
+			hasQueued = true
+			continue
+		}
+		if cards[i].Status != model.CardNeedsInput || cards[i].WaitReason != persistentMergeWaitReason {
+			continue
+		}
+		payload, ok, err := q.latestIsolatePayload(ctx, cards[i].ID)
+		if err != nil {
+			return false, err
+		}
+		if !ok || strings.TrimSpace(payload.QuestionID) == "" {
+			continue
+		}
+		ans, answered, err := q.questionAnswered(ctx, payload.QuestionID)
+		if err != nil {
+			return false, err
+		}
+		if !answered || ans != "approve" {
+			continue
+		}
+		if other, err := q.DB.FindPendingCardQuestion(ctx, cards[i].ID); err != nil {
+			return false, err
+		} else if other != nil {
+			continue
+		}
+		if !budgetChecked {
+			budgetPending, err = q.hasPendingBudgetQuestion(ctx, objectiveID)
+			if err != nil {
+				return false, err
+			}
+			budgetChecked = true
+		}
+		if !budgetPending {
+			return true, nil
+		}
+	}
+	if hasQueued {
+		byID := make(map[string]model.Card, len(cards))
+		for i := range cards {
+			byID[cards[i].ID] = cards[i]
+		}
+		held := q.heldMergeSet(ctx, cards, byID)
+		for i := range cards {
+			if cards[i].Status != model.CardMergeQueued {
+				continue
+			}
+			if cardDependsOnHeld(ctx, q.DB, cards[i], byID, held) {
+				continue
+			}
+			active, err := q.mergeBackoffActive(ctx, cards[i].ID)
+			if err != nil {
+				return false, err
+			}
+			if active {
+				continue
+			}
+			return true, nil
+		}
+	}
+	return q.interruptedTail(ctx, cards) != nil, nil
+}
+
 // Step merges the oldest queued card of one objective.
 // Calls targeting the same repo and integration branch serialize; calls on
 // different repo/branch pairs run independently.
@@ -435,7 +557,7 @@ func (q *Service) Step(ctx context.Context, objectiveID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	lockRepo := objectiveID
+	lockRepo := "obj:" + objectiveID
 	lockBranch := ""
 	if obj, err := q.DB.GetObjective(ctx, objectiveID); err == nil {
 		lockBranch = obj.IntegrationBranch
@@ -546,12 +668,18 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	candidateSHA, shaErr := gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+cardBranch+"^{commit}")
 	if hasBoundPass {
 		if shaErr != nil || candidateSHA != boundPass.ReviewedHead {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return q.rejectStaleMerge(ctx, card, boundPass, candidateSHA)
 		}
 		if q.afterReviewCheck != nil {
 			q.afterReviewCheck(card.ID, candidateSHA)
 		}
 	} else if shaErr != nil || candidateSHA == "" {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return q.notePersistentMergeError(ctx, card, fmt.Errorf("merge %s: resolve card branch %s: %w", card.ID, cardBranch, shaErr), "", "")
 	}
 	mergeTarget := candidateSHA
@@ -573,6 +701,11 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 		}
 		defer os.RemoveAll(tmp)
 	}
+	lockKey := MergeLockKey(repo, branch)
+	active := activeMergeCard{objID: obj.ID, cardID: card.ID}
+	q.activeCards.Store(lockKey, active)
+	defer q.activeCards.CompareAndDelete(lockKey, active)
+
 	wt := filepath.Join(tmp, "wt")
 	if _, err := gitOut(ctx, repo, "worktree", "add", "--detach", wt, oldHead); err != nil {
 		return err
@@ -583,6 +716,10 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 
 	mergeOut, mergeErr := gitCombined(ctx, wt, mergeArgs(mergeTarget)...)
 	if mergeErr != nil {
+		q.activeCards.CompareAndDelete(lockKey, active)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		report, uerr := conflictReport(ctx, wt)
 		if uerr == nil && report != "" {
 			_, _ = gitOut(ctx, wt, "merge", "--abort")
@@ -592,6 +729,7 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	}
 	preparedSHA, err := gitOut(ctx, wt, "rev-parse", "HEAD")
 	if err != nil {
+		q.activeCards.CompareAndDelete(lockKey, active)
 		if ctx.Err() != nil {
 			return err
 		}
@@ -601,11 +739,19 @@ func (q *Service) mergeOne(ctx context.Context, card *model.Card) error {
 	// deduplicate_appended_test is off unless config.json sets it. An old or
 	// empty config keeps the appended project test.
 	dedup := cfg.DeduplicateAppendedTest
-	if out, failed := runMergeChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch, dedup); failed {
+	out, failed := runMergeChecks(ctx, wt, card.Acceptance, project.TestCmd, scratch, dedup)
+	q.activeCards.CompareAndDelete(lockKey, active)
+	if failed {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if model.IsInvalidAcceptanceExcerpt(out) {
 			return q.holdInvalidAcceptance(ctx, card, out)
 		}
 		return q.failCard(ctx, card, model.KindRepair, "rp-", out)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if q.afterMergeChecks != nil {
 		q.afterMergeChecks(card.ID)
@@ -1067,6 +1213,19 @@ func (q *Service) questionAnswered(ctx context.Context, questionID string) (stri
 	return ans, ans != "", nil
 }
 
+func (q *Service) hasPendingBudgetQuestion(ctx context.Context, objectiveID string) (bool, error) {
+	questions, err := q.DB.ListQuestions(ctx, objectiveID)
+	if err != nil {
+		return false, err
+	}
+	for _, other := range questions {
+		if other.Kind == model.QuestionBudget && other.Scope == objectiveID && strings.TrimSpace(other.Answer) == "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, cards []model.Card) error {
 	for i := range cards {
 		c := cards[i]
@@ -1104,14 +1263,10 @@ func (q *Service) resumeApprovedIsolatedCards(ctx context.Context, cards []model
 			} else if other != nil {
 				return nil
 			}
-			questions, err := q.DB.ListQuestions(ctx, fresh.Objective)
-			if err != nil {
+			if budgetPending, err := q.hasPendingBudgetQuestion(ctx, fresh.Objective); err != nil {
 				return err
-			}
-			for _, other := range questions {
-				if other.Kind == model.QuestionBudget && other.Scope == fresh.Objective && strings.TrimSpace(other.Answer) == "" {
-					return nil
-				}
+			} else if budgetPending {
+				return nil
 			}
 			fresh.Status = model.CardMergeQueued
 			fresh.WaitReason = ""

@@ -64,7 +64,8 @@ func flushLifecycleDigests(ctx context.Context, db *store.Store, objective strin
 func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string, now time.Time) (work lifecycleDigestWork, err error) {
 	err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
 		sources, err := db.LifecycleDigestSources(tx, objective)
-		if err != nil || len(sources) == 0 {
+		// Policy may have changed since the read-only pending check.
+		if err != nil || !slices.ContainsFunc(sources, func(s store.LifecycleDigestSource) bool { return s.Enabled }) {
 			return err
 		}
 		doc, _, err := readConfigDoc(db.Home())

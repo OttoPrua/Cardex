@@ -19,10 +19,10 @@ const projectGroupUsage = `project — read and update project records
 purpose: add, list, show, or set a project stored in the home database
 
 parameters:
-  add   --id --repo --worktree-root --test-cmd --design-dir --forbidden --hard-rule --sandbox on|off --review auto|off|check|review --scratch-dir --events on|off
+  add   --id --repo --worktree-root --test-cmd --design-dir --forbidden --hard-rule --sandbox on|off --review auto|off|check|review --scratch-dir --events on|blockers|off
   list  --json
   show  <id> --json
-  set   --id <id> --repo --worktree-root --test-cmd --design-dir --forbidden --hard-rule --sandbox on|off --review auto|off|check|review --scratch-dir --events on|off
+  set   --id <id> --repo --worktree-root --test-cmd --design-dir --forbidden --hard-rule --sandbox on|off --review auto|off|check|review --scratch-dir --events on|blockers|off
 `
 
 func projectSet(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
@@ -35,7 +35,7 @@ func projectSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 	sandboxMode := fs.String("sandbox", "", "project default for its cards: on, or off to run them outside the Cardex sandbox")
 	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
 	scratchDir := fs.String("scratch-dir", "", "scratch directory for this project's card runs and acceptance commands; overrides the home scratch_dir")
-	eventsMode := fs.String("events", "", "card lifecycle events: on, or off (default off)")
+	eventsMode := fs.String("events", "", "card lifecycle events: on, blockers, or off (default off)")
 	var forbidden, rules stringsFlag
 	fs.Var(&forbidden, "forbidden", "forbidden path")
 	fs.Var(&rules, "hard-rule", "replace project hard rules; repeat for multiple rules or pass an empty value to clear")
@@ -101,12 +101,12 @@ const objectiveGroupUsage = `objective — read and update objective records
 purpose: add, list, show, brief, budget, set, pause, resume, or cancel an objective
 
 parameters:
-  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --profile <name> --workflow <name> --review --events on|off|inherit
+  add     --id --project --title --acceptance --check --hard-rule --soft-tokens --hard-tokens [--strict-attempt-tokens N --strict-objective-tokens N] --priority --mode --freeze-mode --origin --status --integration-branch --channel --model --profile <name> --workflow <name> --review --events on|blockers|off|inherit
   list    --project --status --json
   show    <id> --brief [--origin <kind:id>] --json
   brief   <id> [--pending | --node-tree] --json
   budget  <id> --json
-  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin --profile <name|clear>
+  set     --id <id> --mode --freeze-mode --soft-tokens --hard-tokens --priority --hard-rule --review --events on|blockers|off|inherit --lifecycle-digest 30m|off --channel --model --clear-pin --profile <name|clear>
   review-batch <id> --json   review current integration changes for a batch objective
   pause   <id>
   resume  <id>
@@ -136,7 +136,7 @@ func objectiveSet(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	fs.Var(hard, "hard-tokens", "hard token budget")
 	fs.Var(priority, "priority", "priority")
 	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, batch, or inherit (see docs/review-policy.md)")
-	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (empty inherits the project; default off)")
+	eventsMode := fs.String("events", "", "card lifecycle events: on, blockers, off, or inherit (empty inherits the project; default off)")
 	digestMode := fs.String("lifecycle-digest", "", "batch merged events and remind on unresolved failures: 30m or off (default off)")
 	profile := fs.String("profile", "", "dispatch profile name, or clear to inherit the global setting")
 	channel := fs.String("channel", "", "explicit channel pin for this objective")

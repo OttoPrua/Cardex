@@ -32,6 +32,7 @@ type WorkflowConfig struct {
 }
 
 type WorkflowDefaults struct {
+	Events     string   `json:"events,omitempty"`
 	Mode       string   `json:"mode,omitempty"`
 	Review     string   `json:"review,omitempty"`
 	FreezeMode string   `json:"freeze_mode,omitempty"`
@@ -56,6 +57,11 @@ func (w *WorkflowConfig) validate(filename string) error {
 		return fmt.Errorf("invalid profile.kinds.%s: expected known kind, nonempty channel and model, and speed fast or empty", invalid[0])
 	}
 	if d := w.ObjectiveDefaults; d != nil {
+		switch d.Events {
+		case "", "on", "off", "blockers", "inherit":
+		default:
+			return fmt.Errorf("invalid objective_defaults.events %q", d.Events)
+		}
 		if d.Mode != "" && !model.ObjectiveMode(d.Mode).Valid() {
 			return fmt.Errorf("invalid objective_defaults.mode %q", d.Mode)
 		}

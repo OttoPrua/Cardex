@@ -125,9 +125,13 @@ type LifecycleDigestSource struct {
 	Payload   LifecyclePayload
 }
 
+// Pause off sources for re-enable. Old failures under blockers drain once
+// via the existing single-event path, without reminder scheduling.
+const digestDeliverable = `o.origin<>'' AND COALESCE(` + lifecycleCanDeliver + `,0)`
+
 func (s *Store) LifecycleDigestSources(ctx context.Context, objective string) ([]LifecycleDigestSource, error) {
 	rows, err := s.q(ctx).QueryContext(ctx, `SELECT l.id,l.objective_id,o.origin,l.payload,
-		COALESCE(`+lifecycleDigestMode+`='"30m"',0), (`+lifecycleEnabled+`) AND o.origin<>''
+		COALESCE(`+lifecycleDigestMode+`='"30m"',0) AND `+effectiveEvents+`='on', `+digestDeliverable+`
 		FROM lifecycle_outbox l JOIN objectives o ON o.id=l.objective_id LEFT JOIN projects p ON p.id=o.project_id
 		WHERE l.done=0 AND json_extract(l.payload,'$.lifecycle_digest_event') IS NOT NULL
 		  AND (?='' OR l.objective_id=?) ORDER BY l.id`, objective, objective)
@@ -150,9 +154,10 @@ func (s *Store) LifecycleDigestSources(ctx context.Context, objective string) ([
 	return sources, rows.Err()
 }
 
-const pendingLifecycleDigestSQL = `SELECT EXISTS(SELECT 1 FROM lifecycle_outbox
-		WHERE done=0 AND json_extract(payload,'$.lifecycle_digest_event') IS NOT NULL
-		AND (?='' OR objective_id=?))`
+const pendingLifecycleDigestSQL = `SELECT EXISTS(SELECT 1 FROM lifecycle_outbox l
+        JOIN objectives o ON o.id=l.objective_id LEFT JOIN projects p ON p.id=o.project_id
+        WHERE l.done=0 AND json_extract(l.payload,'$.lifecycle_digest_event') IS NOT NULL
+        AND (?='' OR l.objective_id=?) AND ` + digestDeliverable + `)`
 
 func (s *Store) HasPendingLifecycleDigest(ctx context.Context, objective string) (bool, error) {
 	var pending bool

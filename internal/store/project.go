@@ -160,13 +160,15 @@ func normProjectSandbox(p *model.Project) error {
 	return nil
 }
 
-// normEvents stores "", "on", or "off". "inherit" is empty.
+// normEvents stores "", "on", "blockers", or "off". "inherit" is empty.
 func normEvents(v *string) error {
 	switch strings.ToLower(strings.TrimSpace(*v)) {
 	case "", "inherit":
 		*v = ""
 	case "on", "true":
 		*v = "on"
+	case "blockers":
+		*v = "blockers"
 	case "off", "false":
 		*v = "off"
 	default:

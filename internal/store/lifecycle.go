@@ -190,17 +190,46 @@ func (s *Store) queueCardNote(ctx context.Context, note cardNote) {
 	notes.pending = append(notes.pending, note)
 }
 
-const lifecycleEnabled = `CASE o.events WHEN 'on' THEN 1 WHEN 'off' THEN 0 ELSE COALESCE(p.events = 'on', 0) END`
+const effectiveEvents = `CASE o.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' WHEN 'off' THEN 'off'
+    ELSE CASE p.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' ELSE 'off' END END`
+
+// The wait ID may be stale or absent. Only a pending question for this
+// exact card and objective owns the wake.
+func (s *Store) hasLifecycleQuestion(ctx context.Context, card model.Card) (bool, error) {
+	const match = `SELECT 1 FROM questions WHERE answer='' AND objective_id=? AND scope=? AND scope_kind='card'`
+	var pending bool
+	if card.WaitQuestionID != "" {
+		err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS(`+match+` AND id=?)`, card.Objective, card.ID, card.WaitQuestionID).Scan(&pending)
+		if err != nil || pending {
+			return pending, err
+		}
+	}
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS(`+match+`)`, card.Objective, card.ID).Scan(&pending)
+	return pending, err
+}
 
 func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, error) {
-	var origin string
-	err := s.q(ctx).QueryRowContext(ctx, `SELECT o.origin FROM objectives o
-		LEFT JOIN projects p ON p.id=o.project_id WHERE o.id=? AND `+lifecycleEnabled, note.card.Objective).Scan(&origin)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && strings.TrimSpace(origin) == "") {
+	var origin, events string
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT o.origin, `+effectiveEvents+` FROM objectives o
+        LEFT JOIN projects p ON p.id=o.project_id WHERE o.id=?`, note.card.Objective).Scan(&origin, &events)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
+	}
+	if events == "off" || strings.TrimSpace(origin) == "" {
+		return 0, nil
+	}
+	if events == "blockers" {
+		switch note.kind {
+		case string(model.CardMerged), eventChannelDegraded:
+			return 0, nil
+		case string(model.CardNeedsInput), eventReworkLimit, string(model.CardFailed):
+			if pending, err := s.hasLifecycleQuestion(ctx, note.card); err != nil || pending {
+				return 0, err
+			}
+		}
 	}
 	pulse, attempt, err := s.cardPulse(ctx, note.card)
 	if err != nil {
@@ -250,9 +279,12 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	digest, err := s.lifecycleDigestEvent(ctx, note, pulse, attempt)
-	if err != nil {
-		return 0, err
+	var digest *LifecycleDigestEvent
+	if events == "on" {
+		digest, err = s.lifecycleDigestEvent(ctx, note, pulse, attempt)
+		if err != nil {
+			return 0, err
+		}
 	}
 	body, err := json.Marshal(LifecyclePayload{
 		Pulse: pulse, CardID: note.card.ID, AttemptID: attemptID,
@@ -382,8 +414,8 @@ type LifecycleDelivery struct {
 }
 
 // LifecycleState is one outbox row. Done is 0 while it can still be claimed,
-// LifecycleDelivered after a successful delivery, or LifecycleFailed after the
-// attempt budget is exhausted.
+// LifecycleDelivered after delivery, LifecycleFailed after exhausting retries,
+// or 3 when retired without delivery.
 type LifecycleState struct {
 	ID        int64
 	Objective string
@@ -393,17 +425,29 @@ type LifecycleState struct {
 	Done      int
 }
 
-const lifecycleCanDeliver = `EXISTS (SELECT 1 FROM objectives o LEFT JOIN projects p ON p.id=o.project_id
-	WHERE o.id=lifecycle_outbox.objective_id AND o.origin=lifecycle_outbox.origin AND ` + lifecycleEnabled + `)`
+// For queued rows, recheck the current policy and question ownership.
+// NULL pauses delivery (off or changed origin), 0 retires a redundant wake.
+const lifecycleCanDeliver = `CASE ` + effectiveEvents + `
+    WHEN 'on' THEN 1
+    WHEN 'blockers' THEN CASE
+        WHEN json_extract(l.payload,'$.status') IN ('blocked','decision_required') THEN 1
+        WHEN json_extract(l.payload,'$.status') IN ('needs_input','rework_limit','failed') THEN
+            NOT EXISTS (SELECT 1 FROM questions q WHERE q.answer='' AND q.scope_kind='card'
+                AND q.objective_id=l.objective_id AND q.scope=json_extract(l.payload,'$.card_id'))
+        ELSE 0 END END`
+
+const lifecycleDecision = `(SELECT ` + lifecycleCanDeliver + ` FROM objectives o LEFT JOIN projects p ON p.id=o.project_id
+    WHERE o.id=l.objective_id AND o.origin=l.origin)`
 
 const lifecycleOrdinary = `json_extract(payload,'$.lifecycle_digest_event') IS NULL
 	AND json_extract(payload,'$.lifecycle_digest_batch') IS NULL`
 
-const lifecycleDue = `done=0 AND attempts < ? AND available_at <= ? AND ` + lifecycleOrdinary + ` AND ` + lifecycleCanDeliver
-const dueLifecycleSQL = `SELECT id FROM lifecycle_outbox WHERE ` + lifecycleDue + ` ORDER BY id`
+const lifecycleAvailable = `done=0 AND attempts < ? AND available_at <= ? AND ` + lifecycleOrdinary
+const dueLifecycleSQL = `SELECT id, ` + lifecycleDecision + ` FROM lifecycle_outbox l WHERE ` + lifecycleAvailable + ` ORDER BY id`
 const stuckLifecycleSQL = lifecycleStateSelect + ` WHERE done=0 AND attempts>=? AND available_at<=? AND ` + lifecycleOrdinary + ` ORDER BY id`
 
-// DueLifecycle lists pending events available for delivery or retry.
+// DueLifecycle lists events available for delivery or retry and retires
+// available rows suppressed by the current blockers policy.
 func (s *Store) DueLifecycle(ctx context.Context, now time.Time) ([]int64, error) {
 	rows, err := s.q(ctx).QueryContext(ctx, dueLifecycleSQL,
 		LifecycleMaxAttempts, now.UnixMilli())
@@ -412,22 +456,39 @@ func (s *Store) DueLifecycle(ctx context.Context, now time.Time) ([]int64, error
 	}
 	defer rows.Close()
 	var ids []int64
+	var suppressed bool
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var deliver sql.NullBool
+		if err := rows.Scan(&id, &deliver); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		if deliver.Bool {
+			ids = append(ids, id)
+		} else if deliver.Valid {
+			suppressed = true
+		}
 	}
-	return ids, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Retire skipped rows once. Recheck policy and lease after releasing the cursor.
+	if suppressed {
+		const retired = 3 // Same terminal state as a retired digest batch.
+		if _, err := s.q(ctx).ExecContext(ctx, `UPDATE lifecycle_outbox AS l SET done=? WHERE `+lifecycleAvailable+
+			` AND `+lifecycleDecision+`=0`, retired, LifecycleMaxAttempts, now.UnixMilli()); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
 }
 
 // ClaimLifecycle advances the attempt count before calling the adapter. The
 // lease lets a later tick retry an event if the delivery process exited.
 func (s *Store) ClaimLifecycle(ctx context.Context, id int64, now, leaseUntil time.Time) (LifecycleDelivery, error) {
 	var delivery LifecycleDelivery
-	err := s.q(ctx).QueryRowContext(ctx, `UPDATE lifecycle_outbox SET attempts=attempts+1, available_at=?
-		WHERE id=? AND `+lifecycleDue+` RETURNING objective_id, origin, payload, attempts`,
+	err := s.q(ctx).QueryRowContext(ctx, `UPDATE lifecycle_outbox AS l SET attempts=attempts+1, available_at=?
+		WHERE id=? AND `+lifecycleAvailable+` AND `+lifecycleDecision+` RETURNING objective_id, origin, payload, attempts`,
 		leaseUntil.UnixMilli(), id, LifecycleMaxAttempts, now.UnixMilli()).
 		Scan(&delivery.Objective, &delivery.Origin, &delivery.Payload, &delivery.Attempts)
 	return delivery, err

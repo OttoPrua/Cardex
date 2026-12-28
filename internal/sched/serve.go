@@ -129,15 +129,13 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 // nextBusyHeartbeat is the next in-tick heartbeat.
 // It is the last send plus one interval, and never earlier than the tick start,
 // so a tick that begins after a missed check does not wait another full period.
-// A tick that starts exactly on that boundary keeps the idle cadence. Returning
-// the boundary itself would be due immediately and emit a 0-delay busy heartbeat.
+// A tick that starts exactly on that boundary is already due. Skipping it would
+// leave a long tick with no progress heartbeat silent for two intervals.
+// A boundary that was just recorded has a later due time, so it is not emitted again.
 func nextBusyHeartbeat(tickStart, lastBeat time.Time, interval time.Duration) time.Time {
 	due := lastBeat.Add(interval)
 	if due.After(tickStart) {
 		return due
-	}
-	if !tickStart.After(due) {
-		return tickStart.Add(interval)
 	}
 	return tickStart
 }

@@ -50,6 +50,28 @@ func (r *Runner) resumeAcceptance(ctx context.Context, db *store.Store, attempt 
 	if err != nil {
 		return harvested, false, err
 	}
+	// Cancellation is decided before resume input, acceptance, or a cached pass.
+	if card.Status == model.CardCanceled || obj.Status == model.ObjectiveCanceled {
+		pending, pendErr := harvest.LoadAcceptancePending(r.Home, attempt)
+		if pendErr != nil {
+			return harvested, false, nil
+		}
+		note, ok, noteErr := loop.MatchingAcceptanceResume(ctx, db, pending)
+		if noteErr != nil {
+			return harvested, false, noteErr
+		}
+		if ok && note.Outcome != "" {
+			return harvested, false, nil
+		}
+		reason := harvest.AcceptanceResumeBlock(ctx, harvest.Input{Card: card, Attempt: attempt}, pending, obj.Status)
+		if reason == "" {
+			reason = harvest.ResumeReasonCanceled
+		}
+		if err := loop.NoteAcceptanceResume(ctx, db, resumeNote(pending, harvest.Result{}, reason)); err != nil {
+			return harvested, false, err
+		}
+		return harvested, false, nil
+	}
 	pending, err := harvest.LoadAcceptancePending(r.Home, attempt)
 	if err != nil {
 		return harvested, false, nil

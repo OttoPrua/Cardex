@@ -105,6 +105,9 @@ type Runner struct {
 	quotaResetCache map[string]cachedQuotaReset
 	// boundDB is the shared store owned by Serve. Runner never closes it.
 	boundDB *store.Store
+	// heartbeatEvery is the wall-clock interval for heartbeats emitted while
+	// Tick is still running. Zero uses serveHeartbeat. Tests set a short value.
+	heartbeatEvery time.Duration
 }
 
 // bindStore attaches a caller-owned store (e.g. from Serve) so Tick,
@@ -286,6 +289,59 @@ func (r *Runner) tickWithStore(ctx context.Context, db *store.Store, asyncLifecy
 	}
 	reporter.finishPhase(tickNotify)
 	return first
+}
+
+// acceptanceSuppressed reports that this open attempt must not run acceptance,
+// baseline comparison, or acceptance resume.
+func (r *Runner) acceptanceSuppressed(ctx context.Context, db *store.Store, card model.Card) (bool, error) {
+	if card.Status == model.CardCanceled {
+		return true, nil
+	}
+	if strings.TrimSpace(card.Objective) == "" {
+		return false, nil
+	}
+	obj, err := db.GetObjective(ctx, card.Objective)
+	if err != nil {
+		return false, err
+	}
+	return obj.Status == model.ObjectiveCanceled, nil
+}
+
+// closeCanceledAttempt consumes an open attempt without Harvest.
+// A terminal card, including one already canceled, stays on that status and
+// goes through Dispose. A live card under a canceled objective is closed the
+// same way after it is marked canceled, so a later tick cannot harvest it.
+func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt) error {
+	if err := removeAcceptancePendingFile(r.Home, *attempt); err != nil {
+		return err
+	}
+	if attempt.EndedAt.IsZero() {
+		attempt.EndedAt = r.now().UTC()
+	}
+	res := harvest.Result{Outcome: terminalUnavailableOutcome(attempt.ErrorClass)}
+	if attempt.ErrorExcerpt != "" {
+		res.Excerpt = attempt.ErrorExcerpt
+	}
+	if !isTerminalCardStatus(card.Status) {
+		card.Status = model.CardCanceled
+		card.WaitReason = ""
+		if err := db.UpdateCard(ctx, card); err != nil {
+			return err
+		}
+	}
+	return r.deliver(ctx, db, card, attempt, res)
+}
+
+func removeAcceptancePendingFile(home string, attempt model.Attempt) error {
+	if strings.TrimSpace(home) == "" || strings.TrimSpace(attempt.ID) == "" {
+		return nil
+	}
+	path := filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), harvest.AcceptancePendingName)
+	err := os.Remove(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
@@ -557,6 +613,22 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				}
 				continue
 			}
+		}
+		// A canceled card or objective must not run acceptance or baseline.
+		suppressed, supErr := r.acceptanceSuppressed(ctx, db, card)
+		if supErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, supErr, &first); err != nil {
+				return err
+			}
+			continue
+		}
+		if suppressed {
+			if err := r.closeCanceledAttempt(ctx, db, &card, &attempt); err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+			}
+			continue
 		}
 		var res harvest.Result
 		usedCache := false

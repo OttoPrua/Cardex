@@ -562,6 +562,8 @@ func finishSuppressedNormalize(ctx context.Context, db *store.Store, card model.
 // failLinkedDesignNormalize follows the accurate-link checks in applyNormalize.
 // The source attempt that planned this normalizer must still be that source's
 // newest attempt, and this attempt must still be the normalizer's newest one.
+// A source with no attempts uses exactly one card-level normalize_planned
+// event on card:<source>, the same compatibility path as normalizationSource.
 // A canceled or paused source, or one already absorbed, is left alone.
 // An older normalize_blocked hold is applied again only when the source is
 // still needs_input, has no question, and still carries that hold's wait text.
@@ -573,8 +575,14 @@ func failLinkedDesignNormalize(ctx context.Context, db *store.Store, source, car
 	if err != nil {
 		return err
 	}
-	linked, accurate, err := linkedNormalizeSource(ctx, db, sourceAttempts, source.ID, card.ID)
-	if err != nil || !accurate || linked == "" || linked != newestAttemptID(sourceAttempts) {
+	var linked string
+	var accurate bool
+	if len(sourceAttempts) == 0 {
+		linked, accurate, err = linkedNormalizeCard(ctx, db, source.ID, card.ID)
+	} else {
+		linked, accurate, err = linkedNormalizeSource(ctx, db, sourceAttempts, source.ID, card.ID)
+	}
+	if err != nil || !accurate || linked != newestAttemptID(sourceAttempts) {
 		return err
 	}
 	normAttempts, err := db.ListAttempts(ctx, card.ID)
@@ -595,7 +603,7 @@ func failLinkedDesignNormalize(ctx context.Context, db *store.Store, source, car
 	if err != nil || !eligible {
 		return err
 	}
-	entity := "attempt:" + linked
+	entity := normalizeLinkEntity(fresh.ID, linked)
 	fresh.Status = model.CardNeedsInput
 	fresh.WaitReason = fmt.Sprintf("normalization_failed (source attempt %s; normalization %s)", linked, card.ID)
 	if err := db.UpdateCard(ctx, &fresh); err != nil {
@@ -621,6 +629,17 @@ func failLinkedDesignNormalize(ctx context.Context, db *store.Store, source, car
 	return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "normalize_resolved", Data: payload})
 }
 
+// linkedNormalizeCard is the no-attempt compatibility path. Exactly one
+// card-level normalize_planned event may bind this normalizer. The returned
+// attempt id stays empty so the failure record is also card-scoped.
+func linkedNormalizeCard(ctx context.Context, db *store.Store, sourceID, normalizeID string) (string, bool, error) {
+	ok, err := cardPlansNormalize(ctx, db, sourceID, normalizeID)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	return "", true, nil
+}
+
 func linkedNormalizeSource(ctx context.Context, db *store.Store, attempts []model.Attempt, sourceID, normalizeID string) (string, bool, error) {
 	bound := ""
 	count := 0
@@ -639,7 +658,17 @@ func linkedNormalizeSource(ctx context.Context, db *store.Store, attempts []mode
 }
 
 func attemptPlansNormalize(ctx context.Context, db *store.Store, attemptID, sourceID, normalizeID string) (bool, error) {
-	events, err := db.ListEvents(ctx, "attempt:"+attemptID)
+	return plansNormalize(ctx, db, "attempt:"+attemptID, sourceID, attemptID, normalizeID)
+}
+
+func cardPlansNormalize(ctx context.Context, db *store.Store, sourceID, normalizeID string) (bool, error) {
+	return plansNormalize(ctx, db, "card:"+sourceID, sourceID, "", normalizeID)
+}
+
+// plansNormalize matches loop.matchesNormalizationPlan. A card-level plan
+// (empty attempt id) must name this source card and must not name an attempt.
+func plansNormalize(ctx context.Context, db *store.Store, entity, sourceID, attemptID, normalizeID string) (bool, error) {
+	events, err := db.ListEvents(ctx, entity)
 	if err != nil {
 		return false, err
 	}
@@ -657,12 +686,20 @@ func attemptPlansNormalize(ctx context.Context, db *store.Store, attemptID, sour
 			return false, nil
 		}
 		if (link.SourceCard != "" && link.SourceCard != sourceID) ||
-			(link.SourceAttempt != "" && link.SourceAttempt != attemptID) {
+			(link.SourceAttempt != "" && link.SourceAttempt != attemptID) ||
+			(attemptID == "" && link.SourceCard != sourceID) {
 			return false, nil
 		}
 		matches++
 	}
 	return matches == 1, nil
+}
+
+func normalizeLinkEntity(sourceID, sourceAttempt string) string {
+	if sourceAttempt != "" {
+		return "attempt:" + sourceAttempt
+	}
+	return "card:" + sourceID
 }
 
 func newestAttemptID(attempts []model.Attempt) string {
@@ -685,7 +722,7 @@ func newestAttemptID(attempts []model.Attempt) string {
 // An absorbed source, a malformed block, or a source the user already moved
 // is left alone.
 func suppressedNormalizeMayApply(ctx context.Context, db *store.Store, source model.Card, sourceAttempt, normalizeID, normalizeAttempt string, normAttempts []model.Attempt) (bool, error) {
-	events, err := db.ListEvents(ctx, "attempt:"+sourceAttempt)
+	events, err := db.ListEvents(ctx, normalizeLinkEntity(source.ID, sourceAttempt))
 	if err != nil {
 		return false, err
 	}
@@ -1015,6 +1052,19 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 			if closed {
+				// The close transaction already committed. A missing or non-git
+				// checkout still needs the unavailable summary that
+				// settleTerminalUnavailableAttempt writes, so stale stage and
+				// short evidence cannot outlive this attempt.
+				if state, statErr := inspectGitCheckout(attempt.Worktree); statErr == nil && state == checkoutMissing {
+					exitCode := 1
+					if attempt.Exit != nil {
+						exitCode = *attempt.Exit
+					}
+					if werr := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, card, attempt, exitCode, nil)); werr != nil {
+						_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, werr)
+					}
+				}
 				continue
 			}
 		}

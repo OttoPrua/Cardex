@@ -193,21 +193,28 @@ func (s *Store) queueCardNote(ctx context.Context, note cardNote) {
 const effectiveEvents = `CASE o.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' WHEN 'off' THEN 'off'
     ELSE CASE p.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' ELSE 'off' END END`
 
-// Legacy card questions have an empty scope kind (see FindPendingCardQuestion).
-const lifecycleQuestion = `q.answer='' AND q.scope_kind IN ('card','')`
+// Both delivery paths prefer a card origin over the objective origin.
+// Only the current binding can extend deduplication across objectives.
+// Keep the unbound fallback local for recordNoChannel and legacy questions.
+const lifecycleQuestion = `EXISTS (
+    SELECT 1 FROM questions q
+    WHERE c.wait_question_id<>'' AND q.id=c.wait_question_id AND q.answer=''
+      AND q.scope=c.id AND q.scope_kind='card'
+      AND (q.objective_id=o.id
+        OR EXISTS (SELECT 1 FROM objectives r WHERE r.id=q.objective_id AND r.origin=o.origin)
+        OR EXISTS (SELECT 1 FROM events e WHERE e.entity='card:'||c.id AND e.event_type='origin'
+            AND CASE WHEN json_valid(e.data) THEN json_type(e.data,'$.origin')='text'
+                AND trim(json_extract(e.data,'$.origin'))<>'' END))
+    ) OR EXISTS (
+    SELECT 1 FROM questions q WHERE q.objective_id=o.id AND q.scope=c.id
+      AND q.answer='' AND q.scope_kind IN ('card','')
+    )`
 
-// The wait ID may be stale or absent. Only a pending question for this
-// exact card and objective owns the wake.
 func (s *Store) hasLifecycleQuestion(ctx context.Context, card model.Card) (bool, error) {
-	const match = `SELECT 1 FROM questions q WHERE ` + lifecycleQuestion + ` AND q.objective_id=? AND q.scope=?`
 	var pending bool
-	if card.WaitQuestionID != "" {
-		err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS(`+match+` AND id=?)`, card.Objective, card.ID, card.WaitQuestionID).Scan(&pending)
-		if err != nil || pending {
-			return pending, err
-		}
-	}
-	err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS(`+match+`)`, card.Objective, card.ID).Scan(&pending)
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS (
+        SELECT 1 FROM cards c JOIN objectives o ON o.id=c.objective_id
+        WHERE c.id=? AND o.id=? AND (`+lifecycleQuestion+`))`, card.ID, card.Objective).Scan(&pending)
 	return pending, err
 }
 
@@ -435,8 +442,8 @@ const lifecycleCanDeliver = `CASE ` + effectiveEvents + `
     WHEN 'blockers' THEN CASE
         WHEN json_extract(l.payload,'$.status') IN ('blocked','decision_required') THEN 1
         WHEN json_extract(l.payload,'$.status') IN ('needs_input','rework_limit','failed') THEN
-            NOT EXISTS (SELECT 1 FROM questions q WHERE ` + lifecycleQuestion + `
-                AND q.objective_id=l.objective_id AND q.scope=json_extract(l.payload,'$.card_id'))
+            NOT EXISTS (SELECT 1 FROM cards c WHERE c.id=json_extract(l.payload,'$.card_id')
+                AND c.objective_id=o.id AND (` + lifecycleQuestion + `))
         ELSE 0 END END`
 
 const lifecycleDecision = `(SELECT ` + lifecycleCanDeliver + ` FROM objectives o LEFT JOIN projects p ON p.id=o.project_id

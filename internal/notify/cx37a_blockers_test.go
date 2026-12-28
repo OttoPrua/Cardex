@@ -211,3 +211,76 @@ func TestCX37QueuedQuestion(t *testing.T) {
 		})
 	}
 }
+
+func TestCX37CrossObjectiveQuestion(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin, wait, scope, answer string
+		late, cardOrigin, suppress        bool
+	}{
+		{"bound", "codex:thread-1", "q", "c1", "", false, false, true},
+		{"late-bound", "codex:thread-1", "q", "c1", "", true, false, true},
+		{"unbound", "codex:thread-1", "", "c1", "", false, false, false},
+		{"other-card", "codex:thread-1", "q", "c2", "", false, false, false},
+		{"answered", "codex:thread-1", "q", "c1", "reject", false, false, false},
+		{"other-origin", "codex:thread-2", "q", "c1", "", false, false, false},
+		{"card-origin", "codex:thread-2", "q", "c1", "", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openLifeDB(t, t.TempDir())
+			seedLife(t, db, "", "blockers")
+			review, err := db.GetObjective(ctx, "o1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			review.ID, review.Origin, review.IntegrationBranch = "review", tc.origin, "cardex/review/main"
+			if err := db.CreateObjective(ctx, &review); err != nil {
+				t.Fatal(err)
+			}
+			if tc.cardOrigin {
+				if err := db.AppendEvent(ctx, &model.Event{Entity: "card:c1", Type: "origin", Data: []byte(`{"origin":"codex:shared"}`)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := collectLifecycleDigest(t)
+			hook := store.PublishCardNote
+			store.PublishCardNote = nil
+			t.Cleanup(func() { store.PublishCardNote = hook })
+			c := mustLifeCard(t, db)
+			q := model.Question{ID: "q", Objective: review.ID, Scope: tc.scope, ScopeKind: "card", Kind: model.QuestionCustom, Text: "review", Answer: tc.answer}
+			if err := db.CreateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			c.Status = model.CardNeedsInput
+			if !tc.late {
+				c.WaitQuestionID = tc.wait
+			}
+			if err := db.UpdateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.NoteReworkLimit(ctx, c, "limit", q.ID); err != nil {
+				t.Fatal(err)
+			}
+			want := 2
+			if tc.suppress && !tc.late {
+				want = 0
+			}
+			rows, err := db.ListLifecycle(ctx)
+			if err != nil || len(rows) != want {
+				t.Fatalf("queued=%v want %d err=%v", rows, want, err)
+			}
+			if tc.late {
+				c.WaitQuestionID = tc.wait
+				if err := db.UpdateCard(ctx, &c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.suppress {
+				want = 0
+			}
+			if err := flushLifecycle(ctx, db, time.Now().Add(time.Hour)); err != nil || len(*calls) != want {
+				t.Fatalf("calls=%v want %d err=%v", *calls, want, err)
+			}
+		})
+	}
+}

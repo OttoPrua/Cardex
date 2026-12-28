@@ -769,7 +769,7 @@ func WaitingForSubscriptionRetry(card model.Card) bool {
 // ResumeSubscriptionRetry also serves manual objectives, which Tick does not advance via DevStep.
 func ResumeSubscriptionRetry(ctx context.Context, db *store.Store, home string, card model.Card, now time.Time) error {
 	st := &step{db: db, home: home, now: now}
-	return db.WithTx(ctx, func(tx context.Context) error {
+	return db.WithWriteTx(ctx, func(tx context.Context) error {
 		st.ctx = tx
 		s, err := loadSnap(tx, db, card.Objective)
 		if err != nil {

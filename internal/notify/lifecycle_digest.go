@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -64,8 +65,21 @@ func flushLifecycleDigests(ctx context.Context, db *store.Store, objective strin
 func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string, now time.Time) (work lifecycleDigestWork, err error) {
 	err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
 		sources, err := db.LifecycleDigestSources(tx, objective)
-		if err != nil || len(sources) == 0 {
+		if err != nil {
 			return err
+		}
+		// Recheck policy in the claim transaction, even if no wake remains.
+		enabled := false
+		for _, source := range sources {
+			if source.Suppressed {
+				if err := db.FinishLifecycleDigestSource(tx, source.ID); err != nil {
+					return err
+				}
+			}
+			enabled = enabled || source.Enabled
+		}
+		if !enabled {
+			return nil
 		}
 		doc, _, err := readConfigDoc(db.Home())
 		if err != nil {
@@ -153,6 +167,17 @@ func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string
 			hops, _, problems := Resolve(msg)
 			if len(problems) != 0 {
 				fmt.Fprintf(os.Stderr, "lifecycle_digest: outbox=%d objective=%s: %v\n", source.ID, source.Objective, errors.Join(problems...))
+			}
+			if !source.Mode && p.Status == string(model.CardFailed) {
+				raw, err := json.Marshal(p.Pulse)
+				if err != nil {
+					return err
+				}
+				claim := store.LifecycleDelivery{Objective: source.Objective, Payload: string(raw)}
+				hops, err = pendingLifecycleHops(tx, db, fmt.Sprintf("lifecycle:%d", source.ID), claim, msg, cardOrigin, hops)
+				if err != nil {
+					return err
+				}
 			}
 			pending := false
 			seenPins := map[string]bool{}

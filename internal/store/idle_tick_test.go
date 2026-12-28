@@ -93,3 +93,16 @@ func TestIdleMergeRecoveryAndNotificationPeers(t *testing.T) {
 		t.Fatalf("settled = %+v, %v", qs, err)
 	}
 }
+
+func TestCX37NormEvents(t *testing.T) {
+	for input, want := range map[string]string{"  BLOCKERS ": "blockers", "true": "on", "false": "off", "inherit": "", "": "", "on": "on", "off": "off"} {
+		got := input
+		if err := normEvents(&got); err != nil || got != want {
+			t.Fatalf("normEvents(%q)=%q want %q err=%v", input, got, want, err)
+		}
+	}
+	bad := "blocker"
+	if normEvents(&bad) == nil {
+		t.Fatal("invalid events accepted")
+	}
+}

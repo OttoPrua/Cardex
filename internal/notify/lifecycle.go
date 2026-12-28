@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -170,7 +171,8 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 	// The outbox keeps the objective origin so the due-row gate still matches.
 	// Questions prefer a card origin event; lifecycle delivery follows that hop.
 	origin := claim.Origin
-	if _, cardOrigin := lifecycleCardOrigin(ctx, db, claim.Payload); cardOrigin != "" {
+	_, cardOrigin := lifecycleCardOrigin(ctx, db, claim.Payload)
+	if cardOrigin != "" {
 		origin = cardOrigin
 	}
 	msg := Message{
@@ -200,28 +202,11 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 		errs = append(errs, problem)
 	}
 	receiptEntity := lifecycleReceiptEntity(eventID)
-	delivered := map[string]bool{}
-	if db != nil && receiptEntity != "" {
-		events, err := db.ListEvents(ctx, receiptEntity)
-		if err != nil {
-			return skips, err
-		}
-		for _, event := range events {
-			if event.Type != "lifecycle_hop_delivered" {
-				continue
-			}
-			var receipt struct {
-				Hop string `json:"hop"`
-			}
-			if json.Unmarshal(event.Data, &receipt) == nil && receipt.Hop != "" {
-				delivered[receipt.Hop] = true
-			}
-		}
+	hops, err := pendingLifecycleHops(ctx, db, receiptEntity, claim, msg, cardOrigin, hops)
+	if err != nil {
+		return skips, err
 	}
 	for _, hop := range hops {
-		if hop.Kind != "hermes" && delivered[hop.Key] {
-			continue
-		}
 		// Sending precedes the receipt, so a crash between them can repeat a hop.
 		hopErr := deliverLifecycleHop(ctx, svc, msg, hop)
 		if hopErr == nil {
@@ -239,7 +224,6 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 					errs = append(errs, err)
 					continue
 				}
-				delivered[hop.Key] = true
 			}
 			continue
 		}
@@ -255,6 +239,82 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 		errs = append(errs, hopErr)
 	}
 	return skips, errors.Join(errs...)
+}
+
+// Record question coverage before any send. A retry can outlive the binding,
+// and a digest source can be claimed separately for each remaining address.
+func pendingLifecycleHops(ctx context.Context, db *store.Store, entity string, claim store.LifecycleDelivery, msg Message, cardOrigin string, hops []Hop) ([]Hop, error) {
+	if db == nil {
+		return hops, nil
+	}
+	delivered, covered := map[string]bool{}, map[string]bool{}
+	if entity != "" {
+		events, err := db.ListEvents(ctx, entity)
+		if err != nil {
+			return nil, err
+		}
+		for _, event := range events {
+			switch event.Type {
+			case "lifecycle_hop_delivered":
+				var receipt struct {
+					Hop string `json:"hop"`
+				}
+				if json.Unmarshal(event.Data, &receipt) == nil && receipt.Hop != "" {
+					delivered[receipt.Hop] = true
+				}
+			case "lifecycle_question_covered":
+				if err := json.Unmarshal(event.Data, &covered); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	addressKey := func(address string) string { return transportKey(Hop{Address: address}) }
+	hops = slices.DeleteFunc(hops, func(h Hop) bool {
+		return (h.Kind != "hermes" && delivered[h.Key]) || (len(covered) > 0 && covered[addressKey(h.Address)])
+	})
+	if len(hops) == 0 {
+		return hops, nil
+	}
+	q, questionOrigin, err := db.LifecycleQuestionTarget(ctx, claim)
+	if err != nil {
+		return nil, err
+	}
+	if q.ID == "" {
+		return hops, nil
+	}
+	if cardOrigin != "" {
+		questionOrigin = cardOrigin
+	}
+	question := Message{
+		QuestionID: q.ID, Objective: q.Objective, Kind: string(q.Kind),
+		Origin: questionOrigin, Home: msg.Home, Receivers: msg.Receivers, Fallback: msg.Fallback,
+	}
+	fillLifecycleScope(ctx, db, &question)
+	targets, _, _ := Resolve(question)
+
+	current := map[string]bool{}
+	for _, target := range targets {
+		current[target.Address] = true
+	}
+	before := len(hops)
+	hops = slices.DeleteFunc(hops, func(h Hop) bool {
+		if !current[h.Address] {
+			return false
+		}
+		covered[addressKey(h.Address)] = true
+		return true
+	})
+	if len(hops) != before && entity != "" {
+		raw, err := json.Marshal(covered)
+		if err != nil {
+			return nil, err
+		}
+		if err := db.AppendEvent(ctx, &model.Event{Entity: entity, Type: "lifecycle_question_covered", Data: raw}); err != nil {
+			return nil, err
+		}
+	}
+	return hops, nil
 }
 
 func lifecycleReceiptEntity(eventID string) string {

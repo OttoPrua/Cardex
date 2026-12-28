@@ -56,7 +56,7 @@ func projectAdd(home string, asJSON bool, args []string, stdout, stderr io.Write
 	sandboxMode := fs.String("sandbox", "on", "project default for its cards: on, or off to run them outside the Cardex sandbox")
 	reviewMode := fs.String("review", "", "review mode: auto, off, check, review, or inherit (see docs/review-policy.md)")
 	scratchDir := fs.String("scratch-dir", "", "scratch directory for this project's card runs and acceptance commands; overrides the home scratch_dir")
-	eventsMode := fs.String("events", "", "card lifecycle events: on, or off (default off)")
+	eventsMode := fs.String("events", "", "card lifecycle events: on, blockers, or off (default off)")
 	var forbidden, rules stringsFlag
 	fs.Var(&forbidden, "forbidden", "forbidden path")
 	fs.Var(&rules, "hard-rule", "project hard rule inherited by prompts; repeat for multiple rules")
@@ -308,7 +308,7 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 	workflow := fs.String("workflow", "", "inherit a workflow's profile and objective defaults (explicit flags override, hard rules append)")
 	profile := fs.String("profile", "", "dispatch profile name, or clear to inherit the global setting")
 	objReview := fs.String("review", "", "review mode: auto, off, check, review, batch, or inherit (see docs/review-policy.md)")
-	eventsMode := fs.String("events", "", "card lifecycle events: on, off, or inherit (defaults to on with --origin; otherwise inherits the project)")
+	eventsMode := fs.String("events", "", "card lifecycle events: on, blockers, off, or inherit (defaults to on with --origin; otherwise inherits the project)")
 	if code, ok := parseSet(fs, args); !ok {
 		return code
 	}
@@ -346,6 +346,9 @@ func objectiveAdd(home string, asJSON bool, args []string, stdout, stderr io.Wri
 			*profile = w.Name
 		}
 		if d := w.ObjectiveDefaults; d != nil {
+			if !flagSeen(fs, "events") && d.Events != "" {
+				*eventsMode = d.Events
+			}
 			if !flagSeen(fs, "mode") && d.Mode != "" {
 				*mode = d.Mode
 			}

@@ -592,6 +592,121 @@ func TestSpeedModelPinWaitsForFastQuotaReset(t *testing.T) {
 	}
 }
 
+func TestSpeedModelPinWaitsForRedlineCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	home, db, obj, r := speedWorld(t, now)
+	ctx := t.Context()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"unknown_quota":"allow"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	slow := model.Channel{ID: "slow", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	fast := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2, Redline: 0.2}
+	alt := model.Channel{ID: "alt", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"other"}, Tier: model.TierT2}
+	for _, ch := range []model.Channel{slow, fast, alt} {
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := model.Positioning{ID: "pos-m", Model: "m", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	other := model.Positioning{ID: "pos-other", Model: "other", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	if err := db.CreatePositioning(ctx, &row); err != nil || db.CreatePositioning(ctx, &other) != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c-redline", Objective: obj.ID, Kind: model.KindDev, Title: "redline", Status: model.CardReady, Tier: model.TierT2, Model: "m"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetCardSpeed(ctx, card.ID, model.SpeedFast); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := quota.New()
+	ledger.SetClock(func() time.Time { return now })
+	ledger.Configure(model.Channel{ID: fast.ID, QuotaWindows: []model.QuotaWindow{{
+		Name: "5h", ResetRule: "rolling", ResetAt: now.Add(5 * time.Hour), LimitTokens: 100,
+	}}})
+	if err := ledger.Record(ctx, fast.ID, model.Usage{Tokens: 100, Source: "measured", Confidence: 1}, now.Add(-time.Minute), now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.ObserveLimit(ctx, fast.ID, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	est, err := ledger.Remaining(ctx, fast.ID)
+	if err != nil || !est.Blocked || est.Unknown || est.Uncertain || est.LimitTokens <= 0 || est.Ratio > fast.Redline || est.Reset.IsZero() || !now.Before(est.Reset) {
+		t.Fatalf("ledger did not exhaust and cool %+v %v", est, err)
+	}
+	rt, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{slow, fast, alt}, []model.Positioning{row, other}, nil, ledger, model.TierT2)
+	if settled || rel.released || rt.Channel != "" || rt.Model != "" || !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("route %+v rel %+v settled %v err %v filtered %+v", rt, rel, settled, err, reason.Filtered)
+	}
+	if !hasLaunchReason(reason.Filtered, fast.ID, route.ReasonRedline) {
+		t.Fatalf("redline cooldown lost %+v", reason.Filtered)
+	}
+	stored, err := db.GetCard(ctx, card.ID)
+	if err != nil || stored.Model != "m" || stored.Status != model.CardReady {
+		t.Fatalf("pin changed %+v %v", stored, err)
+	}
+	questions, err := db.ListQuestions(ctx, obj.ID)
+	if err != nil || len(questions) != 0 {
+		t.Fatalf("redline wait opened a question %+v %v", questions, err)
+	}
+}
+
+func TestSpeedManualModelPinSkipsCoolingFast(t *testing.T) {
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	home, db, obj, r := speedWorld(t, now)
+	ctx := t.Context()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"unknown_quota":"allow"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	slow := model.Channel{ID: "slow", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	fast := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	alt := model.Channel{ID: "alt", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"other"}, Tier: model.TierT2}
+	for _, ch := range []model.Channel{slow, fast, alt} {
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := model.Positioning{ID: "pos-m", Model: "m", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	other := model.Positioning{ID: "pos-other", Model: "other", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	if err := db.CreatePositioning(ctx, &row); err != nil || db.CreatePositioning(ctx, &other) != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c-manual", Objective: obj.ID, Kind: model.KindDev, Title: "manual", Status: model.CardReady, Tier: model.TierT2, Model: "m", ManualModel: "m"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetCardSpeed(ctx, card.ID, model.SpeedFast); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if card.ManualModel != card.Model || card.ManualModel == "" {
+		t.Fatalf("manual pin not loaded %+v", card)
+	}
+	quotas := speedQuota{fast.ID: {Blocked: true, Reset: now.Add(time.Hour)}}
+	rt, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{slow, fast, alt}, []model.Positioning{row, other}, nil, quotas, model.TierT2)
+	if settled || rel.released || rt.Channel != "" || rt.Model != "" || rt.Channel == fast.ID || !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("route %+v rel %+v settled %v err %v filtered %+v", rt, rel, settled, err, reason.Filtered)
+	}
+	if !hasLaunchReason(reason.Filtered, fast.ID, route.ReasonBlocked) {
+		t.Fatalf("lost quota block %+v", reason.Filtered)
+	}
+	stored, err := db.GetCard(ctx, card.ID)
+	if err != nil || stored.Model != "m" || stored.ManualModel != "m" || stored.Status != model.CardReady {
+		t.Fatalf("pin changed %+v %v", stored, err)
+	}
+	questions, err := db.ListQuestions(ctx, obj.ID)
+	if err != nil || len(questions) != 0 {
+		t.Fatalf("manual wait opened a question %+v %v", questions, err)
+	}
+}
+
 type speedQuota map[string]quota.Estimate
 
 func (q speedQuota) Remaining(_ context.Context, channelID string) (quota.Estimate, error) {

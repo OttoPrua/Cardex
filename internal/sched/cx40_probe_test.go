@@ -14,7 +14,7 @@ import (
 )
 
 func TestCX40PoolProbeDispatch(t *testing.T) {
-	for _, outcome := range []string{"pass", "cancel", "prompt", "quota", "failure"} {
+	for _, outcome := range []string{"pass", "cancel", "prompt", "quota", "failure", "pin", "resume-failure", "takeover", "terminal"} {
 		t.Run(outcome, func(t *testing.T) {
 			r, db, objID, now := subscriptionDispatch(t)
 			ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
@@ -66,7 +66,17 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 				launch(second, ch.ID)
 				return
 			}
-			launch(card, ch.ID)
+			if outcome == "takeover" {
+				start := r.Launch
+				r.Launch = func(ctx context.Context, home, id string) (int, error) {
+					_, err := start(ctx, home, id)
+					check(err)
+					return 0, errors.New("stale launch failure")
+				}
+				launch(card, "")
+			} else {
+				launch(card, ch.ID)
+			}
 			attempts, err := db.ListAttempts(ctx, card.ID)
 			check(err)
 			if len(attempts) != 1 {
@@ -82,8 +92,72 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 			}
 			card, err = db.GetCard(ctx, card.ID)
 			check(err)
+			switch outcome {
+			case "takeover":
+				if a.PID <= 0 || a.Outcome != "" {
+					t.Fatalf("lost live attempt: %+v", a)
+				}
+				return
+			case "pin":
+				selected := true
+				candidate := model.Attempt{ID: "pinned", Card: second.ID, Route: a.Route, RouteReason: model.RouteReason{PinSelected: &selected}}
+				for _, pin := range []model.Card{
+					{Kind: model.KindDev, Model: a.Route.Model},
+					{Kind: model.KindSpike, Channel: ch.ID},
+				} {
+					second.Kind, second.Channel, second.Model = pin.Kind, pin.Channel, pin.Model
+					check(db.UpdateCard(ctx, &second))
+					if ok, err := r.claimPoolRecheck(ctx, db, candidate); err != nil || ok {
+						t.Fatalf("unexpected exemption for %+v: %v %v", pin, ok, err)
+					}
+				}
+				second.Kind, second.Channel = model.KindDev, ch.ID
+				check(db.UpdateCard(ctx, &second))
+				launch(second, ch.ID)
+				rows, err := db.ListAttempts(ctx, second.ID)
+				check(err)
+				if len(rows) != 1 {
+					t.Fatalf("pinned attempts=%d", len(rows))
+				}
+				a = rows[0]
+				card, err = db.GetCard(ctx, second.ID)
+				check(err)
+				fallthrough
+			case "resume-failure":
+				// Restore the fixture to its prepared state before host claim.
+				a.PID = 0
+				check(db.UpdateAttempt(ctx, &a))
+				if outcome == "resume-failure" {
+					check(quota.ReleasePoolProbe(r.Home, pool, a.ID))
+					r.Launch = func(context.Context, string, string) (int, error) {
+						if !quota.OwnsPoolProbe(r.Home, pool, a.ID, *now) {
+							t.Fatal("resume did not claim probe")
+						}
+						return 0, errors.New("host failed")
+					}
+				}
+				got, err := r.resumeAttempt(ctx, db, card, obj, &a)
+				check(err)
+				if outcome == "pin" {
+					if got != ch.ID || !quota.OwnsPoolProbe(r.Home, pool, attempts[0].ID, *now) {
+						t.Fatal("pin refused or displaced probe")
+					}
+				} else if got != "" || a.Outcome != model.OutcomeLaunchFailed || quota.OwnsPoolProbe(r.Home, pool, a.ID, *now) {
+					t.Fatal("resume failed to close and release probe")
+				}
+				return
+			}
 			a.EndedAt = *now
-			if outcome == "cancel" {
+			if outcome == "terminal" {
+				card.Status = model.CardCanceled
+				check(db.UpdateCard(ctx, &card))
+				check(db.UpdateAttempt(ctx, &a))
+				settled, err := r.settleTerminalUnavailableAttempt(ctx, db, card, a, "missing worktree")
+				check(err)
+				if !settled {
+					t.Fatal("terminal attempt not settled")
+				}
+			} else if outcome == "cancel" {
 				card.Status = model.CardCanceled
 				check(db.UpdateCard(ctx, &card))
 				closed, err := r.closeCanceledAttempt(ctx, db, &card, &a)

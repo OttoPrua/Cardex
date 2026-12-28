@@ -1332,6 +1332,9 @@ func (r *Runner) observeCaptureQuota(ctx context.Context, db *store.Store, attem
 	if err := r.observePoolFailure(ctx, db, attempt); err != nil {
 		return err
 	}
+	if err := r.observePoolProbeResult(ctx, db, attempt); err != nil {
+		return err
+	}
 	return r.observeSuspectedPoolResult(ctx, db, attempt)
 }
 
@@ -1694,6 +1697,7 @@ func (r *Runner) settleTerminalUnavailableAttempt(ctx context.Context, db *store
 	if err != nil || !settled {
 		return settled, err
 	}
+	r.releaseAttemptRechecks(ctx, db, attempt.ID)
 	if updated {
 		exitCode := 1
 		if persisted.Exit != nil {
@@ -1788,16 +1792,16 @@ func (r *Runner) deliver(ctx context.Context, db *store.Store, card *model.Card,
 	return r.deliverResolved(ctx, db, card, attempt, res, true)
 }
 
-func (r *Runner) deliverResolved(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt, res harvest.Result, observeSuspected bool) error {
+func (r *Runner) deliverResolved(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt, res harvest.Result, observeQuota bool) error {
 	if r == nil || r.Dispose == nil {
 		return fmt.Errorf("sched: harvest disposition is not installed")
 	}
-	observation := *attempt
-	observation.Outcome = res.Outcome
-	if err := r.observePoolProbeResult(ctx, db, observation); err != nil {
-		return err
-	}
-	if observeSuspected {
+	if observeQuota {
+		observation := *attempt
+		observation.Outcome = res.Outcome
+		if err := r.observePoolProbeResult(ctx, db, observation); err != nil {
+			return err
+		}
 		if res.ErrorClass != "" {
 			observation.ErrorClass = res.ErrorClass
 		}

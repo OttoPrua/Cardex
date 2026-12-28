@@ -269,18 +269,24 @@ const ExhaustionRecheckCooldown = 5 * time.Minute
 
 // Pool writers must hold the store's write transaction across read and rename.
 func ObserveRuntimeExhaustion(home string, pool ExhaustionPool, name string, at, reset time.Time) error {
-	return observeRuntimeExhaustion(home, pool, modelExhaustionScope(pool, name), at, reset, false)
+	return observeRuntimeExhaustion(home, pool, modelExhaustionScope(pool, name), at, reset, false, "", time.Time{})
+}
+
+// ObserveAttemptExhaustion distinguishes a returning probe from delayed
+// billing evidence. Only its owner can re-arm a pool despite clock skew.
+func ObserveAttemptExhaustion(home string, pool ExhaustionPool, attempt string, at, reset, now time.Time) error {
+	return observeRuntimeExhaustion(home, pool, "*", at, reset, false, attempt, now)
 }
 
 func ObserveModelExhaustion(home string, pool ExhaustionPool, name string, at, reset time.Time) error {
-	return observeRuntimeExhaustion(home, pool, modelScope(name), at, reset, !reset.IsZero())
+	return observeRuntimeExhaustion(home, pool, modelScope(name), at, reset, !reset.IsZero(), "", time.Time{})
 }
 
 func modelScope(name string) string {
 	return "model:" + strings.ToLower(strings.TrimSpace(name))
 }
 
-func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at, reset time.Time, replaceRecheck bool) error {
+func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at, reset time.Time, replaceRecheck bool, attempt string, now time.Time) error {
 	records, err := readPool(home, pool)
 	if err != nil {
 		return err
@@ -296,10 +302,13 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 		observation.RetryAfter = at.Add(ExhaustionRecheckCooldown)
 	}
 	id := "runtime:" + scope
-	// Preserve the evidence watermark, but never strand a re-exhausted probe
-	// when the reporting clock is behind it.
-	if prev := records[id]; prev.Probe != "" && !at.IsZero() && !at.After(prev.At) {
-		observation.At = prev.At
+	if prev := records[id]; attempt != "" && prev.Probe == attempt && !at.IsZero() {
+		if prev.At.After(at) {
+			observation.At = prev.At
+		}
+		if reset.IsZero() && now.After(at) {
+			observation.RetryAfter = now.Add(ExhaustionRecheckCooldown)
+		}
 		records[id] = observation
 	} else if !putPoolObservation(records, id, observation) {
 		return nil

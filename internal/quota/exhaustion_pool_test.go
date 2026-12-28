@@ -265,21 +265,32 @@ func TestPoolProbeLifecycle(t *testing.T) {
 }
 
 func TestPoolProbeRearmSkew(t *testing.T) {
-	home, pool := t.TempDir(), ExhaustionPool{Key: "test"}
+	pool := ExhaustionPool{Key: "test"}
 	at := time.Now().UTC()
-	for _, end := range []time.Time{at, at.Add(-time.Second)} {
+	now := at.Add(ExhaustionRecheckCooldown)
+	for _, end := range []time.Time{at, at.Add(-time.Second), now.Add(-time.Second)} {
+		home := t.TempDir()
 		if err := ObserveRuntimeExhaustion(home, pool, "", at, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 		if ok, _, err := ClaimPoolProbe(home, pool, "any", "probe", at.Add(ExhaustionRecheckCooldown)); err != nil || !ok {
 			t.Fatalf("claim %v %v", ok, err)
 		}
-		if err := ObserveRuntimeExhaustion(home, pool, "", end, time.Time{}); err != nil {
+		if err := ObserveRuntimeExhaustion(home, pool, "", at.Add(-time.Second), time.Time{}); err != nil {
 			t.Fatal(err)
+		}
+		if !OwnsPoolProbe(home, pool, "probe", now) {
+			t.Fatal("stale observation displaced probe")
+		}
+		if err := ObserveAttemptExhaustion(home, pool, "probe", end, time.Time{}, now); err != nil {
+			t.Fatal(err)
+		}
+		if !ActiveExhaustion(home, pool, now).Blocks(pool, "any") {
+			t.Fatal("re-exhausted pool immediately eligible")
 		}
 		records, err := readPool(home, pool)
 		o := records["runtime:*"]
-		if err != nil || o.Probe != "" || !o.Lease.IsZero() || !o.RetryAfter.Equal(end.Add(ExhaustionRecheckCooldown)) || !o.At.Equal(at) {
+		if err != nil || o.Probe != "" || !o.Lease.IsZero() || !o.RetryAfter.Equal(now.Add(ExhaustionRecheckCooldown)) || o.At.Before(at) {
 			t.Fatalf("rearm %+v %v", o, err)
 		}
 	}

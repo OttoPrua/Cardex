@@ -65,7 +65,7 @@ func (r *Runner) observePoolFailure(ctx context.Context, db *store.Store, a mode
 			}
 			return quota.ObserveModelExhaustion(r.Home, pool, a.Route.Model, a.EndedAt, reset)
 		}
-		return quota.ObserveRuntimeExhaustion(r.Home, pool, "", a.EndedAt, reset)
+		return quota.ObserveAttemptExhaustion(r.Home, pool, a.ID, a.EndedAt, reset, r.now())
 	})
 	if err == nil {
 		loop.InvalidateSubscriptionTick(ctx)
@@ -107,21 +107,23 @@ func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card 
 	pool := quota.PoolForChannel(r.Home, ch)
 	modelName := route.SubscriptionModelName(a.Route.Model, ch.ID)
 	now := r.now()
-	if !quota.ActiveExhaustionForAttempt(r.Home, pool, a.ID, now).Blocks(pool, modelName) &&
+	blocked := quota.ActiveExhaustionForAttempt(r.Home, pool, a.ID, now).Blocks(pool, modelName)
+	if !blocked &&
 		(!quota.SuspectedExhaustionBlocks(r.Home, pool, now, true).Blocks(pool, modelName) ||
 			quota.OwnsSuspectedExhaustionRecheck(r.Home, pool, modelName, a.ID, now)) {
 		return nil
 	}
-	pinned, err := adoptedPoolPin(ctx, db, a, ch)
+	pinned, err := adoptedPoolPin(ctx, db, a, ch, blocked)
 	if err != nil || pinned {
 		return err
 	}
 	return subscriptionRefusal(poolRefusal(ch.ID, a.Route.Model), card, "")
 }
 
-func adoptedPoolPin(ctx context.Context, db *store.Store, a model.Attempt, ch model.Channel) (bool, error) {
-	if a.RouteReason.PinSelected != nil {
-		return *a.RouteReason.PinSelected, nil
+func adoptedPoolPin(ctx context.Context, db *store.Store, a model.Attempt, ch model.Channel, requireChannel bool) (bool, error) {
+	selected := a.RouteReason.PinSelected
+	if selected != nil && (!requireChannel || !*selected) {
+		return *selected, nil
 	}
 	card, err := db.GetCard(ctx, a.Card)
 	if err != nil {
@@ -137,20 +139,23 @@ func adoptedPoolPin(ctx context.Context, db *store.Store, a model.Attempt, ch mo
 	channel, name := card.Channel, card.Model
 	if channel == "" && name == "" {
 		d := a.RouteReason.Dispatch
-		if d == nil || d.Channel == "" && d.Model == "" {
+		if selected == nil && (d == nil || d.Channel == "" && d.Model == "") {
 			return false, nil
 		}
 		obj, err := db.GetObjective(ctx, card.Objective)
 		if err != nil {
 			return false, err
 		}
-		if obj.Channel != d.Channel || obj.Model != d.Model {
+		if d != nil && (obj.Channel != d.Channel || obj.Model != d.Model) {
 			return false, nil
 		}
-		channel, name = d.Channel, d.Model
+		channel, name = obj.Channel, obj.Model
 		if channel != "" && channel != ch.ID {
 			return false, nil
 		}
+	}
+	if requireChannel && (channel != ch.ID || card.Kind == model.KindSpike && name == "") {
+		return false, nil
 	}
 	if name == "" {
 		return channel == ch.ID, nil
@@ -318,10 +323,19 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 			loop.InvalidateSubscriptionTick(ctx)
 		}
 		if held {
-			return nil
+			allowed, err = adoptedPoolPin(tx, db, a, ch, true)
+			return err
 		}
 		releaseBoth := func() {
-			r.cleanupRecheck(ctx, db, a.ID, func() error {
+			r.cleanupRecheck(ctx, db, a.ID, func(tx context.Context) error {
+				// A racing host may have taken over before deferred cleanup.
+				current, err := db.GetAttempt(tx, a.ID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if current.PID > 0 && current.EndedAt.IsZero() {
+					return nil
+				}
 				return errors.Join(quota.ReleasePoolProbe(r.Home, pool, a.ID), quota.ReleaseSuspectedExhaustionRecheck(r.Home, pool, name, a.ID))
 			})
 		}
@@ -332,7 +346,7 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 			allowed = true
 			return nil
 		}
-		allowed, err = adoptedPoolPin(tx, db, a, ch)
+		allowed, err = adoptedPoolPin(tx, db, a, ch, false)
 		if err != nil || allowed {
 			return err
 		}
@@ -363,10 +377,10 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 	return allowed, release, err
 }
 
-func (r *Runner) cleanupRecheck(ctx context.Context, db *store.Store, id string, release func() error) {
+func (r *Runner) cleanupRecheck(ctx context.Context, db *store.Store, id string, release func(context.Context) error) {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	err := db.WithWriteTx(cleanup, func(context.Context) error { return release() })
+	err := db.WithWriteTx(cleanup, release)
 	loop.InvalidateSubscriptionTick(ctx)
 	if err != nil {
 		r.noteTickError(cleanup, db, "subscription_routing", "attempt", id, err)
@@ -377,7 +391,7 @@ func (r *Runner) releaseAttemptRechecks(ctx context.Context, db *store.Store, id
 	if id == "" || r.Home == "" {
 		return
 	}
-	r.cleanupRecheck(ctx, db, id, func() error { return quota.ReleasePoolProbeAll(r.Home, id) })
+	r.cleanupRecheck(ctx, db, id, func(context.Context) error { return quota.ReleasePoolProbeAll(r.Home, id) })
 }
 
 func (r *Runner) observePoolProbeResult(ctx context.Context, db *store.Store, a model.Attempt) error {

@@ -25,6 +25,7 @@ import (
 var objectiveQuestionWrite func(ctx context.Context, db *store.Store, q *model.Question) error
 
 var errSpeedOnStrict = errors.New("--strict-comparison cannot be combined with --speed")
+var errSingleShotSpeed = errors.New("single-shot spikes cannot use --speed")
 
 func cmdProject(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	if groupHelp(stdout, args, projectGroupUsage) {
@@ -683,6 +684,10 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, "--single-shot-duration requires --channel and --model")
 		return 2
 	}
+	if singleShot && speedVal != "" {
+		fmt.Fprintln(stderr, "--single-shot-duration cannot be combined with --speed")
+		return 2
+	}
 	if *strict {
 		if !flagSeen(fs, "kind") {
 			*kind = string(model.KindResearch)
@@ -914,6 +919,15 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 		if speedValue != nil && c.StrictComparison() {
 			return errSpeedOnStrict
 		}
+		if speedValue != nil {
+			shot, err := db.SingleShot(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if shot.Enabled() {
+				return errSingleShotSpeed
+			}
+		}
 		changed := map[string]any{}
 		if *clearPin {
 			c.Channel, c.Model = "", ""
@@ -967,6 +981,7 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 				return err
 			}
 			c.Speed = *speedValue
+			changed["speed"] = *speedValue
 		}
 		raw, err := json.Marshal(changed)
 		if err != nil {
@@ -984,7 +999,7 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 		return err
 	})
 	if err != nil {
-		if errors.Is(err, errSpeedOnStrict) {
+		if errors.Is(err, errSpeedOnStrict) || errors.Is(err, errSingleShotSpeed) {
 			fmt.Fprintln(stderr, err.Error())
 			return 2
 		}

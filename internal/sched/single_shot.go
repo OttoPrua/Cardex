@@ -5,6 +5,7 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -38,8 +39,8 @@ func (r *Runner) stopAbandonedSingleShots(ctx context.Context, db *store.Store, 
 }
 
 func (r *Runner) singleShotRoute(ctx context.Context, db *store.Store, ss model.SingleShot, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas) (model.Route, model.RouteReason, bool, error) {
-	stop := func() (model.Route, model.RouteReason, bool, error) {
-		return model.Route{}, model.RouteReason{}, true, db.StopSingleShot(ctx, card.ID, "", "single-shot approved route or policy is unavailable; create a new explicit authorization after investigating", r.now())
+	stop := func(reason string) (model.Route, model.RouteReason, bool, error) {
+		return model.Route{}, model.RouteReason{}, true, db.StopSingleShot(ctx, card.ID, "", reason, r.now())
 	}
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		return model.Route{}, model.RouteReason{}, true, db.StopSingleShot(ctx, card.ID, "", "protected spike process groups are not supported on this platform", r.now())
@@ -48,14 +49,14 @@ func (r *Runner) singleShotRoute(ctx context.Context, db *store.Store, ss model.
 	if !found || obj.Mode != model.ModeManual || obj.Status != model.ObjectiveActive || card.Kind != model.KindSpike ||
 		card.Channel != ss.Route.Channel || card.Model != ss.Route.Model || ch.Runner != model.RunnerCursor ||
 		ch.EngineProfile != "" || !slices.Contains(ch.Models, ss.Route.Model) {
-		return stop()
+		return stop("single-shot approved route or policy is unavailable; create a new explicit authorization after investigating")
 	}
 	bad, _, err := channelUnusable(ctx, ch.ID, ss.Route.Model, channels, quotas, r.now())
 	if err != nil {
 		return model.Route{}, model.RouteReason{}, true, err
 	}
 	if bad {
-		return stop()
+		return stop("single-shot approved route or policy is unavailable; create a new explicit authorization after investigating")
 	}
 	if ch.Concurrency > 0 && inUse[ch.ID] >= ch.Concurrency {
 		return model.Route{}, model.RouteReason{}, true, nil
@@ -67,9 +68,14 @@ func (r *Runner) singleShotRoute(ctx context.Context, db *store.Store, ss model.
 	if err != nil {
 		return model.Route{}, model.RouteReason{}, true, err
 	}
+	// The spike row stores only channel and model. A fast attempt can never
+	// match that frozen route, so speed is rejected before launch or claim.
+	if strings.TrimSpace(req.RequestedSpeed) != "" {
+		return stop("single-shot spikes cannot use speed; the approved route is channel and model only")
+	}
 	rt, reason, err := route.Select(ctx, req)
-	if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) || (err == nil && (rt.Channel != ss.Route.Channel || rt.Model != ss.Route.Model)) {
-		return stop()
+	if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) || (err == nil && (rt.Channel != ss.Route.Channel || rt.Model != ss.Route.Model || rt.Speed != "")) {
+		return stop("single-shot approved route or policy is unavailable; create a new explicit authorization after investigating")
 	}
 	return rt, reason, false, err
 }

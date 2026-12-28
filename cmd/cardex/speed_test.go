@@ -40,6 +40,25 @@ func TestSpeedCLI(t *testing.T) {
 		t.Fatalf("cleared show %s", show)
 	}
 	mustHome(t, home, "card", "update", "fast", "--speed", "fast")
+	withDB(t, home, func(db *store.Store) {
+		events, err := db.ListEvents(t.Context(), "card:fast")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saw bool
+		for _, event := range events {
+			if event.Type == "card_updated" && strings.Contains(string(event.Data), `"speed"`) {
+				saw = true
+			}
+		}
+		if !saw {
+			t.Fatalf("speed update events %+v", events)
+		}
+	})
+	code, _, errb = callCLI(t, []string{"--home", home, "card", "add", "--id", "shot", "--objective", "o1", "--title", "shot", "--kind", "spike", "--channel", "cursor", "--model", "m", "--acceptance", "true", "--single-shot-duration", "15m", "--speed", "fast"})
+	if code != 2 || !strings.Contains(errb, "--single-shot-duration cannot be combined with --speed") {
+		t.Fatalf("single-shot speed code %d stderr %s", code, errb)
+	}
 
 	configureSpeedChannels(t, home)
 	var sim sched.RouteSimulation

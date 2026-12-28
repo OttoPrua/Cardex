@@ -283,7 +283,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 	if profile != nil && profile.FallbackReason == "" {
 		profile.FallbackReason = "explicit_pin"
 	}
-	return rt, model.RouteReason{
+	reason := model.RouteReason{
 		Profile:     profile,
 		PinSelected: &pinned,
 		Candidates: []model.RouteCandidate{{
@@ -291,7 +291,20 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		}},
 		Filtered: []model.FilteredCandidate{},
 		Scores:   []model.RouteScore{{Channel: rt.Channel, Model: rt.Model}},
-	}, pinRelease{}, false, nil
+	}
+	if strings.TrimSpace(rt.Speed) != "" {
+		reason.Dispatch = &model.RouteDispatch{Speed: rt.Speed, SpeedSource: req.SpeedSource}
+	}
+	return rt, reason, pinRelease{}, false, nil
+}
+
+// sameLaunchRoute matches a launch_failed receipt to its attempt. Older
+// receipts omitted speed; an empty event speed still names that attempt.
+func sameLaunchRoute(attempt, found model.Route) bool {
+	if attempt.Channel != found.Channel || attempt.Model != found.Model {
+		return false
+	}
+	return found.Speed == "" || attempt.Speed == "" || attempt.Speed == found.Speed
 }
 
 func (r *Runner) holdExplicitCompatibleCard(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, probe model.Card) error {
@@ -408,10 +421,14 @@ func savedLaunchRoute(ctx context.Context, db *store.Store, req route.Request) (
 	// Worktree preparation can fail before there is an attempt to consult.
 	recheck := found.Attempt == "" && found.Step != ""
 	for _, a := range attempts {
-		if a.ID == found.Attempt && a.Outcome == model.OutcomeLaunchFailed && a.Route == found.Route {
-			recheck = a.RouteReason.Profile != nil && a.RouteReason.Profile.Applied
-			break
+		if a.ID != found.Attempt || a.Outcome != model.OutcomeLaunchFailed || !sameLaunchRoute(a.Route, found.Route) {
+			continue
 		}
+		if found.Speed == "" {
+			found.Speed = a.Route.Speed
+		}
+		recheck = a.RouteReason.Profile != nil && a.RouteReason.Profile.Applied
+		break
 	}
 	if recheck && retryNeedsSelection(ctx, req, found.Route) {
 		return model.Route{}, false, nil

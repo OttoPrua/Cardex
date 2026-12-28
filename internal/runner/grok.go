@@ -176,10 +176,15 @@ func (g Grok) Build(spec LaunchSpec) ([]string, []string, error) {
 		"--no-plan",
 		"--prompt-file", spec.PromptPath,
 	}
+	var err error
+	args, err = applyLaunchSpeed(args, spec, nil, false)
+	if err != nil {
+		return nil, nil, err
+	}
 	if grokPrivilegeWidening(args) {
 		return nil, nil, fmt.Errorf("grok: privilege-widening flags")
 	}
-	args, err := withGrokApproval(args, spec.GrokApproval)
+	args, err = withGrokApproval(args, spec.GrokApproval)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -212,10 +217,14 @@ func (g Grok) buildGoal(spec LaunchSpec) ([]string, []string, error) {
 	if id := strings.TrimSpace(spec.SessionID); id != "" {
 		args = append(args, "-s", id)
 	}
+	args, err := applyLaunchSpeed(args, spec, nil, false)
+	if err != nil {
+		return nil, nil, err
+	}
 	if grokPrivilegeWidening(args) {
 		return nil, nil, fmt.Errorf("grok: privilege-widening flags")
 	}
-	args, err := withGrokApproval(args, spec.GrokApproval)
+	args, err = withGrokApproval(args, spec.GrokApproval)
 	if err != nil {
 		return nil, nil, err
 	}

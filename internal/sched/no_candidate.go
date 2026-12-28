@@ -111,6 +111,12 @@ func hasModelRows(pos []model.Positioning) bool {
 // routing succeeds now or every candidate is only busy (concurrency), which is
 // normal waiting and not worth an event.
 func explainNoCandidate(ctx context.Context, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, now time.Time) (noCandidateExplanation, bool) {
+	return explainRouteRequest(ctx, reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, "", now)))
+}
+
+func explainRouteRequest(ctx context.Context, req route.Request) (noCandidateExplanation, bool) {
+	card := req.Card
+	channels, pos := req.Channels, req.Positioning
 	tier := card.Tier
 	if !tier.Valid() || tier == model.TierNone {
 		tier = model.DefaultTier(card.Kind)
@@ -126,7 +132,7 @@ func explainNoCandidate(ctx context.Context, card model.Card, obj model.Objectiv
 		out.Hint = "approve the starter proposal: cardex positioning proposals, then cardex positioning approve <id> (or cardex positioning propose first)"
 		return out, true
 	}
-	_, why, err := route.Select(ctx, reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, "", now)))
+	_, why, err := route.Select(ctx, req)
 	if err == nil {
 		return out, false
 	}
@@ -210,6 +216,8 @@ func describeFiltered(out noCandidateExplanation, channels []model.Channel, why 
 					break
 				}
 			}
+		case route.ReasonSpeedUnsupported:
+			h = "channel " + f.Channel + " does not support the requested speed; choose a channel that supports it or clear the speed"
 		case route.ReasonCompatibleRuntime:
 			h = model.CompatibleRuntimeHold
 		case route.ReasonUnknownQuota:
@@ -245,7 +253,12 @@ func (r *Runner) noteNoCandidate(ctx context.Context, db *store.Store, card mode
 		if readErr != nil {
 			return
 		}
-		ex, ok = explainNoCandidate(ctx, card, obj, channels, pos, inUse, quotas, r.now())
+		req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, "", r.now()))
+		req, readErr = r.bindLaunchSpeed(ctx, db, req)
+		if readErr != nil {
+			return
+		}
+		ex, ok = explainRouteRequest(ctx, req)
 	}
 	if !ok {
 		return

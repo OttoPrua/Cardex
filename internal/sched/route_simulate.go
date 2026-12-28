@@ -43,8 +43,10 @@ func annotatePinnedSpeed(out *RouteSimulation, req route.Request, channels []mod
 		return
 	}
 	pinCh, pinModel := route.EffectivePin(req)
-	supported := false
+	var filtered []model.FilteredCandidate
 	var chosen model.Channel
+	chosenModel := ""
+	supported := false
 	for _, ch := range channels {
 		if pinCh != "" && ch.ID != pinCh {
 			continue
@@ -52,8 +54,31 @@ func annotatePinnedSpeed(out *RouteSimulation, req route.Request, channels []mod
 		if pinCh == "" && pinModel != "" && len(ch.Models) > 0 && !slices.Contains(ch.Models, pinModel) {
 			continue
 		}
-		chosen = ch
-		if req.SpeedSupported != nil && req.SpeedSupported(ch, req.RequestedSpeed) {
+		name := pinModel
+		if name == "" {
+			name = pinnedAutomaticModel([]model.Channel{ch}, ch.ID, "", req.SubscriptionPolicy)
+		}
+		shown := name
+		if shown == "" && len(ch.Models) > 0 {
+			shown = ch.Models[0]
+		}
+		reject := func(reason string) {
+			if ch.ID == "" {
+				return
+			}
+			filtered = append(filtered, model.FilteredCandidate{Channel: ch.ID, Model: shown, Reason: reason})
+		}
+		if ch.CompatibleRuntimeHeld() {
+			reject(route.ReasonCompatibleRuntime)
+		} else if name == "" || (req.SubscriptionPolicy.ManualOnly(route.SubscriptionModelName(name, ch.ID)) && !operatorPinnedModel(req.Card, ch.ID, name)) {
+			reject(route.ReasonManualOnly)
+		} else if ch.HealthBlocksModel(name) {
+			reject(route.ReasonHealth)
+		} else if req.SpeedSupported == nil || !req.SpeedSupported(ch, req.RequestedSpeed) {
+			reject(route.ReasonSpeedUnsupported)
+		} else {
+			chosen = ch
+			chosenModel = name
 			supported = true
 			break
 		}
@@ -64,14 +89,26 @@ func annotatePinnedSpeed(out *RouteSimulation, req route.Request, channels []mod
 	current := &SimulatedRoute{}
 	if !supported {
 		current.Error = route.ErrPinnedUnavailable.Error()
-		current.Reason.Filtered = []model.FilteredCandidate{{
-			Channel: pinCh, Model: pinModel, Reason: route.ReasonSpeedUnsupported,
-		}}
+		current.Reason.Filtered = filtered
 	} else {
-		current.Route = model.Route{Channel: chosen.ID, Model: pinModel, Speed: req.RequestedSpeed}
+		current.Route = model.Route{Channel: chosen.ID, Model: chosenModel, Speed: req.RequestedSpeed}
 		current.Reason.Dispatch = &model.RouteDispatch{Speed: req.RequestedSpeed, SpeedSource: req.SpeedSource}
+		current.Reason.Filtered = filtered
 	}
 	out.Current = current
+}
+
+func operatorPinnedModel(card model.Card, channelID, modelName string) bool {
+	if card.StrictComparison() || card.ManualModel == "" || card.Model != modelName {
+		return false
+	}
+	if card.ManualChannel != "" && card.Channel != card.ManualChannel {
+		return false
+	}
+	if card.Channel != "" && card.Channel != channelID {
+		return false
+	}
+	return true
 }
 
 func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy string) (RouteSimulation, error) {
@@ -231,6 +268,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			addRefusal(pinCh, pinModel, pinCh == "" && pinModel != "", true)
 		}
 	}
+	req.SubscriptionPolicy = poolPolicy
 	annotatePinnedSpeed(&out, req, channels)
 	if out.Path != "automatic" {
 		return out, nil

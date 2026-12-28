@@ -47,6 +47,47 @@ func TestSpeedSelectFiltersAndManualPin(t *testing.T) {
 	}
 }
 
+func TestSpeedModelOnlySkipsUnsupportedChannel(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	now := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	slow := model.Channel{ID: "slow", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"m"}}
+	fast := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m"}}
+	pos := []model.Positioning{{Model: "m", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}}
+	support := func(ch model.Channel, speed string) bool {
+		return runner.SupportsSpeed(ch, speed, nil)
+	}
+	card := model.Card{Kind: model.KindDev, Tier: model.TierT2, Model: "m"}
+	rt, reason, err := Select(context.Background(), Request{
+		Card: card, Channels: []model.Channel{slow, fast}, Positioning: pos, Now: now,
+		UnknownQuota: "allow", RequestedSpeed: model.SpeedFast, SpeedSource: model.SpeedSourceCard, SpeedSupported: support,
+	})
+	if err != nil || rt.Channel != "codex" || rt.Model != "m" || rt.Speed != model.SpeedFast {
+		t.Fatalf("model pin %+v %v %+v", rt, err, reason.Filtered)
+	}
+	if !hasSpeedReason(reason.Filtered, "slow") {
+		t.Fatalf("filtered %+v", reason.Filtered)
+	}
+	manual := markManualPin(card)
+	rt, reason, err = Select(context.Background(), Request{
+		Card: manual, Channels: []model.Channel{slow, fast}, Now: now, RequestedSpeed: model.SpeedFast, SpeedSupported: support,
+	})
+	if err != nil || rt.Channel != "codex" || rt.Speed != model.SpeedFast || !hasSpeedReason(reason.Filtered, "slow") {
+		t.Fatalf("manual model pin %+v %v %+v", rt, err, reason.Filtered)
+	}
+	_, reason, err = Select(context.Background(), Request{
+		Card: manual, Channels: []model.Channel{slow}, Now: now, RequestedSpeed: model.SpeedFast, SpeedSupported: support,
+	})
+	if !errors.Is(err, ErrPinnedUnavailable) || !hasSpeedReason(reason.Filtered, "slow") {
+		t.Fatalf("all unsupported %+v %v", reason.Filtered, err)
+	}
+	for _, item := range reason.Filtered {
+		if item.Channel == "" {
+			t.Fatalf("empty channel %+v", reason.Filtered)
+		}
+	}
+}
+
 func TestSpeedReleasedPinIgnoresSpeed(t *testing.T) {
 	t.Setenv("CARDEX_HOME", t.TempDir())
 	t.Setenv("GOCACHE", t.TempDir())

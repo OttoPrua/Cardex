@@ -94,6 +94,10 @@ func (Fake) Build(spec LaunchSpec) ([]string, []string, error) {
 		raw, _ = os.ReadFile(spec.ScriptPath)
 	}
 	env = append(env, scriptEnv(raw, spec.AttemptIndex)...)
+	cmd, err := applyLaunchSpeed(cmd, spec, nil, false)
+	if err != nil {
+		return nil, nil, err
+	}
 	return cmd, env, nil
 }
 

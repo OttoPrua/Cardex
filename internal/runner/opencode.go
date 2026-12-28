@@ -49,13 +49,19 @@ func (OpenCode) Build(spec LaunchSpec) ([]string, []string, error) {
 		args = append(args, "--dir", spec.WorkDir)
 	}
 	// v1 passes the prompt text as the positional message. opencode run does
-	// not read that message from stdin.
+	// not read that message from stdin. Speed tokens stay in front of it.
+	promptLast := false
 	if spec.PromptPath != "" {
 		body, err := os.ReadFile(spec.PromptPath)
 		if err != nil {
 			return nil, nil, err
 		}
 		args = append(args, string(body))
+		promptLast = true
+	}
+	args, err := applyLaunchSpeed(args, spec, nil, promptLast)
+	if err != nil {
+		return nil, nil, err
 	}
 	return args, nil, nil
 }

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -24,7 +25,8 @@ type fileConfig struct {
 	// decision_required lines from executor output. Absent or false keeps the
 	// existing capture path, harvest, and result file behavior.
 	ProgressEvents   bool                    `json:"progress_events"`
-	ChannelSpeedArgs runner.ChannelSpeedArgs `json:"channel_speed_args,omitempty"`
+	ChannelSpeedRaw  json.RawMessage         `json:"channel_speed_args,omitempty"`
+	ChannelSpeedArgs runner.ChannelSpeedArgs `json:"-"`
 	speedWarnings    []string
 	invalid          bool
 	loaded           bool
@@ -40,10 +42,19 @@ func loadConfig(home string) fileConfig {
 		cfg.invalid = true
 		return cfg
 	}
-	clean, warnings := runner.SanitizeChannelSpeedArgs(cfg.ChannelSpeedArgs)
-	cfg.ChannelSpeedArgs = clean
-	cfg.speedWarnings = warnings
 	cfg.loaded = true
+	raw := bytes.TrimSpace(cfg.ChannelSpeedRaw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return cfg
+	}
+	var parsed runner.ChannelSpeedArgs
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		cfg.speedWarnings = append(cfg.speedWarnings, "invalid channel_speed_args")
+		return cfg
+	}
+	clean, warnings := runner.SanitizeChannelSpeedArgs(parsed)
+	cfg.ChannelSpeedArgs = clean
+	cfg.speedWarnings = append(cfg.speedWarnings, warnings...)
 	return cfg
 }
 

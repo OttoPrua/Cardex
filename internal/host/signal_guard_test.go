@@ -140,18 +140,15 @@ func codeWithoutStrings(src string) string {
 	var s scanner.Scanner
 	s.Init(file, []byte(src), func(token.Position, string) {}, scanner.ScanComments)
 	buf := []byte(src)
-	for {
-		pos, tok, lit := s.Scan()
-		if tok == token.EOF {
-			break
-		}
-		if tok != token.STRING {
-			continue
-		}
-		start := file.Offset(pos)
-		end := start + len(lit)
+	type tokSpan struct {
+		pos token.Pos
+		tok token.Token
+	}
+	var prev tokSpan
+	seen := false
+	blank := func(start, end int) {
 		if start < 0 || start > len(buf) {
-			continue
+			return
 		}
 		if end > len(buf) {
 			end = len(buf)
@@ -161,6 +158,18 @@ func codeWithoutStrings(src string) string {
 				buf[i] = ' '
 			}
 		}
+	}
+	for {
+		pos, tok, _ := s.Scan()
+		if seen && prev.tok == token.STRING {
+			// Next-token offset is the real end. len(lit) drops raw-string CRs.
+			blank(file.Offset(prev.pos), file.Offset(pos))
+		}
+		if tok == token.EOF {
+			break
+		}
+		prev = tokSpan{pos: pos, tok: tok}
+		seen = true
 	}
 	return string(buf)
 }

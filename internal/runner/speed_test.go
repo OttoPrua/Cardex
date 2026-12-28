@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -51,20 +53,25 @@ func TestSpeedDenylist(t *testing.T) {
 	t.Setenv("CARDEX_HOME", t.TempDir())
 	t.Setenv("GOCACHE", t.TempDir())
 	clean, warnings := SanitizeChannelSpeedArgs(ChannelSpeedArgs{
-		"custom": {model.SpeedFast: []string{"--effort", "high"}},
-		"bad":    {model.SpeedFast: []string{"--sandbox", "danger-full-access"}},
-		"tools":  {"fast": []string{"--tools", "bash"}},
-		"skip":   {"Fast": []string{"--dangerously-skip-permissions"}},
-		"bypass": {"fast": []string{"--dangerously-bypass-approvals-and-sandbox"}},
-		"perm":   {"fast": []string{"--permission-mode=bypass"}},
-		"mcp":    {"fast": []string{"--mcp-config", "x"}},
-		"dis":    {"fast": []string{"--disallowedTools", "bash"}},
-		"short":  {"fast": []string{"-s", "danger-full-access"}},
+		"custom":   {model.SpeedFast: []string{"--effort", "high"}},
+		"bad":      {model.SpeedFast: []string{"--sandbox", "danger-full-access"}},
+		"tools":    {"fast": []string{"--tools", "bash"}},
+		"skip":     {"Fast": []string{"--dangerously-skip-permissions"}},
+		"bypass":   {"fast": []string{"--dangerously-bypass-approvals-and-sandbox"}},
+		"perm":     {"fast": []string{"--permission-mode=bypass"}},
+		"mcp":      {"fast": []string{"--mcp-config", "x"}},
+		"dis":      {"fast": []string{"--disallowedTools", "bash"}},
+		"short":    {"fast": []string{"-s", "danger-full-access"}},
+		"yolo":     {"fast": []string{"--yolo"}},
+		"force":    {"fast": []string{"--force"}},
+		"approve":  {"fast": []string{"--always-approve"}},
+		"review":   {"fast": []string{"--auto-review"}},
+		"skipperm": {"fast": []string{"--skip-permissions"}},
 	})
 	if got := clean["custom"][model.SpeedFast]; len(got) != 2 || got[0] != "--effort" {
 		t.Fatalf("custom %+v", clean)
 	}
-	for _, name := range []string{"bad", "tools", "skip", "bypass", "perm", "mcp", "dis", "short"} {
+	for _, name := range []string{"bad", "tools", "skip", "bypass", "perm", "mcp", "dis", "short", "yolo", "force", "approve", "review", "skipperm"} {
 		if _, ok := clean[name]; ok {
 			t.Fatalf("loaded %s %+v", name, clean[name])
 		}
@@ -72,6 +79,99 @@ func TestSpeedDenylist(t *testing.T) {
 	if len(warnings) < 8 {
 		t.Fatalf("warnings %v", warnings)
 	}
+}
+
+func TestSpeedCustomExecutors(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	prompt := filepath.Join(t.TempDir(), "prompt.txt")
+	if err := os.WriteFile(prompt, []byte("do the work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec := LaunchSpec{Speed: model.SpeedFast, SpeedArgs: []string{"--effort", "max"}, PromptPath: prompt, Model: "m", WorkDir: "/w"}
+	agy, _, err := AGY{}.Build(spec)
+	if err != nil || !promptAfter(agy, "do the work", "--effort", "max") {
+		t.Fatalf("agy %q %v", agy, err)
+	}
+	cursor, _, err := Cursor{}.Build(spec)
+	if err != nil || !promptAfter(cursor, "do the work", "--effort", "max") || !flagBeforePrompt(cursor, "--force", "do the work") {
+		t.Fatalf("cursor %q %v", cursor, err)
+	}
+	opencode, _, err := OpenCode{}.Build(spec)
+	if err != nil || !promptAfter(opencode, "do the work", "--effort", "max") {
+		t.Fatalf("opencode %q %v", opencode, err)
+	}
+	kimi, _, err := Kimi{}.Build(spec)
+	if err != nil || !hasArgPair(kimi, "--effort", "max") {
+		t.Fatalf("kimi %q %v", kimi, err)
+	}
+	grok, _, err := Grok{}.Build(spec)
+	if err != nil || !hasArgPair(grok, "--effort", "max") {
+		t.Fatalf("grok %q %v", grok, err)
+	}
+	fake, _, err := Fake{}.Build(spec)
+	if err != nil || !hasArgPair(fake, "--effort", "max") {
+		t.Fatalf("fake %q %v", fake, err)
+	}
+	goal, _, err := (Cursor{GoalMode: true}).Build(spec)
+	if err != nil || !hasArgPair(goal, "--effort", "max") || !containsArg(goal, "--force") {
+		t.Fatalf("cursor goal %q %v", goal, err)
+	}
+	grokGoal, _, err := (Grok{GoalMode: true}).Build(spec)
+	if err != nil || !hasArgPair(grokGoal, "--effort", "max") {
+		t.Fatalf("grok goal %q %v", grokGoal, err)
+	}
+	for _, build := range []func(LaunchSpec) ([]string, []string, error){
+		AGY{}.Build, Cursor{}.Build, OpenCode{}.Build, Kimi{}.Build, Grok{}.Build, Fake{}.Build,
+	} {
+		if _, _, err := build(LaunchSpec{Speed: model.SpeedFast, Model: "m", PromptPath: prompt, WorkDir: "/w"}); err == nil {
+			t.Fatal("speed without argv was accepted")
+		}
+	}
+	denied := spec
+	denied.SpeedArgs = []string{"--yolo"}
+	if _, _, err := (Cursor{}).Build(denied); err == nil || !strings.Contains(err.Error(), "--yolo") {
+		t.Fatalf("cursor yolo %v", err)
+	}
+	denied.SpeedArgs = []string{"--auto-review"}
+	if _, _, err := (Cursor{}).Build(denied); err == nil {
+		t.Fatal("cursor auto-review accepted")
+	}
+	denied.SpeedArgs = []string{"--always-approve"}
+	if _, _, err := (Grok{}).Build(denied); err == nil || !strings.Contains(err.Error(), "--always-approve") {
+		t.Fatalf("grok always-approve %v", err)
+	}
+	denied.SpeedArgs = []string{"--skip-permissions"}
+	if _, _, err := (Grok{}).Build(denied); err == nil {
+		t.Fatal("grok skip-permissions accepted")
+	}
+	denied.SpeedArgs = []string{"--force"}
+	if _, _, err := (Cursor{}).Build(denied); err == nil {
+		t.Fatal("cursor force override accepted")
+	}
+}
+
+func promptAfter(args []string, prompt, flag, value string) bool {
+	if len(args) == 0 || args[len(args)-1] != prompt {
+		return false
+	}
+	return hasArgPair(args[:len(args)-1], flag, value)
+}
+
+func flagBeforePrompt(args []string, flag, prompt string) bool {
+	if len(args) < 2 || args[len(args)-1] != prompt {
+		return false
+	}
+	return args[len(args)-2] == flag
+}
+
+func containsArg(args []string, flag string) bool {
+	for _, arg := range args {
+		if arg == flag {
+			return true
+		}
+	}
+	return false
 }
 
 func hasArgPair(args []string, a, b string) bool {

@@ -44,6 +44,10 @@ func (AGY) Build(spec LaunchSpec) ([]string, []string, error) {
 		args = append(args, "--disable-slash-commands")
 	}
 	args = append(args, "--dangerously-skip-permissions", "--print", body)
+	args, err = applyLaunchSpeed(args, spec, nil, true)
+	if err != nil {
+		return nil, nil, err
+	}
 	return args, []string{"NO_COLOR=1"}, nil
 }
 

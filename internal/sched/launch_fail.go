@@ -226,6 +226,9 @@ func (r *Runner) writeLaunchFailed(ctx context.Context, db *store.Store, cardID,
 	if rt.Model != "" {
 		payload["model"] = rt.Model
 	}
+	if rt.Speed != "" {
+		payload["speed"] = rt.Speed
+	}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err

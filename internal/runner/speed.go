@@ -31,6 +31,11 @@ var dangerousSpeedFlags = map[string]struct{}{
 	"--restricted":                               {},
 	"--no-sandbox":                               {},
 	"-s":                                         {},
+	"--always-approve":                           {},
+	"--yolo":                                     {},
+	"--skip-permissions":                         {},
+	"--auto-review":                              {},
+	"--force":                                    {},
 }
 
 // SanitizeChannelSpeedArgs drops invalid speeds and any entry that carries a denylisted flag.
@@ -157,11 +162,33 @@ func launchSpeedArgs(spec LaunchSpec, builtin []string) ([]string, error) {
 	if speed == "" {
 		return nil, nil
 	}
-	if len(spec.SpeedArgs) > 0 {
-		return append([]string(nil), spec.SpeedArgs...), nil
+	var args []string
+	switch {
+	case len(spec.SpeedArgs) > 0:
+		args = append([]string(nil), spec.SpeedArgs...)
+	case speed == model.SpeedFast && len(builtin) > 0:
+		args = append([]string(nil), builtin...)
+	default:
+		return nil, fmt.Errorf("speed %q is not supported", speed)
 	}
-	if speed == model.SpeedFast && len(builtin) > 0 {
-		return append([]string(nil), builtin...), nil
+	if reason := dangerousSpeedArg(args); reason != "" {
+		return nil, fmt.Errorf("speed args rejected %s", reason)
 	}
-	return nil, fmt.Errorf("speed %q is not supported", speed)
+	return args, nil
+}
+
+// applyLaunchSpeed inserts a non-empty speed argv. promptLast keeps a trailing
+// positional prompt after the inserted tokens. Empty speed leaves args unchanged.
+func applyLaunchSpeed(args []string, spec LaunchSpec, builtin []string, promptLast bool) ([]string, error) {
+	extra, err := launchSpeedArgs(spec, builtin)
+	if err != nil || len(extra) == 0 {
+		return args, err
+	}
+	if promptLast && len(args) > 0 {
+		out := make([]string, 0, len(args)+len(extra))
+		out = append(out, args[:len(args)-1]...)
+		out = append(out, extra...)
+		return append(out, args[len(args)-1]), nil
+	}
+	return append(args, extra...), nil
 }

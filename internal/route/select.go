@@ -76,6 +76,12 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		ch, chosen, err := matchPinned(ctx, req, req.Channels, channelID, modelName)
 		if err != nil {
+			if len(reason.Filtered) == 0 {
+				if extra := pinnedSpeedFilters(req, req.Channels, channelID, modelName); len(extra) > 0 {
+					reason.Filtered = extra
+					return model.Route{}, reason, ErrPinnedUnavailable
+				}
+			}
 			if len(reason.Filtered) != 0 {
 				return model.Route{}, reason, ErrNoCandidate
 			}
@@ -133,6 +139,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		cand := model.RouteCandidate{
 			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
 		}
+		reason.Filtered = appendSkippedSpeed(reason.Filtered, req, req.Channels, channelID, modelName, ch.ID)
 		if filtered, blocked := speedUnsupported(req, ch, chosen); blocked {
 			reason.Filtered = append(reason.Filtered, filtered)
 			return model.Route{}, reason, ErrPinnedUnavailable
@@ -591,6 +598,11 @@ func manualCardPin(req Request) bool {
 func selectManualCardPin(ctx context.Context, req Request, channelID, modelName string, tier model.Tier) (model.Route, model.RouteReason, error) {
 	ch, chosen, err := matchPinned(ctx, req, req.Channels, channelID, modelName)
 	if err != nil {
+		if extra := pinnedSpeedFilters(req, req.Channels, channelID, modelName); len(extra) > 0 {
+			reason := emptyReason()
+			reason.Filtered = extra
+			return model.Route{}, reason, ErrPinnedUnavailable
+		}
 		return model.Route{}, emptyReason(), err
 	}
 	if modelName != "" && len(ch.Models) > 0 && !offers(ch, chosen) {
@@ -611,9 +623,19 @@ func selectManualCardPin(ctx context.Context, req Request, channelID, modelName 
 		Candidates: []model.RouteCandidate{{
 			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
 		}},
-		Filtered: []model.FilteredCandidate{},
+		Filtered: appendSkippedSpeed(nil, req, req.Channels, channelID, modelName, ch.ID),
 		Scores:   []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
 	}, nil
+}
+
+func appendSkippedSpeed(filtered []model.FilteredCandidate, req Request, channels []model.Channel, channelID, modelName, chosenChannel string) []model.FilteredCandidate {
+	for _, extra := range pinnedSpeedFilters(req, channels, channelID, modelName) {
+		if extra.Channel == chosenChannel {
+			continue
+		}
+		filtered = append(filtered, extra)
+	}
+	return filtered
 }
 
 // EffectivePin returns the pin used by selection, before checking availability.
@@ -801,6 +823,9 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 				}
 				continue
 			}
+			if _, blocked := speedUnsupported(req, ch, modelName); blocked {
+				continue
+			}
 			return ch, modelName, nil
 		}
 		if !found {
@@ -809,12 +834,32 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 		}
 	}
 	if hasHealthy {
-		return firstHealthy, modelName, nil
+		if _, blocked := speedUnsupported(req, firstHealthy, modelName); !blocked {
+			return firstHealthy, modelName, nil
+		}
 	}
 	if found && fallback.HealthBlocksModel(modelName) {
 		return model.Channel{}, "", ErrPinnedUnavailable
 	}
 	return model.Channel{}, "", ErrPinnedUnavailable
+}
+
+// pinnedSpeedFilters lists healthy model-only carriers that cannot run the
+// requested speed. A named channel keeps the caller's own speed check.
+func pinnedSpeedFilters(req Request, channels []model.Channel, channelID, modelName string) []model.FilteredCandidate {
+	if strings.TrimSpace(req.RequestedSpeed) == "" || channelID != "" || modelName == "" {
+		return nil
+	}
+	var out []model.FilteredCandidate
+	for _, ch := range channels {
+		if !offers(ch, modelName) || ch.CompatibleRuntimeHeld() || ch.HealthBlocksModel(modelName) {
+			continue
+		}
+		if filtered, blocked := speedUnsupported(req, ch, modelName); blocked {
+			out = append(out, filtered)
+		}
+	}
+	return out
 }
 
 func resolveTier(req Request) model.Tier {

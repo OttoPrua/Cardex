@@ -51,6 +51,10 @@ func (c Cursor) Build(spec LaunchSpec) ([]string, []string, error) {
 		"--model", spec.Model, "--workspace", spec.WorkDir, "--sandbox", "disabled",
 		body,
 	}
+	args, err = applyLaunchSpeed(args, spec, nil, true)
+	if err != nil {
+		return nil, nil, err
+	}
 	if cursorPrivilegeWidening(args) {
 		return nil, nil, fmt.Errorf("cursor: privilege-widening flags")
 	}

@@ -350,3 +350,158 @@ func TestPoolProbeWindowRearm(t *testing.T) {
 		t.Fatalf("window rearm %+v %v", records, err)
 	}
 }
+
+func TestPoolProbeAttemptExhaustionPreservesKnownReset(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	now := at.Add(ExhaustionRecheckCooldown)
+	reset := now.Add(time.Hour)
+	laterReset := now.Add(2 * time.Hour)
+
+	t.Run("window probe undated preserves known reset", func(t *testing.T) {
+		home, pool := t.TempDir(), ExhaustionPool{Key: "window-known-reset"}
+		records := map[string]exhaustionObservation{
+			"window:weekly": {Scope: "*", At: at, Empty: true, RetryAfter: now, Probe: "probe", Lease: now.Add(PoolProbeLeaseTTL)},
+			"runtime:*":     {Scope: "*", At: now.Add(10 * time.Second), Reset: reset, Empty: true},
+		}
+		if err := writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records); err != nil {
+			t.Fatal(err)
+		}
+		if err := ObserveAttemptExhaustion(home, pool, "probe", now, time.Time{}, now); err != nil {
+			t.Fatal(err)
+		}
+		if OwnsPoolProbe(home, pool, "probe", now) {
+			t.Fatal("probe lease was not released")
+		}
+		records, err := readPool(home, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt := records["runtime:*"]
+		if !rt.Empty || !rt.Reset.Equal(reset) {
+			t.Fatalf("known reset downgraded: %+v", rt)
+		}
+		if w := records["window:weekly"]; w.Probe != "" || !w.Lease.IsZero() || w.Empty {
+			t.Fatalf("window placeholder not cleared: %+v", w)
+		}
+		if !ActiveExhaustion(home, pool, reset.Add(-time.Second)).Blocks(pool, "any") {
+			t.Fatal("known reset no longer blocks before reset")
+		}
+		if ActiveExhaustion(home, pool, reset).Blocks(pool, "any") {
+			t.Fatal("pool still blocked at reset")
+		}
+	})
+
+	t.Run("model probe undated preserves known reset", func(t *testing.T) {
+		home, pool := t.TempDir(), ExhaustionPool{Key: "model-known-reset"}
+		if err := ObserveRuntimeExhaustion(home, pool, "alpha", at, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _, err := ClaimPoolProbe(home, pool, "alpha", "probe", now); err != nil || !ok {
+			t.Fatalf("claim %v %v", ok, err)
+		}
+		if err := ObserveRuntimeExhaustion(home, pool, "", now.Add(10*time.Second), reset); err != nil {
+			t.Fatal(err)
+		}
+		if err := ObserveAttemptExhaustion(home, pool, "probe", now, time.Time{}, now); err != nil {
+			t.Fatal(err)
+		}
+		if OwnsPoolProbe(home, pool, "probe", now) {
+			t.Fatal("model probe lease was not released")
+		}
+		records, err := readPool(home, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := records["runtime:model:alpha"]; m.Probe != "" || !m.Lease.IsZero() {
+			t.Fatalf("model probe not cleared: %+v", m)
+		}
+		if rt := records["runtime:*"]; !rt.Empty || !rt.Reset.Equal(reset) {
+			t.Fatalf("known reset downgraded: %+v", rt)
+		}
+	})
+
+	t.Run("probe older earlier reset preserves newer later reset", func(t *testing.T) {
+		home, pool := t.TempDir(), ExhaustionPool{Key: "newer-reset"}
+		records := map[string]exhaustionObservation{
+			"window:weekly": {Scope: "*", At: at, Empty: true, RetryAfter: now, Probe: "probe", Lease: now.Add(PoolProbeLeaseTTL)},
+			"runtime:*":     {Scope: "*", At: now.Add(10 * time.Second), Reset: laterReset, Empty: true},
+		}
+		if err := writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records); err != nil {
+			t.Fatal(err)
+		}
+		if err := ObserveAttemptExhaustion(home, pool, "probe", now, reset, now.Add(10*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		records, err := readPool(home, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rt := records["runtime:*"]; !rt.Empty || !rt.Reset.Equal(laterReset) {
+			t.Fatalf("newer later reset downgraded: %+v", rt)
+		}
+		if w := records["window:weekly"]; w.Probe != "" || !w.Lease.IsZero() || w.Empty {
+			t.Fatalf("window placeholder not cleared: %+v", w)
+		}
+	})
+
+	t.Run("model probe undated does not shorten later retry_after", func(t *testing.T) {
+		home, pool := t.TempDir(), ExhaustionPool{Key: "later-retry"}
+		laterRetry := now.Add(ExhaustionRecheckCooldown + 2*time.Minute)
+		records := map[string]exhaustionObservation{
+			"runtime:model:alpha": {Scope: "model:alpha", At: at, Empty: true, RetryAfter: now, Probe: "probe", Lease: now.Add(PoolProbeLeaseTTL)},
+			"runtime:*":           {Scope: "*", At: now.Add(2 * time.Minute), Empty: true, RetryAfter: laterRetry},
+		}
+		if err := writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records); err != nil {
+			t.Fatal(err)
+		}
+		if err := ObserveAttemptExhaustion(home, pool, "probe", now, time.Time{}, now); err != nil {
+			t.Fatal(err)
+		}
+		records, err := readPool(home, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := records["runtime:model:alpha"]; m.Probe != "" || !m.Lease.IsZero() {
+			t.Fatalf("model probe not cleared: %+v", m)
+		}
+		if rt := records["runtime:*"]; !rt.Empty || !rt.RetryAfter.Equal(laterRetry) || !rt.At.Equal(now.Add(2*time.Minute)) {
+			t.Fatalf("later retry_after shortened: %+v", rt)
+		}
+	})
+
+	t.Run("window probe dated exhaustion clears expired window placeholder", func(t *testing.T) {
+		home, pool := t.TempDir(), ExhaustionPool{Key: "window-dated"}
+		records := map[string]exhaustionObservation{
+			"window:weekly": {Scope: "*", At: at, Empty: true, RetryAfter: now},
+			"runtime:*":     {Scope: "*", At: at},
+		}
+		if err := writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _, err := ClaimPoolProbe(home, pool, "any", "probe", now); err != nil || !ok {
+			t.Fatalf("claim %v %v", ok, err)
+		}
+		if err := ObserveAttemptExhaustion(home, pool, "probe", now, reset, now); err != nil {
+			t.Fatal(err)
+		}
+		records, err := readPool(home, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rt := records["runtime:*"]; !rt.Empty || !rt.Reset.Equal(reset) {
+			t.Fatalf("dated runtime missing: %+v", rt)
+		}
+		if w := records["window:weekly"]; w.Empty || w.Probe != "" || !w.Lease.IsZero() || !w.At.Equal(now) {
+			t.Fatalf("expired window placeholder survived dated reset: %+v", w)
+		}
+		if claimed, held, err := ClaimPoolProbe(home, pool, "any", "pinned", now.Add(time.Minute)); err != nil || claimed || held {
+			t.Fatalf("pinned claim during known reset = %v %v %v", claimed, held, err)
+		}
+		if ActiveExhaustion(home, pool, reset).Blocks(pool, "any") {
+			t.Fatal("pool still blocked after reset")
+		}
+		if claimed, held, err := ClaimPoolProbe(home, pool, "any", "after-reset", reset); err != nil || claimed || held {
+			t.Fatalf("extra probe after reset = %v %v %v", claimed, held, err)
+		}
+	})
+}

@@ -302,6 +302,10 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 		observation.RetryAfter = at.Add(ExhaustionRecheckCooldown)
 	}
 	id := "runtime:" + scope
+	ref := now
+	if ref.IsZero() {
+		ref = at
+	}
 	// A window probe can report pool-wide exhaustion. Release its leases
 	// in the same write that re-arms the runtime hold.
 	returningProbe := false
@@ -314,16 +318,43 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 			}
 		}
 	}
-	if prev := records[id]; returningProbe {
-		if prev.At.After(at) {
-			observation.At = prev.At
+	prev := records[id]
+	keepPrev := prev.Empty && prev.Reset.After(ref) &&
+		(reset.IsZero() || (prev.At.After(at) && prev.Reset.After(reset)))
+	if returningProbe {
+		if !keepPrev {
+			if prev.At.After(at) {
+				observation.At = prev.At
+			}
+			if reset.IsZero() {
+				if now.After(at) {
+					observation.RetryAfter = now.Add(ExhaustionRecheckCooldown)
+				}
+				if prev.Empty && prev.Reset.IsZero() {
+					if prevRetry := prev.retryAt(); prevRetry.After(observation.RetryAfter) {
+						observation.RetryAfter = prevRetry
+					}
+				}
+			}
+			records[id] = observation
 		}
-		if reset.IsZero() && now.After(at) {
-			observation.RetryAfter = now.Add(ExhaustionRecheckCooldown)
-		}
-		records[id] = observation
-	} else if !putPoolObservation(records, id, observation) {
+	} else if keepPrev || !putPoolObservation(records, id, observation) {
 		return nil
+	}
+	if effective := records[id]; effective.Empty && effective.Reset.After(ref) {
+		for key, record := range records {
+			if !strings.HasPrefix(key, "window:") || record.Scope != scope || !record.Empty || !record.Reset.IsZero() {
+				continue
+			}
+			if !record.due(ref) && record.At.After(effective.At) {
+				continue
+			}
+			if effective.At.After(record.At) {
+				record.At = effective.At
+			}
+			record.Empty, record.RetryAfter, record.Probe, record.Lease = false, time.Time{}, "", time.Time{}
+			records[key] = record
+		}
 	}
 	if replaceRecheck {
 		delete(records, recheckKey)
@@ -481,12 +512,15 @@ func ActiveExhaustion(home string, pool ExhaustionPool, now time.Time) Exhaustio
 
 const PoolProbeLeaseTTL = 15 * time.Minute
 
-func (o exhaustionObservation) due(now time.Time) bool {
-	retry := o.RetryAfter
-	if retry.IsZero() && !o.At.IsZero() {
-		retry = o.At.Add(ExhaustionRecheckCooldown)
+func (o exhaustionObservation) retryAt() time.Time {
+	if !o.RetryAfter.IsZero() || o.At.IsZero() {
+		return o.RetryAfter
 	}
-	return o.Empty && o.Reset.IsZero() && !retry.After(now)
+	return o.At.Add(ExhaustionRecheckCooldown)
+}
+
+func (o exhaustionObservation) due(now time.Time) bool {
+	return o.Empty && o.Reset.IsZero() && !o.retryAt().After(now)
 }
 
 func activePoolScopes(records map[string]exhaustionObservation, now time.Time) ExhaustionScopes {

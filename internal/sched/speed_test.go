@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/runner"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -49,9 +51,10 @@ func TestSpeedPinnedSimulationAgreesWithSelect(t *testing.T) {
 	req := route.Request{
 		Card: model.Card{Kind: model.KindDev, Tier: model.TierT2, Model: "m"}, RequestedSpeed: model.SpeedFast,
 		SpeedSource: model.SpeedSourceCard, SpeedSupported: support, Channels: []model.Channel{slow, fast},
+		UnknownQuota: "allow",
 	}
 	out := &RouteSimulation{Path: "pinned"}
-	annotatePinnedSpeed(out, req, req.Channels)
+	annotatePinnedSpeed(t.Context(), out, req, req.Channels)
 	if out.Current == nil || out.Current.Error != "" || out.Current.Route.Channel != "codex" || out.Current.Route.Model != "m" || out.Current.Route.Speed != model.SpeedFast {
 		t.Fatalf("mixed pin %+v", out.Current)
 	}
@@ -61,7 +64,7 @@ func TestSpeedPinnedSimulationAgreesWithSelect(t *testing.T) {
 	sick := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthAuthFailed, Models: []string{"m"}}
 	req.Card.Channel = "codex"
 	out = &RouteSimulation{Path: "pinned"}
-	annotatePinnedSpeed(out, req, []model.Channel{sick})
+	annotatePinnedSpeed(t.Context(), out, req, []model.Channel{sick})
 	if out.Current == nil || out.Current.Error == "" || out.Current.Route != (model.Route{}) {
 		t.Fatalf("unhealthy pin %+v", out.Current)
 	}
@@ -70,7 +73,7 @@ func TestSpeedPinnedSimulationAgreesWithSelect(t *testing.T) {
 	req.Card.Channel = ""
 	req.SpeedSupported = func(model.Channel, string) bool { return true }
 	out = &RouteSimulation{Path: "pinned"}
-	annotatePinnedSpeed(out, req, []model.Channel{held})
+	annotatePinnedSpeed(t.Context(), out, req, []model.Channel{held})
 	if out.Current == nil || out.Current.Error == "" || out.Current.Route.Channel != "" {
 		t.Fatalf("held pin %+v", out.Current)
 	}
@@ -78,13 +81,13 @@ func TestSpeedPinnedSimulationAgreesWithSelect(t *testing.T) {
 	req.SubscriptionPolicy = &route.SubscriptionPolicy{ManualOnlyModels: []string{"m"}}
 	req.Card = model.Card{Kind: model.KindDev, Channel: "codex"}
 	out = &RouteSimulation{Path: "pinned"}
-	annotatePinnedSpeed(out, req, []model.Channel{fast})
+	annotatePinnedSpeed(t.Context(), out, req, []model.Channel{fast})
 	if out.Current == nil || out.Current.Error == "" || out.Current.Route.Model != "" {
 		t.Fatalf("manual-only pin %+v", out.Current)
 	}
 	none := &RouteSimulation{Path: "pinned"}
 	req = route.Request{Card: model.Card{Model: "m"}, RequestedSpeed: model.SpeedFast, SpeedSupported: support}
-	annotatePinnedSpeed(none, req, []model.Channel{slow})
+	annotatePinnedSpeed(t.Context(), none, req, []model.Channel{slow})
 	if none.Current == nil || none.Current.Error == "" {
 		t.Fatal("unsupported model pin dispatched")
 	}
@@ -339,6 +342,263 @@ func eventHas(t *testing.T, db *store.Store, cardID, text string) bool {
 		}
 	}
 	return false
+}
+
+func TestSpeedSimulateRouteMatchesSelect(t *testing.T) {
+	now := time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		card    model.Card
+		channel model.Channel
+		pool    bool
+	}{
+		{
+			name:    "channel-without-model",
+			card:    model.Card{ID: "c-missing", Kind: model.KindDev, Title: "missing", Status: model.CardReady, Tier: model.TierT2, Channel: "codex", Model: "missing", ManualChannel: "codex", ManualModel: "missing"},
+			channel: model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"other"}, Tier: model.TierT2},
+		},
+		{
+			name:    "empty-models",
+			card:    model.Card{ID: "c-empty", Kind: model.KindDev, Title: "empty", Status: model.CardReady, Tier: model.TierT2, Model: "m"},
+			channel: model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Tier: model.TierT2},
+		},
+		{
+			name:    "pool-blocked",
+			card:    model.Card{ID: "c-pool", Kind: model.KindDev, Title: "pool", Status: model.CardReady, Tier: model.TierT2, Model: "m"},
+			channel: model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2},
+			pool:    true,
+		},
+		{
+			name:    "unhealthy",
+			card:    model.Card{ID: "c-sick", Kind: model.KindDev, Title: "sick", Status: model.CardReady, Tier: model.TierT2, Channel: "codex", Model: "m"},
+			channel: model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthAuthFailed, Models: []string{"m"}, Tier: model.TierT2},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home, db, obj, r := speedWorld(t, now)
+			ctx := t.Context()
+			ch := tc.channel
+			if err := db.CreateChannel(ctx, &ch); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pool {
+				pool := quota.ChannelExhaustionPool(ch)
+				if err := quota.ObserveRuntimeExhaustion(home, pool, "m", now, now.Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			card := tc.card
+			card.Objective = obj.ID
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetCardSpeed(ctx, card.ID, model.SpeedFast); err != nil {
+				t.Fatal(err)
+			}
+			card, err := db.GetCard(ctx, card.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sim, err := r.SimulateRoute(ctx, db, card.ID, "current")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sim.Path != "pinned" || sim.Current == nil {
+				t.Fatalf("simulation path %s current %+v", sim.Path, sim.Current)
+			}
+			channels, err := db.ListChannels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt, reason, selErr := selectPinnedSpeed(t, home, now, card, obj, channels)
+			if sim.Current.Error != errorText(selErr) || sim.Current.Route.Channel != rt.Channel || sim.Current.Route.Model != rt.Model || sim.Current.Route.Speed != rt.Speed || !sameFiltered(sim.Current.Reason.Filtered, reason.Filtered) {
+				t.Fatalf("simulate %+v\nselect %+v err %v filtered %+v", sim.Current, rt, selErr, reason.Filtered)
+			}
+			if sim.Current.Route.Channel != "" || sim.Current.Error == "" {
+				t.Fatalf("pinned fast card looked dispatchable %+v", sim.Current)
+			}
+		})
+	}
+}
+
+func TestSpeedPinnedRefusalKeepsSpeedUnsupported(t *testing.T) {
+	now := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC)
+	home, db, obj, r := speedWorld(t, now)
+	ctx := t.Context()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"unknown_quota":"allow"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := model.Channel{ID: "fake", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	codex := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m", "other"}, Tier: model.TierT2}
+	if err := db.CreateChannel(ctx, &fake); err != nil || db.CreateChannel(ctx, &codex) != nil {
+		t.Fatal(err)
+	}
+	row := model.Positioning{ID: "pos-m", Model: "m", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	other := model.Positioning{ID: "pos-other", Model: "other", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	if err := db.CreatePositioning(ctx, &row); err != nil || db.CreatePositioning(ctx, &other) != nil {
+		t.Fatal(err)
+	}
+	channelPin := model.Card{ID: "c-channel", Objective: obj.ID, Kind: model.KindDev, Title: "channel", Status: model.CardReady, Tier: model.TierT2, Channel: fake.ID, Model: "m"}
+	if err := db.CreateCard(ctx, &channelPin); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetCardSpeed(ctx, channelPin.ID, model.SpeedFast); err != nil {
+		t.Fatal(err)
+	}
+	channelPin, err := db.GetCard(ctx, channelPin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, _, rel, settled, err := r.chooseLaunchRoute(ctx, db, channelPin, obj, []model.Channel{fake, codex}, []model.Positioning{row, other}, nil, nil, model.TierT2)
+	if err != nil || settled || !rel.released || rel.reason != route.ReasonSpeedUnsupported || rel.reason == route.ReasonHealth || rt.Channel != codex.ID || rt.Speed != model.SpeedFast {
+		t.Fatalf("channel pin route %+v rel %+v settled %v err %v", rt, rel, settled, err)
+	}
+	assertNoHealthRelease(t, db, channelPin.ID)
+	modelPin := model.Card{ID: "c-model", Objective: obj.ID, Kind: model.KindDev, Title: "model", Status: model.CardReady, Tier: model.TierT2, Model: "m"}
+	if err := db.CreateCard(ctx, &modelPin); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetCardSpeed(ctx, modelPin.ID, model.SpeedFast); err != nil {
+		t.Fatal(err)
+	}
+	modelPin, err = db.GetCard(ctx, modelPin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, _, rel, settled, err = r.chooseLaunchRoute(ctx, db, modelPin, obj, []model.Channel{fake}, nil, nil, nil, "")
+	if err != nil || !settled || rt.Channel != "" {
+		t.Fatalf("model pin route %+v rel %+v settled %v err %v", rt, rel, settled, err)
+	}
+	assertSpeedRefusal(t, db, obj.ID, modelPin.ID)
+	kept := model.Card{ID: "c-kept", Objective: obj.ID, Kind: model.KindDev, Title: "kept", Status: model.CardReady, Tier: model.TierT2, Model: "m"}
+	if err := db.CreateCard(ctx, &kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetCardSpeed(ctx, kept.ID, model.SpeedFast); err != nil {
+		t.Fatal(err)
+	}
+	kept, err = db.GetCard(ctx, kept.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, _, rel, settled, err = r.chooseLaunchRoute(ctx, db, kept, obj, []model.Channel{fake, codex}, []model.Positioning{row}, nil, nil, model.TierT2)
+	if err != nil || settled || rel.released || rel.reason == route.ReasonHealth || rt.Channel != codex.ID || rt.Model != "m" || rt.Speed != model.SpeedFast {
+		t.Fatalf("capable carrier %+v rel %+v settled %v err %v", rt, rel, settled, err)
+	}
+	for _, id := range []string{channelPin.ID, modelPin.ID, kept.ID} {
+		sim, err := r.SimulateRoute(ctx, db, id, "current")
+		if err != nil || sim.Current == nil {
+			t.Fatalf("%s simulate %+v %v", id, sim.Current, err)
+		}
+		blob := sim.Current.Error + filteredText(sim.Current.Reason.Filtered)
+		if strings.Contains(blob, route.ReasonHealth) || !strings.Contains(blob, route.ReasonSpeedUnsupported) {
+			t.Fatalf("%s simulate lost speed_unsupported %+v", id, sim.Current)
+		}
+	}
+}
+
+func assertNoHealthRelease(t *testing.T, db *store.Store, cardID string) {
+	t.Helper()
+	events, err := db.ListEvents(t.Context(), "card:"+cardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if ev.Type == eventPinReleased && (strings.Contains(string(ev.Data), `"reason":"health"`) || strings.Contains(string(ev.Data), `"reason": "health"`)) {
+			t.Fatalf("health pin release %s", ev.Data)
+		}
+	}
+}
+
+func assertSpeedRefusal(t *testing.T, db *store.Store, objective, cardID string) {
+	t.Helper()
+	questions, err := db.ListQuestions(t.Context(), objective)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saw bool
+	for _, question := range questions {
+		if question.Scope != cardID {
+			continue
+		}
+		if strings.Contains(question.Text, "(health)") || strings.Contains(question.Text, "reason=health") {
+			t.Fatalf("health question %q", question.Text)
+		}
+		if strings.Contains(question.Text, route.ReasonSpeedUnsupported) {
+			saw = true
+		}
+	}
+	if !saw {
+		t.Fatalf("missing speed_unsupported question %+v", questions)
+	}
+	events, err := db.ListEvents(t.Context(), "card:"+cardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if ev.Type == eventPinReleased && strings.Contains(string(ev.Data), `"reason":"health"`) {
+			t.Fatalf("health pin release %s", ev.Data)
+		}
+	}
+}
+
+func speedWorld(t *testing.T, now time.Time) (string, *store.Store, model.Objective, *Runner) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
+	db := openSpeedDB(t, home)
+	if err := db.CreateProject(t.Context(), &model.Project{ID: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	obj := model.Objective{ID: "o", Project: "p", Title: "o", Mode: model.ModeManual, Status: model.ObjectiveActive, FreezeMode: model.FreezeFast}
+	if err := db.CreateObjective(t.Context(), &obj); err != nil {
+		t.Fatal(err)
+	}
+	return home, db, obj, &Runner{Home: home, Now: func() time.Time { return now }}
+}
+
+func selectPinnedSpeed(t *testing.T, home string, now time.Time, card model.Card, obj model.Objective, channels []model.Channel) (model.Route, model.RouteReason, error) {
+	t.Helper()
+	cfg := loop.LoadConfig(home)
+	req := route.Request{Card: card, Objective: obj, Channels: channels, Now: now, Positioning: nil}
+	profile, err := cfg.EffectiveProfile(t.Context(), nil, obj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Profile = profile
+	req.SubscriptionPolicy = loop.SubscriptionPolicyFor(home, channels, now, cfg.SubscriptionRouting)
+	req = loop.BindSpeed(req, cfg.ChannelSpeedArgs)
+	return route.Select(t.Context(), req)
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func sameFiltered(got, want []model.FilteredCandidate) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i].Channel != want[i].Channel || got[i].Model != want[i].Model || got[i].Reason != want[i].Reason {
+			return false
+		}
+	}
+	return true
+}
+
+func filteredText(filtered []model.FilteredCandidate) string {
+	var b strings.Builder
+	for _, item := range filtered {
+		b.WriteString(item.Channel)
+		b.WriteString(item.Reason)
+	}
+	return b.String()
 }
 
 func openSpeedDB(t *testing.T, home string) *store.Store {

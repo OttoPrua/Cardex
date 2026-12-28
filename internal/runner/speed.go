@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -46,19 +47,33 @@ func SanitizeChannelSpeedArgs(in ChannelSpeedArgs) (ChannelSpeedArgs, []string) 
 	}
 	out := ChannelSpeedArgs{}
 	var warnings []string
-	for channel, speeds := range in {
-		channel = strings.TrimSpace(channel)
+	// Sorted keys keep trimmed-name collisions and warning order stable.
+	// A later sorted key overwrites an earlier one that normalizes to the same name.
+	channels := make([]string, 0, len(in))
+	for channel := range in {
+		channels = append(channels, channel)
+	}
+	sort.Strings(channels)
+	for _, channelKey := range channels {
+		speeds := in[channelKey]
+		channel := strings.TrimSpace(channelKey)
 		if channel == "" {
 			warnings = append(warnings, "channel_speed_args: rejected empty channel name")
 			continue
 		}
-		for rawSpeed, tokens := range speeds {
+		speedKeys := make([]string, 0, len(speeds))
+		for rawSpeed := range speeds {
+			speedKeys = append(speedKeys, rawSpeed)
+		}
+		sort.Strings(speedKeys)
+		for _, rawSpeed := range speedKeys {
+			tokens := speeds[rawSpeed]
 			speed, err := model.NormalizeSpeed(rawSpeed)
 			if err != nil || speed == "" {
 				warnings = append(warnings, fmt.Sprintf("channel_speed_args %s %s: rejected speed", channel, strings.TrimSpace(rawSpeed)))
 				continue
 			}
-			if len(tokens) == 0 {
+			if len(tokens) == 0 || blankSpeedToken(tokens) {
 				warnings = append(warnings, fmt.Sprintf("channel_speed_args %s %s: rejected empty argv", channel, speed))
 				continue
 			}
@@ -77,6 +92,15 @@ func SanitizeChannelSpeedArgs(in ChannelSpeedArgs) (ChannelSpeedArgs, []string) 
 		return nil, warnings
 	}
 	return out, warnings
+}
+
+func blankSpeedToken(tokens []string) bool {
+	for _, token := range tokens {
+		if strings.TrimSpace(token) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func dangerousSpeedArg(tokens []string) string {

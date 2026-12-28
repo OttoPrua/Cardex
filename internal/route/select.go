@@ -119,10 +119,12 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 			if channelID == "" && modelName != "" {
 				if req.SubscriptionPolicy.PoolBlocked(ch.ID, chosen) {
 					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonExhaustionPool})
+					reason.Filtered = appendSkippedSpeed(reason.Filtered, req, req.Channels, channelID, modelName, ch.ID)
 					return model.Route{}, reason, ErrNoCandidate
 				}
 				if why := quotaAdmissionRefusal(ctx, req, ch, chosen, now); why != "" {
 					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: why})
+					reason.Filtered = appendSkippedSpeed(reason.Filtered, req, req.Channels, channelID, modelName, ch.ID)
 					return model.Route{}, reason, ErrNoCandidate
 				}
 			} else {
@@ -816,14 +818,17 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 			continue
 		}
 		if !ch.HealthBlocksModel(modelName) {
+			// A speed-unsupported carrier must not occupy firstHealthy. A later
+			// speed-capable carrier that is only pool or quota blocked has to
+			// stay visible so Select can wait instead of refusing the pin.
+			if _, blocked := speedUnsupported(req, ch, modelName); blocked {
+				continue
+			}
 			if !manualCardPin(req) && (req.SubscriptionPolicy.PoolBlocked(ch.ID, modelName) || quotaAdmissionRefusal(ctx, req, ch, modelName, now) != "") {
 				if !hasHealthy {
 					firstHealthy = ch
 					hasHealthy = true
 				}
-				continue
-			}
-			if _, blocked := speedUnsupported(req, ch, modelName); blocked {
 				continue
 			}
 			return ch, modelName, nil
@@ -834,9 +839,7 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 		}
 	}
 	if hasHealthy {
-		if _, blocked := speedUnsupported(req, firstHealthy, modelName); !blocked {
-			return firstHealthy, modelName, nil
-		}
+		return firstHealthy, modelName, nil
 	}
 	if found && fallback.HealthBlocksModel(modelName) {
 		return model.Channel{}, "", ErrPinnedUnavailable

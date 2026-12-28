@@ -43,11 +43,13 @@ func (AGY) Build(spec LaunchSpec) ([]string, []string, error) {
 	if mode != "plan" {
 		args = append(args, "--disable-slash-commands")
 	}
-	args = append(args, "--dangerously-skip-permissions", "--print", body)
-	args, err = applyLaunchSpeed(args, spec, nil, true)
+	args = append(args, "--dangerously-skip-permissions")
+	// --print takes the body as its own argument, so speed tokens must precede it.
+	args, err = applyLaunchSpeed(args, spec, nil, false)
 	if err != nil {
 		return nil, nil, err
 	}
+	args = append(args, "--print", body)
 	return args, []string{"NO_COLOR=1"}, nil
 }
 

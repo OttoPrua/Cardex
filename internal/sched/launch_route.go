@@ -1198,7 +1198,7 @@ func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card 
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
 	if probe.Channel != "" || probe.Model != "" || probeObj.Channel != "" || probeObj.Model != "" {
-		keep, filtered, keepErr := usableModelCarriers(ctx, r.now(), probe, probeObj, channels, quotas)
+		keep, filtered, keepErr := usableModelCarriers(ctx, r.now(), probe, probeObj, channels, quotas, req.RequestedSpeed, req.SpeedSupported)
 		if keepErr != nil {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, keepErr
 		}
@@ -1207,7 +1207,7 @@ func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card 
 			next = filtered
 		} else {
 			if !rel.released {
-				rel = pinnedRefusal(probe, probeObj, channels)
+				rel = pinnedRefusal(probe, probeObj, channels, req.RequestedSpeed, req.SpeedSupported)
 			}
 			probe.Channel, probe.Model = "", ""
 			probeObj.Channel, probeObj.Model = "", ""
@@ -1515,7 +1515,7 @@ func withoutUnusableModelCarriers(ctx context.Context, name string, channels []m
 // usableModelCarriers is the second release site. A model pin that still has a
 // healthy unblocked carrier is kept, and the unusable carriers are omitted.
 // A channel pin, or a model whose carriers are all unusable, is not kept.
-func usableModelCarriers(ctx context.Context, now time.Time, card model.Card, obj model.Objective, channels []model.Channel, quotas route.Quotas) (bool, []model.Channel, error) {
+func usableModelCarriers(ctx context.Context, now time.Time, card model.Card, obj model.Objective, channels []model.Channel, quotas route.Quotas, speed string, supported func(model.Channel, string) bool) (bool, []model.Channel, error) {
 	name := ""
 	if card.Channel == "" && card.Model != "" {
 		name = card.Model
@@ -1536,7 +1536,31 @@ func usableModelCarriers(ctx context.Context, now time.Time, card model.Card, ob
 	if err != nil {
 		return false, nil, err
 	}
-	return true, filtered, nil
+	if strings.TrimSpace(speed) == "" {
+		return true, filtered, nil
+	}
+	next := make([]model.Channel, 0, len(filtered))
+	offersSpeed := false
+	for _, ch := range filtered {
+		if channelOffers(ch, name) && channelLacksSpeed(ch, speed, supported) {
+			continue
+		}
+		if channelOffers(ch, name) {
+			offersSpeed = true
+		}
+		next = append(next, ch)
+	}
+	if !offersSpeed {
+		return false, channels, nil
+	}
+	return true, next, nil
+}
+
+func channelLacksSpeed(ch model.Channel, speed string, supported func(model.Channel, string) bool) bool {
+	if strings.TrimSpace(speed) == "" {
+		return false
+	}
+	return supported == nil || !supported(ch, speed)
 }
 
 func channelUnusable(ctx context.Context, id, modelName string, channels []model.Channel, quotas route.Quotas, now time.Time) (bool, string, error) {
@@ -1626,7 +1650,7 @@ func quotaBlocked(ctx context.Context, quotas route.Quotas, channelID string, no
 	return est.Blocked && !est.Reset.IsZero() && now.Before(est.Reset), nil
 }
 
-func pinnedRefusal(card model.Card, obj model.Objective, channels []model.Channel) pinRelease {
+func pinnedRefusal(card model.Card, obj model.Objective, channels []model.Channel, speed string, supported func(model.Channel, string) bool) pinRelease {
 	channelID, modelName := card.Channel, card.Model
 	if channelID == "" && modelName == "" {
 		channelID, modelName = obj.Channel, obj.Model
@@ -1635,13 +1659,36 @@ func pinnedRefusal(card model.Card, obj model.Objective, channels []model.Channe
 	if channelID != "" {
 		reason = pinReasonMissing
 		for _, ch := range channels {
-			if ch.ID == channelID {
-				reason = route.ReasonHealth
-				break
+			if ch.ID != channelID {
+				continue
 			}
+			reason = route.ReasonHealth
+			if !ch.HealthBlocksModel(modelName) && !ch.CompatibleRuntimeHeld() && channelLacksSpeed(ch, speed, supported) {
+				reason = route.ReasonSpeedUnsupported
+			}
+			break
 		}
+	} else if modelOnlyLacksSpeed(channels, modelName, speed, supported) {
+		reason = route.ReasonSpeedUnsupported
 	}
 	return pinRelease{released: true, reason: reason, channel: channelID, model: modelName}
+}
+
+func modelOnlyLacksSpeed(channels []model.Channel, modelName, speed string, supported func(model.Channel, string) bool) bool {
+	if modelName == "" || strings.TrimSpace(speed) == "" {
+		return false
+	}
+	saw := false
+	for _, ch := range channels {
+		if !channelOffers(ch, modelName) || ch.HealthBlocksModel(modelName) || ch.CompatibleRuntimeHeld() {
+			continue
+		}
+		if !channelLacksSpeed(ch, speed, supported) {
+			return false
+		}
+		saw = true
+	}
+	return saw
 }
 
 func noChannelQuestion(reason string) string {

@@ -3,6 +3,7 @@ package runner
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -79,6 +80,47 @@ func TestSpeedDenylist(t *testing.T) {
 	if len(warnings) < 8 {
 		t.Fatalf("warnings %v", warnings)
 	}
+	clean, warnings = SanitizeChannelSpeedArgs(ChannelSpeedArgs{
+		" zed": {model.SpeedFast: []string{"--first"}},
+		"zed":  {model.SpeedFast: []string{"--second"}},
+		"agy": {
+			"Fast": []string{"--from-fast"},
+			"fast": []string{"--from-lower"},
+		},
+		"b-blank": {model.SpeedFast: []string{"  "}},
+		"a-blank": {model.SpeedFast: []string{"--effort", "   "}},
+		"m-blank": {"  ": []string{"--effort"}},
+	})
+	again, warningsAgain := SanitizeChannelSpeedArgs(ChannelSpeedArgs{
+		" zed": {model.SpeedFast: []string{"--first"}},
+		"zed":  {model.SpeedFast: []string{"--second"}},
+		"agy": {
+			"Fast": []string{"--from-fast"},
+			"fast": []string{"--from-lower"},
+		},
+		"b-blank": {model.SpeedFast: []string{"  "}},
+		"a-blank": {model.SpeedFast: []string{"--effort", "   "}},
+		"m-blank": {"  ": []string{"--effort"}},
+	})
+	if !reflect.DeepEqual(clean, again) || !reflect.DeepEqual(warnings, warningsAgain) {
+		t.Fatalf("sanitize order drifted\n%+v %v\n%+v %v", clean, warnings, again, warningsAgain)
+	}
+	if got := clean["zed"][model.SpeedFast]; len(got) != 1 || got[0] != "--second" {
+		t.Fatalf("channel collision %+v", clean["zed"])
+	}
+	if got := clean["agy"][model.SpeedFast]; len(got) != 1 || got[0] != "--from-lower" {
+		t.Fatalf("speed collision %+v", clean["agy"])
+	}
+	if _, ok := clean["a-blank"]; ok {
+		t.Fatalf("whitespace token kept %+v", clean["a-blank"])
+	}
+	if _, ok := clean["b-blank"]; ok {
+		t.Fatalf("whitespace argv kept %+v", clean["b-blank"])
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, "a-blank") || !strings.Contains(joined, "b-blank") || strings.Index(joined, "a-blank") > strings.Index(joined, "b-blank") {
+		t.Fatalf("warning order %v", warnings)
+	}
 }
 
 func TestSpeedCustomExecutors(t *testing.T) {
@@ -90,7 +132,7 @@ func TestSpeedCustomExecutors(t *testing.T) {
 	}
 	spec := LaunchSpec{Speed: model.SpeedFast, SpeedArgs: []string{"--effort", "max"}, PromptPath: prompt, Model: "m", WorkDir: "/w"}
 	agy, _, err := AGY{}.Build(spec)
-	if err != nil || !promptAfter(agy, "do the work", "--effort", "max") {
+	if err != nil || !printThenBody(agy, "do the work") || !speedBeforePrint(agy, "--effort", "max") {
 		t.Fatalf("agy %q %v", agy, err)
 	}
 	cursor, _, err := Cursor{}.Build(spec)
@@ -149,6 +191,29 @@ func TestSpeedCustomExecutors(t *testing.T) {
 	if _, _, err := (Cursor{}).Build(denied); err == nil {
 		t.Fatal("cursor force override accepted")
 	}
+}
+
+func printThenBody(args []string, body string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--print" {
+			return args[i+1] == body
+		}
+	}
+	return false
+}
+
+func speedBeforePrint(args []string, flag, value string) bool {
+	printAt := -1
+	for i := range args {
+		if args[i] == "--print" {
+			printAt = i
+			break
+		}
+	}
+	if printAt < 0 {
+		return false
+	}
+	return hasArgPair(args[:printAt], flag, value)
 }
 
 func promptAfter(args []string, prompt, flag, value string) bool {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/runner"
 )
 
@@ -88,6 +89,49 @@ func TestSpeedModelOnlySkipsUnsupportedChannel(t *testing.T) {
 	}
 }
 
+func TestSpeedModelOnlyBlockedCarrierWaits(t *testing.T) {
+	t.Setenv("CARDEX_HOME", t.TempDir())
+	t.Setenv("GOCACHE", t.TempDir())
+	now := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	slow := model.Channel{ID: "slow", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"m"}}
+	fast := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m"}}
+	support := func(ch model.Channel, speed string) bool {
+		return runner.SupportsSpeed(ch, speed, nil)
+	}
+	card := model.Card{Kind: model.KindDev, Tier: model.TierT2, Model: "m"}
+	blocked := quota.ExhaustionScopes{"*": true}
+	policy := &SubscriptionPolicy{PoolBlocks: map[string]PoolBlock{
+		slow.ID: {Scopes: blocked},
+		fast.ID: {Scopes: blocked},
+	}}
+	_, reason, err := Select(context.Background(), Request{
+		Card: card, Channels: []model.Channel{slow, fast}, Now: now, SubscriptionPolicy: policy,
+		RequestedSpeed: model.SpeedFast, SpeedSupported: support,
+	})
+	if !errors.Is(err, ErrNoCandidate) || errors.Is(err, ErrPinnedUnavailable) {
+		t.Fatalf("pool wait err %v", err)
+	}
+	if !hasReason(reason.Filtered, fast.ID, ReasonExhaustionPool) || !hasSpeedReason(reason.Filtered, slow.ID) {
+		t.Fatalf("pool filtered %+v", reason.Filtered)
+	}
+	_, reason, err = Select(context.Background(), Request{
+		Card: card, Channels: []model.Channel{slow, fast}, Now: now, Quota: blockedQuotas{reset: now.Add(time.Hour)},
+		RequestedSpeed: model.SpeedFast, SpeedSupported: support,
+	})
+	if !errors.Is(err, ErrNoCandidate) || errors.Is(err, ErrPinnedUnavailable) {
+		t.Fatalf("quota wait err %v", err)
+	}
+	if !hasReason(reason.Filtered, fast.ID, ReasonBlocked) || !hasSpeedReason(reason.Filtered, slow.ID) {
+		t.Fatalf("quota filtered %+v", reason.Filtered)
+	}
+}
+
+type blockedQuotas struct{ reset time.Time }
+
+func (q blockedQuotas) Remaining(context.Context, string) (quota.Estimate, error) {
+	return quota.Estimate{Blocked: true, Reset: q.reset}, nil
+}
+
 func TestSpeedReleasedPinIgnoresSpeed(t *testing.T) {
 	t.Setenv("CARDEX_HOME", t.TempDir())
 	t.Setenv("GOCACHE", t.TempDir())
@@ -132,8 +176,12 @@ func TestSpeedPrecedence(t *testing.T) {
 }
 
 func hasSpeedReason(filtered []model.FilteredCandidate, channel string) bool {
+	return hasReason(filtered, channel, ReasonSpeedUnsupported)
+}
+
+func hasReason(filtered []model.FilteredCandidate, channel, reason string) bool {
 	for _, item := range filtered {
-		if item.Channel == channel && item.Reason == ReasonSpeedUnsupported {
+		if item.Channel == channel && item.Reason == reason {
 			return true
 		}
 	}

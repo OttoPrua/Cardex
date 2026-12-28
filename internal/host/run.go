@@ -558,6 +558,10 @@ func run(ctx context.Context, home, attemptID string) error {
 	defer capture.Close()
 	// An empty config or a closed switch keeps capture itself as the sink.
 	sink, progress := executorOutput(capture, cfg, ctx, db, attempt)
+	var idle *idleWatch
+	if d := cfg.idleTimeout(); !single.Enabled() && d > 0 {
+		idle = &idleWatch{timeout: d}
+	}
 	var logRead, logWrite *os.File
 	var copied chan struct{}
 	if !needPTY {
@@ -578,17 +582,21 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		cmd.Stdout = logWrite
 		cmd.Stderr = logWrite
+		var output io.Reader = logRead
+		if idle != nil {
+			output = activityReader{logRead, idle}
+		}
 		copied = make(chan struct{})
 		go func() {
 			defer close(copied)
 			if strict {
 				// Strict results come only from the authenticated relay.
 				// Do not retain arbitrary executor stdout/stderr as answers.
-				_, _ = io.Copy(io.Discard, logRead)
+				_, _ = io.Copy(io.Discard, output)
 			} else if relay != nil {
-				relay.CopyOutput(sink, logRead)
+				relay.CopyOutput(sink, output)
 			} else {
-				_, _ = io.Copy(sink, logRead)
+				_, _ = io.Copy(sink, output)
 			}
 		}()
 	}
@@ -694,7 +702,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		pid        int
 		goalStatus string
 		copyResult waitCopyResult
-		fired      interface{ Load() bool }
+		fired      *stopSignal
 	)
 	// Canceling the card stops this executor the same way the deadline does,
 	// so a canceled card does not keep holding files and its worktree.
@@ -741,6 +749,9 @@ func run(ctx context.Context, home, attemptID string) error {
 			for {
 				n, rerr := session.Master.Read(tmp)
 				if n > 0 {
+					if idle != nil {
+						idle.lastActivity.Store(time.Now().UnixNano())
+					}
 					_, _ = sink.Write(tmp[:n])
 					if forward {
 						if _, werr := pw.Write(tmp[:n]); werr != nil {
@@ -761,7 +772,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		var stop func()
 		var killed <-chan struct{}
-		stop, killed, fired = executor.arm(execCtx, pid, limit, release)
+		stop, killed, fired = executor.arm(execCtx, pid, limit, release, idle)
 		driveErr = r.Drive(ctx, struct {
 			io.Reader
 			io.Writer
@@ -825,7 +836,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		var stop func()
 		var killed <-chan struct{}
-		stop, killed, fired = executor.arm(execCtx, pid, limit, release)
+		stop, killed, fired = executor.arm(execCtx, pid, limit, release, idle)
 		waitErr, copyResult = osWaitExecutor(wrapped.Wait, pid, func() waitCopyResult {
 			return executor.waitCopy(copied, stop, killed, pid)
 		})
@@ -851,8 +862,8 @@ func run(ctx context.Context, home, attemptID string) error {
 			goalStatus = ""
 		}
 	}
-	timedOut := fired != nil && fired.Load()
-	if driveErr != nil && timedOut && (errors.Is(driveErr, context.Canceled) || errors.Is(driveErr, io.ErrClosedPipe) || errors.Is(driveErr, os.ErrClosed)) {
+	reason := fired.Reason()
+	if driveErr != nil && reason != stopNone && (errors.Is(driveErr, context.Canceled) || errors.Is(driveErr, io.ErrClosedPipe) || errors.Is(driveErr, os.ErrClosed)) {
 		driveErr = nil
 	}
 	if progress != nil {
@@ -863,7 +874,7 @@ func run(ctx context.Context, home, attemptID string) error {
 		proof := relay.ModelEvidence()
 		attempt.RouteReason.ProviderModel = &proof
 		answer := relay.ComparisonAnswer()
-		if exitCode(waitErr) != 0 || timedOut || driveErr != nil || !attempt.VerifiedComparison(card) || answer == "" {
+		if exitCode(waitErr) != 0 || reason != stopNone || driveErr != nil || !attempt.VerifiedComparison(card) || answer == "" {
 			why := "strict comparison did not produce a verified response"
 			if proof.Status == "identity_mismatch" {
 				why = "strict comparison provider returned a different model"
@@ -879,10 +890,10 @@ func run(ctx context.Context, home, attemptID string) error {
 	}
 	unknownBillingEndpoint := hasUnknownBillingEndpoint(channel, wrapped.Env)
 	if err := capture.Close(); err != nil {
-		_ = finish(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, err, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
+		_ = finishWithStop(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, err, driveErr, reason, idle, goalStatus, unknownBillingEndpoint)
 		return err
 	}
-	return finish(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, timedOut, goalStatus, unknownBillingEndpoint)
+	return finishWithStop(ctx, db, attemptDir, &attempt, card, output, exitCode(waitErr), r, nil, driveErr, reason, idle, goalStatus, unknownBillingEndpoint)
 }
 
 func hasUnknownBillingEndpoint(channel model.Channel, env []string) bool {
@@ -1177,6 +1188,14 @@ func removeCaptureFailure(attemptDir string) error {
 }
 
 func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, timedOut bool, goalStatus string, unknownBillingEndpoint bool) error {
+	reason := stopNone
+	if timedOut {
+		reason = stopHardLimit
+	}
+	return finishWithStop(ctx, db, attemptDir, attempt, card, output, code, r, prior, driveErr, reason, nil, goalStatus, unknownBillingEndpoint)
+}
+
+func finishWithStop(ctx context.Context, db *store.Store, attemptDir string, attempt *model.Attempt, card model.Card, output []byte, code int, r runner.Runner, prior, driveErr error, reason stopReason, idle *idleWatch, goalStatus string, unknownBillingEndpoint bool) error {
 	commitCtx, commitCancel := persistContext(ctx)
 	defer commitCancel()
 	attempt.Exit = &code
@@ -1191,7 +1210,10 @@ func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *mo
 	}
 	// A goal terminal already observed is host cleanup when the reaper follows
 	// up. That signal must not be stored as the hard-limit timeout.
-	if timedOut && goalStatus == "" {
+	if goalStatus != "" {
+		reason = stopNone
+	}
+	if reason == stopHardLimit {
 		attempt.ErrorClass = model.ErrorTimeout
 		if attempt.ErrorExcerpt == "" {
 			attempt.ErrorExcerpt = "hard-limit timeout"
@@ -1221,12 +1243,20 @@ func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *mo
 	if attempt.ErrorExcerpt == "" && prior != nil {
 		attempt.ErrorExcerpt = trimExcerpt(prior.Error())
 	}
+	// Keep the watchdog diagnosis independent of PTY teardown diagnostics.
+	switch reason {
+	case stopIdleTimeout:
+		attempt.ErrorClass = model.ErrorTimeout
+		attempt.ErrorExcerpt = fmt.Sprintf("idle timeout after %s with no output", idle.timeout)
+	case stopCanceled:
+		if attempt.ErrorClass == model.ErrorTimeout {
+			attempt.ErrorClass = model.ErrorNone
+		}
+	}
 	switch goalStatus {
 	case "budget_limited":
-		timedOut = false
 		attempt.ErrorClass = model.ErrorBudgetLimited
 	case "complete":
-		timedOut = false
 		if attempt.ErrorClass == model.ErrorTimeout {
 			attempt.ErrorClass = ""
 		}
@@ -1276,8 +1306,13 @@ func finish(ctx context.Context, db *store.Store, attemptDir string, attempt *mo
 		"usage_receipt": receipt,
 		"error_class":   attempt.ErrorClass,
 	}
-	if timedOut {
+	switch reason {
+	case stopHardLimit:
 		finishEvent["stop"] = "hard_limit_timeout"
+	case stopIdleTimeout:
+		finishEvent["stop"] = "idle_timeout"
+	case stopCanceled:
+		finishEvent["stop"] = "canceled"
 	}
 	if goalStatus != "" {
 		finishEvent["goal_status"] = goalStatus

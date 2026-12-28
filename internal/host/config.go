@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/runner"
 )
 
 type fileConfig struct {
+	Host struct {
+		IdleTimeout json.RawMessage `json:"idle_timeout"`
+	} `json:"host"`
 	Engines map[string]json.RawMessage `json:"engines"`
 	// Browser configures the Chrome that browser cards get (see browser.go).
 	Browser struct {
@@ -30,6 +34,18 @@ type fileConfig struct {
 	speedWarnings    []string
 	invalid          bool
 	loaded           bool
+}
+
+func (cfg fileConfig) idleTimeout() time.Duration {
+	var value string
+	if cfg.invalid || json.Unmarshal(cfg.Host.IdleTimeout, &value) != nil {
+		return 0
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
 }
 
 func loadConfig(home string) fileConfig {

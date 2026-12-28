@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -160,21 +161,105 @@ func processGroupAlive(pgid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+type stopReason int32
+
+const (
+	stopNone stopReason = iota
+	stopHardLimit
+	stopIdleTimeout
+	stopCanceled
+)
+
+type stopSignal struct{ reason atomic.Int32 }
+
+// Load reports any forced stop for callers that only need liveness.
+func (s *stopSignal) Load() bool         { return s.Reason() != stopNone }
+func (s *stopSignal) Reason() stopReason { return stopReason(s.reason.Load()) }
+
+type idleWatch struct {
+	timeout      time.Duration
+	lastActivity atomic.Int64
+}
+
+type activityReader struct {
+	io.Reader
+	watch *idleWatch
+}
+
+func (r activityReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.watch.lastActivity.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// Only the watcher resets the timer. Output can move the idle deadline
+// later, so a wakeup must check the most recent read before terminating.
+func waitForStop(ctx context.Context, done <-chan struct{}, hard time.Time, idle *idleWatch) stopReason {
+	var timer *time.Timer
+	var wake <-chan time.Time
+	for {
+		if ctx.Err() != nil {
+			return stopCanceled
+		}
+		now := time.Now()
+		next, reason := hard, stopHardLimit
+		if idle != nil {
+			deadline := time.Unix(0, idle.lastActivity.Load()).Add(idle.timeout)
+			if next.IsZero() || deadline.Before(next) {
+				next, reason = deadline, stopIdleTimeout
+			}
+		}
+		if !next.IsZero() {
+			if !now.Before(next) {
+				return reason
+			}
+			if timer == nil {
+				timer = time.NewTimer(next.Sub(now))
+				defer timer.Stop()
+				wake = timer.C
+			} else {
+				timer.Reset(next.Sub(now))
+			}
+		}
+		select {
+		case <-done:
+			return stopNone
+		case <-ctx.Done():
+			return stopCanceled
+		case <-wake:
+		}
+	}
+}
+
 // armGroup starts the per-attempt deadline as soon as the executor exists.
 // Stop cancels the timer without killing, and only after the process group
 // is gone. The killed channel closes after the group has been signalled.
 // Closing or redirecting the output pipe must not call stop.
-func (e trackedExecutor) arm(ctx context.Context, pgid int, limit time.Duration, release func()) (stop func(), killed <-chan struct{}, fired *atomic.Bool) {
+func (e trackedExecutor) arm(ctx context.Context, pgid int, limit time.Duration, release func(), idle ...*idleWatch) (stop func(), killed <-chan struct{}, fired *stopSignal) {
 	return armGroupWithIdentity(ctx, pgid, e.identity, limit, release, func(diag string) {
 		recordDeadlineKillRefusal(e.dir, pgid, diag)
-	})
+	}, idle...)
 }
 
-func armGroupWithIdentity(ctx context.Context, pgid int, recorded *processIdentity, limit time.Duration, release func(), onRefused func(string)) (stop func(), killed <-chan struct{}, fired *atomic.Bool) {
-	flag := &atomic.Bool{}
+func armGroupWithIdentity(ctx context.Context, pgid int, recorded *processIdentity, limit time.Duration, release func(), onRefused func(string), watches ...*idleWatch) (stop func(), killed <-chan struct{}, fired *stopSignal) {
+	flag := &stopSignal{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := time.Now()
+	var hard time.Time
+	if limit > 0 {
+		hard = start.Add(limit)
+	}
+	var idle *idleWatch
+	if len(watches) > 0 && watches[0] != nil && watches[0].timeout > 0 {
+		idle = watches[0]
+		idle.lastActivity.Store(start.UnixNano())
+	}
 	noop := func() {}
-	cancellable := ctx != nil && ctx.Done() != nil
-	if pgid <= 1 || (limit <= 0 && !cancellable) {
+	if pgid <= 1 || (hard.IsZero() && idle == nil && ctx.Done() == nil) {
 		return noop, nil, flag
 	}
 	var expected *processIdentity
@@ -192,19 +277,11 @@ func armGroupWithIdentity(ctx context.Context, pgid int, recorded *processIdenti
 	}
 	go func() {
 		defer close(finished)
-		var timer <-chan time.Time
-		if limit > 0 {
-			t := time.NewTimer(limit)
-			defer t.Stop()
-			timer = t.C
-		}
-		select {
-		case <-done:
+		reason := waitForStop(ctx, done, hard, idle)
+		if reason == stopNone {
 			return
-		case <-timer:
-		case <-ctx.Done():
 		}
-		flag.Store(true)
+		flag.reason.Store(int32(reason))
 		// armGroupWithIdentity only governs live executors launched by this
 		// host, never legacy pre-CX-16 attempts on disk. Do not allow bare
 		// PID fallback when start identity could not be captured.

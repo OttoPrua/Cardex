@@ -238,6 +238,14 @@ func run(ctx context.Context, home, attemptID string) error {
 		}
 		spec.GrokApproval = approval
 	}
+	if speed := strings.TrimSpace(attempt.Route.Speed); speed != "" {
+		args, err := runner.ResolveSpeedArgs(channel, speed, cfg.ChannelSpeedArgs)
+		if err != nil {
+			return handoff("speed " + speed + ": " + err.Error())
+		}
+		spec.Speed = speed
+		spec.SpeedArgs = args
+	}
 	attemptDir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
 	scriptPath := filepath.Join(attemptDir, "script.json")
 	if st, err := os.Stat(scriptPath); err == nil && !st.IsDir() {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/host"
@@ -35,6 +36,104 @@ type SimulatedRoute struct {
 	Route  model.Route       `json:"route"`
 	Reason model.RouteReason `json:"reason"`
 	Error  string            `json:"error,omitempty"`
+}
+
+func annotatePinnedSpeed(ctx context.Context, out *RouteSimulation, req route.Request, channels []model.Channel) {
+	if out == nil || out.Path != "pinned" || strings.TrimSpace(req.RequestedSpeed) == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req.Channels = channels
+	if current, held := holdManualSpeedQuota(ctx, req); held {
+		out.Current = current
+		return
+	}
+	rt, reason, err := route.Select(ctx, req)
+	if errors.Is(err, route.ErrPinnedUnavailable) {
+		reason.Filtered = keepPinnedHealth(req, channels, reason.Filtered)
+	}
+	current := &SimulatedRoute{Route: rt, Reason: reason}
+	if err != nil {
+		current.Error = err.Error()
+	}
+	out.Current = current
+}
+
+// holdManualSpeedQuota matches chooseLaunchRoute when a manual model pin's only
+// speed-capable carrier is in quota cooldown. Select skips quota admission for
+// that pin and would return the cooled channel; dispatch instead keeps the pin
+// and refuses with blocked until reset.
+func holdManualSpeedQuota(ctx context.Context, req route.Request) (*SimulatedRoute, bool) {
+	if !hasManualCardPin(req.Card) || strings.TrimSpace(req.Card.ManualModel) == "" {
+		return nil, false
+	}
+	_, _, quotaWait, err := usableModelCarriers(ctx, req.Now, req.Card, req.Objective, req.Channels, req.Quota, req.RequestedSpeed, req.SpeedSupported)
+	if err != nil {
+		return &SimulatedRoute{Error: err.Error()}, true
+	}
+	if !quotaWait {
+		return nil, false
+	}
+	card, obj, narrowed, _, err := releaseUnusablePin(ctx, req.Now, req.Card, req.Objective, req.Channels, req.Quota)
+	if err != nil {
+		return &SimulatedRoute{Error: err.Error()}, true
+	}
+	sel := req
+	sel.Card, sel.Objective, sel.Channels = card, obj, narrowed
+	rt, reason, selErr := route.Select(ctx, sel)
+	if selErr == nil {
+		return &SimulatedRoute{Route: rt, Reason: reason}, true
+	}
+	if !errors.Is(selErr, route.ErrNoCandidate) && !errors.Is(selErr, route.ErrPinnedUnavailable) {
+		return &SimulatedRoute{Reason: reason, Error: selErr.Error()}, true
+	}
+	marked, err := speedQuotaWaitFilters(ctx, req.Card.Model, req.Channels, req.Quota, req.Now, req.RequestedSpeed, req.SpeedSupported)
+	if err != nil {
+		return &SimulatedRoute{Error: err.Error()}, true
+	}
+	for _, item := range marked {
+		if !slices.Contains(reason.Filtered, item) {
+			reason.Filtered = append(reason.Filtered, item)
+		}
+	}
+	return &SimulatedRoute{Reason: reason, Error: route.ErrNoCandidate.Error()}, true
+}
+
+// keepPinnedHealth puts back health refusals Select omits when a fast pin
+// returns ErrPinnedUnavailable. Speed filters replace that reason and would
+// otherwise drop the unhealthy carrier.
+func keepPinnedHealth(req route.Request, channels []model.Channel, filtered []model.FilteredCandidate) []model.FilteredCandidate {
+	channelID, modelName := route.EffectivePin(req)
+	if channelID == "" && modelName == "" {
+		return filtered
+	}
+	for _, ch := range channels {
+		if channelID != "" && ch.ID != channelID {
+			continue
+		}
+		if channelID == "" && modelName != "" && !channelOffers(ch, modelName) {
+			continue
+		}
+		names := []string{modelName}
+		if modelName == "" {
+			names = ch.Models
+			if len(names) == 0 {
+				names = []string{""}
+			}
+		}
+		for _, name := range names {
+			if !ch.HealthBlocksModel(name) {
+				continue
+			}
+			item := model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: route.ReasonHealth}
+			if !slices.Contains(filtered, item) {
+				filtered = append(filtered, item)
+			}
+		}
+	}
+	return filtered
 }
 
 func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy string) (RouteSimulation, error) {
@@ -92,6 +191,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
+	req = loop.BindSpeed(req, homeCfg.ChannelSpeedArgs)
 	if heldChannel == "" && heldModel == "" {
 		if held && req.Card.Tier.Rank() < heldFloor.Rank() {
 			req.Card.Tier = heldFloor
@@ -193,6 +293,19 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			addRefusal(pinCh, pinModel, pinCh == "" && pinModel != "", true)
 		}
 	}
+	req.SubscriptionPolicy = poolPolicy
+	if out.Path == "pinned" && strings.TrimSpace(req.RequestedSpeed) != "" {
+		// Pinned simulation must see the same quota view and billing policy as dispatch.
+		// Selecting before they are set reports unknown_quota while launch can still admit the channel.
+		quotas, err := r.quotaView(ctx, db, channels)
+		if err != nil {
+			return out, err
+		}
+		req.Quota = quotas
+		req.UnknownQuota = homeCfg.UnknownQuota
+		req.ChannelBilling = homeCfg.ChannelBilling
+	}
+	annotatePinnedSpeed(ctx, &out, req, channels)
 	if out.Path != "automatic" {
 		return out, nil
 	}
@@ -214,7 +327,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		return out, err
 	}
 	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{
-		Profile: req.Profile, AvoidChannels: req.AvoidChannels,
+		Profile: req.Profile, AvoidChannels: req.AvoidChannels, ChannelSpeedArgs: homeCfg.ChannelSpeedArgs,
 		Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse,
 		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
 	}, card, now))

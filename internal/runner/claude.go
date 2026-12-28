@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -46,12 +48,25 @@ func (Claude) Build(spec LaunchSpec) ([]string, []string, error) {
 	args := []string{"claude", "-p", "--output-format", "json", "--dangerously-skip-permissions"}
 	modelName := spec.Model
 	var env []string
+	script := bytes.TrimSpace(spec.Script)
+	// Compatible engines never gain speed flags, including a configured override.
+	if len(script) > 0 && IsCompatibleEngine(spec.Script) {
+		if strings.TrimSpace(spec.Speed) != "" {
+			return nil, nil, fmt.Errorf("compatible engine does not support speed %q", strings.TrimSpace(spec.Speed))
+		}
+		return buildCompatibleClaude(spec)
+	}
+	var builtin []string
+	if len(script) == 0 {
+		builtin = []string{"--settings", `{"fastMode":true}`}
+	}
+	extra, err := launchSpeedArgs(spec, builtin)
+	if err != nil {
+		return nil, nil, err
+	}
 	// An empty script means no profile was selected. A selected document that
 	// is not usable must not fall through to the default channel.
-	if len(bytes.TrimSpace(spec.Script)) > 0 {
-		if IsCompatibleEngine(spec.Script) {
-			return buildCompatibleClaude(spec)
-		}
+	if len(script) > 0 {
 		profile, ok := ParseEngineProfile(spec.Script)
 		if !ok {
 			return nil, nil, legacyClaudeBuildError{legacyProfileInvalid, errors.New("engines profile is not usable")}
@@ -72,5 +87,5 @@ func (Claude) Build(spec LaunchSpec) ([]string, []string, error) {
 	if modelName != "" {
 		args = append(args, "--model", modelName)
 	}
-	return args, env, nil
+	return append(args, extra...), env, nil
 }

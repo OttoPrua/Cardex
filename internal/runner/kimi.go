@@ -56,6 +56,10 @@ func (k Kimi) Build(spec LaunchSpec) ([]string, []string, error) {
 		"--prompt", body,
 		"--output-format", "stream-json",
 	}
+	args, err = applyLaunchSpeed(args, spec, nil, false)
+	if err != nil {
+		return nil, nil, err
+	}
 	return args, env, nil
 }
 

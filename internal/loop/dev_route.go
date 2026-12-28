@@ -154,6 +154,7 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		Objective: obj, Channels: withoutChannel(channels, omit), Positioning: rows, InUse: inUse,
 		Quota: led, AvoidChannels: excluded, SubscriptionPolicy: policy,
 		UnknownQuota: cfg.UnknownQuota, ChannelBilling: cfg.ChannelBilling,
+		ChannelSpeedArgs: cfg.ChannelSpeedArgs,
 	}, probe, now)
 	if card.Kind == model.KindReview {
 		home := rankingDir(ctx)

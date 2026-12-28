@@ -119,7 +119,7 @@ func verifyAttempt(home string, card model.Card, a model.Attempt) verifyView {
 		headMatches = cleanReviewHead(home, card, a, sum)
 	}
 	if sum.AttemptID != a.ID || sum.BaseCommit != a.BaseCommit || !headMatches ||
-		sum.Channel != a.Route.Channel || sum.Model != a.Route.Model {
+		sum.Channel != a.Route.Channel || sum.Model != a.Route.Model || sum.Speed != a.Route.Speed {
 		return fail("failed", "summary does not match the newest attempt")
 	}
 	if !sum.Match {

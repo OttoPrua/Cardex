@@ -53,7 +53,7 @@ func (w *WorkflowConfig) validate(filename string) error {
 		return fmt.Errorf("profile is required")
 	}
 	if invalid := w.Profile.normalize(); len(invalid) > 0 {
-		return fmt.Errorf("invalid profile.kinds.%s: expected known kind and nonempty channel and model", invalid[0])
+		return fmt.Errorf("invalid profile.kinds.%s: expected known kind, nonempty channel and model, and speed fast or empty", invalid[0])
 	}
 	if d := w.ObjectiveDefaults; d != nil {
 		if d.Mode != "" && !model.ObjectiveMode(d.Mode).Valid() {

@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -15,6 +16,12 @@ func selectStrictComparison(ctx context.Context, req Request, tier model.Tier, n
 	reason := emptyReason()
 	card := req.Card
 	if !card.ValidStrictComparison() {
+		return model.Route{}, reason, ErrStrictComparisonUnavailable
+	}
+	if strings.TrimSpace(req.RequestedSpeed) != "" {
+		reason.Filtered = append(reason.Filtered, model.FilteredCandidate{
+			Channel: card.Channel, Model: card.Model, Reason: ReasonSpeedUnsupported,
+		})
 		return model.Route{}, reason, ErrStrictComparisonUnavailable
 	}
 	for _, ch := range req.Channels {

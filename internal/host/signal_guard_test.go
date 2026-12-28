@@ -1,6 +1,8 @@
 package host
 
 import (
+	"go/scanner"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,7 +79,9 @@ func TestSignalGuard(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		for i, line := range strings.Split(string(body), "\n") {
+		// String literals are data. A raw string that writes a child
+		// module is not a call in this binary, so it is not a hit.
+		for i, line := range strings.Split(codeWithoutStrings(string(body)), "\n") {
 			if lineHitsSignal(line, needles) {
 				hits++
 				t.Errorf("offending file:line %s:%d", rel, i+1)
@@ -126,6 +130,48 @@ func moduleRoot(t *testing.T) string {
 		}
 		dir = parent
 	}
+}
+
+// codeWithoutStrings blanks string-literal contents and keeps every newline,
+// so a later line scan still reports the original line number.
+func codeWithoutStrings(src string) string {
+	fset := token.NewFileSet()
+	file := fset.AddFile("scan.go", fset.Base(), len(src))
+	var s scanner.Scanner
+	s.Init(file, []byte(src), func(token.Position, string) {}, scanner.ScanComments)
+	buf := []byte(src)
+	type tokSpan struct {
+		pos token.Pos
+		tok token.Token
+	}
+	var prev tokSpan
+	seen := false
+	blank := func(start, end int) {
+		if start < 0 || start > len(buf) {
+			return
+		}
+		if end > len(buf) {
+			end = len(buf)
+		}
+		for i := start; i < end; i++ {
+			if buf[i] != '\n' {
+				buf[i] = ' '
+			}
+		}
+	}
+	for {
+		pos, tok, _ := s.Scan()
+		if seen && prev.tok == token.STRING {
+			// Next-token offset is the real end. len(lit) drops raw-string CRs.
+			blank(file.Offset(prev.pos), file.Offset(pos))
+		}
+		if tok == token.EOF {
+			break
+		}
+		prev = tokSpan{pos: pos, tok: tok}
+		seen = true
+	}
+	return string(buf)
 }
 
 func lineHitsSignal(line string, needles []string) bool {

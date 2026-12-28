@@ -436,7 +436,7 @@ func TestWorkflowRepoPresets(t *testing.T) {
 		}
 		names[w.Name] = true
 	}
-	for _, name := range []string{"burst-dev-audit", "design-review-dual-model", "batch-sprint"} {
+	for _, name := range []string{"burst-dev-audit", "design-review-dual-model", "batch-sprint", "codex-fast-burst"} {
 		if !names[name] {
 			t.Errorf("missing %s", name)
 		}

@@ -24,6 +24,9 @@ import (
 // Question step returns an error after CreateObjective, inside the same WithTx.
 var objectiveQuestionWrite func(ctx context.Context, db *store.Store, q *model.Question) error
 
+var errSpeedOnStrict = errors.New("--strict-comparison cannot be combined with --speed")
+var errSingleShotSpeed = errors.New("single-shot spikes cannot use --speed")
+
 func cmdProject(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
 	if groupHelp(stdout, args, projectGroupUsage) {
 		return 0
@@ -640,6 +643,7 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 	singleShotDuration := fs.Duration("single-shot-duration", 0, "wall-clock limit for one standalone manual spike with no retry or fallback")
 	compareChannel := fs.String("channel", "", "explicit channel pin for this card")
 	compareModel := fs.String("model", "", "explicit model pin for this card")
+	speedFlag := fs.String("speed", "", "dispatch speed: fast")
 	status := fs.String("status", string(model.CardReady), "status")
 	originFlag := fs.String("origin", "", "origin session kind:id; a present flag wins over CARDEX_ORIGIN")
 	if code, ok := parseSet(fs, args); !ok {
@@ -650,6 +654,19 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 	}
 	_ = originFlag
 	origin := resolvedOrigin(args)
+	if flagSeen(fs, "speed") && *strict {
+		fmt.Fprintln(stderr, "--strict-comparison cannot be combined with --speed")
+		return 2
+	}
+	speedVal := ""
+	if flagSeen(fs, "speed") {
+		normalized, err := model.NormalizeSpeed(*speedFlag)
+		if err != nil || normalized == "" {
+			fmt.Fprintln(stderr, "--speed requires fast")
+			return 2
+		}
+		speedVal = normalized
+	}
 	if *objective == "" {
 		fmt.Fprintln(stderr, "--objective is required")
 		return 2
@@ -665,6 +682,10 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 	}
 	if singleShot && (strings.TrimSpace(*compareChannel) == "" || strings.TrimSpace(*compareModel) == "") {
 		fmt.Fprintln(stderr, "--single-shot-duration requires --channel and --model")
+		return 2
+	}
+	if singleShot && speedVal != "" {
+		fmt.Fprintln(stderr, "--single-shot-duration cannot be combined with --speed")
 		return 2
 	}
 	if *strict {
@@ -751,6 +772,12 @@ func cardAdd(home string, asJSON bool, args []string, stdout, stderr io.Writer) 
 		if err != nil {
 			return err
 		}
+		if speedVal != "" {
+			if err := db.SetCardSpeed(ctx, c.ID, speedVal); err != nil {
+				return err
+			}
+			c.Speed = speedVal
+		}
 		return saveCardOrigin(ctx, db, c.ID, origin)
 	}); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -807,7 +834,7 @@ func cardUpdateAllowed(status model.CardStatus) bool {
 }
 
 func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("card update", "change channel, model, acceptance, tier, title, or body on a stored card that is not in flight", "<id> --channel --model --clear-pin --acceptance --clear-acceptance --tier --title --body --json", stdout, stderr)
+	fs := newFlagSet("card update", "change channel, model, acceptance, tier, title, body, or speed on a stored card that is not in flight", "<id> --channel --model --clear-pin --acceptance --clear-acceptance --tier --title --body --speed --json", stdout, stderr)
 	channel := fs.String("channel", "", "explicit channel pin for this card")
 	modelName := fs.String("model", "", "explicit model pin for this card")
 	clearPin := fs.Bool("clear-pin", false, "clear the card channel and model and restore automatic routing")
@@ -817,6 +844,7 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 	tier := fs.String("tier", "", "tier T1, T2, or T3")
 	title := fs.String("title", "", "title")
 	body := fs.String("body", "", "body")
+	speedFlag := fs.String("speed", "", "dispatch speed: fast or clear")
 	if code, ok := parseSet(fs, hoistFlags(fs, args)); !ok {
 		return code
 	}
@@ -843,8 +871,24 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 			return 2
 		}
 	}
-	if !pinChange && !acceptanceChange && !flagSeen(fs, "tier") && !flagSeen(fs, "title") && !flagSeen(fs, "body") {
-		fmt.Fprintln(stderr, "card update requires at least one of --channel, --model, --clear-pin, --acceptance, --clear-acceptance, --tier, --title, or --body")
+	var speedValue *string
+	if flagSeen(fs, "speed") {
+		raw := strings.TrimSpace(*speedFlag)
+		switch {
+		case strings.EqualFold(raw, "clear"):
+			cleared := ""
+			speedValue = &cleared
+		default:
+			normalized, err := model.NormalizeSpeed(raw)
+			if err != nil || normalized == "" {
+				fmt.Fprintln(stderr, "--speed requires fast or clear")
+				return 2
+			}
+			speedValue = &normalized
+		}
+	}
+	if !pinChange && !acceptanceChange && !flagSeen(fs, "tier") && !flagSeen(fs, "title") && !flagSeen(fs, "body") && speedValue == nil {
+		fmt.Fprintln(stderr, "card update requires at least one of --channel, --model, --clear-pin, --acceptance, --clear-acceptance, --tier, --title, --body, or --speed")
 		return 2
 	}
 	var tierVal model.Tier
@@ -871,6 +915,18 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 		}
 		if !cardUpdateAllowed(c.Status) {
 			return fmt.Errorf("card %s is %s; card update is allowed only for ready, waiting, paused, needs_input, or failed cards", c.ID, c.Status)
+		}
+		if speedValue != nil && c.StrictComparison() {
+			return errSpeedOnStrict
+		}
+		if speedValue != nil {
+			shot, err := db.SingleShot(ctx, c.ID)
+			if err != nil {
+				return err
+			}
+			if shot.Enabled() {
+				return errSingleShotSpeed
+			}
 		}
 		changed := map[string]any{}
 		if *clearPin {
@@ -920,6 +976,13 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 				return err
 			}
 		}
+		if speedValue != nil {
+			if err := db.SetCardSpeed(ctx, c.ID, *speedValue); err != nil {
+				return err
+			}
+			c.Speed = *speedValue
+			changed["speed"] = *speedValue
+		}
 		raw, err := json.Marshal(changed)
 		if err != nil {
 			return err
@@ -936,6 +999,10 @@ func cardUpdate(home string, asJSON bool, args []string, stdout, stderr io.Write
 		return err
 	})
 	if err != nil {
+		if errors.Is(err, errSpeedOnStrict) || errors.Is(err, errSingleShotSpeed) {
+			fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
@@ -1169,6 +1236,9 @@ func cardShow(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 		return 1
 	}
 	line := c.ID + "\t" + c.Title
+	if c.Speed != "" {
+		line += "\tspeed=" + c.Speed
+	}
 	if view.Origin != "" {
 		line += "\t" + view.Origin
 	}

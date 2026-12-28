@@ -87,6 +87,10 @@ func (k Kimi) buildGoal(spec LaunchSpec) ([]string, []string, error) {
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
 	}
+	args, err := applyLaunchSpeed(args, spec, nil, false)
+	if err != nil {
+		return nil, nil, err
+	}
 	return args, env, nil
 }
 

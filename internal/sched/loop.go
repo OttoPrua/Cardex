@@ -104,8 +104,10 @@ type Runner struct {
 	// quotaResetCache memoizes parsed output.log reset timestamps by attempt ID.
 	quotaResetCache map[string]cachedQuotaReset
 	// boundDB is the shared store owned by Serve. Runner never closes it.
-	boundDB *store.Store
-	async   *asyncChecks
+	boundDB  *store.Store
+	mergeMu  sync.Mutex
+	mergeSvc *merge.Service
+	async    *asyncChecks
 	// heartbeatEvery is the wall-clock interval for heartbeats emitted while
 	// Tick is still running. Zero uses serveHeartbeat. Tests set a short value.
 	heartbeatEvery time.Duration
@@ -129,6 +131,27 @@ func (r *Runner) bindStore(db *store.Store) {
 		return
 	}
 	r.boundDB = db
+	r.mergeMu.Lock()
+	if db != nil {
+		r.mergeSvc = merge.New(db)
+	} else {
+		r.mergeSvc = nil
+	}
+	r.mergeMu.Unlock()
+}
+
+// mergeService returns the persistent merge.Service bound to r.boundDB when
+// db is that shared store, or a per-call service for ephemeral stores.
+func (r *Runner) mergeService(db *store.Store) *merge.Service {
+	if r == nil || db == nil || r.boundDB != db {
+		return merge.New(db)
+	}
+	r.mergeMu.Lock()
+	defer r.mergeMu.Unlock()
+	if r.mergeSvc == nil || r.mergeSvc.DB != db {
+		r.mergeSvc = merge.New(db)
+	}
+	return r.mergeSvc
 }
 
 // acquireStore returns the bound store (owned=false) when present, or opens a
@@ -1968,11 +1991,50 @@ func (r *Runner) advance(ctx context.Context, db *store.Store) error {
 	return first
 }
 
+func mergeJobObsolete(ctx context.Context, db *store.Store, job mergeJobMeta) (bool, error) {
+	if job.objID == "" {
+		return false, nil
+	}
+	obj, err := db.GetObjective(ctx, job.objID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
+		}
+		return false, err
+	}
+	return obj.Status == model.ObjectiveCanceled, nil
+}
+
+func mergeObjectiveLockKey(ctx context.Context, db *store.Store, obj model.Objective) string {
+	if proj, err := db.GetProject(ctx, obj.Project); err == nil && strings.TrimSpace(proj.RepoPath) != "" {
+		return merge.MergeLockKey(proj.RepoPath, obj.IntegrationBranch)
+	}
+	return merge.MergeLockKey("obj:"+obj.ID, obj.IntegrationBranch)
+}
+
 func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
-	q := merge.New(db)
+	q := r.mergeService(db)
 	var first error
-	if err := q.ReconcilePending(ctx); err != nil {
-		if err := r.keepStep(ctx, db, "merge_reconcile", "store", "", err, &first); err != nil {
+	if r.async != nil {
+		for _, job := range r.async.SnapshotMergeJobs() {
+			obsolete, err := mergeJobObsolete(ctx, db, job)
+			if obsolete {
+				r.async.Cancel(job.lockKey)
+			} else if err != nil {
+				if err := r.keepStep(ctx, db, "merge", "objective", job.objID, err, &first); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	var reconcileErr error
+	if r.async != nil {
+		reconcileErr = q.ReconcilePendingSkipping(ctx, r.async.InFlightMerge)
+	} else {
+		reconcileErr = q.ReconcilePending(ctx)
+	}
+	if reconcileErr != nil {
+		if err := r.keepStep(ctx, db, "merge_reconcile", "store", "", reconcileErr, &first); err != nil {
 			return err
 		}
 	}
@@ -1981,19 +2043,67 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 		return err
 	}
 	for _, obj := range objs {
-		if err := q.Step(ctx, obj.ID); err != nil {
+		if r.async == nil {
+			if err := q.Step(ctx, obj.ID); err != nil {
+				if err := r.keepStep(ctx, db, "merge", "objective", obj.ID, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if obj.Mode == model.ModeManual && obj.Status == model.ObjectiveActive && obj.Review == string(model.ReviewBatch) {
+				if err := loop.MaybeReviewBatch(ctx, db, obj.ID); err != nil {
+					if err := r.keepStep(ctx, db, "batch_review", "objective", obj.ID, err, &first); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		lockKey := mergeObjectiveLockKey(ctx, db, obj)
+		if r.async.InFlightMerge(lockKey) {
+			continue
+		}
+		pending, err := q.HasPendingWork(ctx, obj.ID)
+		if err != nil {
 			if err := r.keepStep(ctx, db, "merge", "objective", obj.ID, err, &first); err != nil {
 				return err
 			}
 			continue
 		}
-		if obj.Mode == model.ModeManual && obj.Status == model.ObjectiveActive && obj.Review == string(model.ReviewBatch) {
-			if err := loop.MaybeReviewBatch(ctx, db, obj.ID); err != nil {
-				if err := r.keepStep(ctx, db, "batch_review", "objective", obj.ID, err, &first); err != nil {
-					return err
+		if !pending {
+			if obj.Mode == model.ModeManual && obj.Status == model.ObjectiveActive && obj.Review == string(model.ReviewBatch) {
+				if err := loop.MaybeReviewBatch(ctx, db, obj.ID); err != nil {
+					if err := r.keepStep(ctx, db, "batch_review", "objective", obj.ID, err, &first); err != nil {
+						return err
+					}
 				}
 			}
+			continue
 		}
+		objCopy := obj
+		r.async.SubmitMerge(lockKey, objCopy.ID, func(jobCtx context.Context) {
+			jobDB, owned, err := r.acquireStore()
+			if err != nil {
+				r.noteTickError(jobCtx, nil, "merge", "objective", objCopy.ID, err)
+				return
+			}
+			if owned {
+				defer jobDB.Close()
+			}
+			jobSvc := r.mergeService(jobDB)
+			if err := jobSvc.Step(jobCtx, objCopy.ID); err != nil {
+				r.noteTickError(jobCtx, jobDB, "merge", "objective", objCopy.ID, err)
+				return
+			}
+			if jobCtx.Err() != nil {
+				return
+			}
+			if objCopy.Mode == model.ModeManual && objCopy.Status == model.ObjectiveActive && objCopy.Review == string(model.ReviewBatch) {
+				if err := loop.MaybeReviewBatch(jobCtx, jobDB, objCopy.ID); err != nil {
+					r.noteTickError(jobCtx, jobDB, "batch_review", "objective", objCopy.ID, err)
+				}
+			}
+		})
 	}
 	return first
 }

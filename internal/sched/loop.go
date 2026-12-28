@@ -2353,7 +2353,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 					return "", err
 				}
 				pinned = !balanceInternalPoolPin(card, events)
-				if card.Kind == model.KindSpike && card.Model == "" &&
+				if card.Kind == model.KindSpike && card.Model == "" && !hasManualCardPin(card) &&
 					(card.Channel != "" || obj.Channel != "" && obj.Model == "") {
 					pinned = false
 				}

@@ -326,3 +326,27 @@ func TestPoolProbeWindowGroup(t *testing.T) {
 		t.Fatal("probe bypassed unrelated hold")
 	}
 }
+
+func TestPoolProbeWindowRearm(t *testing.T) {
+	home, pool := t.TempDir(), ExhaustionPool{Key: "window"}
+	at := time.Now().UTC().Truncate(time.Second)
+	now := at.Add(ExhaustionRecheckCooldown)
+	records := map[string]exhaustionObservation{
+		"window:weekly": {Scope: "*", At: at, Empty: true, RetryAfter: now},
+		"runtime:*":     {Scope: "*", At: at},
+	}
+	if err := writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := ClaimPoolProbe(home, pool, "any", "probe", now); err != nil || !ok {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	if err := ObserveAttemptExhaustion(home, pool, "probe", at, time.Time{}, now); err != nil {
+		t.Fatal(err)
+	}
+	records, err := readPool(home, pool)
+	o := records["runtime:*"]
+	if err != nil || !o.Empty || !o.RetryAfter.Equal(now.Add(ExhaustionRecheckCooldown)) || records["window:weekly"].Probe != "" || !records["window:weekly"].Lease.IsZero() {
+		t.Fatalf("window rearm %+v %v", records, err)
+	}
+}

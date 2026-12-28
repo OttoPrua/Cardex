@@ -154,7 +154,7 @@ func adoptedPoolPin(ctx context.Context, db *store.Store, a model.Attempt, ch mo
 			return false, nil
 		}
 	}
-	if requireChannel && (channel != ch.ID || card.Kind == model.KindSpike && name == "") {
+	if requireChannel && !hasManualCardPin(card) && (channel != ch.ID || card.Kind == model.KindSpike && name == "") {
 		return false, nil
 	}
 	if name == "" {

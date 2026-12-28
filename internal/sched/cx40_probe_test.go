@@ -14,7 +14,7 @@ import (
 )
 
 func TestCX40PoolProbeDispatch(t *testing.T) {
-	for _, outcome := range []string{"pass", "cancel", "prompt", "quota", "failure", "pin", "resume-failure", "takeover", "terminal"} {
+	for _, outcome := range []string{"pass", "cancel", "prompt", "quota", "failure", "pin", "manual-model", "manual-spike", "resume-failure", "takeover", "terminal"} {
 		t.Run(outcome, func(t *testing.T) {
 			r, db, objID, now := subscriptionDispatch(t)
 			ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
@@ -98,21 +98,36 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 					t.Fatalf("lost live attempt: %+v", a)
 				}
 				return
-			case "pin":
-				selected := true
-				candidate := model.Attempt{ID: "pinned", Card: second.ID, Route: a.Route, RouteReason: model.RouteReason{PinSelected: &selected}}
-				for _, pin := range []model.Card{
-					{Kind: model.KindDev, Model: a.Route.Model},
-					{Kind: model.KindSpike, Channel: ch.ID},
-				} {
-					second.Kind, second.Channel, second.Model = pin.Kind, pin.Channel, pin.Model
-					check(db.UpdateCard(ctx, &second))
-					if ok, err := r.claimPoolRecheck(ctx, db, candidate); err != nil || ok {
-						t.Fatalf("unexpected exemption for %+v: %v %v", pin, ok, err)
+			case "pin", "manual-model", "manual-spike":
+				switch outcome {
+				case "manual-model":
+					second.Kind, second.Channel = model.KindDev, ""
+					second.Model, second.ManualModel = a.Route.Model, a.Route.Model
+				case "manual-spike":
+					second.Kind, second.Channel, second.ManualChannel = model.KindSpike, ch.ID, ch.ID
+				case "pin":
+					selected := true
+					candidate := model.Attempt{ID: "pinned", Card: second.ID, Route: a.Route, RouteReason: model.RouteReason{PinSelected: &selected}}
+					for _, pin := range []model.Card{
+						{Kind: model.KindDev, Model: a.Route.Model},
+						{Kind: model.KindSpike, Channel: ch.ID},
+					} {
+						other := second
+						other.Kind, other.Channel, other.Model = pin.Kind, pin.Channel, pin.Model
+						check(db.UpdateCard(ctx, &other))
+						if err := r.preparedPoolRefusal(ctx, db, other, ch, candidate); err == nil {
+							t.Fatalf("prepared non-manual pin allowed: %+v", pin)
+						}
+						if ok, err := r.claimPoolRecheck(ctx, db, candidate); err != nil || ok {
+							t.Fatalf("unexpected exemption for %+v: %v %v", pin, ok, err)
+						}
 					}
+					second.Channel = ch.ID
 				}
-				second.Kind, second.Channel = model.KindDev, ch.ID
 				check(db.UpdateCard(ctx, &second))
+				if outcome != "pin" {
+					check(db.SetManualPin(ctx, &second))
+				}
 				launch(second, ch.ID)
 				rows, err := db.ListAttempts(ctx, second.ID)
 				check(err)
@@ -136,9 +151,10 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 						return 0, errors.New("host failed")
 					}
 				}
+				check(r.preparedPoolRefusal(ctx, db, card, ch, a))
 				got, err := r.resumeAttempt(ctx, db, card, obj, &a)
 				check(err)
-				if outcome == "pin" {
+				if outcome != "resume-failure" {
 					if got != ch.ID || !quota.OwnsPoolProbe(r.Home, pool, attempts[0].ID, *now) {
 						t.Fatal("pin refused or displaced probe")
 					}

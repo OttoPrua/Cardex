@@ -302,7 +302,19 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 		observation.RetryAfter = at.Add(ExhaustionRecheckCooldown)
 	}
 	id := "runtime:" + scope
-	if prev := records[id]; attempt != "" && prev.Probe == attempt && !at.IsZero() {
+	// A window probe can report pool-wide exhaustion. Release its leases
+	// in the same write that re-arms the runtime hold.
+	returningProbe := false
+	if attempt != "" && !at.IsZero() {
+		for key, record := range records {
+			if record.Probe == attempt {
+				returningProbe = true
+				record.Probe, record.Lease = "", time.Time{}
+				records[key] = record
+			}
+		}
+	}
+	if prev := records[id]; returningProbe {
 		if prev.At.After(at) {
 			observation.At = prev.At
 		}

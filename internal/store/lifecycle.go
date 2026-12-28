@@ -193,10 +193,13 @@ func (s *Store) queueCardNote(ctx context.Context, note cardNote) {
 const effectiveEvents = `CASE o.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' WHEN 'off' THEN 'off'
     ELSE CASE p.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' ELSE 'off' END END`
 
+// Legacy card questions have an empty scope kind (see FindPendingCardQuestion).
+const lifecycleQuestion = `q.answer='' AND q.scope_kind IN ('card','')`
+
 // The wait ID may be stale or absent. Only a pending question for this
 // exact card and objective owns the wake.
 func (s *Store) hasLifecycleQuestion(ctx context.Context, card model.Card) (bool, error) {
-	const match = `SELECT 1 FROM questions WHERE answer='' AND objective_id=? AND scope=? AND scope_kind='card'`
+	const match = `SELECT 1 FROM questions q WHERE ` + lifecycleQuestion + ` AND q.objective_id=? AND q.scope=?`
 	var pending bool
 	if card.WaitQuestionID != "" {
 		err := s.q(ctx).QueryRowContext(ctx, `SELECT EXISTS(`+match+` AND id=?)`, card.Objective, card.ID, card.WaitQuestionID).Scan(&pending)
@@ -432,7 +435,7 @@ const lifecycleCanDeliver = `CASE ` + effectiveEvents + `
     WHEN 'blockers' THEN CASE
         WHEN json_extract(l.payload,'$.status') IN ('blocked','decision_required') THEN 1
         WHEN json_extract(l.payload,'$.status') IN ('needs_input','rework_limit','failed') THEN
-            NOT EXISTS (SELECT 1 FROM questions q WHERE q.answer='' AND q.scope_kind='card'
+            NOT EXISTS (SELECT 1 FROM questions q WHERE ` + lifecycleQuestion + `
                 AND q.objective_id=l.objective_id AND q.scope=json_extract(l.payload,'$.card_id'))
         ELSE 0 END END`
 

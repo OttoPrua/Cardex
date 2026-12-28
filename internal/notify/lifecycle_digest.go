@@ -64,9 +64,21 @@ func flushLifecycleDigests(ctx context.Context, db *store.Store, objective strin
 func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string, now time.Time) (work lifecycleDigestWork, err error) {
 	err = db.WithTopLevelWriteTx(ctx, func(tx context.Context) error {
 		sources, err := db.LifecycleDigestSources(tx, objective)
-		// Policy may have changed since the read-only pending check.
-		if err != nil || !slices.ContainsFunc(sources, func(s store.LifecycleDigestSource) bool { return s.Enabled }) {
+		if err != nil {
 			return err
+		}
+		// Recheck policy in the claim transaction, even if no wake remains.
+		enabled := false
+		for _, source := range sources {
+			if source.Suppressed {
+				if err := db.FinishLifecycleDigestSource(tx, source.ID); err != nil {
+					return err
+				}
+			}
+			enabled = enabled || source.Enabled
+		}
+		if !enabled {
+			return nil
 		}
 		doc, _, err := readConfigDoc(db.Home())
 		if err != nil {

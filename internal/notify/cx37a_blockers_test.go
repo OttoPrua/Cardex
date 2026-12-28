@@ -16,6 +16,7 @@ func TestCX37VerifiedQuestion(t *testing.T) {
 		extra, suppress                bool
 	}{
 		{"bound", "q", "", "card", model.CardNeedsInput, false, true},
+		{"legacy-bound", "q", "", "", model.CardNeedsInput, false, true},
 		{"no-channel", "", "", "card", model.CardNeedsInput, false, true},
 		{"failed", "q", "", "card", model.CardFailed, false, true},
 		{"rejected", "q", "reject", "card", model.CardNeedsInput, false, false},
@@ -151,5 +152,62 @@ func TestCX37SwitchQueuedNoise(t *testing.T) {
 		if row.Done == 0 || row.Attempts != 0 {
 			t.Fatalf("not suppressed: %+v", row)
 		}
+	}
+}
+
+func TestCX37QueuedQuestion(t *testing.T) {
+	for _, mode := range []string{"ordinary", "digest"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db := openLifeDB(t, t.TempDir())
+			seedLife(t, db, "", "on")
+			calls := collectLifecycleDigest(t)
+			hook := store.PublishCardNote
+			store.PublishCardNote = nil
+			t.Cleanup(func() { store.PublishCardNote = hook })
+			kind := ""
+			if mode == "digest" {
+				kind = "card"
+				if err := db.SetLifecycleDigest(ctx, "o1", "30m"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := lifeDigestCard(t, db, "queued", model.CardFailed, "broken", model.ErrorNone)
+			rows, err := db.ListLifecycle(ctx)
+			if err != nil || len(rows) != 1 || rows[0].Done != 0 || (mustLifecyclePayload(t, rows[0].Payload).Digest != nil) != (mode == "digest") {
+				t.Fatalf("queued=%v err=%v", rows, err)
+			}
+			q := model.Question{ID: "q", Scope: c.ID, ScopeKind: kind, Objective: c.Objective, Kind: model.QuestionCustom, Text: "review"}
+			if err := db.CreateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			c.WaitQuestionID = q.ID
+			if err := db.UpdateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			setEvents(t, db, "on", "blockers")
+			now := time.Now().Add(time.Hour)
+			if err := flushLifecycle(ctx, db, now); err != nil || len(*calls) != 0 {
+				t.Fatalf("pending question calls=%v err=%v", *calls, err)
+			}
+			rows, err = db.ListLifecycle(ctx)
+			if err != nil || len(rows) != 1 || rows[0].Done == 0 || rows[0].Attempts != 0 {
+				t.Fatalf("expected retirement without delivery, rows=%v err=%v", rows, err)
+			}
+			q.Answer = "retry"
+			if err := db.UpdateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			c.Status, c.WaitReason, c.WaitQuestionID = model.CardReady, "", ""
+			if err := db.UpdateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			if err := flushLifecycle(ctx, db, now.Add(time.Hour)); err != nil || len(*calls) != 0 {
+				t.Fatalf("after recovery calls=%v err=%v", *calls, err)
+			}
+			if pending, err := db.HasPendingLifecycleDigest(ctx, "o1"); err != nil || pending {
+				t.Fatalf("pending=%v err=%v", pending, err)
+			}
+		})
 	}
 }

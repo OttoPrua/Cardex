@@ -2523,3 +2523,190 @@ func TestCX36CanceledMissingWorktreeWritesUnavailableSummary(t *testing.T) {
 		})
 	}
 }
+
+func TestCX36ConcurrentCloseKeepsHarvestedEvidence(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+	_, objID := seedRepo(t, db, repo, "true")
+	card := model.Card{
+		ID: "c-raced", Objective: objID, Kind: model.KindDev, Title: "raced",
+		Tier: model.TierT2, Status: model.CardCanceled,
+	}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	exitCode := 0
+	now := time.Now().UTC().Add(-time.Minute)
+	head := rev(t, repo, "HEAD")
+	attempt := model.Attempt{
+		ID: "a-raced", Card: card.ID, Index: 0, Worktree: repo,
+		BaseCommit: head, HeadCommit: head,
+		Exit: &exitCode, StartedAt: now, EndedAt: now.Add(time.Second),
+	}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	dir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
+	kept := []byte("{\"kept\":true}\n")
+	summaryBody, err := json.Marshal(harvest.Summary{
+		AttemptID:  attempt.ID,
+		Runner:     "kept",
+		BaseCommit: head,
+		HeadCommit: head,
+		Files:      []harvest.FileChange{{Path: "kept.go", Added: 3}},
+		Acceptance: []harvest.AcceptanceResult{{Command: "kept-harvest", Exit: 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaryBody = append(summaryBody, '\n')
+
+	r := New(home)
+	r.bindStore(db)
+	r.beforeCloseCanceled = func() {
+		fresh, err := db.GetAttempt(ctx, attempt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh.Outcome = model.OutcomePassed
+		if err := db.UpdateAttempt(ctx, &fresh); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "summary.json"), summaryBody, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{harvest.StageEvidenceName, harvest.ShortEvidenceName} {
+			if err := os.WriteFile(filepath.Join(dir, name), kept, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.RemoveAll(repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+	if err != nil || gotAtt.Outcome != model.OutcomePassed {
+		t.Fatalf("attempt = %+v %v", gotAtt, err)
+	}
+	for _, name := range []string{harvest.StageEvidenceName, harvest.ShortEvidenceName} {
+		body, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if string(body) != string(kept) {
+			t.Fatalf("%s = %q", name, body)
+		}
+	}
+	sum, err := harvest.LoadSummary(harvest.SummaryPath(home, attempt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.AttemptID != attempt.ID || sum.Runner != "kept" || sum.HeadCommit != head ||
+		len(sum.Files) != 1 || sum.Files[0].Path != "kept.go" ||
+		len(sum.Acceptance) != 1 || sum.Acceptance[0].Command != "kept-harvest" {
+		t.Fatalf("summary = %+v", sum)
+	}
+}
+
+func TestCX36LateCancelWritesUnavailableSummary(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		name := "non-git"
+		if remove {
+			name = "removed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			home, db, repo := newHome(t)
+			t.Setenv("CARDEX_HOME", home)
+			t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+			_, objID := seedRepo(t, db, repo, "true")
+			card := model.Card{
+				ID: "c-late", Objective: objID, Kind: model.KindDev, Title: "late",
+				Tier: model.TierT2, Status: model.CardRunning,
+			}
+			if err := db.CreateCard(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			wt := repo
+			if !remove {
+				wt = filepath.Join(t.TempDir(), "residue")
+				if err := os.MkdirAll(wt, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("## 结论\nresidue\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exitCode := 1
+			now := time.Now().UTC().Add(-time.Minute)
+			attempt := model.Attempt{
+				ID: "a-late", Card: card.ID, Index: 0, Worktree: wt,
+				BaseCommit: rev(t, repo, "HEAD"),
+				Exit:       &exitCode, StartedAt: now, EndedAt: now.Add(time.Second),
+			}
+			if err := db.CreateAttempt(ctx, &attempt); err != nil {
+				t.Fatal(err)
+			}
+			dir := roots.AttemptDir(home, attempt.ID, attempt.PromptPath)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, evidence := range []string{harvest.StageEvidenceName, harvest.ShortEvidenceName} {
+				if err := os.WriteFile(filepath.Join(dir, evidence), []byte("{\"stale\":true}\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := New(home)
+			r.bindStore(db)
+			r.beforeAcceptanceGate = func() {
+				fresh, err := db.GetCard(ctx, card.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fresh.Status != model.CardRunning {
+					t.Fatalf("status before gate = %s", fresh.Status)
+				}
+				fresh.Status = model.CardCanceled
+				if err := db.UpdateCard(ctx, &fresh); err != nil {
+					t.Fatal(err)
+				}
+				if remove {
+					if err := os.RemoveAll(repo); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := r.harvest(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.GetCard(ctx, card.ID)
+			if err != nil || got.Status != model.CardCanceled {
+				t.Fatalf("card = %+v %v", got, err)
+			}
+			gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+			if err != nil || gotAtt.Outcome != model.OutcomeNoOutput {
+				t.Fatalf("attempt = %+v %v", gotAtt, err)
+			}
+			for _, evidence := range []string{harvest.StageEvidenceName, harvest.ShortEvidenceName} {
+				if _, err := os.Stat(filepath.Join(dir, evidence)); !os.IsNotExist(err) {
+					t.Fatalf("%s still present: %v", evidence, err)
+				}
+			}
+			sum, err := harvest.LoadSummary(harvest.SummaryPath(home, attempt))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sum.AttemptID != attempt.ID || len(sum.Acceptance) != 0 || len(sum.Files) != 0 {
+				t.Fatalf("summary = %+v", sum)
+			}
+		})
+	}
+}

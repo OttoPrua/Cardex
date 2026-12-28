@@ -332,7 +332,10 @@ func (r *Runner) acceptanceSuppressed(ctx context.Context, db *store.Store, card
 // still apply. A canceled normalizer does not keep a launch failure for
 // retry. closed is false when neither the card nor the objective is canceled
 // anymore; nothing is written in that case.
-// acceptance-pending.v1.json is removed only after the transaction commits.
+// acceptance-pending.v1.json is removed only after the transaction commits,
+// and only when this close changed the attempt. That same successful close
+// writes an unavailable summary when the checkout is missing or not git.
+// A close that finds the attempt already finished leaves its evidence alone.
 func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt) (bool, error) {
 	if r.beforeCloseCanceled != nil {
 		r.beforeCloseCanceled()
@@ -426,6 +429,18 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 		// the pending file so a revived card can still resume acceptance.
 		_ = removeAcceptancePendingFile(r.Home, *attempt)
 		reportServeEvent(ctx, "transition state=attempt_harvested")
+		// A missing or non-git checkout still needs the unavailable summary
+		// that settleTerminalUnavailableAttempt writes, so stale stage and
+		// short evidence cannot outlive the attempt this close just finished.
+		if state, statErr := inspectGitCheckout(attempt.Worktree); statErr == nil && state == checkoutMissing {
+			exitCode := 1
+			if attempt.Exit != nil {
+				exitCode = *attempt.Exit
+			}
+			if werr := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, *card, *attempt, exitCode, nil)); werr != nil {
+				_ = noteEvidenceWriteFailed(ctx, db, r.Home, *attempt, werr)
+			}
+		}
 	}
 	return true, nil
 }
@@ -575,13 +590,7 @@ func failLinkedDesignNormalize(ctx context.Context, db *store.Store, source, car
 	if err != nil {
 		return err
 	}
-	var linked string
-	var accurate bool
-	if len(sourceAttempts) == 0 {
-		linked, accurate, err = linkedNormalizeCard(ctx, db, source.ID, card.ID)
-	} else {
-		linked, accurate, err = linkedNormalizeSource(ctx, db, sourceAttempts, source.ID, card.ID)
-	}
+	linked, accurate, err := linkedNormalizeSource(ctx, db, sourceAttempts, source.ID, card.ID)
 	if err != nil || !accurate || linked != newestAttemptID(sourceAttempts) {
 		return err
 	}
@@ -629,17 +638,10 @@ func failLinkedDesignNormalize(ctx context.Context, db *store.Store, source, car
 	return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + attempt.ID, Type: "normalize_resolved", Data: payload})
 }
 
-// linkedNormalizeCard is the no-attempt compatibility path. Exactly one
-// card-level normalize_planned event may bind this normalizer. The returned
-// attempt id stays empty so the failure record is also card-scoped.
-func linkedNormalizeCard(ctx context.Context, db *store.Store, sourceID, normalizeID string) (string, bool, error) {
-	ok, err := cardPlansNormalize(ctx, db, sourceID, normalizeID)
-	if err != nil || !ok {
-		return "", false, err
-	}
-	return "", true, nil
-}
-
+// linkedNormalizeSource uses exactly one recorded planning edge. A source
+// with no attempts uses one card-level normalize_planned event on
+// card:<source>, the same compatibility path as normalizationSource. The
+// returned attempt id stays empty so that failure record is also card-scoped.
 func linkedNormalizeSource(ctx context.Context, db *store.Store, attempts []model.Attempt, sourceID, normalizeID string) (string, bool, error) {
 	bound := ""
 	count := 0
@@ -654,15 +656,18 @@ func linkedNormalizeSource(ctx context.Context, db *store.Store, attempts []mode
 		count++
 		bound = attempt.ID
 	}
+	if len(attempts) == 0 {
+		ok, err := plansNormalize(ctx, db, "card:"+sourceID, sourceID, "", normalizeID)
+		if err != nil || !ok {
+			return "", false, err
+		}
+		return "", true, nil
+	}
 	return bound, count == 1, nil
 }
 
 func attemptPlansNormalize(ctx context.Context, db *store.Store, attemptID, sourceID, normalizeID string) (bool, error) {
 	return plansNormalize(ctx, db, "attempt:"+attemptID, sourceID, attemptID, normalizeID)
-}
-
-func cardPlansNormalize(ctx context.Context, db *store.Store, sourceID, normalizeID string) (bool, error) {
-	return plansNormalize(ctx, db, "card:"+sourceID, sourceID, "", normalizeID)
 }
 
 // plansNormalize matches loop.matchesNormalizationPlan. A card-level plan
@@ -1036,8 +1041,9 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
-		// A canceled attempt with a missing worktree uses the same close as
-		// one whose worktree is still present, before the unavailable delivery.
+		// A canceled attempt uses the same close whether or not its worktree is
+		// still a git checkout. closeCanceledAttempt writes the unavailable
+		// summary when this close is the one that finishes a missing checkout.
 		if suppressed, supErr := r.acceptanceSuppressed(ctx, db, card); supErr != nil {
 			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, supErr, &first); err != nil {
 				return err
@@ -1052,19 +1058,6 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 			if closed {
-				// The close transaction already committed. A missing or non-git
-				// checkout still needs the unavailable summary that
-				// settleTerminalUnavailableAttempt writes, so stale stage and
-				// short evidence cannot outlive this attempt.
-				if state, statErr := inspectGitCheckout(attempt.Worktree); statErr == nil && state == checkoutMissing {
-					exitCode := 1
-					if attempt.Exit != nil {
-						exitCode = *attempt.Exit
-					}
-					if werr := harvest.WriteUnavailableSummary(ctx, r.harvestInput(ctx, db, card, attempt, exitCode, nil)); werr != nil {
-						_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, werr)
-					}
-				}
 				continue
 			}
 		}

@@ -37,6 +37,20 @@ const (
 		"}\n"
 )
 
+func TestLocateFailuresAbsoluteFrames(t *testing.T) {
+	for _, path := range []string{`C:\repo\pkg\foo_test.go`, "D:/repo/pkg/foo_test.go", "/repo/pkg/foo_test.go"} {
+		c, seen := parseCite(path + ":42: boom\r")
+		if !seen || !c.ok || c.path != path || c.line != 42 {
+			t.Errorf("%q: %+v", path, c)
+		}
+	}
+	for _, path := range []string{`C:foo_test.go`, `C:\repo\..\foo_test.go`, `C:\repo\foo_test.go:stream`, `pkg\foo_test.go`} {
+		if c, _ := parseCite(path + ":42: boom"); c.ok {
+			t.Errorf("accepted %q", path)
+		}
+	}
+}
+
 func TestLocateFailures(t *testing.T) {
 	repo := newLocatorRepo(t)
 	real := repo.line(t, "real-anchor")

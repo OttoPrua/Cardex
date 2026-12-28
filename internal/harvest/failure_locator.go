@@ -859,8 +859,19 @@ func hasUnsafeControl(s string) bool {
 	return false
 }
 
+var driveAbsoluteRE = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+
 func citeTokenOK(p string) bool {
-	if p == "" || len(p) > 300 || hasDotDot(p) || strings.Contains(p, `\`) || strings.Contains(p, ":") {
+	// Permit drive syntax only for absolute paths. absInside still checks
+	// the original path against the worktree before accepting a line.
+	if len(p) > 300 {
+		return false
+	}
+	if driveAbsoluteRE.MatchString(p) {
+		p = strings.ReplaceAll(p, `\`, "/")
+		p = p[2:]
+	}
+	if p == "" || hasDotDot(p) || strings.Contains(p, `\`) || strings.Contains(p, ":") {
 		return false
 	}
 	for _, r := range p {

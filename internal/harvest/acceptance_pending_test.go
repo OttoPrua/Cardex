@@ -335,9 +335,9 @@ func TestHarvestAcceptanceTimeoutPreserve(t *testing.T) {
 	t.Run("head changed during acceptance", func(t *testing.T) {
 		dir, base, head := candidateRepo(t)
 		home := preserveHome(t, true)
-		res := harvestPreserve(t, dir, base, head, home, model.Card{
+		res := harvestPreserveWithBudget(t, 2*time.Second, dir, base, head, home, model.Card{
 			ID: "c", Kind: model.KindDev,
-			Acceptance: []string{"git -c user.name=cardex -c user.email=cardex@cardex.invalid -c commit.gpgsign=false commit --allow-empty -m moved && sleep 30"},
+			Acceptance: []string{"git -c user.name=cardex -c user.email=cardex@cardex.invalid -c commit.gpgsign=false commit --allow-empty -m moved && exec sleep 30"},
 		}, 0, "")
 		assertAcceptanceTimeout(t, res)
 		if strings.TrimSpace(runGitOut(t, dir, "rev-parse", "HEAD")) == head {
@@ -349,8 +349,8 @@ func TestHarvestAcceptanceTimeoutPreserve(t *testing.T) {
 	t.Run("worktree polluted", func(t *testing.T) {
 		dir, base, head := candidateRepo(t)
 		home := preserveHome(t, true)
-		res := harvestPreserve(t, dir, base, head, home, model.Card{
-			ID: "c", Kind: model.KindDev, Acceptance: []string{"echo dirty > dirty.txt && sleep 30"},
+		res := harvestPreserveWithBudget(t, 2*time.Second, dir, base, head, home, model.Card{
+			ID: "c", Kind: model.KindDev, Acceptance: []string{"printf dirty > dirty.txt && exec sleep 30"},
 		}, 0, "")
 		assertAcceptanceTimeout(t, res)
 		if _, err := os.Stat(filepath.Join(dir, "dirty.txt")); err != nil {
@@ -466,8 +466,14 @@ func preserveInput(dir, base, head, home string, card model.Card, exit int, clas
 
 func harvestPreserve(t *testing.T, dir, base, head, home string, card model.Card, exit int, class model.ErrorClass) Result {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
+	return harvestPreserveWithBudget(t, 300*time.Millisecond, dir, base, head, home, card, exit, class)
+}
+
+func harvestPreserveWithBudget(t *testing.T, budget time.Duration, dir, base, head, home string, card model.Card, exit int, class model.ErrorClass) Result {
+	t.Helper()
+	// Start the deadline at acceptance so preflight Git calls cannot consume
+	// the time needed to start Git sh and mutate the Windows checkout.
+	ctx := WithAcceptanceBudget(context.Background(), budget)
 	start := time.Now()
 	res, err := Harvest(ctx, preserveInput(dir, base, head, home, card, exit, class))
 	if err != nil {

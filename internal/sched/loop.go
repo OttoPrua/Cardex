@@ -319,106 +319,138 @@ func (r *Runner) acceptanceSuppressed(ctx context.Context, db *store.Store, card
 }
 
 // closeCanceledAttempt consumes an open attempt without Harvest.
-// A terminal card, including one already canceled, stays on that status and
-// goes through Dispose. A live card under a canceled objective keeps its
-// status — plain objective cancel does not cascade — and the attempt is
-// closed so a later tick cannot harvest it. After objective resume the card
-// is still not canceled.
-// closed is false when the card and objective are no longer canceled; the
-// attempt stays open for the normal harvest path.
+// The card, objective, and attempt are re-read inside one write transaction.
+// A running or harvesting card under a canceled objective returns to ready
+// (plain cancel does not cascade, and only Status is written). Any other
+// non-active status is left as it was. A single-shot card is canceled and
+// records single_shot_disposed. closed is false when neither the card nor
+// the objective is canceled anymore; nothing is written in that case.
+// acceptance-pending.v1.json is removed only after the transaction commits.
 func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt) (bool, error) {
 	if r.beforeCloseCanceled != nil {
 		r.beforeCloseCanceled()
 	}
-	// Re-read inside the writer. A CLI edit committed after harvest loaded the
-	// card must survive. This path does not rewrite a live card to canceled.
-	var fresh model.Card
-	confirmed := false
-	terminal := false
+	var freshCard model.Card
+	var freshAttempt model.Attempt
+	closed := false
+	mutated := false
 	err := db.WithWriteTx(ctx, func(txCtx context.Context) error {
 		current, err := db.GetCard(txCtx, card.ID)
 		if err != nil {
 			return err
+		}
+		currentAttempt, err := db.GetAttempt(txCtx, attempt.ID)
+		if err != nil {
+			return err
+		}
+		freshCard = current
+		freshAttempt = currentAttempt
+		if currentAttempt.Outcome != "" {
+			closed = true
+			return nil
 		}
 		suppressed, err := r.acceptanceSuppressed(txCtx, db, current)
 		if err != nil {
 			return err
 		}
 		if !suppressed {
-			fresh = current
 			return nil
 		}
-		fresh = current
-		confirmed = true
-		terminal = isTerminalCardStatus(current.Status)
-		if terminal {
-			return nil
+		shot, err := db.SingleShot(txCtx, current.ID)
+		if err != nil {
+			return err
 		}
-		return r.persistSuppressedAttempt(txCtx, db, attempt)
+		if currentAttempt.EndedAt.IsZero() {
+			currentAttempt.EndedAt = r.now().UTC()
+		}
+		currentAttempt.Outcome = model.OutcomeNoOutput
+		if currentAttempt.ErrorExcerpt == "" && attempt.ErrorExcerpt != "" {
+			currentAttempt.ErrorExcerpt = attempt.ErrorExcerpt
+		}
+		single := shot.Enabled()
+		if single {
+			current.Status = model.CardCanceled
+			if current.WaitReason == "" {
+				current.WaitReason = "single-shot run canceled; no retry authorized"
+			}
+		} else if current.Status == model.CardRunning || current.Status == model.CardHarvesting {
+			// Re-read above keeps a concurrent title or acceptance edit.
+			// Only the active status is released, back to ready.
+			current.Status = model.CardReady
+		}
+		if err := db.UpdateAttempt(txCtx, &currentAttempt); err != nil {
+			return err
+		}
+		if current.Status != freshCard.Status || current.WaitReason != freshCard.WaitReason {
+			if err := db.UpdateCard(txCtx, &current); err != nil {
+				return err
+			}
+		}
+		if err := appendSuppressedDisposal(txCtx, db, r.now(), current, currentAttempt, single); err != nil {
+			return err
+		}
+		freshCard = current
+		freshAttempt = currentAttempt
+		closed = true
+		mutated = true
+		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	*card = fresh
-	if !confirmed {
+	*card = freshCard
+	*attempt = freshAttempt
+	if !closed {
 		return false, nil
 	}
-	if err := removeAcceptancePendingFile(r.Home, *attempt); err != nil {
-		return false, err
-	}
-	if !terminal {
+	if mutated {
+		// Best-effort, and only after commit. A failed transaction must keep
+		// the pending file so a revived card can still resume acceptance.
+		_ = removeAcceptancePendingFile(r.Home, *attempt)
 		reportServeEvent(ctx, "transition state=attempt_harvested")
-		return true, nil
-	}
-	if attempt.EndedAt.IsZero() {
-		attempt.EndedAt = r.now().UTC()
-	}
-	res := harvest.Result{Outcome: terminalUnavailableOutcome(attempt.ErrorClass)}
-	if attempt.ErrorExcerpt != "" {
-		res.Excerpt = attempt.ErrorExcerpt
-	}
-	if err := r.deliver(ctx, db, card, attempt, res); err != nil {
-		return false, err
 	}
 	return true, nil
 }
 
-// persistSuppressedAttempt closes an open attempt for a live card whose
-// objective was canceled without cascade. The card row is not written.
-func (r *Runner) persistSuppressedAttempt(ctx context.Context, db *store.Store, attempt *model.Attempt) error {
-	current, err := db.GetAttempt(ctx, attempt.ID)
+// appendSuppressedDisposal records the disposal that matches this close.
+// Single-shot uses single_shot_disposed. Dev and review use dev_disposed,
+// the same event st.dispose writes.
+func appendSuppressedDisposal(ctx context.Context, db *store.Store, now time.Time, card model.Card, attempt model.Attempt, single bool) error {
+	existing, err := db.ListEvents(ctx, "attempt:"+attempt.ID)
 	if err != nil {
 		return err
 	}
-	if current.Outcome != "" {
-		*attempt = current
-		return nil
+	has := func(typ string) bool {
+		for _, ev := range existing {
+			if ev.Type == typ {
+				return true
+			}
+		}
+		return false
 	}
-	if current.EndedAt.IsZero() {
-		current.EndedAt = r.now().UTC()
-	}
-	current.Outcome = terminalUnavailableOutcome(current.ErrorClass)
-	if current.ErrorExcerpt == "" && attempt.ErrorExcerpt != "" {
-		current.ErrorExcerpt = attempt.ErrorExcerpt
-	}
-	if err := db.UpdateAttempt(ctx, &current); err != nil {
-		return err
-	}
-	existing, err := db.ListEvents(ctx, "attempt:"+current.ID)
-	if err != nil {
-		return err
-	}
-	for _, ev := range existing {
-		if ev.Type == "dev_disposed" {
-			*attempt = current
-			return nil
+	if single && !has("single_shot_disposed") {
+		data, err := json.Marshal(map[string]any{
+			"card":    card.ID,
+			"status":  card.Status,
+			"outcome": attempt.Outcome,
+			"reason":  card.WaitReason,
+		})
+		if err != nil {
+			return err
+		}
+		if err := db.AppendEvent(ctx, &model.Event{
+			TS:     now.UTC(),
+			Entity: "attempt:" + attempt.ID,
+			Type:   "single_shot_disposed",
+			Data:   data,
+		}); err != nil {
+			return err
 		}
 	}
-	if err := markLaunchDisposed(ctx, db, r.now(), &current); err != nil {
-		return err
+	if has("dev_disposed") {
+		return nil
 	}
-	*attempt = current
-	return nil
+	return markLaunchDisposed(ctx, db, now, &attempt)
 }
 
 func removeAcceptancePendingFile(home string, attempt model.Attempt) error {
@@ -650,6 +682,25 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			}
 			continue
 		}
+		// A canceled attempt with a missing worktree uses the same close as
+		// one whose worktree is still present, before the unavailable delivery.
+		if suppressed, supErr := r.acceptanceSuppressed(ctx, db, card); supErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, supErr, &first); err != nil {
+				return err
+			}
+			continue
+		} else if suppressed {
+			closed, err := r.closeCanceledAttempt(ctx, db, &card, &attempt)
+			if err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if closed {
+				continue
+			}
+		}
 		if missingWorktree {
 			excerpt := attempt.ErrorExcerpt
 			if excerpt == "" {
@@ -735,7 +786,9 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 			if closed {
 				continue
 			}
-			input = r.harvestInput(ctx, db, card, attempt, exitCode, output)
+			// Cancel was undone before the write. Keep SingleShot fields that
+			// were filled above; replacing input would zero them.
+			input.Card = card
 		} else {
 			input.Card = card
 		}

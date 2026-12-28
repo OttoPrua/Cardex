@@ -129,12 +129,17 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 // nextBusyHeartbeat is the next in-tick heartbeat.
 // It is the last send plus one interval, and never earlier than the tick start,
 // so a tick that begins after a missed check does not wait another full period.
+// A tick that starts exactly on that boundary keeps the idle cadence. Returning
+// the boundary itself would be due immediately and emit a 0-delay busy heartbeat.
 func nextBusyHeartbeat(tickStart, lastBeat time.Time, interval time.Duration) time.Time {
 	due := lastBeat.Add(interval)
-	if due.Before(tickStart) {
-		return tickStart
+	if due.After(tickStart) {
+		return due
 	}
-	return due
+	if !tickStart.After(due) {
+		return tickStart.Add(interval)
+	}
+	return tickStart
 }
 
 // waitUntilBeat reports whether due has been reached. A wake means the tick
@@ -262,7 +267,9 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 				if !emitted.Before(due) {
 					lastBeat = emitted
 					writeRecordLocked("heartbeat", " busy=1"+history.summary())
-					next = emitted.Add(serveHeartbeat)
+					// next is read against now(), including the idle heartbeat
+					// after the tick. Stay on that clock, not the beat clock.
+					next = now().Add(serveHeartbeat)
 				}
 			}
 			mu.Unlock()

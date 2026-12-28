@@ -21,22 +21,27 @@ func (t progressTx) ExecContext(ctx context.Context, query string, args ...any) 
 	r, err := t.execer.ExecContext(ctx, query, args...)
 	if err == nil {
 		if n, e := r.RowsAffected(); e != nil || n != 0 {
-			if t.wrote != nil {
-				t.wrote.Store(true)
-			} else {
-				t.committed.Add(1)
-			}
+			t.noteWrite()
 		}
 	}
 	return r, err
 }
 
+func (t progressTx) noteWrite() {
+	if t.wrote != nil {
+		t.wrote.Store(true)
+	} else {
+		t.committed.Add(1)
+	}
+}
+
 func (t progressTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	// Store also uses INSERT/UPDATE/DELETE ... RETURNING.
-	if t.wrote != nil && strings.Contains(query, "RETURNING") {
-		t.wrote.Store(true)
+	row := t.execer.QueryRowContext(ctx, query, args...)
+	if strings.Contains(query, "RETURNING") && row.Err() == nil {
+		t.noteWrite()
 	}
-	return t.execer.QueryRowContext(ctx, query, args...)
+	return row
 }
 
 // ProgressWatcher pins a read-only observer outside the writer pool, even
@@ -48,10 +53,11 @@ type ProgressWatcher struct {
 }
 
 func (s *Store) NewProgressWatcher(ctx context.Context) (*ProgressWatcher, error) {
-	db, err := sql.Open("sqlite", sqliteURI(s.path)+"?mode=ro")
+	db, err := sql.Open("sqlite", sqliteURI(s.path)+"?mode=ro&_pragma=busy_timeout(100)")
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		db.Close()
@@ -171,9 +177,9 @@ func (s *Store) ProgressSnapshots(ctx context.Context, previous map[string]strin
 	if err != nil {
 		return nil, err
 	}
-	err = each(`SELECT id,title,project_id,status,mode,events FROM objectives INDEXED BY objectives_scheduling_v20 WHERE status='active'
+	err = each(`SELECT id,title,project_id,status,mode,events FROM objectives INDEXED BY objectives_scheduling_v20 WHERE status IN ('active','done_candidate')
  UNION ALL SELECT id,title,project_id,status,mode,events FROM objectives
- WHERE id IN (SELECT key FROM json_each(?)) AND status<>'active'`, string(prior), func(r *sql.Rows) error {
+ WHERE id IN (SELECT key FROM json_each(?)) AND status NOT IN ('active','done_candidate')`, string(prior), func(r *sql.Rows) error {
 		var o ProgressObjective
 		if err := r.Scan(&o.ID, &o.Title, &o.Project, &o.Status, &o.Mode, &o.Events); err != nil {
 			return err

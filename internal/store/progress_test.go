@@ -3,8 +3,9 @@ package store
 import (
 	"context"
 	"errors"
-	"github.com/OttoPrua/Cardex/internal/model"
 	"testing"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
 
 func TestProgressWatcher(t *testing.T) {
@@ -17,6 +18,13 @@ func TestProgressWatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = w.Close() })
+	var busy int
+	if err := w.conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy); err != nil {
+		t.Fatal(err)
+	}
+	if busy <= 0 || w.db.Stats().MaxOpenConnections != 1 {
+		t.Errorf("watcher busy_timeout=%d, pool=%+v", busy, w.db.Stats())
+	}
 	mark := func() ProgressMark {
 		m, err := w.Mark(ctx)
 		if err != nil {
@@ -59,5 +67,12 @@ func TestProgressWatcher(t *testing.T) {
 	}
 	if db.WriteGen() != next.gen+1 {
 		t.Fatal("missing write generation")
+	}
+	var id string
+	if err := db.q(ctx).QueryRowContext(ctx, "UPDATE objectives SET title='final' WHERE id='o' RETURNING id").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if id != "o" || db.WriteGen() != next.gen+2 {
+		t.Fatal("missing autocommit RETURNING generation")
 	}
 }

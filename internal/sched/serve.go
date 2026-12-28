@@ -327,7 +327,11 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 		if ctx.Err() == nil {
 			if syncErr := ledger.syncProgressLedger(ctx, runner.boundDB, runner.Home); syncErr != nil && ctx.Err() == nil {
 				mu.Lock()
-				writeRecordLocked("warning", fmt.Sprintf(" progress_ledger=%q", syncErr))
+				// Temporary filenames can vary on every retry. Limit the entire
+				// stage without logging paths or changing scheduler health.
+				if faults.allow(now(), serveFault{stage: "progress_ledger"}) {
+					writeRecordLocked("warning", " progress_ledger=sync_failed")
+				}
 				mu.Unlock()
 			}
 		}

@@ -74,6 +74,13 @@ type progressDocument struct {
 	store.ProgressSnapshot
 }
 
+func (d progressDocument) entry(file string) progressEntry {
+	return progressEntry{
+		ID: d.Objective.ID, File: file, Project: d.Objective.Project, Status: d.Objective.Status,
+		Active: len(d.Active), Blocked: len(d.Blocked), Pending: len(d.Questions), Updated: d.Generated,
+	}
+}
+
 type progressCache struct {
 	entry progressEntry
 	hash  [32]byte
@@ -120,9 +127,7 @@ func (l *progressLedger) load(dir string) error {
 			if err != nil {
 				return err
 			}
-			e.Status = doc.Objective.Status
-			e.Updated = doc.Generated
-			files[e.ID] = progressCache{e, h}
+			files[e.ID] = progressCache{doc.entry(e.File), h}
 		}
 		l.indexHash, err = progressHash(idx.Objectives)
 		if err != nil {
@@ -221,14 +226,15 @@ func (l *progressLedger) publish(dir, now string, snapshots map[string]*store.Pr
 					}
 					used[strings.ToLower(file)] = true
 				}
-				data, err := json.Marshal(progressDocument{1, now, *p})
+				doc := progressDocument{1, now, *p}
+				data, err := json.Marshal(doc)
 				if err != nil {
 					return err
 				}
 				if err := atomicProgress(filepath.Join(dir, file), data); err != nil {
 					return err
 				}
-				cached = progressCache{progressEntry{id, file, p.Objective.Project, p.Objective.Status, len(p.Active), len(p.Blocked), len(p.Questions), now}, hash}
+				cached = progressCache{doc.entry(file), hash}
 				l.files[id] = cached
 			}
 		}

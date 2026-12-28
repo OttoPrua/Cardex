@@ -113,7 +113,27 @@ func writeBaselineCache(ctx context.Context, home, base, command string, cache b
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(body, '\n'), 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".baseline-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(append(body, '\n'))
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		// Another writer or an open reader on Windows can prevent replacement.
+		// An existing complete entry is sufficient for this best-effort cache.
+		if _, ok := readBaselineCache(ctx, home, base, command); !ok {
+			return err
+		}
+	}
+	return nil
 }
 
 func runAtBase(ctx context.Context, parent, repo, base, command string, env []string) (int, []byte, bool) {

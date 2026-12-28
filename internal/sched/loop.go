@@ -105,6 +105,7 @@ type Runner struct {
 	quotaResetCache map[string]cachedQuotaReset
 	// boundDB is the shared store owned by Serve. Runner never closes it.
 	boundDB *store.Store
+	async   *asyncChecks
 	// heartbeatEvery is the wall-clock interval for heartbeats emitted while
 	// Tick is still running. Zero uses serveHeartbeat. Tests set a short value.
 	heartbeatEvery time.Duration
@@ -814,8 +815,54 @@ func removeAcceptancePendingFile(home string, attempt model.Attempt) error {
 	return nil
 }
 
+// Mirror Harvest's command selection. An incomplete single-shot receipt
+// suppresses acceptance even if commands are configured on the card.
+func needsAcceptanceCommand(in harvest.Input) bool {
+	if !slices.ContainsFunc(in.Card.Acceptance, func(cmd string) bool { return strings.TrimSpace(cmd) != "" }) {
+		return false
+	}
+	if !in.SingleShot {
+		return true
+	}
+	exit, a := in.SingleShotExit, in.Attempt
+	return exit.Stop != "canceled" && in.Card.Kind == model.KindSpike && in.Card.ID == a.Card &&
+		exit.Started && exit.GroupGone && a.Worktree != "" && !a.EndedAt.IsZero() &&
+		exit.Exit != nil && a.Exit != nil && *exit.Exit == *a.Exit && *a.Exit == in.Exit
+}
+
+func harvestJobObsolete(ctx context.Context, db *store.Store, job harvestJobMeta) (bool, error) {
+	card, err := db.GetCard(ctx, job.cardID)
+	if err != nil || isTerminalCardStatus(card.Status) {
+		return err == nil || errors.Is(err, sql.ErrNoRows), err
+	}
+	if job.objID != "" {
+		obj, err := db.GetObjective(ctx, job.objID)
+		if err != nil || obj.Status == model.ObjectiveCanceled {
+			return err == nil || errors.Is(err, sql.ErrNoRows), err
+		}
+	}
+	attempt, err := db.GetAttempt(ctx, strings.TrimPrefix(job.key, "harvest:"))
+	return attempt.Outcome != "" || errors.Is(err, sql.ErrNoRows), err
+}
+
 func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 	var first error
+	// Keep snapshot keys excluded for this sweep even if a worker commits
+	// between ListHarvestableAttempts and the in-flight check below.
+	var active []harvestJobMeta
+	if r.async != nil {
+		active = r.async.SnapshotHarvestJobs()
+		for _, job := range active {
+			obsolete, err := harvestJobObsolete(ctx, db, job)
+			if obsolete {
+				r.async.Cancel(job.key)
+			} else if err != nil {
+				if err := r.keepStep(ctx, db, "harvest", "card", job.cardID, err, &first); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if err := r.retryPendingCaptureQuota(ctx, db, &first); err != nil {
 		return err
 	}
@@ -829,6 +876,10 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 	resumeOn := harvest.ResumePendingEnabled(r.Home)
 	for i := range attempts {
 		attempt := attempts[i]
+		key := "harvest:" + attempt.ID
+		if r.async != nil && (r.async.InFlight(key) || slices.ContainsFunc(active, func(j harvestJobMeta) bool { return j.key == key })) {
+			continue
+		}
 		if attempt.Outcome != "" || host.LiveHost(attempt) {
 			continue
 		}
@@ -1163,83 +1214,93 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 		}
-		deliverCtx := ctx
-		var releaseResume context.CancelFunc
-		if !usedCache {
-			res, err = harvest.Harvest(ctx, input)
-			if err != nil {
-				if workspace.IsNotRepository(err) {
-					freshCard, freshErr := db.GetCard(ctx, attempt.Card)
-					if freshErr == nil && isTerminalCardStatus(freshCard.Status) {
-						state, _ := inspectGitCheckout(attempt.Worktree)
-						if state == checkoutMissing {
-							settled, settleErr := r.settleTerminalUnavailableAttempt(ctx, db, freshCard, attempt, "worktree is not a git repository on terminal card")
-							if settleErr != nil {
-								if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, settleErr, &first); err != nil {
-									return err
-								}
-								continue
-							}
-							if settled {
-								continue
-							}
-						}
-					}
-				}
+		if r.async != nil && !usedCache && needsAcceptanceCommand(input) {
+			if isTerminalCardStatus(card.Status) {
+				_, err := r.settleTerminalUnavailableAttempt(ctx, db, card, attempt, "card terminal before acceptance")
 				if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 					return err
 				}
 				continue
 			}
-			if resumeOn {
-				rctx, cancel := harvest.ResumeContext(ctx)
-				next, applied, rerr := r.resumeAcceptance(rctx, db, attempt, res)
-				if rerr != nil {
-					cancel()
-					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, rerr, &first); err != nil {
-						return err
+			// No queue: a full pool leaves the open attempt for the next sweep.
+			r.async.SubmitHarvest(key, card.ID, card.Objective, func(jobCtx context.Context) {
+				jobDB, owned, err := r.acquireStore()
+				if err == nil {
+					if owned {
+						defer jobDB.Close()
 					}
-					continue
+					err = r.finishHarvest(jobCtx, jobDB, input, res, false, resumeOn)
 				}
-				if applied {
-					res = next
-					deliverCtx = rctx
-					releaseResume = cancel
-				} else {
-					cancel()
+				if err != nil && jobCtx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "tick_error step=harvest object=%s error=%s\n", key, clipSummary(err.Error()))
 				}
-			}
+			})
+			continue
 		}
-		if fam := r.attemptFamilyOf(ctx, db, attempt); fam != "" && card.AuthorFamily == "" {
-			card.AuthorFamily = fam
-		}
-		var kept []model.Claim
-		for _, claim := range res.Claims {
-			if strings.TrimSpace(claim.Path) == "" {
-				continue
-			}
-			kept = append(kept, claim)
-		}
-		if len(kept) > 0 {
-			card.Claims = kept
-		}
-		if err := r.deliver(deliverCtx, db, &card, &attempt, res); err != nil {
-			if releaseResume != nil {
-				releaseResume()
-			}
+		if err := r.finishHarvest(ctx, db, input, res, usedCache, resumeOn); err != nil {
 			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, err, &first); err != nil {
 				return err
 			}
-			continue
-		}
-		if releaseResume != nil {
-			releaseResume()
-		}
-		if res.EvidenceErr != nil {
-			_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, res.EvidenceErr)
 		}
 	}
 	return first
+}
+
+func (r *Runner) finishHarvest(ctx context.Context, db *store.Store, input harvest.Input, res harvest.Result, usedCache, resumeOn bool) error {
+	card, attempt := input.Card, input.Attempt
+	deliverCtx := ctx
+	if !usedCache {
+		var err error
+		res, err = harvest.Harvest(ctx, input)
+		if err != nil {
+			if workspace.IsNotRepository(err) {
+				freshCard, freshErr := db.GetCard(ctx, attempt.Card)
+				if freshErr == nil && isTerminalCardStatus(freshCard.Status) {
+					if state, _ := inspectGitCheckout(attempt.Worktree); state == checkoutMissing {
+						settled, settleErr := r.settleTerminalUnavailableAttempt(ctx, db, freshCard, attempt, "worktree is not a git repository on terminal card")
+						if settled || settleErr != nil {
+							return settleErr
+						}
+					}
+				}
+			}
+			return err
+		}
+		if resumeOn {
+			rctx, cancel := harvest.ResumeContext(ctx)
+			defer cancel()
+			next, applied, err := r.resumeAcceptance(rctx, db, attempt, res)
+			if err != nil {
+				return err
+			}
+			if applied {
+				res, deliverCtx = next, rctx
+			}
+		}
+	}
+	if err := deliverCtx.Err(); err != nil {
+		return err
+	}
+	if fam := r.attemptFamilyOf(ctx, db, attempt); fam != "" && card.AuthorFamily == "" {
+		card.AuthorFamily = fam
+	}
+	var kept []model.Claim
+	for _, claim := range res.Claims {
+		if strings.TrimSpace(claim.Path) == "" {
+			continue
+		}
+		kept = append(kept, claim)
+	}
+	if len(kept) > 0 {
+		card.Claims = kept
+	}
+	if err := r.deliver(deliverCtx, db, &card, &attempt, res); err != nil {
+		return err
+	}
+	if res.EvidenceErr != nil {
+		_ = noteEvidenceWriteFailed(ctx, db, r.Home, attempt, res.EvidenceErr)
+	}
+	return nil
 }
 
 const (
@@ -1619,8 +1680,8 @@ func terminalUnavailableOutcome(errClass model.ErrorClass) model.Outcome {
 	}
 }
 
-// settleTerminalUnavailableAttempt closes out an ended attempt whose worktree
-// is missing or non-Git residue on an already-terminal card without mutating
+// settleTerminalUnavailableAttempt closes out an ended attempt on an already-terminal
+// card when checkout or acceptance is unavailable, without mutating
 // the card status or emitting a recurring tick_error. It also atomically writes
 // dev_disposed and loop.absorbed inside the same write transaction so a
 // subsequent advance() / disposeAll() / Step() never revives the terminal card,

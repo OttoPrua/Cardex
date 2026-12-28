@@ -97,17 +97,19 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 	}()
 	runner := New(home)
 	runner.bindStore(db)
+	runner.enableAsyncChecks(runCtx, 4, 2)
 	stopBackup := startBackupScheduleWithStore(runCtx, home, db, now)
 	stopJobs := startNativeSchedulesWithStore(runCtx, home, db)
 	stopLifecycle := startLifecycleWorker(runCtx, db, wake)
 
-	// Graceful shutdown order: stop Tick -> Shutdown HTTP (wait in-flight) ->
+	// Graceful shutdown order: stop Tick -> drain acceptance -> Shutdown HTTP (wait in-flight) ->
 	// stop background workers (Backup / NativeSchedule / Lifecycle) -> db.Close().
 	if w := serveWriter(ctx); w != nil {
 		fmt.Fprintf(w, "serve listening %s\n", ln.Addr())
 	}
 	tickErr := serveTicks(runCtx, runner, now, wait, os.Stderr)
 	cancel()
+	runner.shutdownAsyncChecks()
 	shut, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = srv.Shutdown(shut)
 	shutCancel()

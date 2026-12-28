@@ -126,6 +126,49 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 	return tickErr
 }
 
+// nextBusyHeartbeat is the next in-tick heartbeat.
+// It is the last send plus one interval, and never earlier than the tick start,
+// so a tick that begins after a missed check does not wait another full period.
+// A tick that starts exactly on that boundary is already due. Skipping it would
+// leave a long tick with no progress heartbeat silent for two intervals.
+// A boundary that was just recorded has a later due time, so it is not emitted again.
+func nextBusyHeartbeat(tickStart, lastBeat time.Time, interval time.Duration) time.Time {
+	due := lastBeat.Add(interval)
+	if due.After(tickStart) {
+		return due
+	}
+	return tickStart
+}
+
+// waitUntilBeat reports whether due has been reached. A wake means the tick
+// clock or the tick itself changed and the caller must recompute the deadline.
+// False means ctx is done.
+func waitUntilBeat(ctx context.Context, due time.Time, now func() time.Time, wake, extra <-chan struct{}) bool {
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if !now().Before(due) {
+			return true
+		}
+		delay := due.Sub(now())
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-wake:
+			timer.Stop()
+			return true
+		case <-extra:
+			timer.Stop()
+			return true
+		case <-timer.C:
+			return true
+		}
+	}
+}
+
 func waitServeTick(ctx context.Context) bool {
 	timer := time.NewTimer(150 * time.Millisecond)
 	defer timer.Stop()
@@ -139,13 +182,28 @@ func waitServeTick(ctx context.Context) bool {
 
 func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait func(context.Context) bool, diagnostics io.Writer) error {
 	journal := serveJournal{home: runner.Home, maxSize: serveSegmentSize, maxFiles: serveSegments}
-	defer journal.close()
 	var n uint64
 	var failed, writeFailed, degraded bool
 	var next, nextProgress time.Time
 	var history tickHistory
+	var busy bool
+	var tickStart, lastBeat time.Time
+	var mu sync.Mutex
 	w := serveWriter(ctx)
-	writeRecord := func(event, fields string) {
+	interval := serveHeartbeat
+	beatNow := time.Now
+	var beatWake <-chan struct{}
+	if runner != nil {
+		if runner.heartbeatEvery > 0 {
+			interval = runner.heartbeatEvery
+		}
+		if runner.heartbeatNow != nil {
+			beatNow = runner.heartbeatNow
+		}
+		beatWake = runner.heartbeatWake
+	}
+	// Caller holds mu. Journal methods take their own lock.
+	writeRecordLocked := func(event, fields string) {
 		record := fmt.Sprintf("%s %s tick=%d%s\n", now().UTC().Format(time.RFC3339Nano), event, n, fields)
 		if err := journal.append(record); err != nil {
 			if !writeFailed {
@@ -160,16 +218,75 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 			fmt.Fprintf(w, "serve loop %s", record)
 		}
 	}
-	write := func(event string) { writeRecord(event, "") }
 	heartbeat := func(current time.Time) {
-		writeRecord("heartbeat", history.summary())
+		mu.Lock()
+		defer mu.Unlock()
+		writeRecordLocked("heartbeat", history.summary())
 		next = current.Add(serveHeartbeat)
+		lastBeat = beatNow()
 	}
+	loopCtx, stopLoop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	resync := make(chan struct{}, 1)
+	kick := func() {
+		select {
+		case resync <- struct{}{}:
+		default:
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			mu.Lock()
+			armed := busy && !tickStart.IsZero()
+			var due time.Time
+			if armed {
+				due = nextBusyHeartbeat(tickStart, lastBeat, interval)
+			}
+			mu.Unlock()
+			if !armed {
+				select {
+				case <-loopCtx.Done():
+					return
+				case <-resync:
+				}
+				continue
+			}
+			// A tick that started after the last deadline is already due.
+			// Waiting for the next global period would skip that whole tick.
+			if !waitUntilBeat(loopCtx, due, beatNow, resync, beatWake) {
+				return
+			}
+			mu.Lock()
+			if busy && !tickStart.IsZero() {
+				emitted := beatNow()
+				due = nextBusyHeartbeat(tickStart, lastBeat, interval)
+				if !emitted.Before(due) {
+					lastBeat = emitted
+					writeRecordLocked("heartbeat", " busy=1"+history.summary())
+					// next is read against now(), including the idle heartbeat
+					// after the tick. Stay on that clock, not the beat clock.
+					next = now().Add(serveHeartbeat)
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		stopLoop()
+		wg.Wait()
+		journal.close()
+	}()
 	heartbeat(now()) // tick 0, before the first sweep
 	faults := make(serveFaultLimiter)
 	reporter := &serveReporter{
-		now:   now,
-		event: write,
+		now: now,
+		event: func(event string) {
+			mu.Lock()
+			defer mu.Unlock()
+			writeRecordLocked(event, "")
+		},
 		progress: func() {
 			if current := now(); !current.Before(nextProgress) {
 				heartbeat(current)
@@ -177,50 +294,66 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 			}
 		},
 		fault: func(fault serveFault) {
+			mu.Lock()
+			defer mu.Unlock()
 			// Suppression is about output, not health: an unchanged fault still
 			// keeps the scheduler degraded on an otherwise quiet round.
 			failed = true
 			if faults.allow(now(), fault) {
-				write("error step=" + fault.stage)
+				writeRecordLocked("error step="+fault.stage, "")
 			}
 			if !degraded {
-				write("transition state=degraded")
+				writeRecordLocked("transition state=degraded", "")
 				degraded = true
 			}
 		},
 	}
 	ctx = context.WithValue(ctx, serveEventKey{}, reporter)
 	for ctx.Err() == nil {
+		mu.Lock()
 		n++
 		failed = false
+		busy = true
+		tickStart = beatNow()
+		kick()
 		// Short ticks keep the normal idle cadence, even with active objectives.
 		start := now()
 		nextProgress = start.Add(serveAdvanceHeartbeat)
 		reporter.mark, reporter.timing = start, tickTiming{}
+		mu.Unlock()
 		err := runner.Tick(ctx)
-		if ctx.Err() != nil {
-			break
-		}
+		mu.Lock()
+		busy = false
+		stopped := ctx.Err() != nil
 		elapsed := now().Sub(start)
 		// Fast ticks can finish within one clock interval. Dropping those
 		// zero-duration samples would bias the percentiles upward.
-		if elapsed >= 0 {
+		if !stopped && elapsed >= 0 {
 			reporter.timing[tickTotal] = elapsed
 			history.add(reporter.timing)
 			if elapsed >= serveSlowTick {
-				writeRecord("slow_tick", reporter.timing.breakdown())
+				writeRecordLocked("slow_tick", reporter.timing.breakdown())
 			}
 		}
-		if err != nil && !failed {
+		alreadyFailed := failed
+		mu.Unlock()
+		if stopped {
+			break
+		}
+		if err != nil && !alreadyFailed {
 			reportServeError(ctx, "tick", err)
 		}
+		mu.Lock()
 		if !failed && degraded {
-			write("transition state=healthy")
+			writeRecordLocked("transition state=healthy", "")
 			degraded = false
 		}
 		if current := now(); !current.Before(next) {
-			heartbeat(current)
+			writeRecordLocked("heartbeat", history.summary())
+			next = current.Add(serveHeartbeat)
+			lastBeat = beatNow()
 		}
+		mu.Unlock()
 		if !wait(ctx) {
 			break
 		}

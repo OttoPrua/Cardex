@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -168,6 +169,7 @@ func (last serveFaultLimiter) allow(now time.Time, fault serveFault) bool {
 }
 
 type serveJournal struct {
+	mu       sync.Mutex
 	home     string
 	root     *os.Root
 	file     *os.File
@@ -178,13 +180,19 @@ type serveJournal struct {
 }
 
 func (j *serveJournal) append(record string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.appendLocked(record)
+}
+
+func (j *serveJournal) appendLocked(record string) error {
 	needed := int64(len(record))
 	if needed+int64(len(serveSegmentMark)) > j.maxSize {
 		return errors.New("scheduler record exceeds segment limit")
 	}
 	prefix := ""
 	if j.file == nil || j.size+needed > j.maxSize {
-		if err := j.rotate(); err != nil {
+		if err := j.rotateLocked(); err != nil {
 			return err
 		}
 		prefix = serveSegmentMark
@@ -198,7 +206,7 @@ func (j *serveJournal) append(record string) error {
 	// namespace if the first record could not be written.
 	info, _ := j.file.Stat()
 	name := j.fileName
-	j.closeSegment()
+	j.closeSegmentLocked()
 	if prefix != "" && info != nil && n < len(prefix) {
 		if current, statErr := j.root.Lstat(name); statErr == nil && os.SameFile(info, current) {
 			_ = j.root.Remove(name)
@@ -208,6 +216,12 @@ func (j *serveJournal) append(record string) error {
 }
 
 func (j *serveJournal) closeSegment() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.closeSegmentLocked()
+}
+
+func (j *serveJournal) closeSegmentLocked() {
 	if j.file != nil {
 		_ = j.file.Close()
 		j.file = nil
@@ -217,14 +231,23 @@ func (j *serveJournal) closeSegment() {
 }
 
 func (j *serveJournal) close() {
-	j.closeSegment()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.closeSegmentLocked()
 	if j.root != nil {
 		_ = j.root.Close()
+		j.root = nil
 	}
 }
 
 func (j *serveJournal) rotate() error {
-	j.closeSegment()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.rotateLocked()
+}
+
+func (j *serveJournal) rotateLocked() error {
+	j.closeSegmentLocked()
 	if j.root == nil {
 		path := filepath.Join(j.home, serveLogDir)
 		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {

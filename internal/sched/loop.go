@@ -108,7 +108,13 @@ type Runner struct {
 	mergeMu     sync.Mutex
 	mergeSvc    *merge.Service
 	mergeCursor int
-	async       *asyncChecks
+	// mergeBranchWait records the first objective skipped because another
+	// objective holds its (repo, branch) lock. It is not a cursor pin:
+	// mergeCursor advances when a later objective is submitted, and stops
+	// only when the merge semaphore is full. Once the lock is free, the
+	// recorded objective is submitted before other objectives on that branch.
+	mergeBranchWait map[string]string
+	async           *asyncChecks
 	// heartbeatEvery is the wall-clock interval for heartbeats emitted while
 	// Tick is still running. Zero uses serveHeartbeat. Tests set a short value.
 	heartbeatEvery time.Duration
@@ -2086,18 +2092,44 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 	if start < 0 {
 		start = 0
 	}
-	// deferred pins mergeCursor on the first objective that has pending merge
-	// work but cannot start: another objective holds its branch lock, or the
-	// merge semaphore is full. The objective that already owns the lock does
-	// not pin, and neither does an objective with nothing pending. The pin is
-	// the index itself, so a later submit on a free branch cannot wrap the
-	// cursor back past the skipped objective.
+	// deferred pins mergeCursor only when SubmitMerge loses the semaphore.
+	// A shared-branch skip records the waiter instead, so a later submit on
+	// a free branch can still rotate the cursor past the held branch.
 	deferred := false
 	pin := func(idx int) {
 		if !deferred {
 			r.mergeCursor = idx
 			deferred = true
 		}
+	}
+	listed := make(map[string]struct{}, n)
+	for i := range objs {
+		listed[objs[i].ID] = struct{}{}
+	}
+	dropWait := func(lockKey, objID string) {
+		if r.mergeBranchWait[lockKey] == objID {
+			delete(r.mergeBranchWait, lockKey)
+		}
+	}
+	// waiterStillPending reports whether lockKey's recorded waiter should
+	// still outrank other objectives on that branch.
+	waiterStillPending := func(lockKey, self string) (string, bool, error) {
+		waitID := r.mergeBranchWait[lockKey]
+		if waitID == "" || waitID == self {
+			return waitID, false, nil
+		}
+		if _, ok := listed[waitID]; !ok {
+			dropWait(lockKey, waitID)
+			return "", false, nil
+		}
+		still, err := q.HasPendingWork(ctx, waitID)
+		if err != nil || !still {
+			if err == nil {
+				dropWait(lockKey, waitID)
+			}
+			return waitID, false, err
+		}
+		return waitID, true, nil
 	}
 	for i := 0; i < n; i++ {
 		idx := (start + i) % n
@@ -2115,7 +2147,10 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			continue
 		}
 		if !pending {
-			if obj.Mode == model.ModeManual && obj.Status == model.ObjectiveActive && obj.Review == string(model.ReviewBatch) {
+			dropWait(lockKey, obj.ID)
+			// The branch owner is still writing. Reviewing the same ref now
+			// races that write and surfaces a transient batch_review tick_error.
+			if !held && obj.Mode == model.ModeManual && obj.Status == model.ObjectiveActive && obj.Review == string(model.ReviewBatch) {
 				if err := loop.MaybeReviewBatch(ctx, db, obj.ID); err != nil {
 					if err := r.keepStep(ctx, db, "batch_review", "objective", obj.ID, err, &first); err != nil {
 						return err
@@ -2125,7 +2160,27 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			continue
 		}
 		if held {
-			pin(idx)
+			waitID, waiting, err := waiterStillPending(lockKey, obj.ID)
+			if err != nil {
+				if err := r.keepStep(ctx, db, "merge", "objective", obj.ID, err, &first); err != nil {
+					return err
+				}
+				continue
+			}
+			if !waiting && waitID != obj.ID {
+				if r.mergeBranchWait == nil {
+					r.mergeBranchWait = make(map[string]string)
+				}
+				r.mergeBranchWait[lockKey] = obj.ID
+			}
+			continue
+		}
+		if _, waiting, err := waiterStillPending(lockKey, obj.ID); err != nil {
+			if err := r.keepStep(ctx, db, "merge", "objective", obj.ID, err, &first); err != nil {
+				return err
+			}
+			continue
+		} else if waiting {
 			continue
 		}
 		objCopy := obj
@@ -2153,6 +2208,7 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			}
 		})
 		if ok {
+			dropWait(lockKey, objCopy.ID)
 			if !deferred {
 				r.mergeCursor = (idx + 1) % n
 			}

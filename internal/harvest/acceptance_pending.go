@@ -360,14 +360,15 @@ func ExecuteAcceptanceResume(ctx context.Context, in Input, pending model.Accept
 	if err != nil {
 		return Result{}, err
 	}
-	outcome := decide(facts{
+	acceptance := acceptanceResults(ctx, in.Home, dir, in.Attempt.BaseCommit, runs, env, scratchRoot, true)
+	outcome, acc, accOut := decideAcceptance(in, facts{
 		ProducesCode: producesCode(in.Card.Kind),
 		HasChanges:   len(changed) > 0,
 		Acceptance:   acc,
 		AcceptRan:    true,
 		Result:       result,
 		Exit:         in.Exit,
-	})
+	}, acceptance, accOut)
 	timeoutSource := recordedTimeoutSource(false, acc == acceptTimeout, outcome)
 	events, truncated := readEvents(in.Output)
 	res := Result{
@@ -387,7 +388,6 @@ func ExecuteAcceptanceResume(ctx context.Context, in Input, pending model.Accept
 	if werr := writeEvidence(in.Home, in.Attempt.ID, in.Attempt.PromptPath, accLog, result != resultMissing, []byte(raw)); werr != nil {
 		res.EvidenceErr = werr
 	}
-	acceptance := acceptanceResults(ctx, in.Home, dir, in.Attempt.BaseCommit, runs, env, scratchRoot, true)
 	sum := buildSummary(ctx, in, dir, in.Attempt.BaseCommit, acceptance, raw, result != resultMissing)
 	sum.TimeoutSource = timeoutSource
 	// The replacement summary keeps the clean checkout proof that verify

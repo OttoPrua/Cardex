@@ -32,16 +32,26 @@ type AcceptanceResult struct {
 	Command    string `json:"command"`
 	Exit       int    `json:"exit"`
 	DurationMS int64  `json:"duration_ms"`
+	Passed     *int   `json:"passed,omitempty"`
+	Failed     *int   `json:"failed,omitempty"`
+	Skipped    *int   `json:"skipped,omitempty"`
 	// Stop is acceptance_deadline when the host acceptance context ended the
 	// command. A process that exits by itself, including a Go test timeout,
 	// leaves Stop empty.
 	Stop         string        `json:"stop,omitempty"`
 	Baseline     *TestBaseline `json:"baseline,omitempty"`
 	exitReported bool
+	crash        string // keep the diagnostic if the stack exceeds the excerpt limit
 }
 
 // HasExitCode distinguishes a reported exit 0 from missing or null evidence.
 func (r AcceptanceResult) HasExitCode() bool { return r.exitReported }
+
+// AllSkipped requires positive test-level evidence. Package rollups alone
+// cannot distinguish passing tests from skipped tests.
+func (r AcceptanceResult) AllSkipped() bool {
+	return r.Exit == 0 && r.Passed != nil && *r.Passed == 0 && r.Skipped != nil && *r.Skipped > 0
+}
 
 func (r *AcceptanceResult) UnmarshalJSON(raw []byte) error {
 	// The decoder selects the shallower Exit field; all other fields bind to
@@ -152,7 +162,11 @@ func FormatSummary(sum Summary) string {
 	}
 	b.WriteString("acceptance\n")
 	for _, cmd := range sum.Acceptance {
-		fmt.Fprintf(&b, "  %s exit=%d duration_ms=%d\n", cmd.Command, cmd.Exit, cmd.DurationMS)
+		fmt.Fprintf(&b, "  %s exit=%d duration_ms=%d", cmd.Command, cmd.Exit, cmd.DurationMS)
+		if cmd.Passed != nil && cmd.Failed != nil && cmd.Skipped != nil {
+			fmt.Fprintf(&b, " passed=%d failed=%d skipped=%d", *cmd.Passed, *cmd.Failed, *cmd.Skipped)
+		}
+		b.WriteByte('\n')
 		if cmd.Stop != "" {
 			fmt.Fprintf(&b, "  stop %s\n", cmd.Stop)
 		}
@@ -294,8 +308,15 @@ func acceptanceResults(ctx context.Context, home, dir, base string, runs []comma
 			DurationMS: run.Duration.Milliseconds(),
 			Stop:       run.Stop,
 		}
-		if compare && isGoTest(run.Command) {
-			item.Baseline = compareBaseline(ctx, home, dir, base, run, env, scratchRoot)
+		if isGoTest(run.Command) {
+			current := parseGoTestOutput(string(run.Output), run.Exit)
+			item.crash = current.crash
+			if current.ok && current.passed+current.failed+current.skipped > 0 {
+				item.Passed, item.Failed, item.Skipped = &current.passed, &current.failed, &current.skipped
+			}
+			if compare {
+				item.Baseline = compareBaseline(ctx, home, dir, base, run.Command, current, env, scratchRoot)
+			}
 		}
 		out = append(out, item)
 	}

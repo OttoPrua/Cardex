@@ -14,6 +14,20 @@ import (
 // acceptance command is descriptive prose or references a missing top-level command.
 const InvalidAcceptanceMarker = "invalid acceptance command"
 
+// These markers survive recovery in the attempt's error excerpt.
+const (
+	BaselineEnvBlockedMarker   = "baseline_env_blocked:"
+	AcceptanceAllSkippedMarker = "acceptance_all_skipped:"
+)
+
+func IsBaselineEnvBlockedExcerpt(excerpt string) bool {
+	return strings.Contains(excerpt, BaselineEnvBlockedMarker)
+}
+
+func IsAcceptanceAllSkippedExcerpt(excerpt string) bool {
+	return strings.Contains(excerpt, AcceptanceAllSkippedMarker)
+}
+
 var (
 	envAssignPrefixRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 	numberedBulletRe  = regexp.MustCompile(`^\d+[.)、]`)
@@ -56,19 +70,31 @@ func ValidateAcceptanceCommand(raw string) error {
 // FirstAcceptanceToken returns the first command token after skipping leading
 // shell environment variable assignments (e.g. FOO=1 BAR="a b" go test ./...).
 func FirstAcceptanceToken(raw string) string {
+	token, _ := acceptanceCommand(raw)
+	return token
+}
+
+// IsGoTestAcceptance recognizes the command without rewriting its cache key.
+func IsGoTestAcceptance(raw string) bool {
+	token, rest := acceptanceCommand(raw)
+	arg, _ := splitShellToken(rest)
+	return token == "go" && arg == "test"
+}
+
+func acceptanceCommand(raw string) (string, string) {
 	s := strings.TrimSpace(raw)
 	for s != "" {
 		tok, rest := splitShellToken(s)
 		if tok == "" {
-			return ""
+			break
 		}
 		if envAssignPrefixRe.MatchString(tok) {
 			s = strings.TrimSpace(rest)
 			continue
 		}
-		return tok
+		return tok, rest
 	}
-	return ""
+	return "", ""
 }
 
 func splitShellToken(s string) (string, string) {

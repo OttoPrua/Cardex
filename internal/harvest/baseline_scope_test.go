@@ -48,24 +48,25 @@ esac
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"CARDEX_FIXTURE_BASELINE_COUNT="+counter)
 	run := commandRun{Command: "go test ./...", Exit: 1, Output: []byte("--- FAIL: TestAPI (0.00s)\nFAIL\n")}
-	legacy := compareBaseline(ctx, home, repo, base, run, env, "")
+	current := parseGoTestOutput(string(run.Output), run.Exit)
+	legacy := compareBaseline(ctx, home, repo, base, run.Command, current, env, "")
 	if legacy.Status != "compared" || legacy.Exit == nil || *legacy.Exit != 1 || !slices.Equal(legacy.Still, []string{"TestAPI"}) {
 		t.Fatalf("legacy must cache the actual replacement-object failure: %+v", legacy)
 	}
 	exactCtx := proc.WithExactGitObjects(ctx)
-	exact := compareBaseline(exactCtx, home, repo, base, run, env, "")
+	exact := compareBaseline(exactCtx, home, repo, base, run.Command, current, env, "")
 	if exact.Status != "compared" || exact.Exit == nil || *exact.Exit != 0 || len(exact.New) != 1 ||
 		exact.New[0].Name != "TestAPI" || len(exact.Still) != 0 {
 		t.Fatalf("strict reused legacy replacement baseline instead of reporting a new failure: %+v", exact)
 	}
-	legacyAgain := compareBaseline(ctx, home, repo, base, run, env, "")
-	exactAgain := compareBaseline(proc.WithExactGitObjects(ctx), home, repo, base, run, env, "")
+	legacyAgain := compareBaseline(ctx, home, repo, base, run.Command, current, env, "")
+	exactAgain := compareBaseline(proc.WithExactGitObjects(ctx), home, repo, base, run.Command, current, env, "")
 	if !slices.Equal(legacyAgain.Still, []string{"TestAPI"}) ||
 		len(exactAgain.New) != 1 || exactAgain.New[0].Name != "TestAPI" {
 		t.Fatalf("one namespace contaminated the other namespace: legacy=%+v exact=%+v", legacyAgain, exactAgain)
 	}
-	if count, err := os.ReadFile(counter); err != nil || string(count) != "legacy-replacement\nactual-base\n" {
-		t.Fatalf("expected one execution per isolated cache: %q %v", count, err)
+	if count, err := os.ReadFile(counter); err != nil || string(count) != "legacy-replacement\nactual-base\nlegacy-replacement\n" {
+		t.Fatalf("expected only the failed legacy baseline to rerun: %q %v", count, err)
 	}
 
 	legacyPath, legacyOK := baselineCachePath(ctx, home, base, run.Command)
@@ -86,11 +87,11 @@ esac
 	if err := os.WriteFile(exactPath, oldWire, 0600); err != nil {
 		t.Fatal(err)
 	}
-	recovered := compareBaseline(exactCtx, home, repo, base, run, env, "")
+	recovered := compareBaseline(exactCtx, home, repo, base, run.Command, current, env, "")
 	if len(recovered.New) != 1 || recovered.New[0].Name != "TestAPI" {
 		t.Fatalf("strict accepted a copied unscoped receipt: %+v", recovered)
 	}
-	if count, err := os.ReadFile(counter); err != nil || string(count) != "legacy-replacement\nactual-base\nactual-base\n" {
+	if count, err := os.ReadFile(counter); err != nil || string(count) != "legacy-replacement\nactual-base\nlegacy-replacement\nactual-base\n" {
 		t.Fatalf("strict did not replace the wrong scope via a fresh run: %q %v", count, err)
 	}
 }

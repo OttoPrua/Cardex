@@ -3,8 +3,12 @@ package host
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"sync"
 	"syscall"
+	"time"
 )
 
 // signalKill is the only process-signal syscall. Tests replace it.
@@ -30,6 +34,65 @@ func SignalGroup(pgid int, sig syscall.Signal) error {
 		return err
 	}
 	return signalKill(-pgid, sig)
+}
+
+// CleanupProcessGroup requires an unreaped direct child on Unix or a held
+// job on Windows. Keep that ownership through the last signal.
+func CleanupProcessGroup(pgid int, grace time.Duration) {
+	if !processGroupAlive(pgid) || SignalGroup(pgid, syscall.SIGTERM) != nil {
+		return
+	}
+	// On Unix the zombie leader can keep signal 0 successful by itself.
+	if !waitGroupGoneAlive(pgid, grace, osGroupHasLiveMember) {
+		_ = SignalGroup(pgid, syscall.SIGKILL)
+	}
+}
+
+// RunAcceptanceCommand waits for a shell prepared with proc.NewGroup and
+// group cancellation. Attach the Windows job before the shell can fork:
+// taskkill cannot find descendants once their parent has exited.
+func RunAcceptanceCommand(cmd *exec.Cmd, output io.Writer) error {
+	cmd.Stdout, cmd.Stderr = output, output
+	// os/exec can call Cancel even after Process.Wait reaps the shell.
+	// Disarm it and join any in-flight group signal before giving up the PID.
+	var cancelOnce sync.Once
+	if cancel := cmd.Cancel; cancel != nil {
+		cmd.Cancel = func() error {
+			err := os.ErrProcessDone
+			cancelOnce.Do(func() { err = cancel() })
+			return err
+		}
+	}
+	disarm := func() { cancelOnce.Do(func() {}) }
+	suspendExecutorStart(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
+	release, err := joinGroup(pid)
+	defer release()
+	if err == nil {
+		err = resumeExecutor(pid)
+	}
+	if err != nil {
+		disarm()
+		_ = stopDirectProcess(cmd.Process)
+		_ = cmd.Wait()
+		return err
+	}
+	// osWaitExecutor runs cleanup before Wait on Unix, and after Wait
+	// with the job handle still held on Windows.
+	err, _ = osWaitExecutor(cmd.Wait, pid, func() waitCopyResult {
+		disarm()
+		CleanupProcessGroup(pid, 100*time.Millisecond)
+		return waitCopyResult{}
+	})
+	// A successful shell may leave a descendant holding the output pipe.
+	// Preserve real exit errors and cancellation.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
+		return nil
+	}
+	return err
 }
 
 func refuseTarget(id int) error {

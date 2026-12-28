@@ -587,7 +587,7 @@ func oneLineHarvestSummary(sum harvest.Summary) string {
 	if n := len(sum.Acceptance); n > 0 {
 		failed := 0
 		for _, cmd := range sum.Acceptance {
-			if cmd.Exit != 0 {
+			if cmd.Exit != 0 || cmd.AllSkipped() {
 				failed++
 			}
 		}

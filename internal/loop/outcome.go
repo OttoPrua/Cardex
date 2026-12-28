@@ -110,7 +110,7 @@ func Decide(card model.Card, outcome model.Outcome, excerpt string, reworkLimit,
 			return Decision{}
 		}
 	case model.OutcomeTestsFailed:
-		if model.IsInvalidAcceptanceExcerpt(excerpt) {
+		if model.IsInvalidAcceptanceExcerpt(excerpt) || model.IsBaselineEnvBlockedExcerpt(excerpt) || model.IsAcceptanceAllSkippedExcerpt(excerpt) {
 			return Decision{
 				Action:       ActionQuestion,
 				QuestionKind: model.QuestionCustom,

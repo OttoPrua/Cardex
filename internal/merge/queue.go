@@ -2073,10 +2073,6 @@ func runMergeCheckCommand(ctx context.Context, dir, command, scratch string) ([]
 	if scratch != "" {
 		cmd.Env = roots.ApplyTempEnv(cmd.Env, scratch)
 	}
-	// The shell is its own process-group leader so one signal reaches the
-	// children that inherit the group. On Windows, SignalGroup walks the live
-	// tree with taskkill; orphaned grandchildren outside that tree need a Job
-	// Object and stay with CX-17.
 	proc.NewGroup(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Cancel = func() error {
@@ -2085,7 +2081,9 @@ func runMergeCheckCommand(ctx context.Context, dir, command, scratch string) ([]
 		}
 		return host.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
 	}
-	return cmd.CombinedOutput()
+	var out bytes.Buffer
+	err := host.RunAcceptanceCommand(cmd, &out)
+	return out.Bytes(), err
 }
 
 func gitOut(ctx context.Context, dir string, args ...string) (string, error) {

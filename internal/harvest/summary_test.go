@@ -260,8 +260,8 @@ func TestHarvestWritesSummaryAndBaseline(t *testing.T) {
 	}
 	again := readSummary(t, home, "att2")
 	bl = again.Acceptance[0].Baseline
-	if bl == nil || bl.Status != "compared" || len(bl.New) != 1 || bl.New[0].Name != "TestNew" || len(bl.Gone) != 0 || len(bl.Still) != 1 {
-		t.Fatalf("cached baseline %+v", bl)
+	if bl == nil || bl.Status != "compared" || len(bl.New) != 1 || bl.New[0].Name != "TestNew" || len(bl.Gone) != 1 || bl.Gone[0] != "TestGone" || len(bl.Still) != 1 {
+		t.Fatalf("refreshed baseline %+v", bl)
 	}
 }
 

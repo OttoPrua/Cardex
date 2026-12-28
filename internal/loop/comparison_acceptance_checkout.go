@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/roots"
 	"github.com/OttoPrua/Cardex/internal/workspace"
@@ -99,7 +100,7 @@ func (st *step) testComparisonAcceptance(pin comparisonAcceptancePin) (compariso
 		cmd.Dir = dir
 		cmd.Env = exactAcceptanceGitEnv(proc.AcceptanceEnv(proc.CompatibleChildEnv(ctx, env)))
 		prepareAcceptanceCmdGroup(cmd)
-		commandErr := cmd.Run()
+		commandErr := host.RunAcceptanceCommand(cmd, nil)
 		if ctx.Err() != nil {
 			return comparisonQualificationUnverified, ctx.Err()
 		}

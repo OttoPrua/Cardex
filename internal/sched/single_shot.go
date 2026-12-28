@@ -62,8 +62,13 @@ func (r *Runner) singleShotRoute(ctx context.Context, db *store.Store, ss model.
 	}
 	// The existing pin route is used without the generic fallback dispatcher.
 	// Never call a classifier or release the approved channel/model.
-	rt, reason, err := route.Select(ctx, attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, []model.Channel{ch}, pos, inUse, quotas, model.DefaultTier(card.Kind), r.now())))
-	if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) || (err == nil && rt != ss.Route) {
+	req := attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, []model.Channel{ch}, pos, inUse, quotas, model.DefaultTier(card.Kind), r.now()))
+	req, err = r.bindLaunchSpeed(ctx, db, req)
+	if err != nil {
+		return model.Route{}, model.RouteReason{}, true, err
+	}
+	rt, reason, err := route.Select(ctx, req)
+	if errors.Is(err, route.ErrNoCandidate) || errors.Is(err, route.ErrPinnedUnavailable) || (err == nil && (rt.Channel != ss.Route.Channel || rt.Model != ss.Route.Model)) {
 		return stop()
 	}
 	return rt, reason, false, err

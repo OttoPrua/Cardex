@@ -123,7 +123,10 @@ func (s *Store) GetCard(ctx context.Context, id string) (model.Card, error) {
 	if err != nil {
 		return c, err
 	}
-	err = s.loadManualPin(ctx, &c)
+	if err = s.loadManualPin(ctx, &c); err != nil {
+		return c, err
+	}
+	err = s.loadCardSpeed(ctx, &c)
 	return c, err
 }
 
@@ -340,6 +343,9 @@ func (s *Store) queryCards(ctx context.Context, q string, args ...any) ([]model.
 		return nil, err
 	}
 	if err := s.loadManualPins(ctx, out); err != nil {
+		return nil, err
+	}
+	if err := s.loadCardSpeeds(ctx, out); err != nil {
 		return nil, err
 	}
 	return out, nil

@@ -30,6 +30,8 @@ type LaunchSpec struct {
 	RelayURL           string         // API 渠道每次运行绑定的本机地址。
 	RelayKey           string         // 本次运行的临时本机访问能力；不是供应商凭据。
 	GrokApproval       GrokApproval   // grok 无人值守授权模式；零值保持现状。其他执行器忽略。
+	Speed              string         // 请求的派发速度；空表示标准。
+	SpeedArgs          []string       // 已解析的速度参数；空则使用该执行器的内置参数。
 }
 
 // RunResult is what a fake attempt produced.

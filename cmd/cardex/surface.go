@@ -1252,6 +1252,18 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 				if f.Reason == route.ReasonExhaustionPool && !slices.Contains(out.CurrentPoolRefusals, f) {
 					out.CurrentPoolRefusals = append(out.CurrentPoolRefusals, f)
 				}
+				if len(attempts) == 0 && f.Reason == route.ReasonSpeedUnsupported {
+					out.Filtered = append(out.Filtered, f)
+				}
+			}
+			if len(attempts) == 0 && simulation.Current.Route.Speed != "" {
+				if out.Dispatch == nil {
+					out.Dispatch = &model.RouteDispatch{}
+				}
+				out.Dispatch.Speed = simulation.Current.Route.Speed
+				if simulation.Current.Reason.Dispatch != nil && out.Dispatch.SpeedSource == "" {
+					out.Dispatch.SpeedSource = simulation.Current.Reason.Dispatch.SpeedSource
+				}
 			}
 		}
 	}

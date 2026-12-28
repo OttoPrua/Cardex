@@ -78,6 +78,7 @@ type ExpectedRun struct {
 	Channel string `json:"channel,omitempty"`
 	Model   string `json:"model,omitempty"`
 	Tier    string `json:"tier,omitempty"`
+	Speed   string `json:"speed,omitempty"`
 }
 
 // Summary is the structured record written when an attempt finishes.
@@ -87,6 +88,7 @@ type Summary struct {
 	Runner         string             `json:"runner"`
 	Channel        string             `json:"channel"`
 	Model          string             `json:"model"`
+	Speed          string             `json:"speed,omitempty"`
 	Tier           model.Tier         `json:"tier,omitempty"`
 	Expected       ExpectedRun        `json:"expected"`
 	Match          bool               `json:"match"`
@@ -148,6 +150,9 @@ func FormatSummary(sum Summary) string {
 	fmt.Fprintf(&b, "model %s\n", sum.Model)
 	if sum.Tier != model.TierNone {
 		fmt.Fprintf(&b, "tier %s\n", sum.Tier)
+	}
+	if sum.Speed != "" {
+		fmt.Fprintf(&b, "speed %s\n", sum.Speed)
 	}
 	fmt.Fprintf(&b, "expected channel %s model %s tier %s\n", sum.Expected.Channel, sum.Expected.Model, sum.Expected.Tier)
 	fmt.Fprintf(&b, "match %t\n", sum.Match)
@@ -237,8 +242,9 @@ func buildSummary(ctx context.Context, in Input, dir, base string, acceptance []
 		Runner:     strings.TrimSpace(in.Runner),
 		Channel:    strings.TrimSpace(in.Attempt.Route.Channel),
 		Model:      strings.TrimSpace(in.Attempt.Route.Model),
+		Speed:      strings.TrimSpace(in.Attempt.Route.Speed),
 		Tier:       in.Attempt.RouteReason.SelectedTier(in.Attempt.Route),
-		Expected:   ExpectedRun{Channel: strings.TrimSpace(in.ExpectedChannel), Model: strings.TrimSpace(in.ExpectedModel), Tier: strings.TrimSpace(in.ExpectedTier)},
+		Expected:   ExpectedRun{Channel: strings.TrimSpace(in.ExpectedChannel), Model: strings.TrimSpace(in.ExpectedModel), Tier: strings.TrimSpace(in.ExpectedTier), Speed: strings.TrimSpace(in.ExpectedSpeed)},
 		BaseCommit: base,
 		HeadCommit: head,
 		Files:      diffFiles(ctx, dir, base),
@@ -274,6 +280,9 @@ func WriteUnavailableSummary(ctx context.Context, in Input) error {
 }
 
 func routeMatches(in Input, channel, modelName string) bool {
+	if want := strings.TrimSpace(in.ExpectedSpeed); want != "" && strings.TrimSpace(in.Attempt.Route.Speed) != want {
+		return false
+	}
 	if want := strings.TrimSpace(in.ExpectedChannel); want != "" && channel != want {
 		return false
 	}

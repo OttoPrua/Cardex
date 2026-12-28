@@ -36,6 +36,14 @@ func prepareAttempt(a *model.Attempt) error {
 	if a.RouteReason.Scores == nil {
 		a.RouteReason.Scores = []model.RouteScore{}
 	}
+	if a.Route.Speed != "" {
+		if a.RouteReason.Dispatch == nil {
+			a.RouteReason.Dispatch = &model.RouteDispatch{}
+		}
+		if a.RouteReason.Dispatch.Speed == "" {
+			a.RouteReason.Dispatch.Speed = a.Route.Speed
+		}
+	}
 	return nil
 }
 
@@ -192,6 +200,9 @@ func scanAttempt(sc scanner) (model.Attempt, error) {
 	}
 	if a.RouteReason.Scores == nil {
 		a.RouteReason.Scores = []model.RouteScore{}
+	}
+	if a.Route.Speed == "" && a.RouteReason.Dispatch != nil && a.RouteReason.Dispatch.Speed != "" {
+		a.Route.Speed = a.RouteReason.Dispatch.Speed
 	}
 	if err := parseJSON(usage, &a.Usage); err != nil {
 		return a, err

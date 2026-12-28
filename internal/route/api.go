@@ -26,6 +26,7 @@ const (
 	ReasonExhaustionPool      = "subscription_pool_exhausted"
 	ReasonProtectedTier       = "tier_borrow_protected"
 	ReasonCapability          = "capability"
+	ReasonSpeedUnsupported    = "speed_unsupported"
 	ReasonManualOnly          = "manual_only"
 	ReasonBalanceReserve      = "balance_reserve"
 	ReasonPoolConcurrency     = "pool_concurrency"
@@ -132,4 +133,12 @@ type Request struct {
 	SubscriptionPolicy *SubscriptionPolicy
 	CheckPinnedPool    bool // Internal pins enforce pool exclusions and, for Spike, subscription rules.
 	ReviewRouting      ReviewRouting
+
+	// RequestedSpeed is the card or profile speed to dispatch. Empty keeps standard routing.
+	RequestedSpeed string
+	// SpeedSource is card or profile. It is recorded on a successful selection.
+	SpeedSource string
+	// SpeedSupported reports whether a channel can dispatch the requested speed.
+	// A nil predicate with a non-empty RequestedSpeed fails closed.
+	SpeedSupported func(model.Channel, string) bool
 }

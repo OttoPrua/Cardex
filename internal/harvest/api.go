@@ -28,6 +28,7 @@ type Input struct {
 	ExpectedModel       string
 	CaptureStrongResult *strongcustody.Capture // Only an opted-in strong stage requests a complete canonical result.
 	ExpectedTier        string                 // 复核卡的档位。空表示不拿档位做对照。
+	ExpectedSpeed       string                 // 非空时摘要速度必须一致。空表示不拿速度做对照。
 
 	SingleShot             bool
 	SingleShotExit         model.SingleShotExit

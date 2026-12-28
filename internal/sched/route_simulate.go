@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/host"
@@ -35,6 +36,42 @@ type SimulatedRoute struct {
 	Route  model.Route       `json:"route"`
 	Reason model.RouteReason `json:"reason"`
 	Error  string            `json:"error,omitempty"`
+}
+
+func annotatePinnedSpeed(out *RouteSimulation, req route.Request, channels []model.Channel) {
+	if out == nil || out.Path != "pinned" || strings.TrimSpace(req.RequestedSpeed) == "" {
+		return
+	}
+	pinCh, pinModel := route.EffectivePin(req)
+	supported := false
+	var chosen model.Channel
+	for _, ch := range channels {
+		if pinCh != "" && ch.ID != pinCh {
+			continue
+		}
+		if pinCh == "" && pinModel != "" && len(ch.Models) > 0 && !slices.Contains(ch.Models, pinModel) {
+			continue
+		}
+		chosen = ch
+		if req.SpeedSupported != nil && req.SpeedSupported(ch, req.RequestedSpeed) {
+			supported = true
+			break
+		}
+		if pinCh != "" {
+			break
+		}
+	}
+	current := &SimulatedRoute{}
+	if !supported {
+		current.Error = route.ErrPinnedUnavailable.Error()
+		current.Reason.Filtered = []model.FilteredCandidate{{
+			Channel: pinCh, Model: pinModel, Reason: route.ReasonSpeedUnsupported,
+		}}
+	} else {
+		current.Route = model.Route{Channel: chosen.ID, Model: pinModel, Speed: req.RequestedSpeed}
+		current.Reason.Dispatch = &model.RouteDispatch{Speed: req.RequestedSpeed, SpeedSource: req.SpeedSource}
+	}
+	out.Current = current
 }
 
 func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy string) (RouteSimulation, error) {
@@ -92,6 +129,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
+	req = loop.BindSpeed(req, homeCfg.ChannelSpeedArgs)
 	if heldChannel == "" && heldModel == "" {
 		if held && req.Card.Tier.Rank() < heldFloor.Rank() {
 			req.Card.Tier = heldFloor
@@ -193,6 +231,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			addRefusal(pinCh, pinModel, pinCh == "" && pinModel != "", true)
 		}
 	}
+	annotatePinnedSpeed(&out, req, channels)
 	if out.Path != "automatic" {
 		return out, nil
 	}
@@ -214,7 +253,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		return out, err
 	}
 	req = reviewRequest(ctx, BuildRouteRequest(RouteInputs{
-		Profile: req.Profile, AvoidChannels: req.AvoidChannels,
+		Profile: req.Profile, AvoidChannels: req.AvoidChannels, ChannelSpeedArgs: homeCfg.ChannelSpeedArgs,
 		Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse,
 		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
 	}, card, now))

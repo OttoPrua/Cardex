@@ -43,7 +43,10 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		if manualCardPin(req) {
 			rt, reason, err := selectManualCardPin(ctx, req, channelID, modelName, tier)
 			reason.Profile = profile
-			return rt, reason, err
+			if err != nil {
+				return rt, reason, err
+			}
+			return finishSpeed(req, rt, reason, nil)
 		}
 		reason := emptyReason()
 		reason.Profile = profile
@@ -130,15 +133,19 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		cand := model.RouteCandidate{
 			Channel: ch.ID, Model: chosen, Family: ch.Family, Tier: tier, Remaining: est.Ratio,
 		}
+		if filtered, blocked := speedUnsupported(req, ch, chosen); blocked {
+			reason.Filtered = append(reason.Filtered, filtered)
+			return model.Route{}, reason, ErrPinnedUnavailable
+		}
 		pinned := true
-		return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
+		return finishSpeed(req, model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
 			Profile:           profile,
 			PinSelected:       &pinned,
 			Candidates:        []model.RouteCandidate{cand},
 			Filtered:          reason.Filtered,
 			Scores:            []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
 			SubscriptionRules: reason.SubscriptionRules,
-		}, nil
+		}, nil)
 	}
 
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
@@ -208,7 +215,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		})
 	}
 	win := kept[0]
-	return model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil
+	return finishSpeed(req, model.Route{Channel: win.ch.ID, Model: win.modelName}, reason, nil)
 }
 
 func hasIndependentBatchReviewer(req Request, tier model.Tier, now time.Time) bool {
@@ -313,6 +320,9 @@ func resolveProfileCandidate(req Request, preferred model.Route) (cand, string) 
 	}
 	if c.ch.CompatibleRuntimeHeld() {
 		return c, ReasonCompatibleRuntime
+	}
+	if _, blocked := speedUnsupported(req, c.ch, c.modelName); blocked {
+		return c, ReasonSpeedUnsupported
 	}
 	capsOK := hasCardCaps(nil, req.Card)
 	for _, row := range req.Positioning {
@@ -589,6 +599,11 @@ func selectManualCardPin(ctx context.Context, req Request, channelID, modelName 
 	if modelName == "" && chosen != "" && req.SubscriptionPolicy.ManualOnly(routeSurface(chosen, ch.ID)) {
 		return model.Route{}, emptyReason(), ErrPinnedUnavailable
 	}
+	if filtered, blocked := speedUnsupported(req, ch, chosen); blocked {
+		reason := emptyReason()
+		reason.Filtered = []model.FilteredCandidate{filtered}
+		return model.Route{}, reason, ErrPinnedUnavailable
+	}
 	est, _ := fetchEst(ctx, req.Quota, ch.ID)
 	pinned := true
 	return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
@@ -858,6 +873,10 @@ func collect(req Request, tier model.Tier) ([]cand, []model.FilteredCandidate) {
 				filtered = append(filtered, model.FilteredCandidate{Channel: ch.ID, Model: row.Model, Reason: ReasonCompatibleRuntime})
 				continue
 			}
+			if rejected, blocked := speedUnsupported(req, ch, row.Model); blocked {
+				filtered = append(filtered, rejected)
+				continue
+			}
 			fam := row.Family
 			if fam == "" {
 				fam = ch.Family
@@ -869,6 +888,29 @@ func collect(req Request, tier model.Tier) ([]cand, []model.FilteredCandidate) {
 		}
 	}
 	return dedupeCands(cands), filtered
+}
+
+func speedUnsupported(req Request, ch model.Channel, modelName string) (model.FilteredCandidate, bool) {
+	if strings.TrimSpace(req.RequestedSpeed) == "" {
+		return model.FilteredCandidate{}, false
+	}
+	if req.SpeedSupported != nil && req.SpeedSupported(ch, req.RequestedSpeed) {
+		return model.FilteredCandidate{}, false
+	}
+	return model.FilteredCandidate{Channel: ch.ID, Model: modelName, Reason: ReasonSpeedUnsupported}, true
+}
+
+func finishSpeed(req Request, rt model.Route, reason model.RouteReason, err error) (model.Route, model.RouteReason, error) {
+	if err != nil || strings.TrimSpace(req.RequestedSpeed) == "" {
+		return rt, reason, err
+	}
+	rt.Speed = req.RequestedSpeed
+	if reason.Dispatch == nil {
+		reason.Dispatch = &model.RouteDispatch{}
+	}
+	reason.Dispatch.Speed = req.RequestedSpeed
+	reason.Dispatch.SpeedSource = req.SpeedSource
+	return rt, reason, nil
 }
 
 func needsExec(card model.Card) bool {

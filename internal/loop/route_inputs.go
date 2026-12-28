@@ -7,6 +7,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
+	"github.com/OttoPrua/Cardex/internal/runner"
 )
 
 type RouteInputs struct {
@@ -22,14 +23,16 @@ type RouteInputs struct {
 	AttemptIndex       int
 	UnknownQuota       string
 	ChannelBilling     map[string]string
+	ChannelSpeedArgs   runner.ChannelSpeedArgs
 }
 
 func BuildRouteRequest(view RouteInputs, card model.Card, now time.Time) route.Request {
-	return route.Request{Card: card, Objective: view.Objective, AuthorFamily: card.AuthorFamily, Profile: view.Profile,
+	req := route.Request{Card: card, Objective: view.Objective, AuthorFamily: card.AuthorFamily, Profile: view.Profile,
 		Channels: view.Channels, Positioning: view.Positioning, InUse: view.InUse, Quota: view.Quota,
 		Classified: view.Classified, AvoidChannels: view.AvoidChannels, Now: now, AttemptIndex: view.AttemptIndex,
 		SubscriptionPolicy: view.SubscriptionPolicy,
 		UnknownQuota:       view.UnknownQuota, ChannelBilling: view.ChannelBilling}
+	return BindSpeed(req, view.ChannelSpeedArgs)
 }
 
 type subscriptionTickKey struct{}

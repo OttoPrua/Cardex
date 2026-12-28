@@ -46,5 +46,9 @@ func (Codex) Build(spec LaunchSpec) ([]string, []string, error) {
 	if spec.Model != "" {
 		args = append(args, "-m", spec.Model)
 	}
-	return args, nil, nil
+	extra, err := launchSpeedArgs(spec, []string{"-c", `service_tier="fast"`})
+	if err != nil {
+		return nil, nil, err
+	}
+	return append(args, extra...), nil, nil
 }

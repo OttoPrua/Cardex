@@ -28,11 +28,13 @@ func (p *DispatchProfileConfig) normalize() []model.CardKind {
 	for kind, preferred := range p.Kinds {
 		preferred.Channel = strings.TrimSpace(preferred.Channel)
 		preferred.Model = strings.TrimSpace(preferred.Model)
-		if !kindKnown(kind) || preferred.Channel == "" || preferred.Model == "" {
+		speed, speedErr := model.NormalizeSpeed(preferred.Speed)
+		if !kindKnown(kind) || preferred.Channel == "" || preferred.Model == "" || speedErr != nil {
 			invalid = append(invalid, kind)
 			delete(p.Kinds, kind)
 			continue
 		}
+		preferred.Speed = speed
 		p.Kinds[kind] = preferred
 	}
 	p.ReviewFocus = prompt.NormalizeReviewFocus(p.ReviewFocus)

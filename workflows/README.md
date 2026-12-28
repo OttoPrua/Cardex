@@ -5,6 +5,7 @@
 | [burst-dev-audit.json](burst-dev-audit.json) | 高频开发，逐次复核 / High-throughput development with per-change review |
 | [design-review-dual-model.json](design-review-dual-model.json) | 设计与复核分用两个模型，批量审查 / Separate design and review models with batch review |
 | [batch-sprint.json](batch-sprint.json) | 快速冻结，批量审查。先替换示例槽位 / Fast freeze with batch review. Replace the placeholders first. |
+| [codex-fast-burst.json](codex-fast-burst.json) | 开发、设计、修复走 fast，复核保持标准速度 / Development, design, and repair use fast; review stays at standard speed. |
 
 ## 快速开始
 
@@ -49,5 +50,5 @@ Keep shell commands and credentials out of templates. Inspect `review_focus` and
 
 - `schema_version` = `1`, `name` = `^[a-z0-9][a-z0-9._-]{0,63}$`, `<name>.json` ≤ 64 KiB
 - `description` ≤ 512 UTF-8 bytes, `profile.review_focus` ≤ 2 KiB
-- `profile.kinds.<kind>` = `{"channel":"…","model":"…"}`, `profile.expires_at` = RFC 3339
+- `profile.kinds.<kind>` = `{"channel":"…","model":"…"}` with optional `"speed":"fast"` (empty means standard), `profile.expires_at` = RFC 3339
 - `objective_defaults` 可选 / optional — `mode`, `review`, `freeze_mode`, `hard_rules`

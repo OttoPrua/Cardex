@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/runner"
 )
 
 const (
@@ -60,6 +61,7 @@ type Config struct {
 	ObjectiveCompletion  ObjectiveCompletionConfig
 	UnknownQuota         string
 	ChannelBilling       map[string]string
+	ChannelSpeedArgs     runner.ChannelSpeedArgs
 }
 
 const (
@@ -240,6 +242,7 @@ func configFromTop(home string, top map[string]json.RawMessage) Config {
 	applyNotify(&cfg, top)
 	applyUnknownQuota(&cfg, top["unknown_quota"])
 	applyChannelBilling(&cfg, top["channel_billing"])
+	applyChannelSpeedArgs(&cfg, top["channel_speed_args"])
 	applyObjectiveCompletion(&cfg, top["objective_completion"])
 	applySubscriptionRouting(&cfg, top["subscription_routing"])
 	applyReviewModelSelection(&cfg, top["review_model_selection"])
@@ -547,11 +550,25 @@ func applyObjectiveCompletion(cfg *Config, raw json.RawMessage) {
 	}
 }
 
+func applyChannelSpeedArgs(cfg *Config, raw json.RawMessage) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	var parsed runner.ChannelSpeedArgs
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		cfg.Warnings = append(cfg.Warnings, "invalid channel_speed_args")
+		return
+	}
+	clean, warnings := runner.SanitizeChannelSpeedArgs(parsed)
+	cfg.ChannelSpeedArgs = clean
+	cfg.Warnings = append(cfg.Warnings, warnings...)
+}
+
 func knownTop(key string) bool {
 	switch key {
 	case "active_profile", "dispatch_profiles":
 		return true
-	case "loop", "positioning", "engines", "unknown_quota", "channel_billing", "objective_completion", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
+	case "loop", "positioning", "engines", "unknown_quota", "channel_billing", "channel_speed_args", "objective_completion", "host", "notify", "backups_dir", "attempts_dir", "scratch_dir", "subscription_routing", "deduplicate_appended_test", "blocked_review_recovery", "incremental_review_admission", "scheduled_jobs", "review_model_selection", "sandbox":
 		return true
 	default:
 		return false

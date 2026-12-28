@@ -40,7 +40,7 @@ func ReleasedPinForReplacement(card model.Card, events []model.Event) (model.Rou
 			continue
 		}
 		if data.PinChannel != "" && data.Channel != "" && data.PinChannel != data.Channel &&
-			data.Route == (model.Route{Channel: card.Channel, Model: card.Model}) {
+			data.Route.Channel == card.Channel && data.Route.Model == card.Model {
 			return model.Route{Channel: data.PinChannel, Model: data.PinModel}, true
 		}
 		break

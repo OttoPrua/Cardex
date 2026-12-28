@@ -1124,6 +1124,10 @@ func projectScratch(ctx context.Context, db *store.Store, objectiveID string) st
 	return p.ScratchDir
 }
 
+func routeIdentity(rt model.Route) model.Route {
+	return model.Route{Channel: rt.Channel, Model: rt.Model}
+}
+
 func (r *Runner) harvestInput(ctx context.Context, db *store.Store, card model.Card, attempt model.Attempt, exitCode int, output []byte) harvest.Input {
 	in := harvest.Input{
 		Attempt:    attempt,
@@ -1138,6 +1142,7 @@ func (r *Runner) harvestInput(ctx context.Context, db *store.Store, card model.C
 	if d := attempt.RouteReason.Dispatch; d != nil {
 		in.Runner = string(d.Runner)
 		in.ExpectedChannel, in.ExpectedModel, in.ExpectedTier = d.Channel, d.Model, string(d.Tier)
+		in.ExpectedSpeed = d.Speed
 		return in
 	}
 	if attempt.Route.Channel != "" {
@@ -1157,6 +1162,7 @@ func (r *Runner) harvestInput(ctx context.Context, db *store.Store, card model.C
 	}
 	d := dispatchExpectation(card, obj, model.TierNone, channels, pos)
 	in.ExpectedChannel, in.ExpectedModel, in.ExpectedTier = d.Channel, d.Model, string(d.Tier)
+	in.ExpectedSpeed = card.Speed
 	return in
 }
 
@@ -1734,7 +1740,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if card.StrictComparison() {
 				break
 			}
-			if recheckExclusions[rt] {
+			if recheckExclusions[routeIdentity(rt)] {
 				return "", subscriptionRefusal(poolRefusal(rt.Channel, rt.Model), card, classified)
 			}
 			automatic := reason.PinSelected == nil || !*reason.PinSelected
@@ -1766,7 +1772,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 				}
 				break
 			}
-			recheckExclusions[rt] = true
+			recheckExclusions[routeIdentity(rt)] = true
 		}
 		if releaseRecheck != nil {
 			defer func() {
@@ -1804,6 +1810,14 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		(card.Channel == rt.Channel && card.Model == "" ||
 			card.Channel == "" && card.Model == "" && obj.Channel == "" && obj.Model == "") {
 		reason.PinSelected = nil
+	}
+	speedSource := ""
+	if reason.Dispatch != nil {
+		speedSource = reason.Dispatch.SpeedSource
+	}
+	if rt.Speed != "" {
+		d.Speed = rt.Speed
+		d.SpeedSource = speedSource
 	}
 	reason.Dispatch = &d
 	// A script-less fake exits before it can write a design result, and §5

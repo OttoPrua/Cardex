@@ -66,7 +66,12 @@ func reviewRequest(ctx context.Context, req route.Request) route.Request {
 // waits: no attempt, no fallback, and no drop.
 func (r *Runner) resolveLaunchRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
 	if card.StrictComparison() {
-		rt, reason, err := route.Select(ctx, attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now())))
+		req := attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
+		req, bindErr := r.bindLaunchSpeed(ctx, db, req)
+		if bindErr != nil {
+			return model.Route{}, model.RouteReason{}, pinRelease{}, false, bindErr
+		}
+		rt, reason, err := route.Select(ctx, req)
 		if errors.Is(err, route.ErrStrictComparisonUnavailable) {
 			card.Status = model.CardNeedsInput
 			card.WaitReason = "strict comparison target is unavailable; no route substitution was attempted"
@@ -141,6 +146,14 @@ func savedRouteTarget(req route.Request, ch model.Channel, saved model.Route) (m
 		if req.ReviewRouting.Mode == route.RequireDifferent || len(req.ReviewRouting.ExcludeFamilies) > 0 || req.ReviewRouting.AuthorModel != "" && pinModel == "" {
 			return model.Route{}, false
 		}
+	}
+	if strings.TrimSpace(req.RequestedSpeed) != "" {
+		if req.SpeedSupported == nil || !req.SpeedSupported(ch, req.RequestedSpeed) {
+			return model.Route{}, false
+		}
+		rt.Speed = req.RequestedSpeed
+	} else {
+		rt.Speed = ""
 	}
 	return rt, true
 }
@@ -1356,14 +1369,25 @@ func profileSelectsRetry(req route.Request) bool {
 func (r *Runner) launchPolicy(ctx context.Context, db *store.Store, req route.Request) (route.Request, error) {
 	req = reviewRequest(ctx, req)
 	if r == nil || r.Home == "" {
-		return req, nil
+		return loop.BindSpeed(req, nil), nil
 	}
 	cfg := loop.LoadConfig(r.Home)
 	req.UnknownQuota = cfg.UnknownQuota
 	req.ChannelBilling = cfg.ChannelBilling
 	profile, err := cfg.EffectiveProfile(ctx, db, cmp.Or(req.Card.Objective, req.Objective.ID))
 	req.Profile = profile
-	return req, err
+	return loop.BindSpeed(req, cfg.ChannelSpeedArgs), err
+}
+
+// bindLaunchSpeed attaches profile speed without the quota settings launchPolicy writes.
+func (r *Runner) bindLaunchSpeed(ctx context.Context, db *store.Store, req route.Request) (route.Request, error) {
+	if r == nil || r.Home == "" {
+		return loop.BindSpeed(req, nil), nil
+	}
+	cfg := loop.LoadConfig(r.Home)
+	profile, err := cfg.EffectiveProfile(ctx, db, cmp.Or(req.Card.Objective, req.Objective.ID))
+	req.Profile = profile
+	return loop.BindSpeed(req, cfg.ChannelSpeedArgs), err
 }
 
 func launchRequest(card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier, now time.Time) route.Request {

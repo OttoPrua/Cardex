@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "codex-fast-burst",
+  "description": "Run development, design, and repair on codex fast mode, and review at standard speed.",
+  "profile": {
+    "kinds": {
+      "dev": { "channel": "codex", "model": "gpt-6.3-astra", "speed": "fast" },
+      "design": { "channel": "codex", "model": "gpt-6.3-astra", "speed": "fast" },
+      "repair": { "channel": "codex", "model": "gpt-6.3-astra", "speed": "fast" },
+      "review": { "channel": "agy", "model": "gemini-4-neon-high" }
+    },
+    "review_focus": "Look for blind spots and over-engineering. Prefer the smallest fix that covers a concrete failure path, and say which assumption the change did not test."
+  }
+}

@@ -23,9 +23,11 @@ type fileConfig struct {
 	// ProgressEvents lets the host persist structured progress, blocked, and
 	// decision_required lines from executor output. Absent or false keeps the
 	// existing capture path, harvest, and result file behavior.
-	ProgressEvents bool `json:"progress_events"`
-	invalid        bool
-	loaded         bool
+	ProgressEvents   bool                    `json:"progress_events"`
+	ChannelSpeedArgs runner.ChannelSpeedArgs `json:"channel_speed_args,omitempty"`
+	speedWarnings    []string
+	invalid          bool
+	loaded           bool
 }
 
 func loadConfig(home string) fileConfig {
@@ -38,8 +40,21 @@ func loadConfig(home string) fileConfig {
 		cfg.invalid = true
 		return cfg
 	}
+	clean, warnings := runner.SanitizeChannelSpeedArgs(cfg.ChannelSpeedArgs)
+	cfg.ChannelSpeedArgs = clean
+	cfg.speedWarnings = warnings
 	cfg.loaded = true
 	return cfg
+}
+
+// LoadSpeedArgs returns sanitized channel speed argv and any rejection warnings.
+// A rejected flag does not mark the rest of config.json invalid.
+func LoadSpeedArgs(home string) (runner.ChannelSpeedArgs, []string) {
+	cfg := loadConfig(home)
+	if cfg.invalid {
+		return nil, []string{"config.json ignored"}
+	}
+	return cfg.ChannelSpeedArgs, append([]string(nil), cfg.speedWarnings...)
 }
 
 // resolveEngineProfile returns the profile JSON for a non-empty engines name.

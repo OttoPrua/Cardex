@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestLockConfigConcurrentWriters(t *testing.T) {
@@ -66,5 +67,40 @@ func TestLockConfigMissingHome(t *testing.T) {
 	}
 	if _, statErr := os.Stat(home); !os.IsNotExist(statErr) {
 		t.Fatalf("LockConfig created home: %v", statErr)
+	}
+}
+
+func TestLockConfigCrossGoroutineUnlock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", t.TempDir())
+
+	unlock, err := LockConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var released atomic.Bool
+	time.AfterFunc(150*time.Millisecond, func() {
+		released.Store(true)
+		unlock()
+		unlock()
+	})
+	start := time.Now()
+	second, err := LockConfig(home)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second()
+	second()
+	if !released.Load() {
+		t.Fatal("reacquired config lock before the other goroutine unlocked")
+	}
+	if elapsed < 100*time.Millisecond {
+		t.Fatalf("reacquired config lock after %s, want it to block until unlock", elapsed)
+	}
+	files, err := os.ReadDir(home)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("LockConfig left files in home: %v %v", files, err)
 	}
 }

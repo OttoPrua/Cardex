@@ -5,18 +5,20 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 
 	"golang.org/x/sys/windows"
 )
 
 // LockConfig serializes config.json and workflow writers across processes.
-// A named mutex keeps the lock out of home, so a failed apply cannot leave
-// .config.lock behind. The name is Local\cardex-config-lock- plus the first
-// 32 hex characters of sha256(filepath.Clean(absHome)).
+// The lock file lives in os.TempDir, never inside home, and is left in place
+// on unlock. Its name is cardex-config-lock- plus the first 32 hex characters
+// of sha256(strings.ToLower(filepath.Clean(absHome))). Each call opens its own
+// handle and takes an exclusive LockFileEx byte so the lock is not owned by
+// an OS thread and can be released from another goroutine.
 func LockConfig(home string) (func(), error) {
 	if _, err := os.Stat(home); err != nil {
 		return nil, err
@@ -25,35 +27,24 @@ func LockConfig(home string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
-	name := `Local\cardex-config-lock-` + hex.EncodeToString(sum[:])[:32]
-	namePtr, err := windows.UTF16PtrFromString(name)
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(abs))))
+	lockPath := filepath.Join(os.TempDir(), "cardex-config-lock-"+hex.EncodeToString(sum[:])[:32]+".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	handle, err := windows.CreateMutex(nil, false, namePtr)
-	if handle == 0 {
-		if err == nil {
-			err = fmt.Errorf("config lock mutex was not created")
-		}
+	h := windows.Handle(f.Fd())
+	ol := new(windows.Overlapped)
+	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, ol); err != nil {
+		_ = f.Close()
 		return nil, err
 	}
-	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		_ = windows.CloseHandle(handle)
-		return nil, err
-	}
-	status, err := windows.WaitForSingleObject(handle, windows.INFINITE)
-	if err != nil {
-		_ = windows.CloseHandle(handle)
-		return nil, err
-	}
-	if status != windows.WAIT_OBJECT_0 && status != windows.WAIT_ABANDONED {
-		_ = windows.CloseHandle(handle)
-		return nil, fmt.Errorf("config lock wait status %d", status)
-	}
+	var once sync.Once
 	return func() {
-		_ = windows.ReleaseMutex(handle)
-		_ = windows.CloseHandle(handle)
+		once.Do(func() {
+			_ = windows.UnlockFileEx(h, 0, 1, 0, ol)
+			_ = f.Close()
+		})
 	}, nil
 }
 

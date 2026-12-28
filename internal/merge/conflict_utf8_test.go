@@ -122,6 +122,8 @@ func conflictedRepo(t *testing.T, name, left, right string) string {
 		}
 	}
 	git("init", "-b", "main")
+	// Keep conflict marker widths stable for the byte-boundary fixtures.
+	git("config", "core.autocrlf", "false")
 	git("-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base")
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("base\n"), 0o644); err != nil {
 		t.Fatal(err)

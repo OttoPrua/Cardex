@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -288,65 +289,151 @@ func TestCX37CrossObjectiveQuestion(t *testing.T) {
 }
 
 func TestCX37CrossObjectiveBlockerReceivers(t *testing.T) {
-	ctx := t.Context()
-	home := t.TempDir()
-	db := openLifeDB(t, home)
-	seedLife(t, db, "blockers", "")
-	review, err := db.GetObjective(ctx, "o1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	review.ID, review.IntegrationBranch = "review", "cardex/review/main"
-	if err := db.CreateObjective(ctx, &review); err != nil {
-		t.Fatal(err)
-	}
-	receivers := []Receiver{
-		{ID: "shared", Adapter: "codex", Target: "shared-thread", Enabled: true, Scope: Scope{All: true}},
-		{ID: "dev", Adapter: "codex", Target: "dev-thread", Enabled: true, Scope: Scope{Objectives: []string{"o1"}}},
-	}
-	for _, rec := range receivers {
-		if err := AddReceiver(home, rec); err != nil {
-			t.Fatal(err)
-		}
-	}
-	q := model.Question{ID: "q", Objective: review.ID, Scope: "c1", ScopeKind: "card", Kind: model.QuestionCustom, Text: "review"}
-	if err := db.CreateQuestion(ctx, &q); err != nil {
-		t.Fatal(err)
-	}
-	calls := map[string][]string{}
-	old := lifecycleExec
-	t.Cleanup(func() { lifecycleExec = old })
-	lifecycleExec = func(_ context.Context, argv []string) error {
-		calls[argv[3]] = append(calls[argv[3]], argv[len(argv)-1])
-		return nil
-	}
-	if err := New(lifecycleExec, nil).Deliver(ctx, Message{
-		Home: home, QuestionID: q.ID, Objective: review.ID, Origin: review.Origin,
-		Kind: string(q.Kind), Text: q.Text, Receivers: receivers,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	c := mustLifeCard(t, db)
-	c.Status, c.WaitQuestionID = model.CardNeedsInput, q.ID
-	if err := db.UpdateCard(ctx, &c); err != nil {
-		t.Fatal(err)
-	}
-	if err := FlushLifecycle(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	for _, target := range []string{"thread-1", "shared-thread"} {
-		if got := calls[target]; len(got) != 1 || got[0] != q.Text {
-			t.Fatalf("expected only question at %s, calls=%v", target, calls)
-		}
-	}
-	if body := mustReadLifecycleInbox(t, home); !strings.Contains(body, "question_id: "+q.ID+"\n") {
-		t.Fatalf("expected only the review question in inbox, got %q", body)
-	}
-	if len(calls["dev-thread"]) != 1 {
-		t.Fatalf("expected one dev blocker, calls=%v", calls)
-	}
-	payload := mustLifecyclePayload(t, calls["dev-thread"][0])
-	if payload.CardID != c.ID || payload.Status != string(c.Status) {
-		t.Fatalf("unexpected dev blocker: %+v", payload)
+	for _, tc := range []struct {
+		name                                  string
+		digest, cardOrigin, allCovered, retry bool
+	}{
+		{name: "ordinary"},
+		{name: "ordinary-retry", retry: true},
+		{name: "digest", digest: true},
+		{name: "digest-card-origin", digest: true, cardOrigin: true},
+		{name: "digest-all-covered", digest: true, allCovered: true},
+		{name: "digest-retry", digest: true, retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			home := t.TempDir()
+			db := openLifeDB(t, home)
+			seedLife(t, db, "blockers", "")
+			hook := store.PublishCardNote
+			store.PublishCardNote = nil
+			t.Cleanup(func() { store.PublishCardNote = hook })
+			c := mustLifeCard(t, db)
+			if tc.digest {
+				setEvents(t, db, "", "on")
+				if err := db.SetLifecycleDigest(ctx, "o1", "30m"); err != nil {
+					t.Fatal(err)
+				}
+				c.Status, c.WaitReason = model.CardFailed, "build failed"
+				if err := db.UpdateCard(ctx, &c); err != nil {
+					t.Fatal(err)
+				}
+				if sources, err := db.LifecycleDigestSources(ctx, "o1"); err != nil || len(sources) != 1 || !sources[0].Mode {
+					t.Fatalf("queued digest=%v err=%v", sources, err)
+				}
+				// Bind on needs_input without enqueueing a second blocker.
+				setEvents(t, db, "", "off")
+			}
+			queuedStatus := model.CardNeedsInput
+			if tc.digest {
+				queuedStatus = model.CardFailed
+			}
+			review, err := db.GetObjective(ctx, "o1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			review.ID, review.IntegrationBranch = "review", "cardex/review/main"
+			origin := "thread-1"
+			if tc.cardOrigin {
+				review.Origin = "codex:review"
+				origin = "card-thread"
+				if err := db.AppendEvent(ctx, &model.Event{Entity: "card:c1", Type: "origin", Data: []byte(`{"origin":"codex:card-thread"}`)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.CreateObjective(ctx, &review); err != nil {
+				t.Fatal(err)
+			}
+			receivers := []Receiver{
+				{ID: "shared", Adapter: "codex", Target: "shared-thread", Enabled: true, Scope: Scope{All: true}},
+				{ID: "dev", Adapter: "codex", Target: "dev-thread", Enabled: true, Scope: Scope{Objectives: []string{"o1"}}},
+			}
+			if tc.allCovered {
+				receivers = receivers[:1]
+			}
+			for _, rec := range receivers {
+				if err := AddReceiver(home, rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := model.Question{ID: "q", Objective: review.ID, Scope: "c1", ScopeKind: "card", Kind: model.QuestionCustom, Text: "review"}
+			if err := db.CreateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			calls := map[string][]string{}
+			old := lifecycleExec
+			t.Cleanup(func() { lifecycleExec = old })
+			fail := tc.retry
+			lifecycleExec = func(_ context.Context, argv []string) error {
+				if fail && argv[3] == "dev-thread" {
+					fail = false
+					return errors.New("offline")
+				}
+				calls[argv[3]] = append(calls[argv[3]], argv[len(argv)-1])
+				return nil
+			}
+			if err := New(lifecycleExec, nil).Deliver(ctx, Message{
+				Home: home, QuestionID: q.ID, Objective: review.ID, Origin: "codex:" + origin,
+				Kind: string(q.Kind), Text: q.Text, Receivers: receivers,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			c.Status, c.WaitQuestionID = model.CardNeedsInput, q.ID
+			if err := db.UpdateCard(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+			if tc.digest {
+				setEvents(t, db, "", "blockers")
+			}
+			now := time.Now().Add(time.Hour)
+			if tc.retry {
+				err := flushLifecycle(ctx, db, now)
+				if fail || (err != nil) != tc.digest {
+					t.Fatalf("first delivery fail=%t err=%v", fail, err)
+				}
+				q.Answer = "retry"
+				if err := db.UpdateQuestion(ctx, &q); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Hour)
+			}
+			if err := flushLifecycle(ctx, db, now); err != nil {
+				t.Fatal(err)
+			}
+			for _, target := range []string{origin, "shared-thread"} {
+				if got := calls[target]; len(got) != 1 || got[0] != q.Text {
+					t.Fatalf("expected only question at %s, calls=%v", target, calls)
+				}
+			}
+			if body := mustReadLifecycleInbox(t, home); !strings.Contains(body, "question_id: "+q.ID+"\n") {
+				t.Fatalf("expected only the review question in inbox, got %q", body)
+			}
+			rows, err := db.ListLifecycle(ctx)
+			wantRows := 1
+			if tc.digest && !tc.allCovered {
+				wantRows++
+			} // one single-recipient batch
+			if err != nil || len(rows) != wantRows {
+				t.Fatalf("rows=%v err=%v", rows, err)
+			}
+			for _, row := range rows {
+				if row.Done != store.LifecycleDelivered {
+					t.Fatalf("unfinished row=%v", row)
+				}
+			}
+			if tc.allCovered {
+				if len(calls) != 2 {
+					t.Fatalf("unexpected calls=%v", calls)
+				}
+				return
+			}
+			if len(calls["dev-thread"]) != 1 {
+				t.Fatalf("expected one dev blocker, calls=%v", calls)
+			}
+			payload := mustLifecyclePayload(t, calls["dev-thread"][0])
+			if payload.CardID != c.ID || payload.Status != string(queuedStatus) {
+				t.Fatalf("unexpected dev blocker: %+v", payload)
+			}
+		})
 	}
 }

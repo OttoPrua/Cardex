@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -166,6 +167,17 @@ func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string
 			hops, _, problems := Resolve(msg)
 			if len(problems) != 0 {
 				fmt.Fprintf(os.Stderr, "lifecycle_digest: outbox=%d objective=%s: %v\n", source.ID, source.Objective, errors.Join(problems...))
+			}
+			if !source.Mode && p.Status == string(model.CardFailed) {
+				raw, err := json.Marshal(p.Pulse)
+				if err != nil {
+					return err
+				}
+				claim := store.LifecycleDelivery{Objective: source.Objective, Payload: string(raw)}
+				hops, err = pendingLifecycleHops(tx, db, fmt.Sprintf("lifecycle:%d", source.ID), claim, msg, cardOrigin, hops)
+				if err != nil {
+					return err
+				}
 			}
 			pending := false
 			seenPins := map[string]bool{}

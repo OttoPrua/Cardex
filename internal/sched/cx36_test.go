@@ -715,7 +715,7 @@ func authorizeSingleShotAttempt(t *testing.T, db *store.Store, cardID string, at
 	}
 }
 
-func TestCX36BusyHeartbeatSkipsExactBoundary(t *testing.T) {
+func TestCX36BusyHeartbeatRecordsExactBoundary(t *testing.T) {
 	start := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
 	interval := time.Minute
 	// The boundary itself is due. A long tick with no progress heartbeat must
@@ -1666,4 +1666,608 @@ func TestCX36ExactBoundaryLongTickRecordsHeartbeat(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("serveTicks did not return")
 	}
+}
+
+func TestCX36ObjectiveCanceledNormalizeKeepsSourceWaiting(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+	_, objID := seedRepo(t, db, repo, "true")
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Status = model.ObjectiveCanceled
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Add(-time.Minute)
+	exitCode := 1
+	dev := model.Card{
+		ID: "c-dev-src", Objective: objID, Kind: model.KindDev, Title: "dev source",
+		Tier: model.TierT2, Status: model.CardWaiting, WaitReason: "normalize:c-norm-dev",
+	}
+	designAttemptID := "a-design-src"
+	design := model.Card{
+		ID: "c-design-src", Objective: objID, Kind: model.KindDesign, Title: "design source",
+		Tier: model.TierT2, Status: model.CardWaiting, WaitReason: "normalize:c-norm-design",
+	}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &design); err != nil {
+		t.Fatal(err)
+	}
+	origin := model.Attempt{
+		ID: designAttemptID, Card: design.ID, Index: 0, Worktree: repo,
+		Exit: &exitCode, StartedAt: now, EndedAt: now, Outcome: model.OutcomePassed,
+	}
+	if err := db.CreateAttempt(ctx, &origin); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + designAttemptID, Type: "dev_disposed",
+		Data: []byte(`{"outcome":"passed","card":"c-design-src"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := json.Marshal(map[string]string{
+		"source_card": design.ID, "source_attempt": designAttemptID, "normalize": "c-norm-design",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + designAttemptID, Type: loop.NormalizePlannedEvent, Data: plan,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		id, source string
+	}{
+		{id: "c-norm-dev", source: dev.ID},
+		{id: "c-norm-design", source: design.ID},
+	} {
+		norm := model.Card{
+			ID: spec.id, Objective: objID, Kind: model.KindNormalize, Title: spec.id,
+			Tier: model.TierT3, Status: model.CardRunning, Deps: []string{spec.source},
+		}
+		if err := db.CreateCard(ctx, &norm); err != nil {
+			t.Fatal(err)
+		}
+		attempt := model.Attempt{
+			ID: "a-" + spec.id, Card: spec.id, Index: 0, Worktree: repo,
+			Exit: &exitCode, StartedAt: now, EndedAt: now.Add(time.Second),
+		}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := New(home)
+	r.bindStore(db)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{dev.ID, design.ID} {
+		got, err := db.GetCard(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantReason := "normalize:c-norm-dev"
+		if id == design.ID {
+			wantReason = "normalize:c-norm-design"
+		}
+		if got.Status != model.CardWaiting || got.WaitReason != wantReason {
+			t.Fatalf("source %s = status %s reason %q", id, got.Status, got.WaitReason)
+		}
+	}
+	for _, id := range []string{"c-norm-dev", "c-norm-design"} {
+		got, err := db.GetCard(ctx, id)
+		if err != nil || got.Status != model.CardReady {
+			t.Fatalf("normalizer %s = %+v %v", id, got, err)
+		}
+	}
+	obj.Status = model.ObjectiveActive
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	body := "## 可冻结\n是\n## 结论\nnormalized\n"
+	if err := os.WriteFile(filepath.Join(repo, ".cardex-result.md"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	passed := 0
+	for _, id := range []string{"c-norm-dev", "c-norm-design"} {
+		attempt := model.Attempt{
+			ID: "a-pass-" + id, Card: id, Index: 1, Worktree: repo,
+			Exit: &passed, StartedAt: now.Add(2 * time.Second), EndedAt: now.Add(3 * time.Second),
+			Outcome: model.OutcomePassed,
+		}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := loop.DevStep(loop.WithStore(loop.WithHome(ctx, home), db), objID); err != nil {
+		t.Fatal(err)
+	}
+	gotDev, err := db.GetCard(ctx, dev.ID)
+	if err != nil || gotDev.Status != model.CardReady || gotDev.WaitReason != "" {
+		t.Fatalf("dev source after success = %+v %v", gotDev, err)
+	}
+	gotDesign, err := db.GetCard(ctx, design.ID)
+	if err != nil || gotDesign.Status != model.CardDone || gotDesign.WaitReason != "" {
+		t.Fatalf("design source after success = %+v %v", gotDesign, err)
+	}
+}
+
+func TestCX36CanceledNormalizeLaunchFailedReleasesSource(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+	_, objID := seedRepo(t, db, repo, "true")
+	now := time.Now().UTC().Add(-time.Minute)
+	exitCode := 1
+	dev := model.Card{
+		ID: "c-dev-src", Objective: objID, Kind: model.KindDev, Title: "dev source",
+		Tier: model.TierT2, Status: model.CardWaiting, WaitReason: "normalize:c-norm-dev",
+	}
+	designAttemptID := "a-design-src"
+	design := model.Card{
+		ID: "c-design-src", Objective: objID, Kind: model.KindDesign, Title: "design source",
+		Tier: model.TierT2, Status: model.CardWaiting, WaitReason: "normalize:c-norm-design",
+	}
+	if err := db.CreateCard(ctx, &dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCard(ctx, &design); err != nil {
+		t.Fatal(err)
+	}
+	origin := model.Attempt{
+		ID: designAttemptID, Card: design.ID, Index: 0, Worktree: repo,
+		Exit: &exitCode, StartedAt: now, EndedAt: now, Outcome: model.OutcomePassed,
+	}
+	if err := db.CreateAttempt(ctx, &origin); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := json.Marshal(map[string]string{
+		"source_card": design.ID, "source_attempt": designAttemptID, "normalize": "c-norm-design",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendEvent(ctx, &model.Event{
+		Entity: "attempt:" + designAttemptID, Type: loop.NormalizePlannedEvent, Data: plan,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		id, source string
+	}{
+		{id: "c-norm-dev", source: dev.ID},
+		{id: "c-norm-design", source: design.ID},
+	} {
+		norm := model.Card{
+			ID: spec.id, Objective: objID, Kind: model.KindNormalize, Title: spec.id,
+			Tier: model.TierT3, Status: model.CardCanceled, Deps: []string{spec.source},
+		}
+		if err := db.CreateCard(ctx, &norm); err != nil {
+			t.Fatal(err)
+		}
+		attempt := model.Attempt{
+			ID: "a-" + spec.id, Card: spec.id, Index: 0, Worktree: repo,
+			Exit: &exitCode, StartedAt: now, EndedAt: now,
+			ErrorClass: model.ErrorLaunchFailed,
+		}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := New(home)
+	r.bindStore(db)
+	if err := r.harvest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	gotDev, err := db.GetCard(ctx, dev.ID)
+	if err != nil || gotDev.Status != model.CardNeedsInput || gotDev.WaitReason != "" {
+		t.Fatalf("dev source = %+v %v", gotDev, err)
+	}
+	gotDesign, err := db.GetCard(ctx, design.ID)
+	if err != nil || gotDesign.Status != model.CardNeedsInput || !strings.HasPrefix(gotDesign.WaitReason, "normalization_failed") {
+		t.Fatalf("design source = %+v %v", gotDesign, err)
+	}
+	if n := eventCount(t, db, "attempt:"+designAttemptID, "normalize_blocked"); n != 1 {
+		t.Fatalf("normalize_blocked count = %d", n)
+	}
+	devAtt, err := db.GetAttempt(ctx, "a-c-norm-dev")
+	if err != nil || devAtt.Outcome != model.OutcomeLaunchFailed {
+		t.Fatalf("dev normalizer attempt = %+v %v", devAtt, err)
+	}
+}
+
+func TestCX36CanceledNormalizeDoesNotReviveSource(t *testing.T) {
+	t.Run("non-design source keeps terminal status", func(t *testing.T) {
+		for _, status := range []model.CardStatus{model.CardCanceled, model.CardPaused, model.CardDone} {
+			t.Run(string(status), func(t *testing.T) {
+				ctx := context.Background()
+				home, db, repo := newHome(t)
+				t.Setenv("CARDEX_HOME", home)
+				t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+				_, objID := seedRepo(t, db, repo, "true")
+				source := model.Card{
+					ID: "c-dev-src", Objective: objID, Kind: model.KindDev, Title: "kept",
+					Tier: model.TierT2, Status: status, WaitReason: "normalize:c-norm",
+				}
+				if err := db.CreateCard(ctx, &source); err != nil {
+					t.Fatal(err)
+				}
+				norm := model.Card{
+					ID: "c-norm", Objective: objID, Kind: model.KindNormalize, Title: "normalize",
+					Tier: model.TierT3, Status: model.CardCanceled, Deps: []string{source.ID},
+				}
+				if err := db.CreateCard(ctx, &norm); err != nil {
+					t.Fatal(err)
+				}
+				exitCode := 1
+				now := time.Now().UTC().Add(-time.Minute)
+				attempt := model.Attempt{
+					ID: "a-norm", Card: norm.ID, Index: 0, Worktree: repo,
+					Exit: &exitCode, StartedAt: now, EndedAt: now,
+				}
+				if err := db.CreateAttempt(ctx, &attempt); err != nil {
+					t.Fatal(err)
+				}
+				r := New(home)
+				r.bindStore(db)
+				if err := r.harvest(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+				got, err := db.GetCard(ctx, source.ID)
+				if err != nil || got.Status != status || got.WaitReason != source.WaitReason {
+					t.Fatalf("source = %+v %v", got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("design source changed after an older block", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			status   model.CardStatus
+			wait     string
+			question string
+		}{
+			{name: "done", status: model.CardDone, wait: ""},
+			{name: "waiting again", status: model.CardWaiting, wait: "normalize:c-norm"},
+			{name: "cleared wait", status: model.CardNeedsInput, wait: "operator cleared"},
+			{name: "question open", status: model.CardNeedsInput, wait: "normalization_result_unusable (source attempt a-source; normalization c-norm)", question: "q-user"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				home, db, repo := newHome(t)
+				t.Setenv("CARDEX_HOME", home)
+				t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+				_, objID := seedRepo(t, db, repo, "true")
+				sourceAttempt := "a-source"
+				source := model.Card{
+					ID: "c-source", Objective: objID, Kind: model.KindDesign, Title: "source",
+					Tier: model.TierT2, Status: tc.status, WaitReason: tc.wait, WaitQuestionID: tc.question,
+				}
+				if err := db.CreateCard(ctx, &source); err != nil {
+					t.Fatal(err)
+				}
+				exitCode := 1
+				now := time.Now().UTC().Add(-time.Minute)
+				origin := model.Attempt{
+					ID: sourceAttempt, Card: source.ID, Index: 0, Worktree: repo,
+					Exit: &exitCode, StartedAt: now, EndedAt: now, Outcome: model.OutcomePassed,
+				}
+				if err := db.CreateAttempt(ctx, &origin); err != nil {
+					t.Fatal(err)
+				}
+				norm := model.Card{
+					ID: "c-norm", Objective: objID, Kind: model.KindNormalize, Title: "normalize",
+					Tier: model.TierT3, Status: model.CardCanceled, Deps: []string{source.ID},
+				}
+				if err := db.CreateCard(ctx, &norm); err != nil {
+					t.Fatal(err)
+				}
+				plan, err := json.Marshal(map[string]string{
+					"source_card": source.ID, "source_attempt": sourceAttempt, "normalize": norm.ID,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.AppendEvent(ctx, &model.Event{
+					Entity: "attempt:" + sourceAttempt, Type: loop.NormalizePlannedEvent, Data: plan,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				blocked, err := json.Marshal(map[string]string{
+					"source_card": source.ID, "source_attempt": sourceAttempt, "normalize": norm.ID,
+					"normalize_attempt": "a-old", "reason": "normalization_result_unusable",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.AppendEvent(ctx, &model.Event{
+					Entity: "attempt:" + sourceAttempt, Type: "normalize_blocked", Data: blocked,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				old := model.Attempt{
+					ID: "a-old", Card: norm.ID, Index: 0, Worktree: repo,
+					Exit: &exitCode, StartedAt: now, EndedAt: now, Outcome: model.OutcomeNoOutput,
+				}
+				if err := db.CreateAttempt(ctx, &old); err != nil {
+					t.Fatal(err)
+				}
+				attempt := model.Attempt{
+					ID: "a-new", Card: norm.ID, Index: 1, Worktree: repo,
+					Exit: &exitCode, StartedAt: now.Add(time.Second), EndedAt: now.Add(time.Second),
+				}
+				if err := db.CreateAttempt(ctx, &attempt); err != nil {
+					t.Fatal(err)
+				}
+				r := New(home)
+				r.bindStore(db)
+				if err := r.harvest(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+				got, err := db.GetCard(ctx, source.ID)
+				if err != nil || got.Status != tc.status || got.WaitReason != tc.wait || got.WaitQuestionID != tc.question {
+					t.Fatalf("source = %+v %v", got, err)
+				}
+				if n := eventCount(t, db, "attempt:"+sourceAttempt, "normalize_blocked"); n != 1 {
+					t.Fatalf("normalize_blocked count = %d", n)
+				}
+			})
+		}
+	})
+
+	t.Run("design source still held by the older block", func(t *testing.T) {
+		ctx := context.Background()
+		home, db, repo := newHome(t)
+		t.Setenv("CARDEX_HOME", home)
+		t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+		_, objID := seedRepo(t, db, repo, "true")
+		sourceAttempt := "a-source"
+		wait := "normalization_result_unusable (source attempt a-source; normalization c-norm)"
+		source := model.Card{
+			ID: "c-source", Objective: objID, Kind: model.KindDesign, Title: "source",
+			Tier: model.TierT2, Status: model.CardNeedsInput, WaitReason: wait,
+		}
+		if err := db.CreateCard(ctx, &source); err != nil {
+			t.Fatal(err)
+		}
+		exitCode := 1
+		now := time.Now().UTC().Add(-time.Minute)
+		origin := model.Attempt{
+			ID: sourceAttempt, Card: source.ID, Index: 0, Worktree: repo,
+			Exit: &exitCode, StartedAt: now, EndedAt: now, Outcome: model.OutcomePassed,
+		}
+		if err := db.CreateAttempt(ctx, &origin); err != nil {
+			t.Fatal(err)
+		}
+		norm := model.Card{
+			ID: "c-norm", Objective: objID, Kind: model.KindNormalize, Title: "normalize",
+			Tier: model.TierT3, Status: model.CardCanceled, Deps: []string{source.ID},
+		}
+		if err := db.CreateCard(ctx, &norm); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := json.Marshal(map[string]string{
+			"source_card": source.ID, "source_attempt": sourceAttempt, "normalize": norm.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{
+			Entity: "attempt:" + sourceAttempt, Type: loop.NormalizePlannedEvent, Data: plan,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		blocked, err := json.Marshal(map[string]string{
+			"source_card": source.ID, "source_attempt": sourceAttempt, "normalize": norm.ID,
+			"normalize_attempt": "a-old", "reason": "normalization_result_unusable",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AppendEvent(ctx, &model.Event{
+			Entity: "attempt:" + sourceAttempt, Type: "normalize_blocked", Data: blocked,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		old := model.Attempt{
+			ID: "a-old", Card: norm.ID, Index: 0, Worktree: repo,
+			Exit: &exitCode, StartedAt: now, EndedAt: now, Outcome: model.OutcomeNoOutput,
+		}
+		if err := db.CreateAttempt(ctx, &old); err != nil {
+			t.Fatal(err)
+		}
+		attempt := model.Attempt{
+			ID: "a-new", Card: norm.ID, Index: 1, Worktree: repo,
+			Exit: &exitCode, StartedAt: now.Add(time.Second), EndedAt: now.Add(time.Second),
+		}
+		if err := db.CreateAttempt(ctx, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		r := New(home)
+		r.bindStore(db)
+		if err := r.harvest(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.GetCard(ctx, source.ID)
+		if err != nil || got.Status != model.CardNeedsInput || !strings.HasPrefix(got.WaitReason, "normalization_failed") {
+			t.Fatalf("held source = %+v %v", got, err)
+		}
+		if n := eventCount(t, db, "attempt:"+sourceAttempt, "normalize_blocked"); n != 2 {
+			t.Fatalf("normalize_blocked count = %d", n)
+		}
+	})
+}
+
+func TestCX36CanceledMissingWorktreeDisposesSingleShotAndNormalize(t *testing.T) {
+	t.Run("single shot", func(t *testing.T) {
+		for _, residue := range []bool{false, true} {
+			name := "missing"
+			if residue {
+				name = "non-git"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				home, db, repo := newHome(t)
+				t.Setenv("CARDEX_HOME", home)
+				t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+				_, objID := seedRepo(t, db, repo, "true")
+				card := model.Card{
+					ID: "c-shot", Objective: objID, Title: "shot", Kind: model.KindSpike, Status: model.CardReady,
+					Channel: "cursor", Model: "workhorse", Tier: model.TierT2,
+					Acceptance: []string{"true"},
+				}
+				ch := model.Channel{
+					ID: "cursor", Runner: model.RunnerCursor, Family: "cursor", SourceGroup: "cursor",
+					Health: model.HealthOK, Models: []string{"workhorse"}, Tier: model.TierT2, Concurrency: 2,
+				}
+				if err := db.CreateChannel(ctx, &ch); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.CreateSingleShotCard(ctx, &card, 15*time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				wt := filepath.Join(t.TempDir(), "gone")
+				if residue {
+					wt = filepath.Join(t.TempDir(), "residue")
+					if err := os.MkdirAll(wt, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("## 结论\nresidue\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				exitCode := 0
+				now := time.Now().UTC().Add(-time.Minute)
+				attempt := model.Attempt{
+					ID: "a-shot", Card: card.ID, Worktree: wt, Exit: &exitCode,
+					StartedAt: now, EndedAt: now, Route: model.Route{Channel: ch.ID, Model: "workhorse"},
+				}
+				authorizeSingleShotAttempt(t, db, card.ID, &attempt, now)
+				stored, err := db.GetCard(ctx, card.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stored.Status = model.CardCanceled
+				if err := db.UpdateCard(ctx, &stored); err != nil {
+					t.Fatal(err)
+				}
+				pendingPath := filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), harvest.AcceptancePendingName)
+				if err := os.MkdirAll(filepath.Dir(pendingPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(pendingPath, []byte("{}\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				r := New(home)
+				r.bindStore(db)
+				if err := r.harvest(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(pendingPath); !os.IsNotExist(err) {
+					t.Fatalf("acceptance pending still present: %v", err)
+				}
+				got, err := db.GetCard(ctx, card.ID)
+				if err != nil || got.Status != model.CardCanceled {
+					t.Fatalf("card = %+v %v", got, err)
+				}
+				gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+				if err != nil || gotAtt.Outcome == "" || !strings.Contains(gotAtt.ErrorExcerpt, "worktree unavailable on terminal card") {
+					t.Fatalf("attempt = %+v %v", gotAtt, err)
+				}
+				if n := eventCount(t, db, "attempt:"+attempt.ID, "single_shot_disposed"); n != 1 {
+					t.Fatalf("single_shot_disposed count = %d", n)
+				}
+			})
+		}
+	})
+
+	t.Run("normalize releases source", func(t *testing.T) {
+		for _, residue := range []bool{false, true} {
+			name := "missing"
+			if residue {
+				name = "non-git"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				home, db, repo := newHome(t)
+				t.Setenv("CARDEX_HOME", home)
+				t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+				_, objID := seedRepo(t, db, repo, "true")
+				source := model.Card{
+					ID: "c-dev-src", Objective: objID, Kind: model.KindDev, Title: "dev source",
+					Tier: model.TierT2, Status: model.CardWaiting, WaitReason: "normalize:c-norm",
+				}
+				if err := db.CreateCard(ctx, &source); err != nil {
+					t.Fatal(err)
+				}
+				norm := model.Card{
+					ID: "c-norm", Objective: objID, Kind: model.KindNormalize, Title: "normalize",
+					Tier: model.TierT3, Status: model.CardCanceled, Deps: []string{source.ID},
+				}
+				if err := db.CreateCard(ctx, &norm); err != nil {
+					t.Fatal(err)
+				}
+				wt := filepath.Join(t.TempDir(), "gone")
+				if residue {
+					wt = filepath.Join(t.TempDir(), "residue")
+					if err := os.MkdirAll(wt, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(wt, ".cardex-result.md"), []byte("## 结论\nresidue\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				exitCode := 1
+				now := time.Now().UTC().Add(-time.Minute)
+				attempt := model.Attempt{
+					ID: "a-norm", Card: norm.ID, Index: 0, Worktree: wt,
+					Exit: &exitCode, StartedAt: now, EndedAt: now,
+				}
+				if err := db.CreateAttempt(ctx, &attempt); err != nil {
+					t.Fatal(err)
+				}
+				pendingPath := filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), harvest.AcceptancePendingName)
+				if err := os.MkdirAll(filepath.Dir(pendingPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(pendingPath, []byte("{}\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				r := New(home)
+				r.bindStore(db)
+				if err := r.harvest(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+				got, err := db.GetCard(ctx, source.ID)
+				if err != nil || got.Status != model.CardNeedsInput || got.WaitReason != "" {
+					t.Fatalf("source = %+v %v", got, err)
+				}
+				gotNorm, err := db.GetCard(ctx, norm.ID)
+				if err != nil || gotNorm.Status != model.CardCanceled {
+					t.Fatalf("normalizer = %+v %v", gotNorm, err)
+				}
+				gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+				if err != nil || gotAtt.Outcome != model.OutcomeNoOutput || gotAtt.ErrorExcerpt != "worktree unavailable on terminal card" {
+					t.Fatalf("attempt = %+v %v", gotAtt, err)
+				}
+				if _, err := os.Stat(pendingPath); !os.IsNotExist(err) {
+					t.Fatalf("acceptance pending still present: %v", err)
+				}
+				if n := eventCount(t, db, "attempt:"+attempt.ID, "loop.absorbed"); n != 1 {
+					t.Fatalf("loop.absorbed count = %d", n)
+				}
+			})
+		}
+	})
 }

@@ -326,9 +326,12 @@ func (r *Runner) acceptanceSuppressed(ctx context.Context, db *store.Store, card
 // (plain cancel does not cascade, and only Status is written). Any other
 // non-active status is left as it was. A single-shot card is canceled and
 // records single_shot_disposed. A launch or subscription failure keeps that
-// outcome instead of no_output. A normalize card still fails its accurately
-// linked source. closed is false when neither the card nor the objective is
-// canceled anymore; nothing is written in that case.
+// outcome instead of no_output. A normalize card fails its accurately linked
+// source only when the normalizer itself is canceled or failed. Returning a
+// running normalizer to ready leaves the source waiting, so a later pass can
+// still apply. A canceled normalizer does not keep a launch failure for
+// retry. closed is false when neither the card nor the objective is canceled
+// anymore; nothing is written in that case.
 // acceptance-pending.v1.json is removed only after the transaction commits.
 func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt) (bool, error) {
 	if r.beforeCloseCanceled != nil {
@@ -404,9 +407,6 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 				return err
 			}
 		}
-		if !owns {
-			current = freshCard
-		}
 		freshCard = current
 		freshAttempt = currentAttempt
 		closed = true
@@ -465,6 +465,20 @@ func appendSuppressedDisposal(ctx context.Context, db *store.Store, now time.Tim
 			return err
 		}
 	}
+	// A canceled card is terminal. Mark this attempt absorbed in the same
+	// transaction so a later step does not apply it again. Source release
+	// runs after this returns and commits with this mark. A card returned
+	// to ready is not absorbed: its source stays waiting for a later pass.
+	if card.Status == model.CardCanceled && !has("loop.absorbed") {
+		if err := db.AppendEvent(ctx, &model.Event{
+			TS:     now.UTC(),
+			Entity: "attempt:" + attempt.ID,
+			Type:   "loop.absorbed",
+			Data:   []byte(`{}`),
+		}); err != nil {
+			return err
+		}
+	}
 	if has("dev_disposed") {
 		return nil
 	}
@@ -503,16 +517,23 @@ func newerAttempt(a, b model.Attempt) bool {
 }
 
 // finishSuppressedNormalize keeps the normalize failure that deliver used to
-// run before this close skipped it. An accurately linked design, plan, or
-// replan source becomes needs_input and gets one failure record. Any other
+// run before this close skipped it. Only a canceled or failed normalizer
+// touches the source. An objective cancel that put the normalizer back to
+// ready leaves the source waiting, so a later successful pass can apply.
+// An accurately linked design, plan, or replan source becomes needs_input
+// and gets one failure record when that failure may still apply. Any other
 // source is released only when it is still waiting on this exact normalizer.
-// Launch failure stays on the normalizer so it can be retried; that path does
-// not fail the source.
+// Launch failure stays on a failed normalizer so it can be retried. A
+// canceled normalizer cannot be retried, so that launch failure releases the
+// source too.
 func finishSuppressedNormalize(ctx context.Context, db *store.Store, card model.Card, attempt model.Attempt) error {
 	if card.Kind != model.KindNormalize || len(card.Deps) != 1 || strings.TrimSpace(card.Deps[0]) == "" {
 		return nil
 	}
-	if !suppressedNormalizeFailure(attempt.Outcome) {
+	if card.Status != model.CardCanceled && card.Status != model.CardFailed {
+		return nil
+	}
+	if !suppressedNormalizeFailure(card.Status, attempt.Outcome) {
 		return nil
 	}
 	source, err := db.GetCard(ctx, card.Deps[0])
@@ -528,7 +549,9 @@ func finishSuppressedNormalize(ctx context.Context, db *store.Store, card model.
 	if source.Kind == model.KindDesign || source.Kind == model.KindPlan || source.Kind == model.KindReplan {
 		return failLinkedDesignNormalize(ctx, db, source, card, attempt)
 	}
-	if source.WaitReason != "normalize:"+card.ID || source.Status == model.CardNeedsInput {
+	// A leftover wait on a canceled, paused, done, or otherwise non-waiting
+	// source must not bring that card back to needs_input.
+	if source.Status != model.CardWaiting || source.WaitReason != "normalize:"+card.ID {
 		return nil
 	}
 	source.Status = model.CardNeedsInput
@@ -540,6 +563,8 @@ func finishSuppressedNormalize(ctx context.Context, db *store.Store, card model.
 // The source attempt that planned this normalizer must still be that source's
 // newest attempt, and this attempt must still be the normalizer's newest one.
 // A canceled or paused source, or one already absorbed, is left alone.
+// An older normalize_blocked hold is applied again only when the source is
+// still needs_input, has no question, and still carries that hold's wait text.
 func failLinkedDesignNormalize(ctx context.Context, db *store.Store, source, card model.Card, attempt model.Attempt) error {
 	if source.Status == model.CardCanceled || source.Status == model.CardPaused {
 		return nil
@@ -559,23 +584,18 @@ func failLinkedDesignNormalize(ctx context.Context, db *store.Store, source, car
 	if newestAttemptID(normAttempts) != attempt.ID {
 		return nil
 	}
-	entity := "attempt:" + linked
-	events, err := db.ListEvents(ctx, entity)
-	if err != nil {
-		return err
-	}
-	for _, event := range events {
-		if event.Type == "loop.absorbed" {
-			return nil
-		}
-		if event.Type == "normalize_blocked" && normalizeFailureEvent(event.Data, attempt.ID) {
-			return nil
-		}
-	}
 	fresh, err := db.GetCard(ctx, source.ID)
 	if err != nil {
 		return err
 	}
+	if fresh.Status == model.CardCanceled || fresh.Status == model.CardPaused {
+		return nil
+	}
+	eligible, err := suppressedNormalizeMayApply(ctx, db, fresh, linked, card.ID, attempt.ID, normAttempts)
+	if err != nil || !eligible {
+		return err
+	}
+	entity := "attempt:" + linked
 	fresh.Status = model.CardNeedsInput
 	fresh.WaitReason = fmt.Sprintf("normalization_failed (source attempt %s; normalization %s)", linked, card.ID)
 	if err := db.UpdateCard(ctx, &fresh); err != nil {
@@ -658,21 +678,83 @@ func newestAttemptID(attempts []model.Attempt) string {
 	return best.ID
 }
 
-func normalizeFailureEvent(data []byte, normalizeAttempt string) bool {
-	var link struct {
-		NormalizeAttempt string `json:"normalize_attempt"`
-		Reason           string `json:"reason"`
+// suppressedNormalizeMayApply is the sched-side copy of loop's
+// normalizationMayApply. A source with no earlier block can take this failure.
+// A source still held by an older block on this same normalizer can take a
+// newer failure only while its status, question, and wait text are unchanged.
+// An absorbed source, a malformed block, or a source the user already moved
+// is left alone.
+func suppressedNormalizeMayApply(ctx context.Context, db *store.Store, source model.Card, sourceAttempt, normalizeID, normalizeAttempt string, normAttempts []model.Attempt) (bool, error) {
+	events, err := db.ListEvents(ctx, "attempt:"+sourceAttempt)
+	if err != nil {
+		return false, err
 	}
-	if json.Unmarshal(data, &link) != nil {
-		return false
+	type blockedLink struct {
+		SourceCard       string `json:"source_card,omitempty"`
+		SourceAttempt    string `json:"source_attempt,omitempty"`
+		Normalize        string `json:"normalize"`
+		NormalizeAttempt string `json:"normalize_attempt,omitempty"`
+		Reason           string `json:"reason,omitempty"`
 	}
-	return link.NormalizeAttempt == normalizeAttempt && (link.Reason == "" || link.Reason == "normalization_failed")
+	var blocks []blockedLink
+	for _, event := range events {
+		switch event.Type {
+		case "loop.absorbed":
+			return false, nil
+		case "normalize_blocked":
+			var old blockedLink
+			if json.Unmarshal(event.Data, &old) != nil ||
+				old.SourceCard != source.ID || old.SourceAttempt != sourceAttempt ||
+				old.Normalize != normalizeID || old.NormalizeAttempt == "" ||
+				(old.Reason != "normalization_failed" && old.Reason != "normalization_result_unusable") {
+				return false, nil
+			}
+			blocks = append(blocks, old)
+		}
+	}
+	if len(blocks) == 0 {
+		return true, nil
+	}
+	if source.Status != model.CardNeedsInput || source.WaitQuestionID != "" || normalizeAttempt == "" {
+		return false, nil
+	}
+	indices := make(map[string]int, len(normAttempts))
+	var current model.Attempt
+	found := false
+	for _, candidate := range normAttempts {
+		indices[candidate.ID] = candidate.Index
+		if !found || candidate.Index > current.Index {
+			current = candidate
+			found = true
+		}
+	}
+	if !found || current.ID != normalizeAttempt {
+		return false, nil
+	}
+	var latest blockedLink
+	var latestIndex int
+	for _, old := range blocks {
+		index, ok := indices[old.NormalizeAttempt]
+		if !ok || index >= current.Index {
+			return false, nil
+		}
+		if latest.NormalizeAttempt == "" || index > latestIndex {
+			latest, latestIndex = old, index
+		} else if index == latestIndex && old != latest {
+			return false, nil
+		}
+	}
+	want := fmt.Sprintf("%s (source attempt %s; normalization %s)", latest.Reason, latest.SourceAttempt, latest.Normalize)
+	return source.WaitReason == want, nil
 }
 
-func suppressedNormalizeFailure(outcome model.Outcome) bool {
+func suppressedNormalizeFailure(status model.CardStatus, outcome model.Outcome) bool {
 	switch outcome {
-	case "", model.OutcomePassed, model.OutcomeViolation, model.OutcomeLaunchFailed:
+	case "", model.OutcomePassed, model.OutcomeViolation:
 		return false
+	case model.OutcomeLaunchFailed:
+		// A canceled normalizer cannot retry a launch. A failed one still can.
+		return status == model.CardCanceled
 	default:
 		return true
 	}
@@ -881,6 +963,16 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				}
 				continue
 			case checkoutMissing:
+				// A canceled card uses the same close as a canceled card whose
+				// worktree is still present: single-shot disposal, normalize
+				// source release, and removal of acceptance-pending. Other
+				// terminal cards keep the residue settlement below.
+				if card.Status == model.CardCanceled {
+					if strings.TrimSpace(attempt.ErrorExcerpt) == "" {
+						attempt.ErrorExcerpt = "worktree unavailable on terminal card"
+					}
+					break
+				}
 				settled, settleErr := r.settleTerminalUnavailableAttempt(ctx, db, card, attempt, "worktree unavailable on terminal card")
 				if settleErr != nil {
 					if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, settleErr, &first); err != nil {

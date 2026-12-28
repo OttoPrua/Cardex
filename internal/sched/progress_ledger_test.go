@@ -8,7 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -251,12 +254,46 @@ func TestProgressLedgerFilenames(t *testing.T) {
 	}
 }
 
+func TestProgressLedgerDeletedDirectory(t *testing.T) {
+	home, db, _ := newHome(t)
+	ctx := t.Context()
+	dir := filepath.Join(home, "progress")
+	var l progressLedger
+	t.Cleanup(l.close)
+	syncNow := func() { t.Helper(); progressCheck(t, l.syncProgressLedger(ctx, db, home)) }
+	progressCheck(t, db.CreateObjective(ctx, progressObj("o", model.ObjectiveActive)))
+	syncNow()
+	progressCheck(t, os.RemoveAll(dir))
+	syncNow() // No database change to trigger a rebuild.
+	entries := progressRead[progressIndex](t, filepath.Join(dir, "index.json")).Objectives
+	if len(entries) != 1 || entries[0].ID != "o" || progressRead[progressDocument](t, filepath.Join(dir, entries[0].File)).Objective.ID != "o" {
+		t.Fatal("missing rebuilt objective", entries)
+	}
+	progressCheck(t, os.RemoveAll(dir))
+	progressCheck(t, db.DeleteObjective(ctx, "o"))
+	syncNow()
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("recreated empty directory", err)
+	}
+}
+
 func TestProgressLedgerAtomic(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "read.json")
 	progressCheck(t, atomicProgress(path, []byte("{}")))
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 	done := make(chan error, 1)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for i := range 40 {
+			if ctx.Err() != nil {
+				return
+			}
 			if err := atomicProgress(path, []byte(fmt.Sprintf(`{"n":%d,"data":"%s"}`, i, strings.Repeat("x", 32768)))); err != nil {
 				done <- err
 				return
@@ -264,15 +301,28 @@ func TestProgressLedgerAtomic(t *testing.T) {
 		}
 		done <- nil
 	}()
+	reads := 0
 	for {
 		b, err := os.ReadFile(path)
-		progressCheck(t, err)
-		if !json.Valid(b) {
-			t.Fatal("partial JSON")
+		// MoveFileEx can briefly deny a concurrent open on Windows.
+		const (
+			accessDenied     = syscall.Errno(5)
+			sharingViolation = syscall.Errno(32)
+		)
+		if err == nil {
+			if !json.Valid(b) {
+				t.Fatal("partial JSON")
+			}
+			reads++
+		} else if runtime.GOOS != "windows" || (!errors.Is(err, sharingViolation) && !errors.Is(err, accessDenied)) {
+			t.Fatal(err)
 		}
 		select {
 		case err := <-done:
 			progressCheck(t, err)
+			if reads == 0 {
+				t.Fatal("no successful reads during replacement")
+			}
 			return
 		default:
 		}

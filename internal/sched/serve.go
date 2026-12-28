@@ -182,6 +182,8 @@ func waitServeTick(ctx context.Context) bool {
 
 func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait func(context.Context) bool, diagnostics io.Writer) error {
 	journal := serveJournal{home: runner.Home, maxSize: serveSegmentSize, maxFiles: serveSegments}
+	var ledger progressLedger
+	defer ledger.close()
 	var n uint64
 	var failed, writeFailed, degraded bool
 	var next, nextProgress time.Time
@@ -322,6 +324,17 @@ func serveTicks(ctx context.Context, runner *Runner, now func() time.Time, wait 
 		reporter.mark, reporter.timing = start, tickTiming{}
 		mu.Unlock()
 		err := runner.Tick(ctx)
+		if ctx.Err() == nil {
+			if syncErr := ledger.syncProgressLedger(ctx, runner.boundDB, runner.Home); syncErr != nil && ctx.Err() == nil {
+				mu.Lock()
+				// Temporary filenames can vary on every retry. Limit the entire
+				// stage without logging paths or changing scheduler health.
+				if faults.allow(now(), serveFault{stage: "progress_ledger"}) {
+					writeRecordLocked("warning", " progress_ledger=sync_failed")
+				}
+				mu.Unlock()
+			}
+		}
 		mu.Lock()
 		busy = false
 		stopped := ctx.Err() != nil

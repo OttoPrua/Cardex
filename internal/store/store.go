@@ -39,12 +39,16 @@ type execer interface {
 
 // Store is a SQLite database opened with WAL and a busy timeout.
 type Store struct {
+	writeGen             atomic.Uint64
 	db                   *sql.DB
 	path                 string
 	singleShotProjection bool
 	lifecycleWake        func()
 	mergeClosedThrough   atomic.Pointer[string]
 }
+
+// WriteGen counts committed write transactions on this store.
+func (s *Store) WriteGen() uint64 { return s.writeGen.Load() }
 
 // SetLifecycleWake installs a non-blocking callback fired after a transaction
 // commits pending lifecycle outbox rows. It must be called once before the
@@ -462,7 +466,8 @@ func (s *Store) ReserveObjectiveCompletionWriter(ctx context.Context, objective 
 func (s *Store) runTx(ctx context.Context, conn execer, fn func(context.Context) error, commit func() error) error {
 	callerCtx := ctx
 	notes := &commitNotes{}
-	ctx = context.WithValue(ctx, txKey{}, conn)
+	tracked := progressTx{execer: conn, wrote: new(atomic.Bool)}
+	ctx = context.WithValue(ctx, txKey{}, tracked)
 	ctx = context.WithValue(ctx, notesKey{}, notes)
 	if err := fn(ctx); err != nil {
 		return err
@@ -487,6 +492,9 @@ func (s *Store) runTx(ctx context.Context, conn execer, fn func(context.Context)
 	}
 	if err := commit(); err != nil {
 		return err
+	}
+	if tracked.wrote.Load() {
+		s.writeGen.Add(1)
 	}
 	if s.lifecycleWake != nil {
 		if len(immediate) != 0 || len(later) != 0 {
@@ -518,7 +526,7 @@ func (s *Store) q(ctx context.Context) execer {
 	if tx, ok := ctx.Value(txKey{}).(execer); ok {
 		return tx
 	}
-	return s.db
+	return progressTx{execer: s.db, committed: &s.writeGen}
 }
 
 func (s *Store) migrate(ctx context.Context, beforeMigration migrationBackupFunc, tierUpgrade bool) error {

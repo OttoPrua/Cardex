@@ -94,8 +94,8 @@ func TestCX36CanceledCardSkipsHarvest(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if gotCard.Status != model.CardCanceled {
-				t.Fatalf("card status = %s, want %s", gotCard.Status, model.CardCanceled)
+			if gotCard.Status != tc.cardStatus {
+				t.Fatalf("card status = %s, want %s", gotCard.Status, tc.cardStatus)
 			}
 			gotAtt, err := db.GetAttempt(ctx, attempt.ID)
 			if err != nil {
@@ -128,7 +128,7 @@ func TestCX36CanceledCardSkipsHarvest(t *testing.T) {
 			if again.Outcome != gotAtt.Outcome || again.EndedAt != gotAtt.EndedAt {
 				t.Fatalf("second tick changed attempt: %+v", again)
 			}
-			if got, err := db.GetCard(ctx, card.ID); err != nil || got.Status != model.CardCanceled {
+			if got, err := db.GetCard(ctx, card.ID); err != nil || got.Status != tc.cardStatus {
 				t.Fatalf("second tick card: %+v %v", got, err)
 			}
 			if disposed := eventCount(t, db, "attempt:"+attempt.ID, "dev_disposed"); disposed != 1 {
@@ -318,7 +318,7 @@ func TestCX36CloseCanceledKeepsConcurrentCardEdits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != model.CardCanceled || got.Title != "after-title" || got.Body != "after-body" || len(got.Acceptance) != 1 || got.Acceptance[0] != "echo kept-acceptance" {
+	if got.Status != model.CardRunning || got.Title != "after-title" || got.Body != "after-body" || len(got.Acceptance) != 1 || got.Acceptance[0] != "echo kept-acceptance" {
 		t.Fatalf("card after close: status=%s title=%q body=%q acceptance=%q", got.Status, got.Title, got.Body, got.Acceptance)
 	}
 	gotAtt, err := db.GetAttempt(ctx, attempt.ID)
@@ -327,6 +327,179 @@ func TestCX36CloseCanceledKeepsConcurrentCardEdits(t *testing.T) {
 	}
 	if gotAtt.Outcome == "" || gotAtt.EndedAt.IsZero() {
 		t.Fatalf("attempt not closed: %+v", gotAtt)
+	}
+}
+
+func TestCX36CancelAfterReadSkipsAcceptance(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+	_, objID := seedRepo(t, db, repo, "true")
+
+	sentinel := filepath.Join(t.TempDir(), "acceptance-ran")
+	card := model.Card{
+		ID:         "c-cx36-late",
+		Objective:  objID,
+		Kind:       model.KindDev,
+		Title:      "late cancel",
+		Tier:       model.TierT2,
+		Status:     model.CardRunning,
+		Acceptance: []string{"touch " + strconv.Quote(sentinel)},
+	}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	exitCode := 0
+	now := time.Now().UTC().Add(-time.Minute)
+	attempt := model.Attempt{
+		ID:         "a-cx36-late",
+		Card:       card.ID,
+		Index:      0,
+		Worktree:   repo,
+		BaseCommit: rev(t, repo, "HEAD"),
+		Exit:       &exitCode,
+		StartedAt:  now,
+		EndedAt:    now.Add(time.Second),
+	}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	pendingPath := filepath.Join(roots.AttemptDir(home, attempt.ID, attempt.PromptPath), harvest.AcceptancePendingName)
+	if err := os.MkdirAll(filepath.Dir(pendingPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pendingPath, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	r.bindStore(db)
+	r.beforeAcceptanceGate = func() {
+		fresh, err := db.GetCard(ctx, card.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fresh.Status == model.CardCanceled {
+			t.Fatal("card was canceled before the acceptance gate")
+		}
+		fresh.Status = model.CardCanceled
+		if err := db.UpdateCard(ctx, &fresh); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("acceptance ran: %v", err)
+	}
+	if _, err := os.Stat(pendingPath); !os.IsNotExist(err) {
+		t.Fatalf("acceptance pending still present: %v", err)
+	}
+	gotCard, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCard.Status != model.CardCanceled {
+		t.Fatalf("card status = %s, want canceled", gotCard.Status)
+	}
+	gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAtt.Outcome == "" || gotAtt.EndedAt.IsZero() {
+		t.Fatalf("attempt not closed: %+v", gotAtt)
+	}
+}
+
+func TestCX36ObjectiveCancelWithoutCascadeKeepsCard(t *testing.T) {
+	ctx := context.Background()
+	home, db, repo := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", filepath.Join(home, "gocache"))
+	_, objID := seedRepo(t, db, repo, "true")
+	obj, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Status = model.ObjectiveCanceled
+	if err := db.UpdateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+
+	sentinel := filepath.Join(t.TempDir(), "acceptance-ran")
+	card := model.Card{
+		ID:         "c-cx36-nocascade",
+		Objective:  objID,
+		Kind:       model.KindDev,
+		Title:      "child",
+		Tier:       model.TierT2,
+		Status:     model.CardRunning,
+		Acceptance: []string{"touch " + strconv.Quote(sentinel)},
+	}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	exitCode := 0
+	now := time.Now().UTC().Add(-time.Minute)
+	attempt := model.Attempt{
+		ID:         "a-cx36-nocascade",
+		Card:       card.ID,
+		Index:      0,
+		Worktree:   repo,
+		BaseCommit: rev(t, repo, "HEAD"),
+		Exit:       &exitCode,
+		StartedAt:  now,
+		EndedAt:    now.Add(time.Second),
+	}
+	if err := db.CreateAttempt(ctx, &attempt); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(home)
+	r.bindStore(db)
+	if err := r.Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("acceptance ran: %v", err)
+	}
+	got, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.CardRunning {
+		t.Fatalf("cancel wrote card status %s", got.Status)
+	}
+	gotAtt, err := db.GetAttempt(ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAtt.Outcome == "" {
+		t.Fatal("attempt still open")
+	}
+
+	resumed, err := db.GetObjective(ctx, objID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed.Status = model.ObjectiveActive
+	if err := db.UpdateObjective(ctx, &resumed); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(ctx); err != nil {
+		t.Fatalf("resume tick: %v", err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("resume ran acceptance: %v", err)
+	}
+	after, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != model.CardRunning {
+		t.Fatalf("resume card status = %s, want running", after.Status)
 	}
 }
 

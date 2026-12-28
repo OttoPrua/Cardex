@@ -112,6 +112,10 @@ type Runner struct {
 	// heartbeatWake is signaled when that clock jumps; a nil channel is idle.
 	heartbeatNow  func() time.Time
 	heartbeatWake <-chan struct{}
+	// beforeAcceptanceGate runs after harvest's first card read and before the
+	// cancellation re-read that guards cache and acceptance. Tests cancel the
+	// card in that window.
+	beforeAcceptanceGate func()
 	// beforeCloseCanceled runs after harvest loaded the card and before the
 	// close transaction. Tests commit a concurrent card edit here.
 	beforeCloseCanceled func()
@@ -316,8 +320,10 @@ func (r *Runner) acceptanceSuppressed(ctx context.Context, db *store.Store, card
 
 // closeCanceledAttempt consumes an open attempt without Harvest.
 // A terminal card, including one already canceled, stays on that status and
-// goes through Dispose. A live card under a canceled objective is closed the
-// same way after it is marked canceled, so a later tick cannot harvest it.
+// goes through Dispose. A live card under a canceled objective keeps its
+// status — plain objective cancel does not cascade — and the attempt is
+// closed so a later tick cannot harvest it. After objective resume the card
+// is still not canceled.
 // closed is false when the card and objective are no longer canceled; the
 // attempt stays open for the normal harvest path.
 func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card *model.Card, attempt *model.Attempt) (bool, error) {
@@ -325,9 +331,10 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 		r.beforeCloseCanceled()
 	}
 	// Re-read inside the writer. A CLI edit committed after harvest loaded the
-	// card must survive; only the cancel status and wait reason may change.
+	// card must survive. This path does not rewrite a live card to canceled.
 	var fresh model.Card
 	confirmed := false
+	terminal := false
 	err := db.WithWriteTx(ctx, func(txCtx context.Context) error {
 		current, err := db.GetCard(txCtx, card.ID)
 		if err != nil {
@@ -341,16 +348,13 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 			fresh = current
 			return nil
 		}
-		if !isTerminalCardStatus(current.Status) {
-			current.Status = model.CardCanceled
-			current.WaitReason = ""
-			if err := db.UpdateCard(txCtx, &current); err != nil {
-				return err
-			}
-		}
 		fresh = current
 		confirmed = true
-		return nil
+		terminal = isTerminalCardStatus(current.Status)
+		if terminal {
+			return nil
+		}
+		return r.persistSuppressedAttempt(txCtx, db, attempt)
 	})
 	if err != nil {
 		return false, err
@@ -361,6 +365,10 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 	}
 	if err := removeAcceptancePendingFile(r.Home, *attempt); err != nil {
 		return false, err
+	}
+	if !terminal {
+		reportServeEvent(ctx, "transition state=attempt_harvested")
+		return true, nil
 	}
 	if attempt.EndedAt.IsZero() {
 		attempt.EndedAt = r.now().UTC()
@@ -373,6 +381,44 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 		return false, err
 	}
 	return true, nil
+}
+
+// persistSuppressedAttempt closes an open attempt for a live card whose
+// objective was canceled without cascade. The card row is not written.
+func (r *Runner) persistSuppressedAttempt(ctx context.Context, db *store.Store, attempt *model.Attempt) error {
+	current, err := db.GetAttempt(ctx, attempt.ID)
+	if err != nil {
+		return err
+	}
+	if current.Outcome != "" {
+		*attempt = current
+		return nil
+	}
+	if current.EndedAt.IsZero() {
+		current.EndedAt = r.now().UTC()
+	}
+	current.Outcome = terminalUnavailableOutcome(current.ErrorClass)
+	if current.ErrorExcerpt == "" && attempt.ErrorExcerpt != "" {
+		current.ErrorExcerpt = attempt.ErrorExcerpt
+	}
+	if err := db.UpdateAttempt(ctx, &current); err != nil {
+		return err
+	}
+	existing, err := db.ListEvents(ctx, "attempt:"+current.ID)
+	if err != nil {
+		return err
+	}
+	for _, ev := range existing {
+		if ev.Type == "dev_disposed" {
+			*attempt = current
+			return nil
+		}
+	}
+	if err := markLaunchDisposed(ctx, db, r.now(), &current); err != nil {
+		return err
+	}
+	*attempt = current
+	return nil
 }
 
 func removeAcceptancePendingFile(home string, attempt model.Attempt) error {
@@ -657,7 +703,20 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 		}
-		// A canceled card or objective must not run acceptance or baseline.
+		// Re-read after the work above. A cancel that landed since the first
+		// GetCard must still skip cache, acceptance, and baseline. The earlier
+		// snapshot is not a cancellation decision.
+		if r.beforeAcceptanceGate != nil {
+			r.beforeAcceptanceGate()
+		}
+		freshCard, freshErr := db.GetCard(ctx, attempt.Card)
+		if freshErr != nil {
+			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, freshErr, &first); err != nil {
+				return err
+			}
+			continue
+		}
+		card = freshCard
 		suppressed, supErr := r.acceptanceSuppressed(ctx, db, card)
 		if supErr != nil {
 			if err := r.keepStep(ctx, db, "harvest", "card", attempt.Card, supErr, &first); err != nil {
@@ -677,6 +736,8 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 				continue
 			}
 			input = r.harvestInput(ctx, db, card, attempt, exitCode, output)
+		} else {
+			input.Card = card
 		}
 		var res harvest.Result
 		usedCache := false

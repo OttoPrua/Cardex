@@ -104,10 +104,11 @@ type Runner struct {
 	// quotaResetCache memoizes parsed output.log reset timestamps by attempt ID.
 	quotaResetCache map[string]cachedQuotaReset
 	// boundDB is the shared store owned by Serve. Runner never closes it.
-	boundDB  *store.Store
-	mergeMu  sync.Mutex
-	mergeSvc *merge.Service
-	async    *asyncChecks
+	boundDB     *store.Store
+	mergeMu     sync.Mutex
+	mergeSvc    *merge.Service
+	mergeCursor int
+	async       *asyncChecks
 	// heartbeatEvery is the wall-clock interval for heartbeats emitted while
 	// Tick is still running. Zero uses serveHeartbeat. Tests set a short value.
 	heartbeatEvery time.Duration
@@ -2059,8 +2060,8 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 	if err != nil {
 		return err
 	}
-	for _, obj := range objs {
-		if r.async == nil {
+	if r.async == nil {
+		for _, obj := range objs {
 			if err := q.Step(ctx, obj.ID); err != nil {
 				if err := r.keepStep(ctx, db, "merge", "objective", obj.ID, err, &first); err != nil {
 					return err
@@ -2074,10 +2075,27 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 					}
 				}
 			}
-			continue
 		}
+		return first
+	}
+	n := len(objs)
+	if n == 0 {
+		return first
+	}
+	start := r.mergeCursor % n
+	if start < 0 {
+		start = 0
+	}
+	submitted := false
+	deferred := false
+	for i := 0; i < n; i++ {
+		idx := (start + i) % n
+		obj := objs[idx]
 		lockKey := mergeObjectiveLockKey(ctx, db, obj)
 		if r.async.InFlightMerge(lockKey) {
+			if submitted {
+				deferred = true
+			}
 			continue
 		}
 		pending, err := q.HasPendingWork(ctx, obj.ID)
@@ -2098,7 +2116,7 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			continue
 		}
 		objCopy := obj
-		r.async.SubmitMerge(lockKey, objCopy.ID, func(jobCtx context.Context) {
+		ok := r.async.SubmitMerge(lockKey, objCopy.ID, func(jobCtx context.Context) {
 			jobDB, owned, err := r.acquireStore()
 			if err != nil {
 				r.noteTickError(jobCtx, nil, "merge", "objective", objCopy.ID, err)
@@ -2121,6 +2139,14 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 				}
 			}
 		})
+		if ok {
+			submitted = true
+			if !deferred {
+				r.mergeCursor = (idx + 1) % n
+			}
+		} else if submitted {
+			deferred = true
+		}
 	}
 	return first
 }

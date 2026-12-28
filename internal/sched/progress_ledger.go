@@ -153,7 +153,8 @@ func (l *progressLedger) syncProgressLedger(ctx context.Context, db *store.Store
 	if err != nil {
 		return err
 	}
-	if mark == l.mark && l.files != nil {
+	unchanged := mark == l.mark && l.files != nil
+	if unchanged && l.indexHash == ([32]byte{}) && len(l.files) == 0 {
 		return nil
 	}
 	dir := filepath.Join(home, "progress")
@@ -161,7 +162,15 @@ func (l *progressLedger) syncProgressLedger(ctx context.Context, db *store.Store
 		if !info.IsDir() {
 			return fmt.Errorf("%s is not a directory", dir)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		if unchanged {
+			return nil
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		// Retry even if rebuilding fails without a database change.
+		l.mark = store.ProgressMark{}
+		l.files = nil
+		l.indexHash = [32]byte{}
+	} else {
 		return err
 	}
 	if l.files == nil {

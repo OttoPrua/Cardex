@@ -33,9 +33,9 @@ func replaceProgress(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 10; i++ {
 		if i > 0 {
-			time.Sleep(time.Duration(5+5*i) * time.Millisecond)
+			time.Sleep(time.Duration(min(5+5*i, 30)) * time.Millisecond)
 		}
 		err = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {

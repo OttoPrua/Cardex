@@ -3,6 +3,8 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -202,30 +204,146 @@ func TestLockConfigMissingLockDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "config.json"), body, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// An inherited LocalAppData is not the account lock directory. A missing
+	// value must not be created, and must not be reported as a missing home.
 	local := filepath.Join(t.TempDir(), "no-local")
 	t.Setenv("LocalAppData", local)
 
-	_, err := LockConfig(home)
-	if err == nil {
-		t.Fatal("expected config lock error")
+	unlock, err := LockConfig(home)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
+			t.Fatalf("lock failure looks like a missing home: %v", err)
+		}
+		t.Fatal(err)
 	}
-	if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
-		t.Fatalf("lock failure looks like a missing home: %v", err)
-	}
-	if !strings.Contains(err.Error(), "config lock") || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(filepath.Join(local, "Temp"))) {
-		t.Fatalf("lock failure is not recognizable: %v", err)
-	}
+	unlock()
 	got, readErr := os.ReadFile(filepath.Join(home, "config.json"))
 	if readErr != nil || string(got) != string(body) {
 		t.Fatalf("active config changed: %q %v", got, readErr)
 	}
 	if _, statErr := os.Stat(local); !os.IsNotExist(statErr) {
-		t.Fatalf("missing lock directory was created: %v", statErr)
+		t.Fatalf("missing LocalAppData was created: %v", statErr)
 	}
 	files, readErr := os.ReadDir(home)
 	if readErr != nil || len(files) != 1 || files[0].Name() != "config.json" {
 		t.Fatalf("home files = %v %v", files, readErr)
 	}
+}
+
+func TestLockConfigDifferentLocalAppData(t *testing.T) {
+	if os.Getenv("CARDEX_LOCK_CHILD") == "1" {
+		return
+	}
+	if runtime.GOOS != "windows" {
+		t.Skip("windows account lock is shared across inherited LocalAppData")
+	}
+	home := t.TempDir()
+	gocache := t.TempDir()
+	t.Setenv("CARDEX_HOME", home)
+	t.Setenv("GOCACHE", gocache)
+	localA := filepath.Join(t.TempDir(), "LocalA")
+	localB := filepath.Join(t.TempDir(), "LocalB")
+	for _, local := range []string{localA, localB} {
+		if err := os.MkdirAll(filepath.Join(local, "Temp"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tmpA := t.TempDir()
+	tmpB := t.TempDir()
+
+	a := startConfigLockChild(t, home, gocache, tmpA, "LocalAppData="+localA)
+	a.waitFor(t, "locking")
+	a.waitFor(t, "locked")
+
+	b := startConfigLockChild(t, home, gocache, tmpB, "LocalAppData="+localB)
+	b.waitFor(t, "locking")
+	b.mustNotSee(t, "locked", time.Second)
+
+	a.signalUnlock()
+	a.waitFor(t, "unlocked")
+	b.waitFor(t, "locked")
+	b.signalUnlock()
+	b.waitFor(t, "unlocked")
+
+	name := configLockFileName(t, home)
+	for _, local := range []string{localA, localB} {
+		if _, err := os.Lstat(filepath.Join(local, "Temp", name)); err == nil {
+			t.Fatalf("lock file followed LocalAppData %s", local)
+		}
+	}
+	files, err := os.ReadDir(home)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("LockConfig left files in home: %v %v", files, err)
+	}
+}
+
+func TestLockConfigHomeJunction(t *testing.T) {
+	if os.Getenv("CARDEX_LOCK_CHILD") == "1" {
+		return
+	}
+	if runtime.GOOS != "windows" {
+		t.Skip("directory junctions are a windows lock-path case")
+	}
+	target := accountLocalAppData(t)
+	tempDir := filepath.Join(target, "Temp")
+	info, err := os.Stat(tempDir)
+	if err != nil || !info.IsDir() {
+		t.Skip("preferred lock directory is not under the junction target")
+	}
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	cmd := exec.Command("cmd", "/c", "mklink", "/J", home, target)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("mklink /J: %v %s", err, out)
+	}
+	name := configLockFileName(t, home)
+	t.Cleanup(func() {
+		_ = os.Remove(home)
+		_ = os.Remove(filepath.Join(tempDir, name))
+		if root := os.Getenv("SystemRoot"); root != "" {
+			_ = os.Remove(filepath.Join(root, "Temp", name))
+		}
+		if data := os.Getenv("ProgramData"); data != "" {
+			_ = os.Remove(filepath.Join(data, name))
+		}
+	})
+	if _, err := os.Readlink(home); err != nil {
+		t.Fatalf("home is not a directory junction: %v", err)
+	}
+
+	unlock, err := LockConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	for _, path := range []string{
+		filepath.Join(home, "Temp", name),
+		filepath.Join(tempDir, name),
+	} {
+		if _, statErr := os.Lstat(path); statErr == nil {
+			t.Fatalf("lock file created inside home junction: %s", path)
+		} else if !os.IsNotExist(statErr) {
+			t.Fatalf("stat lock file %s: %v", path, statErr)
+		}
+	}
+}
+
+func accountLocalAppData(t *testing.T) string {
+	t.Helper()
+	if profile := strings.TrimSpace(os.Getenv("USERPROFILE")); profile != "" {
+		candidate := filepath.Join(profile, "AppData", "Local")
+		info, err := os.Stat(candidate)
+		if err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	local := strings.TrimSpace(os.Getenv("LocalAppData"))
+	if local == "" {
+		t.Skip("USERPROFILE and LocalAppData are unset")
+	}
+	return local
 }
 
 type configLockProc struct {
@@ -237,17 +355,18 @@ type configLockProc struct {
 	waitErr  error
 }
 
-func startConfigLockChild(t *testing.T, home, gocache, tmp string) *configLockProc {
+func startConfigLockChild(t *testing.T, home, gocache, tmp string, extraEnv ...string) *configLockProc {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestLockConfigDifferentTemp$")
-	cmd.Env = withoutTempEnv(os.Environ(),
-		"TMP="+tmp,
-		"TEMP="+tmp,
-		"CARDEX_HOME="+home,
-		"GOCACHE="+gocache,
+	baseEnv := []string{
+		"TMP=" + tmp,
+		"TEMP=" + tmp,
+		"CARDEX_HOME=" + home,
+		"GOCACHE=" + gocache,
 		"CARDEX_LOCK_CHILD=1",
-		"CARDEX_LOCK_HOME="+home,
-	)
+		"CARDEX_LOCK_HOME=" + home,
+	}
+	cmd.Env = withoutTempEnv(os.Environ(), append(baseEnv, extraEnv...)...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -337,6 +456,12 @@ func (p *configLockProc) mustNotSee(t *testing.T, forbidden string, d time.Durat
 
 func withoutTempEnv(env []string, extra ...string) []string {
 	drop := map[string]struct{}{"TMP": {}, "TEMP": {}, "TMPDIR": {}}
+	for _, e := range extra {
+		key, _, ok := strings.Cut(e, "=")
+		if ok {
+			drop[strings.ToUpper(key)] = struct{}{}
+		}
+	}
 	out := make([]string, 0, len(env)+len(extra))
 	for _, e := range env {
 		key, _, ok := strings.Cut(e, "=")
@@ -349,6 +474,16 @@ func withoutTempEnv(env []string, extra ...string) []string {
 		out = append(out, e)
 	}
 	return append(out, extra...)
+}
+
+func configLockFileName(t *testing.T, home string) string {
+	t.Helper()
+	abs, err := filepath.Abs(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(abs))))
+	return "cardex-config-lock-" + hex.EncodeToString(sum[:])[:32] + ".lock"
 }
 
 func runConfigLockChild() {

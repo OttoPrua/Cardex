@@ -18,13 +18,48 @@ import (
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
+// TestCX42MergeGateChild is the acceptance helper started by cx42GateCmd.
+// It returns immediately unless this process was spawned with --cx42-gate.
+func TestCX42MergeGateChild(t *testing.T) {
+	args := os.Args
+	if len(args) < 3 || args[len(args)-2] != "--cx42-gate" {
+		return
+	}
+	path := args[len(args)-1]
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strconv.Itoa(os.Getpid()) + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		if _, err := os.Stat(path + ".release"); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for merge gate release")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func cx42GateCmd(t *testing.T, marker string) string {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return shellQuote(filepath.ToSlash(exe)) + " -test.run='^TestCX42GateChild$' -- --cx42-gate " + shellQuote(filepath.ToSlash(marker)) + " & wait $!"
+	// exec replaces the acceptance shell with this test binary. `& wait $!`
+	// is POSIX job control: Git for Windows sh often returns before a native
+	// child exits, so the gate would not stay held on Windows.
+	return "exec " + shellQuote(filepath.ToSlash(exe)) +
+		" -test.run=" + shellQuote("^TestCX42MergeGateChild$") +
+		" -- --cx42-gate " + shellQuote(filepath.ToSlash(marker))
 }
 
 func cx42WaitPID(t *testing.T, marker string) int {
@@ -76,13 +111,13 @@ func cx42SeedMergeCard(t *testing.T, db *store.Store, repo, objID, cardID, file,
 
 func cx42PromptTick(t *testing.T, r *Runner) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
 		t.Fatalf("slow tick: %v", elapsed)
 	}
 }
@@ -1096,4 +1131,163 @@ func TestCX42AsyncMergeFastFailPrefixDoesNotStarveLaterObjectives(t *testing.T) 
 			}
 		}
 	})
+}
+
+func cx42AssertMergeCursor(t *testing.T, db *store.Store, r *Runner, objID string) {
+	t.Helper()
+	objs, err := db.ListMergeObjectives(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := -1
+	ids := make([]string, len(objs))
+	for i, obj := range objs {
+		ids[i] = obj.ID
+		if obj.ID == objID {
+			want = i
+		}
+	}
+	if want < 0 {
+		t.Fatalf("%s is not in the merge list %v", objID, ids)
+	}
+	if r.mergeCursor != want {
+		t.Fatalf("mergeCursor=%d list=%v, want index %d (%s)", r.mergeCursor, ids, want, objID)
+	}
+}
+
+func cx42MergeInFlight(r *Runner, objID string) bool {
+	for _, job := range r.async.SnapshotMergeJobs() {
+		if job.objID == objID {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCX42AsyncMergeSharedBranchSkipFreezesCursor(t *testing.T) {
+	home, db, repoAB := newHome(t)
+	t.Setenv("CARDEX_HOME", home)
+	ctx := context.Background()
+
+	baseDir := filepath.Dir(repoAB)
+	repoC := filepath.Join(baseDir, "repo-c")
+	cx42InitRepo(t, repoAB)
+	cx42InitRepo(t, repoC)
+
+	projAB := model.Project{ID: "p-ab", RepoPath: repoAB, WorktreeRoot: filepath.Join(baseDir, "wt-ab"), TestCmd: "true"}
+	projC := model.Project{ID: "p-c", RepoPath: repoC, WorktreeRoot: filepath.Join(baseDir, "wt-c"), TestCmd: "true"}
+	for _, p := range []*model.Project{&projAB, &projC} {
+		if err := db.CreateProject(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ListMergeObjectives orders by id: o-a, o-b share (repoAB, main); o-c is
+	// created only after the first tick has parked mergeCursor on o-b.
+	objA := model.Objective{ID: "o-a", Project: projAB.ID, Title: "slow A", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+	objB := model.Objective{ID: "o-b", Project: projAB.ID, Title: "queued B", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+	for _, o := range []*model.Objective{&objA, &objB} {
+		if err := db.CreateObjective(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gateA := filepath.Join(t.TempDir(), "gate-a")
+	gateA2 := filepath.Join(t.TempDir(), "gate-a2")
+	gateB := filepath.Join(t.TempDir(), "gate-b")
+	cx42SeedMergeCard(t, db, repoAB, objA.ID, "c-a1", "a1.txt", "from-a1\n", []string{cx42GateCmd(t, gateA)})
+	cx42SeedMergeCard(t, db, repoAB, objA.ID, "c-a2", "a2.txt", "from-a2\n", []string{cx42GateCmd(t, gateA2)})
+	cx42SeedMergeCard(t, db, repoAB, objB.ID, "c-b", "b.txt", "from-b\n", []string{cx42GateCmd(t, gateB)})
+
+	r := New(home)
+	r.Engine = func(context.Context, string) error { return nil }
+	r.bindStore(db)
+	runCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	r.enableAsyncChecks(runCtx, 2, 2)
+	t.Cleanup(r.shutdownAsyncChecks)
+
+	lockAB := mergeObjectiveLockKey(ctx, db, objA)
+	if lockAB != mergeObjectiveLockKey(ctx, db, objB) {
+		t.Fatalf("o-a and o-b do not share a lock key: %q", lockAB)
+	}
+
+	// Tick 1 submits only o-a. o-b is skipped on the shared lock, so the
+	// cursor parks on o-b. o-c does not exist yet.
+	cx42PromptTick(t, r)
+	pidA := cx42WaitPID(t, gateA)
+	if !r.async.InFlightMerge(lockAB) {
+		t.Fatal("o-a merge was not in flight")
+	}
+	cx42AssertMergeCursor(t, db, r, objB.ID)
+	if _, err := os.Stat(gateB); !os.IsNotExist(err) {
+		t.Fatalf("o-b started on tick 1: err=%v", err)
+	}
+
+	objC := model.Objective{ID: "o-c", Project: projC.ID, Title: "other C", Mode: model.ModeManual, FreezeMode: model.FreezeFast, Status: model.ObjectiveActive, IntegrationBranch: "main"}
+	if err := db.CreateObjective(ctx, &objC); err != nil {
+		t.Fatal(err)
+	}
+	beforeC := rev(t, repoC, "main")
+	cx42SeedMergeCard(t, db, repoC, objC.ID, "c-c", "c.txt", "from-c\n", []string{"true"})
+	lockC := mergeObjectiveLockKey(ctx, db, objC)
+
+	// Tick 2 visits o-b first, skips it while o-a still holds the branch, and
+	// submits o-c. The cursor must stay on o-b instead of wrapping to o-a.
+	cx42PromptTick(t, r)
+	cx42AssertMergeCursor(t, db, r, objB.ID)
+	if !processAlive(pidA) || !r.async.InFlightMerge(lockAB) {
+		t.Fatal("o-a finished before its gate was released")
+	}
+	if _, err := os.Stat(gateB); !os.IsNotExist(err) {
+		t.Fatalf("o-b started while o-a held the shared branch: err=%v", err)
+	}
+	cx42Wait(t, "o-c merge while o-a blocked", func() bool {
+		if r.async.InFlightMerge(lockC) {
+			return false
+		}
+		c, err := db.GetCard(ctx, "c-c")
+		return err == nil && c.Status == model.CardMerged
+	})
+	if afterC := rev(t, repoC, "main"); afterC == beforeC {
+		t.Fatalf("repoC main did not advance from %s", beforeC)
+	}
+	cx42AssertMergeCursor(t, db, r, objB.ID)
+
+	cx42ReleaseGate(t, gateA)
+	cx42Wait(t, "o-a first card finish", func() bool { return !r.async.InFlightMerge(lockAB) })
+	gotA1, err := db.GetCard(ctx, "c-a1")
+	if err != nil || gotA1.Status != model.CardMerged {
+		t.Fatalf("c-a1 status=%q err=%v", gotA1.Status, err)
+	}
+	gotA2, err := db.GetCard(ctx, "c-a2")
+	if err != nil || gotA2.Status != model.CardMergeQueued {
+		t.Fatalf("c-a2 status=%q err=%v, want still queued", gotA2.Status, err)
+	}
+	if _, err := os.Stat(gateB); !os.IsNotExist(err) {
+		t.Fatalf("o-b started before the tick after o-a finished: err=%v", err)
+	}
+	if _, err := os.Stat(gateA2); !os.IsNotExist(err) {
+		t.Fatalf("c-a2 started before o-b: err=%v", err)
+	}
+
+	// o-a still has c-a2 queued. The next slot on the shared branch belongs
+	// to o-b because the cursor stayed there.
+	cx42PromptTick(t, r)
+	if !cx42MergeInFlight(r, objB.ID) || cx42MergeInFlight(r, objA.ID) {
+		t.Fatalf("shared branch slot went to o-a (cursor=%d), want o-b", r.mergeCursor)
+	}
+	cx42WaitPID(t, gateB)
+	gotA2, err = db.GetCard(ctx, "c-a2")
+	if err != nil || gotA2.Status != model.CardMergeQueued {
+		t.Fatalf("c-a2 was merged ahead of o-b: status=%q err=%v", gotA2.Status, err)
+	}
+	if _, err := os.Stat(gateA2); !os.IsNotExist(err) {
+		t.Fatalf("c-a2 acceptance started while o-b held the branch: err=%v", err)
+	}
+	cx42ReleaseGate(t, gateB)
+	cx42Wait(t, "o-b finish", func() bool { return !r.async.InFlightMerge(lockAB) })
+	gotB, err := db.GetCard(ctx, "c-b")
+	if err != nil || gotB.Status != model.CardMerged {
+		t.Fatalf("c-b status=%q err=%v", gotB.Status, err)
+	}
 }

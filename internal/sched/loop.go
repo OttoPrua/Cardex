@@ -2086,16 +2086,18 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 	if start < 0 {
 		start = 0
 	}
-	submitted := false
+	// deferred pins mergeCursor at the first objective skipped because its
+	// branch lock is already in flight or the merge semaphore is full.
+	// That pin must happen even when this tick has not submitted anything
+	// yet: a later objective on a free branch can still be submitted, and
+	// must not wrap the cursor back past the skipped one.
 	deferred := false
 	for i := 0; i < n; i++ {
 		idx := (start + i) % n
 		obj := objs[idx]
 		lockKey := mergeObjectiveLockKey(ctx, db, obj)
 		if r.async.InFlightMerge(lockKey) {
-			if submitted {
-				deferred = true
-			}
+			deferred = true
 			continue
 		}
 		pending, err := q.HasPendingWork(ctx, obj.ID)
@@ -2140,11 +2142,10 @@ func (r *Runner) mergeStep(ctx context.Context, db *store.Store) error {
 			}
 		})
 		if ok {
-			submitted = true
 			if !deferred {
 				r.mergeCursor = (idx + 1) % n
 			}
-		} else if submitted {
+		} else {
 			deferred = true
 		}
 	}

@@ -1242,6 +1242,9 @@ func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card 
 		if blocked := balanceRefusal(reason, card, classified); errors.Is(err2, route.ErrNoCandidate) && blocked != nil {
 			return model.Route{}, reason, pinRelease{}, false, blocked
 		}
+		if keep && errors.Is(err2, route.ErrNoCandidate) && filteredHasReason(reason, route.ReasonBlocked) {
+			return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(err2, reason, card, classified)
+		}
 		if !errors.Is(err2, route.ErrNoCandidate) && !errors.Is(err2, route.ErrPinnedUnavailable) {
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err2
 		}
@@ -1551,9 +1554,49 @@ func usableModelCarriers(ctx context.Context, now time.Time, card model.Card, ob
 		next = append(next, ch)
 	}
 	if !offersSpeed {
+		// A quota-cooled carrier is already gone from filtered. Releasing the
+		// model pin here would dispatch another model. Keep the pin and hand
+		// the original channels back so the next select waits on the reset.
+		wait, err := speedCapableQuotaWait(ctx, name, channels, quotas, now, speed, supported)
+		if err != nil {
+			return false, nil, err
+		}
+		if wait {
+			return true, channels, nil
+		}
 		return false, channels, nil
 	}
 	return true, next, nil
+}
+
+// speedCapableQuotaWait reports a model carrier that supports speed and is
+// blocked until a known quota reset. That carrier must keep the model pin.
+func speedCapableQuotaWait(ctx context.Context, name string, channels []model.Channel, quotas route.Quotas, now time.Time, speed string, supported func(model.Channel, string) bool) (bool, error) {
+	if name == "" || strings.TrimSpace(speed) == "" {
+		return false, nil
+	}
+	for _, ch := range channels {
+		if !channelOffers(ch, name) || ch.HealthBlocksModel(name) || ch.CompatibleRuntimeHeld() || channelLacksSpeed(ch, speed, supported) {
+			continue
+		}
+		blocked, err := quotaBlocked(ctx, quotas, ch.ID, now)
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func filteredHasReason(reason model.RouteReason, why string) bool {
+	for _, item := range reason.Filtered {
+		if item.Reason == why {
+			return true
+		}
+	}
+	return false
 }
 
 func channelLacksSpeed(ch model.Channel, speed string, supported func(model.Channel, string) bool) bool {

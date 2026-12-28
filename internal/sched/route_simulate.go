@@ -212,6 +212,17 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		}
 	}
 	req.SubscriptionPolicy = poolPolicy
+	if out.Path == "pinned" && strings.TrimSpace(req.RequestedSpeed) != "" {
+		// Pinned simulation must see the same quota view and billing policy as dispatch.
+		// Selecting before they are set reports unknown_quota while launch can still admit the channel.
+		quotas, err := r.quotaView(ctx, db, channels)
+		if err != nil {
+			return out, err
+		}
+		req.Quota = quotas
+		req.UnknownQuota = homeCfg.UnknownQuota
+		req.ChannelBilling = homeCfg.ChannelBilling
+	}
 	annotatePinnedSpeed(ctx, &out, req, channels)
 	if out.Path != "automatic" {
 		return out, nil

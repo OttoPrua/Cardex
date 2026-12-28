@@ -1,6 +1,8 @@
 package sched
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -496,6 +498,116 @@ func TestSpeedPinnedRefusalKeepsSpeedUnsupported(t *testing.T) {
 			t.Fatalf("%s simulate lost speed_unsupported %+v", id, sim.Current)
 		}
 	}
+}
+
+func TestSpeedPinnedUnknownQuotaMatchesDispatch(t *testing.T) {
+	now := time.Date(2026, 12, 28, 7, 0, 0, 0, time.UTC)
+	home, db, obj, r := speedWorld(t, now)
+	ctx := t.Context()
+	body := `{"unknown_quota":"allow","channel_billing":{"codex":"subscription"}}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ch := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	if err := db.CreateChannel(ctx, &ch); err != nil {
+		t.Fatal(err)
+	}
+	row := model.Positioning{ID: "pos-m", Model: "m", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	if err := db.CreatePositioning(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c-unknown", Objective: obj.ID, Kind: model.KindDev, Title: "unknown", Status: model.CardReady, Tier: model.TierT2, Model: "m"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetCardSpeed(ctx, card.ID, model.SpeedFast); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sim, err := r.SimulateRoute(ctx, db, card.ID, "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{ch}, []model.Positioning{row}, nil, nil, model.TierT2)
+	if err != nil || settled || rel.released || rt.Channel != ch.ID || rt.Model != "m" || rt.Speed != model.SpeedFast {
+		t.Fatalf("dispatch %+v rel %+v settled %v err %v", rt, rel, settled, err)
+	}
+	if sim.Path != "pinned" || sim.Current == nil || sim.Current.Error != "" || sim.Current.Route.Channel != rt.Channel || sim.Current.Route.Model != rt.Model || sim.Current.Route.Speed != rt.Speed || !sameFiltered(sim.Current.Reason.Filtered, reason.Filtered) {
+		t.Fatalf("simulate %+v\ndispatch %+v filtered %+v", sim.Current, rt, reason.Filtered)
+	}
+	if strings.Contains(sim.Current.Error+filteredText(sim.Current.Reason.Filtered), route.ReasonUnknownQuota) {
+		t.Fatalf("allow still reported unknown quota %+v", sim.Current)
+	}
+}
+
+func TestSpeedModelPinWaitsForFastQuotaReset(t *testing.T) {
+	now := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
+	home, db, obj, r := speedWorld(t, now)
+	ctx := t.Context()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"unknown_quota":"allow"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	slow := model.Channel{ID: "slow", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	fast := model.Channel{ID: "codex", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	alt := model.Channel{ID: "alt", Runner: model.RunnerCodex, Health: model.HealthOK, Models: []string{"other"}, Tier: model.TierT2}
+	for _, ch := range []model.Channel{slow, fast, alt} {
+		if err := db.CreateChannel(ctx, &ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := model.Positioning{ID: "pos-m", Model: "m", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	other := model.Positioning{ID: "pos-other", Model: "other", Tiers: []model.Tier{model.TierT2}, Kinds: []model.CardKind{model.KindDev}}
+	if err := db.CreatePositioning(ctx, &row); err != nil || db.CreatePositioning(ctx, &other) != nil {
+		t.Fatal(err)
+	}
+	card := model.Card{ID: "c-wait", Objective: obj.ID, Kind: model.KindDev, Title: "wait", Status: model.CardReady, Tier: model.TierT2, Model: "m"}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetCardSpeed(ctx, card.ID, model.SpeedFast); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quotas := speedQuota{fast.ID: {Blocked: true, Reset: now.Add(time.Hour)}}
+	rt, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, []model.Channel{slow, fast, alt}, []model.Positioning{row, other}, nil, quotas, model.TierT2)
+	if settled || rel.released || rel.reason == route.ReasonHealth || rt.Channel != "" || rt.Model != "" || !errors.Is(err, route.ErrNoCandidate) {
+		t.Fatalf("route %+v rel %+v settled %v err %v filtered %+v", rt, rel, settled, err, reason.Filtered)
+	}
+	if !hasLaunchReason(reason.Filtered, fast.ID, route.ReasonBlocked) {
+		t.Fatalf("lost quota block %+v", reason.Filtered)
+	}
+	stored, err := db.GetCard(ctx, card.ID)
+	if err != nil || stored.Model != "m" || stored.Status != model.CardReady {
+		t.Fatalf("pin changed %+v %v", stored, err)
+	}
+	questions, err := db.ListQuestions(ctx, obj.ID)
+	if err != nil || len(questions) != 0 {
+		t.Fatalf("wait opened a question %+v %v", questions, err)
+	}
+}
+
+type speedQuota map[string]quota.Estimate
+
+func (q speedQuota) Remaining(_ context.Context, channelID string) (quota.Estimate, error) {
+	if est, ok := q[channelID]; ok {
+		return est, nil
+	}
+	return quota.Estimate{Unknown: true}, nil
+}
+
+func hasLaunchReason(filtered []model.FilteredCandidate, channel, why string) bool {
+	for _, item := range filtered {
+		if item.Channel == channel && item.Reason == why {
+			return true
+		}
+	}
+	return false
 }
 
 func assertNoHealthRelease(t *testing.T, db *store.Store, cardID string) {

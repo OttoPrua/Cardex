@@ -1231,8 +1231,8 @@ func (r *Runner) harvest(ctx context.Context, db *store.Store) error {
 					}
 					err = r.finishHarvest(jobCtx, jobDB, input, res, false, resumeOn)
 				}
-				if err != nil && jobCtx.Err() == nil {
-					fmt.Fprintf(os.Stderr, "tick_error step=harvest object=%s error=%s\n", key, clipSummary(err.Error()))
+				if err != nil {
+					r.noteTickError(jobCtx, jobDB, "harvest", "card", card.ID, err)
 				}
 			})
 			continue

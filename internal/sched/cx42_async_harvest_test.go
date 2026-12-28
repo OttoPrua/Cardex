@@ -2,13 +2,18 @@ package sched
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
@@ -219,4 +224,84 @@ func TestCX42StandaloneTickRemainsSynchronous(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.assertPassed(t)
+}
+
+func TestCX42AsyncHarvestRecordsThrottledTickError(t *testing.T) {
+	fx, _ := cx42Fixture(t, true)
+	ctx := context.Background()
+	writeResumeFile(t, filepath.Dir(fx.marker), filepath.Base(fx.marker)+".release", "ok")
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	fx.r.Now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceNow := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var calls atomic.Int32
+	fx.r.Dispose = func(context.Context, *model.Card, harvest.Result) error {
+		calls.Add(1)
+		return errors.New("dispose boom")
+	}
+
+	key := "harvest:" + fx.attemptID
+	runAttempt := func(wantCalls int32) {
+		t.Helper()
+		cx42Tick(t, fx)
+		cx42Wait(t, "async harvest failure", func() bool {
+			return calls.Load() >= wantCalls && !fx.r.async.InFlight(key)
+		})
+	}
+
+	runAttempt(1)
+	events, err := fx.db.ListEventsByTypes(ctx, model.EventTickError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 tick_error event, got %d", len(events))
+	}
+	if events[0].Entity != "card:"+fx.cardID {
+		t.Fatalf("entity = %q, want %q", events[0].Entity, "card:"+fx.cardID)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(events[0].Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["step"] != "harvest" || payload["card"] != fx.cardID || !strings.Contains(payload["error"], "dispose boom") {
+		t.Fatalf("unexpected tick_error payload: %v", payload)
+	}
+
+	// Within tickErrorWindow, repeated failures must be throttled.
+	advanceNow(tickErrorWindow - time.Second)
+	runAttempt(2)
+	events, err = fx.db.ListEventsByTypes(ctx, model.EventTickError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected throttled tick_error count 1, got %d", len(events))
+	}
+
+	// Once tickErrorWindow elapses, a new tick_error is recorded.
+	advanceNow(2 * time.Second)
+	runAttempt(3)
+	events, err = fx.db.ListEventsByTypes(ctx, model.EventTickError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 tick_error events after window, got %d", len(events))
+	}
+
+	a, err := fx.db.GetAttempt(ctx, fx.attemptID)
+	if err != nil || a.Outcome != "" {
+		t.Fatalf("failed dispose attempt outcome=%q err=%v", a.Outcome, err)
+	}
 }

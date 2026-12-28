@@ -79,7 +79,7 @@ func (s *Store) NoteProgressNotice(ctx context.Context, card model.Card, attempt
 	default:
 		return nil
 	}
-	return s.WithTx(ctx, func(ctx context.Context) error {
+	return s.WithWriteTx(ctx, func(ctx context.Context) error {
 		s.queueCardNote(ctx, cardNote{
 			card:            card,
 			kind:            notice.Kind,
@@ -171,7 +171,7 @@ func (s *Store) noteStatus(ctx context.Context, next model.Card) {
 
 // NoteReworkLimit records the explicit rework decision, even if the card was already blocked.
 func (s *Store) NoteReworkLimit(ctx context.Context, card model.Card, reason, questionID string) error {
-	return s.WithTx(ctx, func(ctx context.Context) error {
+	return s.WithWriteTx(ctx, func(ctx context.Context) error {
 		s.queueCardNote(ctx, cardNote{card: card, kind: eventReworkLimit, reason: reason, questionID: questionID})
 		return nil
 	})
@@ -179,7 +179,7 @@ func (s *Store) NoteReworkLimit(ctx context.Context, card model.Card, reason, qu
 
 // NoteChannelDegraded records the attempt that caused the channel to degrade.
 func (s *Store) NoteChannelDegraded(ctx context.Context, card model.Card, attempt model.Attempt, reason string) error {
-	return s.WithTx(ctx, func(ctx context.Context) error {
+	return s.WithWriteTx(ctx, func(ctx context.Context) error {
 		s.queueCardNote(ctx, cardNote{card: card, kind: eventChannelDegraded, reason: reason, attempt: attempt})
 		return nil
 	})

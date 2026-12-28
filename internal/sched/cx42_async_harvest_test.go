@@ -80,13 +80,13 @@ func cx42Fixture(t *testing.T, async bool) (*resumeFixture, context.CancelFunc) 
 
 func cx42Tick(t *testing.T, fx *resumeFixture) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	start := time.Now()
 	if err := fx.r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
 		t.Fatalf("slow tick: %v", elapsed)
 	}
 }

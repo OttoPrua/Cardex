@@ -33,7 +33,7 @@ func TestCX37VerifiedQuestion(t *testing.T) {
 			c := mustLifeCard(t, db)
 			c.Status, c.WaitQuestionID = tc.status, tc.bound
 			q := model.Question{ID: "q", Scope: c.ID, ScopeKind: tc.scopeKind, Objective: c.Objective, Kind: model.QuestionCustom, Text: "review", Answer: tc.answer}
-			if err := db.WithTx(ctx, func(tx context.Context) error {
+			if err := db.WithWriteTx(ctx, func(tx context.Context) error {
 				if err := db.UpdateCard(tx, &c); err != nil {
 					return err
 				}

@@ -210,6 +210,29 @@ func TestSnapshotReadsCommittedWALWithoutTouchingFiles(t *testing.T) {
 	}
 }
 
+func TestSnapshotLiveSucceedsWithParentNonCloexecFD(t *testing.T) {
+	home, _ := warmSnapshotFixture(t)
+	// Simulate an ambient non-CLOEXEC descriptor inherited from a parent shell
+	// or CI runner. tryLiveSnapshot must prevent it from leaking to the worker.
+	leaked, err := unix.Open(os.DevNull, unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(leaked) })
+	flags, err := unix.FcntlInt(uintptr(leaked), unix.F_GETFD, 0)
+	if err != nil || flags&unix.FD_CLOEXEC != 0 {
+		t.Fatalf("expected non-CLOEXEC test fd, flags=%#x err=%v", flags, err)
+	}
+	before := snapshotLiveManifest(t, home)
+	code, out, stderr := snapshotMain("--home", home, "snapshot", "--json", "--card", "wal-fixture")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"status": "done"`) {
+		t.Fatalf("live snapshot failed with ambient non-CLOEXEC fd: %d %s %s", code, out, stderr)
+	}
+	if after := snapshotLiveManifest(t, home); !reflect.DeepEqual(before, after) {
+		t.Fatalf("live read changed source bytes or Linux metadata\nbefore: %+v\n after: %+v", before, after)
+	}
+}
+
 func TestSnapshotRejectsCopiedOrIncompleteLiveSidecars(t *testing.T) {
 	home, db := warmSnapshotFixture(t)
 	dest := t.TempDir()

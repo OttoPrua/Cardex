@@ -185,6 +185,9 @@ func AnswerReviewBlocked(ctx context.Context, service Service, id, option string
 	if !ok || (option != "rereview" && option != "redev" && option != "reject") {
 		return model.Question{}, "", errors.New("question: expected a blocked review decision")
 	}
+	if option == "rereview" && pin.SetChannel && strings.TrimSpace(pin.Channel) == "" {
+		return model.Question{}, "", errors.New("question: rereview --channel must not be blank")
+	}
 	if option == "reject" && pin.Set() {
 		return model.Question{}, "", errors.New("question: reject cannot pin a route")
 	}

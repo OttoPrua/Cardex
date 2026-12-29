@@ -366,7 +366,15 @@ func (s *Store) Home() string {
 }
 
 // Close closes the database.
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	err := s.db.Close()
+	// Canceled transactions may still be releasing SQLite handles on Windows.
+	deadline := time.Now().Add(time.Second)
+	for s.db.Stats().OpenConnections != 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	return err
+}
 
 // SchemaVersion returns the applied migration version.
 func (s *Store) SchemaVersion(ctx context.Context) (int, error) {

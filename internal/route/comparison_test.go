@@ -22,6 +22,19 @@ func TestAPI2ComparisonNeverSubstitutesChannelOrModel(t *testing.T) {
 	}{
 		{"exact", func(*Request) {}, true},
 		{"health degraded", func(req *Request) { req.Channels[0].Health = model.HealthDegraded }, false},
+		{"degraded probe", func(req *Request) {
+			req.Channels[0].Health = model.HealthDegraded
+			req.Channels[0].LastError = "unavailable: model model-exact: invalid model selection"
+			req.HealthProbeEligible = map[model.Route]bool{{Channel: card.Channel, Model: card.Model}: true}
+		}, false},
+		{"exact model quarantined", func(req *Request) {
+			req.Channels[0].Health = model.HealthDegraded
+			req.Channels[0].LastError = "unavailable: model model-exact: invalid model selection"
+		}, false},
+		{"sibling quarantined", func(req *Request) {
+			req.Channels[0].Health = model.HealthDegraded
+			req.Channels[0].LastError = "unavailable: model model-other: invalid model selection"
+		}, true},
 		{"busy", func(req *Request) { req.InUse = map[string]int{"fixture-a": 2} }, false},
 		{"routing exclusion", func(req *Request) { req.AvoidChannels = map[string]bool{"fixture-a": true} }, false},
 		{"no model", func(req *Request) { req.Channels[0].Models = []string{"model-other"} }, false},

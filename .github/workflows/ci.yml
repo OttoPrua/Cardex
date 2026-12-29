@@ -87,16 +87,20 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        shard: [core, sched]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - *setup-go
       - *isolate-test-directories
       - *go-version
-      - run: >-
-          CGO_ENABLED=1 go test -mod=readonly -race -count=1 -timeout 30m
-          ./internal/store ./internal/sched ./internal/loop ./internal/merge
+      - if: matrix.shard == 'sched'
+        run: CGO_ENABLED=1 go test -mod=readonly -race -count=1 -timeout 35m ./internal/sched
+      - if: matrix.shard == 'core'
+        run: >-
+          CGO_ENABLED=1 go test -mod=readonly -race -count=1 -timeout 35m
+          ./internal/store ./internal/loop ./internal/merge
           ./internal/notify ./internal/board ./internal/quota ./internal/route
           ./internal/claims ./internal/host
 

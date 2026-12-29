@@ -1095,6 +1095,14 @@ func allowHostHealthTx(tx context.Context, db *store.Store, a model.Attempt) (bo
 	if !ch.HealthBlocksModel(a.Route.Model) {
 		return true, nil
 	}
+	// Classifier side attempts do not consume a work-route health probe.
+	markers, err := db.ListEntityEvents(tx, "attempt:"+a.ID, "classify_attempt")
+	if err != nil {
+		return false, err
+	}
+	if len(markers) != 0 {
+		return true, nil
+	}
 	if ch.Health != model.HealthDegraded || a.Route.Model == "" {
 		return false, nil
 	}

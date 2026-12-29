@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -87,6 +88,9 @@ func TestCardImportPreviewLiveCheckpoint(t *testing.T) {
 }
 
 func TestCardImportPreviewRejectsLiveDBReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows prevents renaming an open SQLite database file while a writer holds it open")
+	}
 	db := openDB(t)
 	err := ReadCardImportState(t.Context(), db.path, func(context.Context, *Store) error {
 		if err := os.Rename(db.path, db.path+".original"); err != nil {

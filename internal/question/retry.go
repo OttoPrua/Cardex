@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 // RetryResult is the compact acknowledgment of an answer and a queued retry.
@@ -133,10 +135,25 @@ func (s *svc) answerBlockedReview(ctx context.Context, q *model.Question, events
 		if q.Answer != option {
 			return "", errors.New("question: blocked review already answered")
 		}
+		target := parent
+		var reviewID string
 		if option == "rereview" {
-			return s.liveRereview(ctx, q.ID, parent, binding)
+			target, err = s.liveRereview(ctx, q.ID, parent, binding)
+			if err != nil {
+				return "", err
+			}
+			reviewID = target.ID
 		}
-		return "", nil
+		if (pin.SetChannel && strings.TrimSpace(pin.Channel) != target.ManualChannel) ||
+			(pin.SetModel && strings.TrimSpace(pin.Model) != target.ManualModel) {
+			return "", errors.New("question: already answered, --channel/--model does not match the recorded manual pin")
+		}
+		if note != "" || len(evidence) > 0 {
+			if err := s.checkSupplementReplay(ctx, binding, note, evidence); err != nil {
+				return "", err
+			}
+		}
+		return reviewID, nil
 	}
 	if parent.Status != model.CardNeedsInput || parent.WaitQuestionID != q.ID {
 		return "", errors.New("question: parent is no longer waiting on this blocked review")
@@ -202,10 +219,11 @@ func (s *svc) openRereview(ctx context.Context, q model.Question, parent model.C
 	if pin.Set() {
 		hold = nil
 	}
-	body := "请独立复核当前候选，核实补充证据。\n"
+	body := "复核模式：review（正常复核）。\n"
 	if prior.Review == string(model.ReviewCheck) {
-		body += "复核模式：check（完成度检查）。只核对目标和交付物清单，不评审代码质量。\n"
+		body = "复核模式：check（完成度检查）。只核对目标和交付物清单，不评审代码质量。\n"
 	}
+	body += "请独立复核当前候选，核实补充证据。\n"
 	review := model.NewReviewChild(parent, prior.Review, prior.Tier, body, hold)
 	review.Budget = prior.Budget
 	if pin.Set() {
@@ -220,6 +238,18 @@ func (s *svc) openRereview(ctx context.Context, q model.Question, parent model.C
 		return "", err
 	}
 	if err := s.store.AppendEvent(ctx, &model.Event{Entity: "question:" + q.ID, Type: model.EventBlockedReviewRereview, Data: data}); err != nil {
+		return "", err
+	}
+	// ReviewProgress follows the latest plan on the parent, even for the same SHA.
+	wire, _ := model.TranslateLegacyTier(review.Tier)
+	plan, err := json.Marshal(map[string]string{
+		"card": parent.ID, "review": review.ID, "mode": review.Review, "reason": "rereview",
+		"tier": string(wire), "tier_convention": model.LegacyTierWire,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := s.store.AppendEvent(ctx, &model.Event{Entity: "card:" + parent.ID, Type: "review_planned", Data: plan}); err != nil {
 		return "", err
 	}
 	parent.Status = model.CardReviewing
@@ -257,25 +287,60 @@ func (s *svc) verifyReviewCandidate(ctx context.Context, parent model.Card, bind
 	return nil
 }
 
-func (s *svc) liveRereview(ctx context.Context, qid string, parent model.Card, binding model.ReviewBlockedDecision) (string, error) {
+func (s *svc) liveRereview(ctx context.Context, qid string, parent model.Card, binding model.ReviewBlockedDecision) (model.Card, error) {
 	events, err := s.store.ListEntityEvents(ctx, "question:"+qid, model.EventBlockedReviewRereview)
 	if err != nil {
-		return "", err
+		return model.Card{}, err
 	}
 	var receipt rereviewReceipt
 	if parent.Status != model.CardReviewing || len(events) != 1 || json.Unmarshal(events[0].Data, &receipt) != nil ||
 		receipt.CandidateHead != binding.CandidateHead || receipt.SourceAttemptID != binding.SourceAttemptID {
-		return "", errors.New("question: no matching rereview in flight")
+		return model.Card{}, errors.New("question: no matching rereview in flight")
 	}
 	review, err := s.store.GetCard(ctx, receipt.ReviewCardID)
 	if err != nil {
-		return "", err
+		return model.Card{}, err
 	}
 	if review.Kind != model.KindReview || review.Objective != parent.Objective || !slices.Equal(review.Deps, []string{parent.ID}) ||
 		review.Status == model.CardDone || review.Status == model.CardMerged || review.Status == model.CardFailed || review.Status == model.CardCanceled {
-		return "", errors.New("question: recorded rereview is no longer active")
+		return model.Card{}, errors.New("question: recorded rereview is no longer active")
 	}
-	return review.ID, nil
+	return review, nil
+}
+
+func (s *svc) checkSupplementReplay(ctx context.Context, binding model.ReviewBlockedDecision, note string, evidence []string) error {
+	hints, err := s.store.ListReviewSupplements(ctx, binding.ParentCardID, binding.CandidateHead)
+	if err != nil {
+		return err
+	}
+	// Compare the bounded values returned by ListReviewSupplements. Mirror
+	// store.normalizeReviewSupplement without mutating a shared request slice.
+	note = strings.TrimSpace(textclip.TruncateHead(strings.TrimSpace(note), 1024))
+	var paths []string
+	for _, path := range evidence {
+		path = strings.TrimSpace(path)
+		if path == "" || len(path) > 512 || strings.ContainsAny(path, "\x00\r\n") {
+			continue
+		}
+		path = filepath.Clean(path)
+		if !slices.Contains(paths, path) {
+			paths = append(paths, path)
+			if len(paths) == 8 {
+				break
+			}
+		}
+	}
+	if note == "" && len(paths) == 0 {
+		return errors.New("question: rereview supplement requires a note or evidence path")
+	}
+	for _, hint := range hints {
+		if hint.SourceAttemptID == binding.SourceAttemptID && hint.AddedBy == "manager" &&
+			(note == "" || hint.Note == note) &&
+			(len(paths) == 0 || slices.Equal(hint.EvidencePaths, paths)) {
+			return nil
+		}
+	}
+	return errors.New("question: already answered, --note/--evidence does not match a recorded review supplement")
 }
 
 func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard string, routePin ManualRoute) (RetryResult, error) {

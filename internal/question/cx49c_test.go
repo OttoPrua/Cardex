@@ -88,10 +88,13 @@ func TestCX49RereviewConcurrent(t *testing.T) {
 		err error
 	}
 	done := make(chan result, 2)
+	// Both callers submit the same data before the store bounds the note and paths.
+	note := strings.Repeat("复核", 200)
+	evidence := []string{"./proof", "proof", "a", "b", "c", "d", "e", "f", "g", "h"}
 	for range 2 {
 		go func() {
 			<-start
-			_, id, err := AnswerReviewBlocked(ctx, New(db, nil), "q", "rereview", ManualRoute{}, "verify", []string{"proof"})
+			_, id, err := AnswerReviewBlocked(ctx, New(db, nil), "q", "rereview", ManualRoute{}, note, evidence)
 			done <- result{id, err}
 		}()
 	}
@@ -107,7 +110,8 @@ func TestCX49RereviewConcurrent(t *testing.T) {
 	floor, channel, name, held, holdErr := model.ParseReviewHold(created.Body)
 	if err != nil || holdErr != nil || !held || floor != model.TierT1 || created.Tier != floor || channel != "held" || name != "prior" ||
 		created.Channel != channel || created.Model != name || created.ManualChannel != "" || created.Status != model.CardReady ||
-		created.AuthorFamily != "author" || created.Review != "check" || !slices.Equal(created.Deps, []string{"dev"}) || strings.Contains(created.Body, "PRIVATE") {
+		created.AuthorFamily != "author" || created.Review != "check" || !strings.HasPrefix(created.Body, "复核模式：check") ||
+		!slices.Equal(created.Deps, []string{"dev"}) || strings.Contains(created.Body, "PRIVATE") {
 		t.Fatalf("rereview %+v err=%v hold=%v", created, err, holdErr)
 	}
 	if cards, err := db.ListCards(ctx, "o"); err != nil || len(cards) != 3 {
@@ -116,7 +120,7 @@ func TestCX49RereviewConcurrent(t *testing.T) {
 	if p, err := db.GetCard(ctx, "dev"); err != nil || p.Status != model.CardReviewing || p.WaitQuestionID != "" || p.WaitReason != "" {
 		t.Fatalf("parent %+v: %v", p, err)
 	}
-	for _, pair := range [][2]string{{"question:q", model.EventBlockedReviewRereview}, {"question:q", "question_answered"}, {"objective:o", model.EventObjectiveDecision}, {"card:dev", model.EventReviewSupplement}} {
+	for _, pair := range [][2]string{{"question:q", model.EventBlockedReviewRereview}, {"question:q", "question_answered"}, {"objective:o", model.EventObjectiveDecision}, {"card:dev", model.EventReviewSupplement}, {"card:dev", "review_planned"}} {
 		if events, err := db.ListEntityEvents(ctx, pair[0], pair[1]); err != nil || len(events) != 1 {
 			t.Fatalf("%v events %+v: %v", pair, events, err)
 		}
@@ -128,6 +132,50 @@ func TestCX49RereviewConcurrent(t *testing.T) {
 	}
 	if _, err := New(db, nil).Answer(ctx, "q", "rereview"); err == nil {
 		t.Fatal("accepted a completed round")
+	}
+}
+
+func TestCX49ReviewBlockedReplay(t *testing.T) {
+	for _, option := range []string{"rereview", "redev"} {
+		t.Run(option, func(t *testing.T) {
+			db, ctx := blockedDecision(t, true), t.Context()
+			svc := New(db, nil)
+			pin := ManualRoute{SetChannel: true, Channel: "new", SetModel: true, Model: "replacement"}
+			var note string
+			var paths []string
+			if option == "rereview" {
+				note, paths = " verify ", []string{"./proof", "report"}
+			}
+			_, id, err := AnswerReviewBlocked(ctx, svc, "q", option, pin, note, paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name    string
+				pin     ManualRoute
+				note    string
+				paths   []string
+				wantErr bool
+			}{
+				{"empty", ManualRoute{}, "", nil, false},
+				{"identical", pin, note, paths, false},
+				{"channel", ManualRoute{SetChannel: true, Channel: "other"}, "", nil, true},
+				{"model", ManualRoute{SetModel: true, Model: "other"}, "", nil, true},
+				{"note", pin, "different", paths, true},
+				{"evidence", pin, note, []string{"proof", "new"}, true},
+			} {
+				_, got, err := AnswerReviewBlocked(ctx, svc, "q", option, tc.pin, tc.note, tc.paths)
+				if (err != nil) != tc.wantErr || (!tc.wantErr && got != id) {
+					t.Errorf("%s replay got %q, %v", tc.name, got, err)
+				}
+			}
+			if option == "rereview" {
+				if hints, err := db.ListReviewSupplements(ctx, "dev", "head"); err != nil || len(hints) != 1 || hints[0].Note != "verify" ||
+					!slices.Equal(hints[0].EvidencePaths, []string{"proof", "report"}) {
+					t.Fatalf("supplements after replay %+v: %v", hints, err)
+				}
+			}
+		})
 	}
 }
 

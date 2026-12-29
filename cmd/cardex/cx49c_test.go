@@ -72,6 +72,12 @@ func TestQuestionAnswerRereviewHandoff(t *testing.T) {
 			t.Fatalf("invalid %s: %d %s", flag, code, msg)
 		}
 	}
+	for _, note := range []string{"", " "} {
+		code, _, msg := runMain(t, "--home", home, "question", "answer", qid, "rereview", "--note", note)
+		if code != 2 || !strings.Contains(msg, "--note") {
+			t.Fatalf("empty --note %q: %d %s", note, code, msg)
+		}
+	}
 	paths := []string{"proof one.txt", "proof-two.json"}
 	code, out, msg := runMain(t, "--home", home, "--json", "question", "answer", qid, "rereview", "--channel", "new", "--model", "replacement",
 		"--note", "verify again", "--evidence", paths[0], "--evidence", paths[1])

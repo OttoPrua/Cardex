@@ -578,6 +578,10 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 		fmt.Fprintln(stderr, "--note and --evidence are only valid for question answer <id> rereview")
 		return 2
 	}
+	if flagSeen(fs, "note") && strings.TrimSpace(*note) == "" {
+		fmt.Fprintln(stderr, "--note requires non-empty text")
+		return 2
+	}
 	if flagSeen(fs, "file") {
 		if *file == "" || flagSeen(fs, "retry") || routePin.SetChannel || routePin.SetModel || fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "question answer --file <answers.json> cannot be combined with an id, option, --retry, --channel, or --model")

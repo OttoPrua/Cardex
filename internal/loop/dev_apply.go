@@ -1952,7 +1952,7 @@ func reviewSourceAttempt(attempts []model.Attempt, reviewed string) model.Attemp
 		if want != "" && attempt.HeadCommit != want && attempt.BaseCommit != want {
 			continue
 		}
-		if chosen.ID == "" || attempt.Index > chosen.Index {
+		if chosen.ID == "" || attempt.Index > chosen.Index || (attempt.Index == chosen.Index && attempt.ID > chosen.ID) {
 			chosen = attempt
 		}
 	}

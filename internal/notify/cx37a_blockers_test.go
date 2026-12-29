@@ -59,7 +59,15 @@ func TestCX37VerifiedQuestion(t *testing.T) {
 				t.Fatal(err)
 			}
 			rows, err := db.ListLifecycle(ctx)
-			if err != nil || len(rows) != 2*want || len(*calls) != 2*want {
+			wantTransition, wantRework := store.LifecycleDelivered, store.LifecycleDelivered
+			wantCalls := 2
+			if tc.suppress {
+				wantTransition, wantRework, wantCalls = store.LifecycleRetired, store.LifecycleRetired, 0
+			} else if tc.answer != "" {
+				wantRework, wantCalls = store.LifecycleRetired, 1
+			}
+			if err != nil || len(rows) != 2 || len(*calls) != wantCalls ||
+				rows[0].Done != wantTransition || rows[1].Done != wantRework {
 				t.Fatalf("rows=%+v calls=%v err=%v", rows, *calls, err)
 			}
 			if want == 1 && mustLifecyclePayload(t, rows[0].Payload).Status != string(tc.status) {
@@ -193,7 +201,7 @@ func TestCX37QueuedQuestion(t *testing.T) {
 				t.Fatalf("pending question calls=%v err=%v", *calls, err)
 			}
 			rows, err = db.ListLifecycle(ctx)
-			if err != nil || len(rows) != 1 || rows[0].Done == 0 || rows[0].Attempts != 0 {
+			if err != nil || len(rows) != 1 || rows[0].Done != store.LifecycleRetired {
 				t.Fatalf("expected retirement without delivery, rows=%v err=%v", rows, err)
 			}
 			q.Answer = "retry"
@@ -221,7 +229,7 @@ func TestCX37CrossObjectiveQuestion(t *testing.T) {
 	}{
 		{"bound", "codex:thread-1", "q", "c1", "", false, false, true},
 		{"late-bound", "codex:thread-1", "q", "c1", "", true, false, true},
-		{"unbound", "codex:thread-1", "", "c1", "", false, false, false},
+		{"unbound", "codex:thread-1", "", "c1", "", false, false, true},
 		{"other-card", "codex:thread-1", "q", "c2", "", false, false, false},
 		{"answered", "codex:thread-1", "q", "c1", "reject", false, false, false},
 		{"other-origin", "codex:thread-2", "q", "c1", "", false, false, false},
@@ -274,14 +282,17 @@ func TestCX37CrossObjectiveQuestion(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			wantTransition, wantRework := store.LifecycleDelivered, store.LifecycleDelivered
 			if tc.suppress {
-				want = 0
+				want, wantTransition, wantRework = 0, store.LifecycleRetired, store.LifecycleRetired
+			} else if tc.answer != "" {
+				want, wantRework = 1, store.LifecycleRetired
 			}
 			if err := flushLifecycle(ctx, db, time.Now().Add(time.Hour)); err != nil || len(*calls) != want {
 				t.Fatalf("calls=%v want %d err=%v", *calls, want, err)
 			}
 			rows, err = db.ListLifecycle(ctx)
-			if err != nil || len(rows) != 2 || rows[0].Done != store.LifecycleDelivered || rows[1].Done != store.LifecycleDelivered {
+			if err != nil || len(rows) != 2 || rows[0].Done != wantTransition || rows[1].Done != wantRework {
 				t.Fatalf("expected completed rows, got %v err=%v", rows, err)
 			}
 		})
@@ -416,12 +427,19 @@ func TestCX37CrossObjectiveBlockerReceivers(t *testing.T) {
 			if err != nil || len(rows) != wantRows {
 				t.Fatalf("rows=%v err=%v", rows, err)
 			}
+			// An ordinary retry names the answered question. The older digest
+			// predates that binding and still owns the uncovered dev address.
+			retired := tc.allCovered || (tc.retry && !tc.digest)
+			wantDone := store.LifecycleDelivered
+			if retired {
+				wantDone = store.LifecycleRetired
+			}
 			for _, row := range rows {
-				if row.Done != store.LifecycleDelivered {
+				if row.Done != wantDone {
 					t.Fatalf("unfinished row=%v", row)
 				}
 			}
-			if tc.allCovered {
+			if retired {
 				if len(calls) != 2 {
 					t.Fatalf("unexpected calls=%v", calls)
 				}

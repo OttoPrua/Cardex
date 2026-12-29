@@ -71,7 +71,7 @@ func TestOwnerOnlyHermesDeliveryPreservesPendingWake(t *testing.T) {
 	if got := hermesInboundFiles(t, msg.Home, sub)[legacyIDs[0]]; got.Message != legacyBody || !receiver.consumed[legacyIDs[0]] {
 		t.Fatalf("in-flight unmarked wake was not preserved: %+v", got)
 	}
-	now = now.Add(time.Minute)
+	now = now.Add(15 * time.Minute)
 	if err := svc.Deliver(ctx, msg); err != nil {
 		t.Fatal(err)
 	}

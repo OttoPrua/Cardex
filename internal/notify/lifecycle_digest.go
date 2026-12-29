@@ -145,13 +145,10 @@ func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string
 			}
 			resolved := false
 			if !merged && source.Mode {
-				var delegated bool
-				resolved, delegated, err = db.LifecycleDigestResolution(tx, source)
+				// A pending decision only takes over its own addresses below.
+				resolved, _, err = db.LifecycleDigestResolution(tx, source)
 				if err != nil {
 					return err
-				}
-				if delegated {
-					continue
 				}
 			}
 			origin := source.Origin
@@ -168,13 +165,13 @@ func claimLifecycleDigest(ctx context.Context, db *store.Store, objective string
 			if len(problems) != 0 {
 				fmt.Fprintf(os.Stderr, "lifecycle_digest: outbox=%d objective=%s: %v\n", source.ID, source.Objective, errors.Join(problems...))
 			}
-			if !source.Mode && p.Status == string(model.CardFailed) {
+			if p.Status == string(model.CardFailed) {
 				raw, err := json.Marshal(p.Pulse)
 				if err != nil {
 					return err
 				}
 				claim := store.LifecycleDelivery{Objective: source.Objective, Payload: string(raw)}
-				hops, err = pendingLifecycleHops(tx, db, fmt.Sprintf("lifecycle:%d", source.ID), claim, msg, cardOrigin, hops)
+				hops, _, err = pendingLifecycleHops(tx, db, source.ID, claim, msg, cardOrigin, hops)
 				if err != nil {
 					return err
 				}

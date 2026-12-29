@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -201,23 +202,32 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 		}
 		errs = append(errs, problem)
 	}
-	receiptEntity := lifecycleReceiptEntity(eventID)
-	hops, err := pendingLifecycleHops(ctx, db, receiptEntity, claim, msg, cardOrigin, hops)
+	id, _ := strconv.ParseInt(strings.TrimPrefix(eventID, "lifecycle-"), 10, 64)
+	hops, questionID, err := pendingLifecycleHops(ctx, db, id, claim, msg, cardOrigin, hops)
 	if err != nil {
 		return skips, err
 	}
 	for _, hop := range hops {
+		if db != nil && questionID != "" {
+			q, err := db.GetQuestion(ctx, questionID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return skips, err
+			}
+			if q.Answer != "" {
+				return nil, db.RetireLifecycleClaim(ctx, id, claim.Attempts, questionID, "answered")
+			}
+		}
 		// Sending precedes the receipt, so a crash between them can repeat a hop.
 		hopErr := deliverLifecycleHop(ctx, svc, msg, hop)
 		if hopErr == nil {
-			if db != nil && receiptEntity != "" && hop.Kind != "hermes" {
-				raw, err := json.Marshal(map[string]string{"hop": hop.Key})
+			if db != nil && id > 0 && hop.Kind != "hermes" {
+				raw, err := json.Marshal(map[string]string{"hop": hop.Key, "address": hop.Address, "question_id": questionID})
 				if err != nil {
 					errs = append(errs, err)
 					continue
 				}
 				if err := db.AppendEvent(ctx, &model.Event{
-					Entity: receiptEntity,
+					Entity: fmt.Sprintf("lifecycle:%d", id),
 					Type:   "lifecycle_hop_delivered",
 					Data:   raw,
 				}); err != nil {
@@ -243,15 +253,16 @@ func deliverOriginEvent(ctx context.Context, db *store.Store, home, eventID stri
 
 // Record question coverage before any send. A retry can outlive the binding,
 // and a digest source can be claimed separately for each remaining address.
-func pendingLifecycleHops(ctx context.Context, db *store.Store, entity string, claim store.LifecycleDelivery, msg Message, cardOrigin string, hops []Hop) ([]Hop, error) {
+func pendingLifecycleHops(ctx context.Context, db *store.Store, id int64, claim store.LifecycleDelivery, msg Message, cardOrigin string, hops []Hop) ([]Hop, string, error) {
 	if db == nil {
-		return hops, nil
+		return hops, "", nil
 	}
+	entity := fmt.Sprintf("lifecycle:%d", id)
 	delivered, covered := map[string]bool{}, map[string]bool{}
-	if entity != "" {
+	if id > 0 {
 		events, err := db.ListEvents(ctx, entity)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		for _, event := range events {
 			switch event.Type {
@@ -264,7 +275,7 @@ func pendingLifecycleHops(ctx context.Context, db *store.Store, entity string, c
 				}
 			case "lifecycle_question_covered":
 				if err := json.Unmarshal(event.Data, &covered); err != nil {
-					return nil, err
+					return nil, "", err
 				}
 			}
 		}
@@ -274,16 +285,19 @@ func pendingLifecycleHops(ctx context.Context, db *store.Store, entity string, c
 		return (h.Kind != "hermes" && delivered[h.Key]) || (len(covered) > 0 && covered[addressKey(h.Address)])
 	})
 	if len(hops) == 0 {
-		return hops, nil
+		return hops, "", nil
 	}
 	q, questionOrigin, err := db.LifecycleQuestionTarget(ctx, claim)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if q.ID == "" {
-		return hops, nil
+		return hops, "", nil
 	}
-	if cardOrigin != "" {
+	if q.Answer != "" {
+		return nil, q.ID, db.RetireLifecycleClaim(ctx, id, claim.Attempts, q.ID, "answered")
+	}
+	if cardOrigin != "" && q.ScopeKind == "card" {
 		questionOrigin = cardOrigin
 	}
 	question := Message{
@@ -305,28 +319,25 @@ func pendingLifecycleHops(ctx context.Context, db *store.Store, entity string, c
 		covered[addressKey(h.Address)] = true
 		return true
 	})
-	if len(hops) != before && entity != "" {
+	if len(hops) != before && id > 0 {
 		raw, err := json.Marshal(covered)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		if err := db.AppendEvent(ctx, &model.Event{Entity: entity, Type: "lifecycle_question_covered", Data: raw}); err != nil {
-			return nil, err
+		err = db.WithWriteTx(ctx, func(tx context.Context) error {
+			if err := db.AppendEvent(tx, &model.Event{Entity: entity, Type: "lifecycle_question_covered", Data: raw}); err != nil {
+				return err
+			}
+			if len(hops) == 0 {
+				return db.RetireLifecycleClaim(tx, id, claim.Attempts, q.ID, "question_covered")
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, "", err
 		}
 	}
-	return hops, nil
-}
-
-func lifecycleReceiptEntity(eventID string) string {
-	raw, ok := strings.CutPrefix(eventID, "lifecycle-")
-	if !ok {
-		return ""
-	}
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id <= 0 {
-		return ""
-	}
-	return "lifecycle:" + strconv.FormatInt(id, 10)
+	return hops, q.ID, nil
 }
 
 func deliverLifecycleHop(ctx context.Context, svc *Service, msg Message, hop Hop) error {

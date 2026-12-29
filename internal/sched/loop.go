@@ -4037,20 +4037,28 @@ func safeName(s string) string {
 // unanswered; it is only not resent. Other questions on finished cards, such
 // as a done card asking for a decision, are still delivered.
 func cardFinished(ctx context.Context, db *store.Store, q model.Question) bool {
+	finished, _ := checkCardFinished(ctx, db, q)
+	return finished
+}
+
+func checkCardFinished(ctx context.Context, db *store.Store, q model.Question) (bool, error) {
 	if q.ScopeKind != "card" || q.Scope == "" {
-		return false
+		return false, nil
 	}
-	card, err := db.GetCard(ctx, q.Scope)
+	card, err := db.CardWaitState(ctx, q.Scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	switch card.Status {
 	case model.CardCanceled:
-		return true
+		return true, nil
 	case model.CardDone, model.CardMerged:
-		return strings.HasPrefix(q.Text, "no output after switching channel")
+		return strings.HasPrefix(q.Text, "no output after switching channel"), nil
 	}
-	return false
+	return false, nil
 }
 
 func (r *Runner) notify(ctx context.Context, db *store.Store) error {
@@ -4121,6 +4129,11 @@ func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions
 		msg, err := r.deliveryMessage(ctx, db, q)
 		if err != nil {
 			return err
+		}
+		if ok, err := msg.CheckDelivery(ctx); err != nil {
+			return err
+		} else if !ok {
+			continue // Answered while resolving the delivery.
 		}
 		msg.SuppressCodex = suppressCodex[q.ID]
 		if r.Notify != nil {

@@ -153,11 +153,11 @@ func TestLifecycleDigestErrorsAndImmediateDecisions(t *testing.T) {
 	if err := db.UpdateCard(ctx, &card); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 8 || !strings.Contains((*calls)[7], `"question_id":"approval"`) {
-		t.Fatalf("bound approval was delayed: %v", *calls)
+	if len(*calls) != 7 {
+		t.Fatalf("unexpected lifecycle duplicate for a bound approval: %v", *calls)
 	}
 	if err := New(lifecycleExec, nil).Deliver(ctx, Message{QuestionID: q.ID, Objective: q.Objective, Origin: "codex:thread-1",
-		Home: db.Home(), Kind: string(q.Kind), Text: "approve now"}); err != nil || len(*calls) != 9 {
+		Home: db.Home(), Kind: string(q.Kind), Text: "approve now"}); err != nil || len(*calls) != 8 || (*calls)[7] != "approve now" {
 		t.Fatalf("freeze decision did not reach its normal route immediately: %v calls=%d", err, len(*calls))
 	}
 	t.Logf("same error: immediate=1, before 15m=0, at +15m/+30m=1/1 (members=%d/%d), resolved=0; new episode/different cause/unknown causes/approval all immediate", 3, second.Count)

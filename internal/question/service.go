@@ -110,10 +110,15 @@ func (s *svc) deliverQuestion(ctx context.Context, q *model.Question) error {
 		return err
 	}
 	if err := s.deliver.Deliver(ctx, notify.Message{
-		QuestionID: q.ID,
-		Objective:  q.Objective,
-		Origin:     origin,
-		Text:       q.Text,
+		QuestionID:  q.ID,
+		Objective:   q.Objective,
+		Origin:      origin,
+		Text:        q.Text,
+		RecordEvent: s.store.AppendEvent,
+		ShouldDeliver: notify.DeliveryGuard(func(ctx context.Context) (bool, error) {
+			current, err := s.store.GetQuestion(ctx, q.ID)
+			return current.Answer == "", err
+		}),
 	}); err != nil {
 		return err
 	}
@@ -246,6 +251,22 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 		} else {
 			q.Answer = option
 			if err := s.store.UpdateQuestion(txCtx, &q); err != nil {
+				return err
+			}
+			retired, err := s.store.RetireLifecycleForQuestion(txCtx, q.ID)
+			if err != nil {
+				return err
+			}
+			now := time.Now().UTC()
+			answer, err := json.Marshal(map[string]any{
+				"answer": q.Answer, "at_ms": now.UnixMilli(), "retired_lifecycle_rows": retired,
+			})
+			if err != nil {
+				return err
+			}
+			if err := s.store.AppendEvent(txCtx, &model.Event{
+				Entity: "question:" + q.ID, Type: "question_answered", TS: now, Data: answer,
+			}); err != nil {
 				return err
 			}
 			body, err := json.Marshal(struct {

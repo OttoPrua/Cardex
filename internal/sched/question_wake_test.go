@@ -161,6 +161,10 @@ func TestQuestionWakeCapAndRestartRetry(t *testing.T) {
 	if len(bodies) != 2 || bodies[0] != bodies[1] {
 		t.Fatalf("restart/reordered duplicate altered or lost the manifest: %v", bodies)
 	}
+	ledger, err = loadQuestionWakes(ctx, db)
+	if err != nil || len(ledger.batches) != 1 || len(ledger.replaced) != 0 {
+		t.Fatalf("answered member split an authorized batch: %+v %v", ledger, err)
+	}
 	now = now.Add(stallWakeWindow)
 	run()
 	if len(bodies) != 3 || !strings.Contains(bodies[2], "'q-10'") {

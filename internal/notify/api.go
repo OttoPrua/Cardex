@@ -4,6 +4,8 @@ package notify
 import (
 	"context"
 	"errors"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
 
 // ErrNotImplemented is returned by this package's Stub, used as a test double and fallback.
@@ -11,6 +13,9 @@ var ErrNotImplemented = errors.New("not implemented")
 
 // ErrDeliveryPending means a one-shot delivery is waiting for its retry time.
 var ErrDeliveryPending = errors.New("notification retry pending")
+
+// ErrDeliveryCheck means the current question could not be verified.
+var ErrDeliveryCheck = errors.New("notification eligibility check failed")
 
 // ErrPinnedDestinationUnavailable leaves an unfinished destination pending
 // until its original routes can be verified again.
@@ -40,6 +45,42 @@ type Message struct {
 	OnceDestinations []string
 	OnceAllowed      []string
 	hermesHeader     string
+	// Runtime hooks for ordinary questions. Never persist a store or callback.
+	ShouldDeliver func(context.Context) bool                `json:"-"`
+	RecordEvent   func(context.Context, *model.Event) error `json:"-"`
+}
+
+// Keep the boolean hook usable by callers that only need a yes/no decision.
+// The service also needs the query error, scoped to this check rather than
+// shared by copies of a message or concurrent deliveries.
+type deliveryCheckContext struct {
+	context.Context
+	err error
+}
+
+func DeliveryGuard(check func(context.Context) (bool, error)) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		ok, err := check(ctx)
+		if c, checked := ctx.(*deliveryCheckContext); checked {
+			c.err = err
+		}
+		return err == nil && ok
+	}
+}
+
+func (msg Message) CheckDelivery(ctx context.Context) (bool, error) {
+	if msg.ShouldDeliver == nil {
+		return true, nil
+	}
+	c := &deliveryCheckContext{Context: ctx}
+	ok := msg.ShouldDeliver(c)
+	if c.err != nil {
+		return false, errors.Join(ErrDeliveryCheck, c.err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, errors.Join(ErrDeliveryCheck, err)
+	}
+	return ok, nil
 }
 
 // Deliverer sends a message once and reminds later if it is still unanswered.

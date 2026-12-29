@@ -92,61 +92,82 @@ func TestDeliverOrderInboxWhenOriginFails(t *testing.T) {
 
 func TestQuestionReminderBudget24Hours(t *testing.T) {
 	const sub = "manager"
-	home := t.TempDir()
 	start := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	cur := start
+	msg := Message{
+		QuestionID: "q-remind-budget", Objective: "obj", Text: strings.Repeat("full actionable question\n", 100), Home: t.TempDir(),
+		Origin: "codex:thread-a", Fallback: "hermes:profile/session", SubscriptionID: sub,
+		Receivers: []Receiver{{ID: "chat", Adapter: "lark", Target: "chat-b", Enabled: true, Scope: Scope{All: true}}},
+	}
 	var delivered []time.Duration
-	var visibleBytes int
+	counts := map[string]int{}
 	exec := func(_ context.Context, argv []string) error {
-		if len(argv) != 6 || argv[0] != "codex" || argv[1] != "queue" || argv[4] != "--message" {
-			t.Fatalf("unexpected delivery: %v", argv)
+		counts[argv[0]]++
+		n := counts[argv[0]]
+		want := msg.Text
+		if n > 1 {
+			want = "[reminder #" + strconv.Itoa(n) + "] question q-remind-budget still awaiting answer (objective=obj); run: cardex --json question show -- q-remind-budget"
 		}
-		delivered = append(delivered, cur.Sub(start))
-		visibleBytes += len(argv[5])
+		if got := argv[len(argv)-1]; got != want {
+			t.Fatalf("%s round %d: unexpected message %q", argv[0], n, got)
+		}
+		if argv[0] == "codex" {
+			delivered = append(delivered, cur.Sub(start))
+		}
 		return nil
 	}
-	recv := &consumingReceiver{
-		profile: "profile", session: "session", consumed: map[string]bool{}, ackNew: true,
+	writes := 0
+	write := inboxWrite
+	t.Cleanup(func() { inboxWrite = write })
+	inboxWrite = func(name string, data []byte, perm os.FileMode) error {
+		writes++
+		return write(name, data, perm)
 	}
+	recv := &consumingReceiver{profile: "profile", session: "session", consumed: map[string]bool{}, ackNew: true}
 	newService := func() *Service {
 		svc := New(exec, func() time.Time { return cur })
 		svc.receiveHermes = recv.receive
 		return svc
 	}
 	svc := newService()
-	msg := Message{
-		QuestionID: "q-remind-budget", Objective: "obj", Text: "still open", Home: home,
-		Origin: "codex:thread-a", Fallback: "hermes:profile/session", SubscriptionID: sub,
-	}
-	ctx := context.Background()
 	const tick = time.Minute + time.Nanosecond
 	for i := 0; i < 24*60; i++ {
 		cur = start.Add(time.Duration(i) * tick)
-		if i == 15 {
+		if i == 225 {
 			recv.ackNew = false
 		}
-		if i == 16 {
-			// Reload the last unacked wake and its exhausted budget from disk.
-			svc = newService()
+		if i == 226 {
+			svc = newService() // Reload the last unacked wake and exhausted budget.
 		}
-		if err := svc.Deliver(ctx, msg); i == 15 || i == 16 {
+		if err := svc.Deliver(t.Context(), msg); i == 225 || i == 226 {
 			if err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
 				t.Fatalf("tick %d: expected pending ack, got %v", i, err)
 			}
-			if i == 16 {
+			if i == 226 {
 				recv.ackNew = true
 			}
 		} else if err != nil {
 			t.Fatalf("tick %d: %v", i, err)
 		}
 	}
-	t.Logf("24h replay: Codex queue calls=%d visible message bytes=%d Hermes distinct wakes=%d", len(delivered), visibleBytes, len(recv.consumed))
-	want := []time.Duration{0, tick, 3 * tick, 7 * tick, 15 * tick}
-	if !reflect.DeepEqual(delivered, want) {
-		t.Errorf("Codex deliveries at %v, want %v", delivered, want)
+	want := []time.Duration{0, 15 * tick, 45 * tick, 105 * tick, 225 * tick}
+	if !reflect.DeepEqual(delivered, want) || counts["lark-cli"] != 5 || len(recv.consumed) != 5 || writes != 1 {
+		t.Fatalf("deliveries=%v counts=%v wakes=%d inbox writes=%d", delivered, counts, len(recv.consumed), writes)
 	}
-	if len(recv.consumed) != len(want) {
-		t.Errorf("Hermes woke %d times, want %d", len(recv.consumed), len(want))
+	ledger, err := readReminders(msg.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := ledger.Questions[msg.QuestionID]
+	for _, addr := range []string{"codex:thread-a", "lark:chat-b", inboxAddress} {
+		key := transportKey(Hop{Address: addr})
+		n, last := 5, start.Add(225*tick)
+		if addr == inboxAddress {
+			n, last = 1, start
+		}
+		if rec.SendCounts[key] != n || rec.LastSentAt[key] != last.UnixMilli() {
+			t.Fatalf("%s: count=%d last=%d", addr, rec.SendCounts[key], rec.LastSentAt[key])
+		}
 	}
 }
 
@@ -154,10 +175,11 @@ func TestCodexQueueOutageDoesNotExhaustReminders(t *testing.T) {
 	home := t.TempDir()
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	now := start
-	failures, successes := 0, 0
+	var failures []int
+	successes := 0
 	exec := func(context.Context, []string) error {
 		if now.Sub(start) < 17*time.Minute {
-			failures++
+			failures = append(failures, int(now.Sub(start)/time.Minute))
 			return errors.New("queue unavailable")
 		}
 		successes++
@@ -175,7 +197,10 @@ func TestCodexQueueOutageDoesNotExhaustReminders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("Codex queue outage: failures=%d successful deliveries=%d", failures, successes)
+	t.Logf("Codex queue outage: failures=%v successful deliveries=%d", failures, successes)
+	if !reflect.DeepEqual(failures, []int{0, 1, 3, 7, 15}) {
+		t.Fatalf("retry minutes: %v", failures)
+	}
 	if successes != 5 {
 		t.Fatalf("successful deliveries after recovery = %d, want initial + four reminders", successes)
 	}
@@ -249,7 +274,7 @@ func TestFirstDeliveryDebtSurvivesReminderCapAndRestart(t *testing.T) {
 				if previouslyDelivered && now.Equal(start) {
 					return nil
 				}
-				if now.Sub(start) < 17*time.Minute {
+				if now.Sub(start) < 226*time.Minute {
 					return errors.New("queue offline")
 				}
 				recovered++
@@ -258,7 +283,7 @@ func TestFirstDeliveryDebtSurvivesReminderCapAndRestart(t *testing.T) {
 			svc := New(exec, clock)
 			for minute := 0; minute < 24*60; minute++ {
 				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
-				if minute == 17 {
+				if minute == 226 {
 					svc = New(exec, clock)
 				}
 				_ = svc.Deliver(context.Background(), msg)
@@ -334,7 +359,7 @@ func TestLegacyFirstRoundCanProveNoExternalDelivery(t *testing.T) {
 					healthy++
 					return nil
 				}
-				if now.Sub(start) < 17*time.Minute {
+				if now.Sub(start) < 226*time.Minute {
 					return errors.New("queue offline")
 				}
 				recovered++
@@ -344,7 +369,7 @@ func TestLegacyFirstRoundCanProveNoExternalDelivery(t *testing.T) {
 			svc := New(exec, clock)
 			for minute := 1; minute < 24*60; minute++ {
 				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
-				if minute == 17 {
+				if minute == 226 {
 					svc = New(exec, clock)
 				}
 				_ = svc.Deliver(context.Background(), msg)
@@ -408,7 +433,7 @@ func TestOpeningRoundAdmitsAnAlreadyBackingOffFirstDelivery(t *testing.T) {
 			healthy++
 			return nil
 		}
-		if now.Sub(start) < 60*time.Minute {
+		if now.Sub(start) < 260*time.Minute {
 			return errors.New("queue offline")
 		}
 		recovered++
@@ -446,10 +471,10 @@ func TestRotationKeepsQuestionReminderBudgetAcrossAdapters(t *testing.T) {
 	for minute := 0; minute < 24*60; minute++ {
 		now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
 		switch minute {
-		case 4:
+		case 46:
 			msg.Receivers[0].ID, msg.Receivers[0].Adapter, msg.Receivers[0].Target = "new", "codex", "new-thread"
 			svc = New(exec, clock)
-		case 17:
+		case 226:
 			msg.Receivers[0].ID, msg.Receivers[0].Target = "third", "third-thread"
 			svc = New(exec, clock)
 		}
@@ -581,7 +606,7 @@ func TestDeliverDedupeAndIncreasingBackoff(t *testing.T) {
 		t.Fatalf("duplicate delivery calls=%d", calls)
 	}
 
-	g1 := ReminderGap(0)
+	g1 := escalationGap(0)
 	if g1 <= 0 {
 		t.Fatal(g1)
 	}
@@ -600,7 +625,7 @@ func TestDeliverDedupeAndIncreasingBackoff(t *testing.T) {
 		t.Fatalf("first reminder calls=%d", calls)
 	}
 
-	g2 := ReminderGap(g1)
+	g2 := escalationGap(g1)
 	if g2 <= g1 {
 		t.Fatalf("backoff did not increase: %s then %s", g1, g2)
 	}
@@ -651,7 +676,7 @@ func TestPartialFailureKeepsDedupeAndBackoff(t *testing.T) {
 				if len(argv) == 0 {
 					t.Fatal("empty argv")
 				}
-				if argv[0] == "lark-cli" {
+				if argv[0] == "lark-cli" && (tc.failFallback || len(trace) == 1) {
 					want := []string{"lark-cli", "im", "+messages-send", "--chat-id", "chat-b", "--text", "still open"}
 					if !reflect.DeepEqual(argv, want) {
 						t.Fatalf("lark argv %#v", argv)
@@ -693,12 +718,12 @@ func TestPartialFailureKeepsDedupeAndBackoff(t *testing.T) {
 			if st.completed["origin"] != !tc.failOrigin || st.completed["fallback"] != !tc.failFallback || st.completed["inbox"] != !tc.failInbox {
 				t.Fatalf("completed %+v", st.completed)
 			}
-			if st.gap != ReminderGap(0) {
+			if st.gap != escalationGap(0) {
 				t.Fatalf("gap %s", st.gap)
 			}
 			first := append([]string{}, trace...)
 			g1 := st.gap
-			cur = start.Add(g1 / 2)
+			cur = start.Add(time.Minute)
 			if err := svc.Deliver(context.Background(), msg); err != nil {
 				t.Fatal(err)
 			}
@@ -726,7 +751,7 @@ func TestPartialFailureKeepsDedupeAndBackoff(t *testing.T) {
 			if g2 <= g1 {
 				t.Fatalf("following gap %s is not longer than %s", g2, g1)
 			}
-			cur = reminderAt.Add(g1 + time.Nanosecond)
+			cur = reminderAt.Add(2 * time.Minute)
 			err = svc.Deliver(context.Background(), msg)
 			if err != nil {
 				t.Fatal(err)
@@ -1296,18 +1321,22 @@ func TestReminderStateSurvivesNewDeliverer(t *testing.T) {
 		if !got.at.Equal(st.at) || got.gap != st.gap || !reflect.DeepEqual(got.completed, st.completed) {
 			t.Fatalf("restored %+v want %+v", got, st)
 		}
-		cur = st.at.Add(st.gap)
+		cur = st.at.Add(time.Minute)
 		if err := New(exec, now).Deliver(context.Background(), msg); err != nil {
 			t.Fatal(err)
 		}
 		if calls != held {
 			t.Fatalf("gap boundary resent, calls %d", calls)
 		}
+		cur = cur.Add(time.Nanosecond)
+		if err := New(exec, now).Deliver(context.Background(), msg); err == nil || calls != held+1 {
+			t.Fatalf("expected only the failed origin at +1m: calls=%d err=%v", calls, err)
+		}
 		cur = st.at.Add(st.gap + time.Nanosecond)
 		if err := New(exec, now).Deliver(context.Background(), msg); err == nil {
 			t.Fatal("reminder lost the failing origin")
 		}
-		if calls == held {
+		if calls != held+3 {
 			t.Fatal("restored gap did not open the next reminder")
 		}
 	})
@@ -2059,10 +2088,10 @@ func TestReminderLedgerFormatFaultStillDelivers(t *testing.T) {
 				if againErr := deliverLedgerQuestion(New(exec, now), home, "q-keep", keepText); len(trace) != held {
 					t.Fatalf("saved sibling resent before gap: %v err %v", trace[held:], againErr)
 				}
-				clock = clock.Add(time.Minute + time.Nanosecond)
+				clock = clock.Add(15*time.Minute + time.Nanosecond)
 				opened := len(trace)
 				openErr := deliverLedgerQuestion(New(exec, now), home, "q-keep", keepText)
-				if len(trace) != opened+3 || trace[opened] != "codex" || trace[opened+1] != "lark-cli" || trace[opened+2] != "inbox" {
+				if len(trace) != opened+2 || trace[opened] != "codex" || trace[opened+1] != "lark-cli" {
 					t.Fatalf("sibling did not deliver after its gap: %v err %v", trace[opened:], openErr)
 				}
 			}

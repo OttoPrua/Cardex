@@ -477,7 +477,7 @@ func retryNeedsSelection(ctx context.Context, req route.Request, rt model.Route)
 		return false
 	}
 	req.Profile, req.InUse, req.Quota, req.SubscriptionPolicy = nil, nil, nil, nil
-	req.UnknownQuota = ""
+	req.UnknownQuota = "allow" // Membership only. Reuse checks the actual quota policy.
 	_, why, err := route.Select(ctx, req)
 	return err != nil || !slices.ContainsFunc(why.Candidates, func(c model.RouteCandidate) bool {
 		return c.Channel == rt.Channel && c.Model == rt.Model
@@ -1283,7 +1283,7 @@ func automaticCandidateTier(ctx context.Context, req route.Request, ch model.Cha
 	req.Channels = []model.Channel{ch}
 	req.InUse, req.Quota, req.SubscriptionPolicy = nil, nil, nil
 	req.Profile = nil
-	req.UnknownQuota = ""
+	req.UnknownQuota = "allow" // Resolve positioning without rechecking billing against an empty ledger.
 	_, proof, err := route.Select(ctx, req)
 	if err != nil {
 		return model.TierNone

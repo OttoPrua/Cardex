@@ -111,16 +111,19 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 	balanceOn := c.Balance.enabled()
 	manualOn := len(c.ManualOnlyModels) > 0
 	if !legacy && len(c.Rules) == 0 {
-		if len(blocks) == 0 && len(c.ProtectedChannels) == 0 && !balanceOn && !manualOn {
-			return nil
-		}
 		p := &route.SubscriptionPolicy{
 			PoolBlocks: blocks, ProtectedChannels: c.ProtectedChannels,
+			DefaultRedline:   c.DefaultRedline,
 			ManualOnlyModels: append([]string(nil), c.ManualOnlyModels...),
 			Balance:          balancePolicyFrom(c.Balance),
 		}
-		if balanceOn {
+		// Auto billing needs the mapping even with routing off. Keep the
+		// signal alongside it so a conflicting snapshot cannot prove billing.
+		if home != "" {
 			p.Signals, p.Confirmations = quota.LoadSignalsWithConfirmations(home, channels, now, c.MaxAge)
+		}
+		if len(p.Confirmations) == 0 && len(blocks) == 0 && len(c.ProtectedChannels) == 0 && !balanceOn && !manualOn {
+			return nil
 		}
 		return p
 	}

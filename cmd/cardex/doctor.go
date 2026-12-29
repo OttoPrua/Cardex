@@ -27,6 +27,37 @@ type finding struct {
 	suggestion string
 }
 
+type channelHealthDiagnostic struct {
+	Health          model.Health `json:"health,omitempty"`
+	ScopedModels    []string     `json:"scoped_models,omitempty"`
+	RecoveryCommand string       `json:"recovery_command,omitempty"`
+}
+
+func healthDiagnostic(ch model.Channel) channelHealthDiagnostic {
+	if ch.Health != model.HealthDegraded && ch.Health != model.HealthAuthFailed {
+		return channelHealthDiagnostic{}
+	}
+	scope, names, diagnostic := model.SplitHealthScope(ch.LastError)
+	if ch.Health == model.HealthDegraded && scope == "" {
+		names = model.UnavailableModels(diagnostic)
+	}
+	return channelHealthDiagnostic{
+		Health: ch.Health, ScopedModels: names,
+		RecoveryCommand: "cardex channel set -id " + ch.ID + " -health ok",
+	}
+}
+
+func (h channelHealthDiagnostic) description() string {
+	text := "health=" + string(h.Health)
+	if h.Health == model.HealthAuthFailed || len(h.ScopedModels) == 0 {
+		text += " scope=channel"
+	}
+	if len(h.ScopedModels) != 0 {
+		text += " scoped_models=" + strings.Join(h.ScopedModels, ",")
+	}
+	return text
+}
+
 func cmdDoctor(home string, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("doctor", doctorUsagePurpose, "no command arguments", stdout, stderr)
 	if code, ok := parseSet(fs, args); !ok {
@@ -269,6 +300,14 @@ func channelFindings(db *store.Store, home string, runProbes bool) []finding {
 		}
 	}
 	for _, ch := range channels {
+		// cliFindings already explains ordinary channel-wide auth failures.
+		if h := healthDiagnostic(ch); h.RecoveryCommand != "" &&
+			(ch.Health == model.HealthDegraded || ch.CompatibleRuntimeHeld() || len(h.ScopedModels) != 0) {
+			out = append(out, finding{
+				"channel " + ch.ID + " " + h.description(),
+				"after resolving the issue, run " + h.RecoveryCommand,
+			})
+		}
 		if ch.Redline < 0 || ch.Redline > 1 {
 			out = append(out, finding{
 				fmt.Sprintf("channel %s redline %v is outside 0 through 1", ch.ID, ch.Redline),
@@ -307,11 +346,11 @@ func tierAvailable(channels []model.Channel, pos []model.Positioning, tier model
 		return false
 	}
 	for _, ch := range channels {
-		if ch.Health != model.HealthOK || ch.CompatibleRuntimeHeld() {
+		if ch.CompatibleRuntimeHeld() {
 			continue
 		}
 		for _, name := range ch.Models {
-			if want[name] {
+			if want[name] && !ch.HealthBlocksModel(name) {
 				return true
 			}
 		}

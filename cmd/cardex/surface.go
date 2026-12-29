@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1074,7 +1075,20 @@ func channelCheck(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		}
 		return 0
 	}
-	for _, item := range channelFindings(db, resolved, true) {
+	items := channelFindings(db, resolved, true)
+	diagnostics := configDiagnostics(loop.LoadConfig(resolved))
+	if asJSON {
+		findings := make([]map[string]string, 0, len(items))
+		for _, item := range items {
+			findings = append(findings, map[string]string{"problem": item.problem, "suggestion": item.suggestion})
+		}
+		return writeJSON(stdout, struct {
+			routeConfigDiagnostics
+			Findings []map[string]string `json:"findings"`
+		}{diagnostics, findings})
+	}
+	diagnostics.writeWarnings(stdout)
+	for _, item := range items {
 		fmt.Fprintf(stdout, "problem: %s\nsuggestion: %s\n", item.problem, item.suggestion)
 	}
 	return 0
@@ -1099,7 +1113,7 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	case "profile":
 		return routeProfile(home, asJSON, args[1:], stdout, stderr)
 	case "simulate":
-		return routeSimulate(home, asJSON, args[1:], stdout, stderr)
+		return simulateWithDiagnostics(home, asJSON, args[1:], stdout, stderr)
 	case "shadow-report", "shadow":
 		return routeShadowReport(home, asJSON, args[1:], stdout, stderr)
 	case "explain":
@@ -1131,9 +1145,56 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	}
 	code := writeJSON(stdout, result)
 	if !asJSON && code == 0 {
+		writeRouteDiagnostics(stdout, result.routeConfigDiagnostics, result.Current)
 		writeBalanceExplain(stdout, result.RouteReason)
 		if result.note != "" {
 			fmt.Fprintln(stdout, result.note)
+		}
+	}
+	return code
+}
+
+// Keep the simulator's flag handling and route selection intact. Enrich its
+// JSON view at the CLI boundary without adding fields to stored route reasons.
+func simulateWithDiagnostics(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
+	var raw bytes.Buffer
+	code := routeSimulate(home, true, args, &raw, stderr)
+	if code != 0 || !bytes.HasPrefix(raw.Bytes(), []byte("{")) {
+		// Usage and flag errors are plain text.
+		_, _ = raw.WriteTo(stdout)
+		return code
+	}
+	var result struct {
+		sched.RouteSimulation
+		routeConfigDiagnostics
+		Signals []routeSubscription `json:"signals,omitempty"`
+	}
+	if err := json.Unmarshal(raw.Bytes(), &result.RouteSimulation); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	err := inspectRoutes(home, func(dir string, db *store.Store) error {
+		channels, err := db.ListChannels(context.Background())
+		if err != nil {
+			return err
+		}
+		cfg := loop.LoadConfig(dir)
+		result.routeConfigDiagnostics = configDiagnostics(cfg)
+		result.Signals = routeSubscriptions(dir, cfg, channels, result.RouteSimulation.Signals)
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if !asJSON {
+		fmt.Fprintf(stdout, "card %s  tier %s  kind %s  status %s  path %s\n", result.Card, result.Tier, result.Kind, result.Status, result.Path)
+	}
+	code = writeJSON(stdout, result)
+	if !asJSON && code == 0 {
+		writeRouteDiagnostics(stdout, result.routeConfigDiagnostics, result.Signals)
+		if result.Current != nil {
+			writeBalanceExplain(stdout, result.Current.Reason)
 		}
 	}
 	return code
@@ -1180,9 +1241,10 @@ func routeProfile(home string, asJSON bool, args []string, stdout, stderr io.Wri
 
 type routeExplanation struct {
 	model.RouteReason
+	routeConfigDiagnostics
 	Comparison          *model.ComparisonResult                      `json:"comparison_result,omitempty"`
 	Metering            *apiusage.View                               `json:"api_metering,omitempty"`
-	Current             []quota.SubscriptionStatus                   `json:"current_subscription,omitempty"`
+	Current             []routeSubscription                          `json:"current_subscription,omitempty"`
 	CurrentProfile      *model.ProfileRouteRecord                    `json:"current_profile,omitempty"`
 	RedlineMode         string                                       `json:"subscription_redline_mode,omitempty"`
 	CurrentRuleHits     []model.SubscriptionRuleHit                  `json:"current_subscription_rule_hits,omitempty"`
@@ -1228,8 +1290,9 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 	if err != nil {
 		return out, err
 	}
-	cfg := loop.LoadConfig(home).SubscriptionRouting
-	out.Current = quota.SubscriptionStatuses(home, channels, time.Now(), cfg.MaxAge, cfg.DefaultRedline)
+	cfg := loop.LoadConfig(home)
+	out.routeConfigDiagnostics = configDiagnostics(cfg)
+	out.Current = routeSubscriptions(home, cfg, channels, nil)
 	for _, ch := range channels {
 		if states := quota.SuspectedExhaustions(home, quota.PoolForChannel(home, ch)); len(states) > 0 {
 			if out.SuspectedPools == nil {
@@ -1243,7 +1306,7 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 		out.CurrentPoolRefusals = simulation.PoolRefusals
 		if simulation.Current != nil {
 			if len(attempts) == 0 {
-				out.Profile = simulation.Current.Reason.Profile
+				out.RouteReason = simulation.Current.Reason
 			} else {
 				out.CurrentProfile = simulation.Current.Reason.Profile
 			}
@@ -1252,23 +1315,17 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 				if f.Reason == route.ReasonExhaustionPool && !slices.Contains(out.CurrentPoolRefusals, f) {
 					out.CurrentPoolRefusals = append(out.CurrentPoolRefusals, f)
 				}
-				if len(attempts) == 0 && f.Reason == route.ReasonSpeedUnsupported {
-					out.Filtered = append(out.Filtered, f)
-				}
 			}
 			if len(attempts) == 0 && simulation.Current.Route.Speed != "" {
 				if out.Dispatch == nil {
 					out.Dispatch = &model.RouteDispatch{}
 				}
 				out.Dispatch.Speed = simulation.Current.Route.Speed
-				if simulation.Current.Reason.Dispatch != nil && out.Dispatch.SpeedSource == "" {
-					out.Dispatch.SpeedSource = simulation.Current.Reason.Dispatch.SpeedSource
-				}
 			}
 		}
 	}
 	if len(out.Current) > 0 {
-		out.RedlineMode = cfg.RedlineMode
+		out.RedlineMode = cfg.SubscriptionRouting.RedlineMode
 	}
 	if text {
 		out.note = lastNoCandidate(db, cardID)

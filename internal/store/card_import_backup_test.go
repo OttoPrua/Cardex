@@ -13,6 +13,95 @@ import (
 	"github.com/OttoPrua/Cardex/internal/model"
 )
 
+func TestCardImportPreviewRejectsSidecarLinks(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, target string
+		link                 func(string, string) error
+	}{
+		{"DB and WAL", "", "-wal", os.Link},
+		{"DB and SHM", "", "-shm", os.Link},
+		{"WAL and SHM", "-wal", "-shm", os.Link},
+		{"symbolic WAL", ".other", "-wal", os.Symlink},
+		{"symbolic SHM", ".other", "-shm", os.Symlink},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openDB(t)
+			path := db.path
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, suffix := range []string{"-wal", "-shm", ".other"} {
+				if suffix == tc.target || (suffix == ".other" && suffix != tc.source) {
+					continue
+				}
+				if err := os.WriteFile(path+suffix, make([]byte, 32768), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tc.link(path+tc.source, path+tc.target); err != nil {
+				t.Skipf("cannot create test link: %v", err)
+			}
+			before := snapshotManifest(t, db.Home())
+			err := ReadCardImportState(t.Context(), path, func(context.Context, *Store) error {
+				t.Fatal("linked sidecar reached preview")
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "card import preview unavailable: invalid SQLite WAL or SHM") {
+				t.Fatalf("sidecar guard: %v", err)
+			}
+			if !reflect.DeepEqual(before, snapshotManifest(t, db.Home())) {
+				t.Fatal("preview modified linked files")
+			}
+		})
+	}
+}
+
+func TestCardImportPreviewLiveCheckpoint(t *testing.T) {
+	db := openDB(t)
+	ctx := t.Context()
+	if err := db.CreateProject(ctx, &model.Project{ID: "first", RepoPath: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	err := ReadCardImportState(ctx, db.path, func(readCtx context.Context, view *Store) error {
+		if _, err := view.GetProject(readCtx, "first"); err != nil {
+			return err
+		}
+		if err := db.CreateProject(ctx, &model.Project{ID: "later", RepoPath: "after"}); err != nil {
+			return err
+		}
+		var busy, frames, written int
+		if err := db.db.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &written); err != nil {
+			return err
+		}
+		if busy != 0 || written == 0 || written >= frames {
+			t.Fatalf("expected a partial checkpoint, got busy=%d frames=%d written=%d", busy, frames, written)
+		}
+		if _, err := view.GetProject(readCtx, "later"); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("preview did not keep its read snapshot: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCardImportPreviewRejectsLiveDBReplacement(t *testing.T) {
+	db := openDB(t)
+	err := ReadCardImportState(t.Context(), db.path, func(context.Context, *Store) error {
+		if err := os.Rename(db.path, db.path+".original"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(db.path, []byte("replacement"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	if err == nil || err.Error() != "card import preview unavailable: database changed during inspection" {
+		t.Fatalf("replaced live DB: %v", err)
+	}
+}
+
 func TestCardImportNodeObjectiveReadsOnlyTheOwner(t *testing.T) {
 	db := openDB(t)
 	ctx := t.Context()
@@ -42,10 +131,7 @@ func TestCardImportNodeObjectiveReadsOnlyTheOwner(t *testing.T) {
 func TestCardImportRefusesMutationWhenConfiguredBackupFails(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, "cardex.db")
-	db, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openAt(t, path)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +142,7 @@ func TestCardImportRefusesMutationWhenConfiguredBackupFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	called := false
-	err = WriteCardImport(context.Background(), path, func(context.Context, *Store) error { called = true; return nil })
+	err := WriteCardImport(context.Background(), path, func(context.Context, *Store) error { called = true; return nil })
 	if err == nil || !strings.Contains(err.Error(), "backup before card import") || called {
 		t.Fatalf("write=%t err=%v", called, err)
 	}

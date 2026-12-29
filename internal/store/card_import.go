@@ -8,23 +8,30 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/roots"
 )
 
-// ReadCardImportState checks one checkpointed DB view without allowing SQLite
-// to create or modify sidecars, take the CardeX writer lock, or migrate a home.
+// ReadCardImportState reads a checkpointed DB or one committed WAL snapshot
+// without taking the CardeX writer lock or migrating the home. SQLite may
+// update reader marks in an existing WAL index.
 func ReadCardImportState(ctx context.Context, path string, read func(context.Context, *Store) error) error {
 	path, before, err := importDB(path)
 	if err != nil {
 		return err
 	}
-	if err := requireCheckpointedImportDB(path); err != nil {
+	live, err := liveCardImportWAL(path, before)
+	if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", sqliteURI(path)+"?mode=ro&immutable=1&_pragma=query_only(1)&_pragma=temp_store(2)&_pragma=trusted_schema(0)")
+	options := "?mode=ro&immutable=1"
+	if live {
+		options = "?mode=ro&_pragma=busy_timeout(5000)"
+	}
+	db, err := sql.Open("sqlite", sqliteURI(path)+options+"&_pragma=query_only(1)&_pragma=temp_store(2)&_pragma=trusted_schema(0)")
 	if err != nil {
 		return err
 	}
@@ -32,19 +39,30 @@ func ReadCardImportState(ctx context.Context, path string, read func(context.Con
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, path: path, singleShotProjection: true}
 	err = s.WithTx(ctx, func(ctx context.Context) error {
+		if live {
+			var mode string
+			if err := s.q(ctx).QueryRowContext(ctx, "PRAGMA main.journal_mode").Scan(&mode); err != nil {
+				return fmt.Errorf("card import preview unavailable: check journal mode: %w", err)
+			}
+			if !strings.EqualFold(mode, "wal") {
+				return errors.New("card import preview unavailable: database is not in WAL mode")
+			}
+		}
 		if err := s.checkImportSchema(ctx); err != nil {
 			return err
 		}
 		return read(ctx, s)
 	})
-	// Discard all results if a writer started or replaced the DB during the
-	// preview. Applying does not rely on the preview as a reservation.
-	if guardErr := requireCheckpointedImportDB(path); guardErr != nil {
-		return guardErr
+	// A passive checkpoint can change the live DB's size and mtime without
+	// invalidating the read transaction. Neither path permits replacement.
+	if !live {
+		if guardErr := requireCheckpointedImportDB(path); guardErr != nil {
+			return guardErr
+		}
 	}
 	after, statErr := os.Lstat(path)
 	if statErr != nil || !os.SameFile(before, after) ||
-		before.Size() != after.Size() || before.ModTime() != after.ModTime() {
+		(!live && (before.Size() != after.Size() || before.ModTime() != after.ModTime())) {
 		return errors.New("card import preview unavailable: database changed during inspection")
 	}
 	return err
@@ -106,6 +124,49 @@ func importDB(path string) (string, os.FileInfo, error) {
 		return "", nil, errors.New("card import requires a regular cardex.db file")
 	}
 	return abs, info, nil
+}
+
+func liveCardImportWAL(path string, db os.FileInfo) (bool, error) {
+	if _, err := os.Lstat(path + "-journal"); err == nil {
+		return false, errors.New("card import preview unavailable: SQLite rollback journal is present")
+	} else if !os.IsNotExist(err) {
+		return false, fmt.Errorf("card import preview unavailable: %w", err)
+	}
+	wal, err := os.Lstat(path + "-wal")
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("card import preview unavailable: %w", err)
+	}
+	shm, err := os.Lstat(path + "-shm")
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("card import preview unavailable: %w", err)
+	}
+	if wal == nil && shm == nil {
+		return false, nil
+	}
+	if wal == nil || shm == nil {
+		return false, errors.New("card import preview unavailable: SQLite WAL and SHM must both be present")
+	}
+	// Require at least one SQLite WAL-index page before opening the reader.
+	if !wal.Mode().IsRegular() || !shm.Mode().IsRegular() || shm.Size() < 32768 ||
+		os.SameFile(db, wal) || os.SameFile(db, shm) || os.SameFile(wal, shm) {
+		return false, errors.New("card import preview unavailable: invalid SQLite WAL or SHM file")
+	}
+	// SQLite can open a stray nonempty WAL and report "wal" even for a
+	// rollback database. Check the main file's write/read format versions
+	// before SQLite has a chance to initialize the stray SHM.
+	file, info, err := openRegularSnapshotFile(path, false)
+	if err != nil {
+		return false, errors.New("card import preview unavailable: cannot open database header")
+	}
+	defer file.Close()
+	if !os.SameFile(db, info) {
+		return false, errors.New("card import preview unavailable: database changed during inspection")
+	}
+	header, err := snapshotHeader(file)
+	if err != nil || header[18] != 2 || header[19] != 2 {
+		return false, errors.New("card import preview unavailable: database is not in WAL mode")
+	}
+	return true, nil
 }
 
 func requireCheckpointedImportDB(path string) error {

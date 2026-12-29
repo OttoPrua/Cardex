@@ -307,6 +307,171 @@ func TestBalanceUnknownAndUnmanagedFallback(t *testing.T) {
 	}
 }
 
+func unmeasuredRequest(now time.Time) Request {
+	req := twoPoolRequest(now, "balanced")
+	pool := &req.SubscriptionPolicy.Balance.Pools[1]
+	pool.Windows, pool.UnknownPolicy = nil, "participate"
+	delete(req.SubscriptionPolicy.Signals, "beta")
+	return req
+}
+
+func TestUnmeasuredAnchorsToKnownThroughput(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		period                string
+		hours                 time.Duration
+		remaining, throughput float64
+	}{
+		{"5h", time.Hour, 1, 40},
+		{"weekly", 100 * time.Hour, .7, .25},
+	} {
+		t.Run(tc.period, func(t *testing.T) {
+			req := unmeasuredRequest(now)
+			policy := req.SubscriptionPolicy
+			window := &policy.Balance.Pools[0].Windows[0]
+			window.Period, window.EstimatedCost, window.MinHorizon = tc.period, .02, time.Hour
+			sig := knownSignal(now, window.ID, tc.remaining)
+			sig.Windows[0].Period, sig.Windows[0].ResetAt = tc.period, now.Add(tc.hours)
+			policy.Signals["alpha"] = sig
+			const draws = 4000
+			counts := map[string]int{}
+			for i := range draws {
+				req.Card.ID = fmt.Sprintf("card-%d", i)
+				rt, why, err := Select(t.Context(), req)
+				rec := why.Balance
+				if err != nil || rec == nil || !rec.Applied || rec.ChosenPool != rt.Channel || rec.FallbackReason != "" {
+					t.Fatalf("route %+v balance %+v err %v", rt, rec, err)
+				}
+				counts[rt.Channel]++
+				p := poolByID(rec.Pools, "beta")
+				if p == nil || p.State != "unmeasured" || p.Remaining != nil || p.Available != nil || p.HardReserve != nil ||
+					p.HashKey == nil || p.Share != .5 || math.Abs(p.Weight-tc.throughput) > 1e-9 {
+					t.Fatalf("unmeasured pool %+v", p)
+				}
+				if rt.Channel == "beta" && (rec.Confidence != "unknown" || rec.Remaining != nil || rec.Available != nil ||
+					rec.HardReserve != nil || rec.EstimatedCost != nil || rec.HoursUntilReset != nil || rec.Share == nil || *rec.Share != .5) {
+					t.Fatalf("chosen %+v", rec)
+				}
+			}
+			assertShare(t, counts, "beta", draws, .5)
+			for _, n := range []int{1, 3, 5} {
+				policy.PoolInFlight = map[string]int{"beta": n}
+				_, why, err := Select(t.Context(), req)
+				want := 1 / (2 + .2*float64(n))
+				if err != nil || math.Abs(poolShare(why.Balance, "beta")-want) > 1e-9 {
+					t.Fatalf("load %d: want share %v, balance %+v err %v", n, want, why.Balance, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnmeasuredMeanUsesBaseBottlenecksInBand(t *testing.T) {
+	now := time.Now()
+	req := unmeasuredRequest(now)
+	p := req.SubscriptionPolicy
+	// Alpha's second window caps its throughput at .125, gamma's at .25.
+	// Neither alpha's weight nor gamma's load should change the anchor.
+	p.Balance.Pools[0].Weight = 10
+	p.Balance.Pools[0].Windows = append(p.Balance.Pools[0].Windows, BalanceWindow{ID: "slow", EstimatedCost: .05})
+	sig := p.Signals["alpha"]
+	remaining := .3
+	sig.Windows = append(sig.Windows, quota.SubscriptionWindow{ID: "slow", Remaining: &remaining, ResetAt: now.Add(48 * time.Hour)})
+	p.Signals["alpha"] = sig
+	req.Channels = append(req.Channels, model.Channel{ID: "gamma", Health: model.HealthOK, Models: []string{"sidekick"}})
+	req.Positioning = append(req.Positioning, model.Positioning{Model: "sidekick", Tiers: []model.Tier{model.TierT2}, Preference: 1})
+	p.Balance.Pools = append(p.Balance.Pools, poolFixture("gamma", "gamma", "other", 1))
+	p.Signals["gamma"] = knownSignal(now, "other", .8)
+	p.PoolInFlight = map[string]int{"gamma": 5}
+	p.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
+		"beta": {"workhorse": {{Mode: "on", Action: RuleDemote, Channel: "beta", Model: "workhorse"}}},
+	}
+	for _, tc := range []struct {
+		pref   int
+		anchor float64
+	}{{1, .1875}, {2, .125}} {
+		req.Positioning[1].Preference = tc.pref
+		_, why, err := Select(t.Context(), req)
+		if err != nil || math.Abs(poolWeightOf(why.Balance, "beta")-tc.anchor*defaultDemoteFactor) > 1e-9 {
+			t.Fatalf("preference %d: balance %+v err %v", tc.pref, why.Balance, err)
+		}
+	}
+}
+
+func TestUnmeasuredOnlyWeightedByLoad(t *testing.T) {
+	req := unmeasuredRequest(time.Now())
+	p := req.SubscriptionPolicy
+	p.Balance.Pools[0].Windows, p.Balance.Pools[0].UnknownPolicy = nil, "participate"
+	p.Balance.Pools[0].Weight = 4
+	p.PoolInFlight = map[string]int{"alpha": 5}
+	// A usable signal on an undeclared window must not turn alpha into a measured pool.
+	_, why, err := Select(t.Context(), req)
+	if err != nil || !why.Balance.Applied || poolState(why.Balance, "alpha") != "unmeasured" ||
+		poolWeightOf(why.Balance, "alpha") != 2 || poolWeightOf(why.Balance, "beta") != 1 ||
+		poolShare(why.Balance, "alpha") != 2.0/3 || poolShare(why.Balance, "beta") != 1.0/3 {
+		t.Fatalf("balance %+v err %v", why.Balance, err)
+	}
+}
+
+func TestUnmeasuredRespectsReserveAndUnmanagedFallback(t *testing.T) {
+	req := unmeasuredRequest(time.Now())
+	setRemain(req, "alpha", .20)
+	req.Channels = append(req.Channels, model.Channel{ID: "extra", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{"workhorse"}})
+	rt, why, err := Select(t.Context(), req)
+	if err != nil || rt.Channel != "beta" || !why.Balance.Applied || !filteredHas(why, "alpha", ReasonBalanceReserve) ||
+		poolShare(why.Balance, "beta") != 1 || poolState(why.Balance, "unmanaged") != "unmanaged" {
+		t.Fatalf("route %+v reason %+v err %v", rt, why, err)
+	}
+	req.SubscriptionPolicy.Balance.Pools[1].MaxInflight = 1
+	req.SubscriptionPolicy.PoolInFlight = map[string]int{"beta": 1}
+	rt, why, err = Select(t.Context(), req)
+	if err != nil || rt.Channel != "extra" || why.Balance.Applied || !filteredHas(why, "beta", ReasonPoolConcurrency) {
+		t.Fatalf("fallback route %+v reason %+v err %v", rt, why, err)
+	}
+}
+
+func TestParticipateChecksEveryMembersBilling(t *testing.T) {
+	req := unmeasuredRequest(time.Now())
+	pool := req.SubscriptionPolicy.Balance.Pools[1]
+	pool.Match = BalancePoolMatch{Models: []string{"workhorse"}}
+	req.SubscriptionPolicy.Balance.Pools = []BalancePool{pool}
+	req.ChannelBilling["alpha"] = string(BillingMeteredAPI)
+	req.Quota = fixedQuota{"alpha": {LimitTokens: 1000, UsedTokens: 100, Ratio: .9}}
+	if why := CandidateQuotaRefusal(t.Context(), req, req.Channels[0], "workhorse"); why != "" {
+		t.Fatalf("local estimate should reach balance, got %s", why)
+	}
+	rt, why, err := Select(t.Context(), req)
+	if err != nil || rt.Channel != "beta" || !filteredHas(why, "alpha", ReasonUnknownQuota) ||
+		len(why.Candidates) != 1 || poolState(why.Balance, "beta") != "unmeasured" {
+		t.Fatalf("mixed billing route %+v reason %+v err %v", rt, why, err)
+	}
+	req.UnknownQuota = "allow"
+	delete(req.ChannelBilling, "beta")
+	_, why, err = Select(t.Context(), req)
+	if !errors.Is(err, ErrNoCandidate) || !filteredHas(why, "alpha", ReasonUnknownQuota) || !filteredHas(why, "beta", ReasonUnknownQuota) ||
+		poolState(why.Balance, "beta") != "excluded" {
+		t.Fatalf("metered or unclassified member admitted: %+v err %v", why, err)
+	}
+}
+
+func TestParticipateProfileAdmission(t *testing.T) {
+	req := crossTierProfileRequest(model.TierT2)
+	pool := &req.SubscriptionPolicy.Balance.Pools[1]
+	pool.Windows, pool.UnknownPolicy = nil, "participate"
+	delete(req.SubscriptionPolicy.Signals, "beta")
+	rt, why, err := Select(t.Context(), req)
+	rec := why.Balance
+	if err != nil || rt.Channel != "beta" || !why.Profile.Applied || !rec.Applied || rec.ChosenPool != "beta" ||
+		rec.FallbackReason != "" || rec.Confidence != "unknown" || rec.Remaining != nil || rec.Available != nil || rec.HardReserve != nil {
+		t.Fatalf("profile %+v route %+v balance %+v err %v", why.Profile, rt, rec, err)
+	}
+	req.SubscriptionPolicy.PoolInFlight = map[string]int{"beta": 1}
+	rt, why, err = Select(t.Context(), req)
+	if err != nil || rt.Channel != "alpha" || why.Profile.Applied || why.Profile.FallbackReason != ReasonPoolConcurrency {
+		t.Fatalf("full pool profile %+v route %+v err %v", why.Profile, rt, err)
+	}
+}
+
 func TestBalanceProtectionBoundaries(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	policy := balancedPolicy()

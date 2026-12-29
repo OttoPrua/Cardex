@@ -107,7 +107,7 @@ func profileBalanceRefusal(req Request, item ranked, requestedTier model.Tier, r
 		*old = pools[0]
 		assignShares(rec.Pools)
 	}
-	rec.Applied = pools[0].State == "known"
+	rec.Applied = weightedPool(pools[0])
 	rec.FallbackReason = ""
 	if !rec.Applied {
 		rec.FallbackReason = balanceFallbackReason(req, policy, item, rec.Pools, now)
@@ -149,7 +149,7 @@ func trialBalance(req Request, policy *BalancePolicy, kept []ranked, now time.Ti
 	return record, ranked{}, uniqueFiltered(filtered), false
 }
 
-// Only the first preference band with a known, eligible pool scores. Fallbacks
+// Only the first preference band with a weighted pool scores. Fallbacks
 // retain the baseline order, including demotions across preference bands.
 func balanceGroup(req Request, policy *BalancePolicy, group []ranked, now time.Time) (ranked, []model.BalancePoolCandidate, []model.FilteredCandidate, bool) {
 	var pools []model.BalancePoolCandidate
@@ -312,10 +312,21 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 	slices.Sort(order)
 	var pools []model.BalancePoolCandidate
 	var filtered []model.FilteredCandidate
+	var throughputSum float64
+	var knownCount int
 	for _, id := range order {
 		pool := poolConfig(policy, id)
-		excludeUnknown := pool.EffectiveUnknownPolicy() == "exclude"
 		group := members[id]
+		unknownPolicy := pool.EffectiveUnknownPolicy()
+		if unknownPolicy == "participate" {
+			cand, rejected := unmeasuredPool(req, policy, pool, group)
+			pools = append(pools, cand)
+			if enforce {
+				filtered = append(filtered, rejected...)
+			}
+			continue
+		}
+		excludeUnknown := unknownPolicy == "exclude"
 		type memberEval struct {
 			item     ranked
 			eval     quota.PoolBalanceEval
@@ -358,7 +369,12 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 			}
 		default:
 			cand.State = "known"
-			cand.Weight = poolWeight(policy, pool, chosen.eval, chosen.item, cand.InFlightCount)
+			throughput := baseThroughput(chosen.eval)
+			if throughput > 0 {
+				throughputSum += throughput
+				knownCount++
+			}
+			cand.Weight = poolWeight(policy, pool, throughput, chosen.item, cand.InFlightCount)
 		}
 		if enforce {
 			for _, member := range evals {
@@ -383,6 +399,16 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 		}
 		pools = append(pools, cand)
 	}
+	// Anchor to this band's mean before configured weights, demotion and load.
+	// Without a known pool the unit throughput used by unmeasuredPool stands.
+	if knownCount > 0 {
+		mean := throughputSum / float64(knownCount)
+		for i := range pools {
+			if pools[i].State == "unmeasured" {
+				pools[i].Weight *= mean
+			}
+		}
+	}
 	if len(unmanaged) > 0 {
 		pools = append(pools, model.BalancePoolCandidate{
 			PoolID: "unmanaged", State: "unmanaged", TopCandidate: rankedKey(unmanaged[0]),
@@ -390,6 +416,34 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 	}
 	assignShares(pools)
 	return pools, filtered
+}
+
+func unmeasuredPool(req Request, policy *BalancePolicy, pool BalancePool, group []ranked) (model.BalancePoolCandidate, []model.FilteredCandidate) {
+	inflight := poolInFlight(req, pool.ID)
+	rejection := ReasonUnknownQuota
+	if pool.MaxInflight > 0 && inflight >= pool.MaxInflight {
+		rejection = ReasonPoolConcurrency
+	}
+	cand := model.BalancePoolCandidate{
+		PoolID: pool.ID, InFlightCount: inflight, TopCandidate: rankedKey(group[0]),
+		State: "excluded", ExcludeReason: rejection,
+	}
+	// Reuse the auto policy's validated confirmation and ClassifyChannelBilling
+	// on every member, even with a local estimate or an explicit global allow.
+	req.UnknownQuota = "auto"
+	var filtered []model.FilteredCandidate
+	for _, item := range group {
+		if rejection == ReasonPoolConcurrency || excludeUnknown(req, item.ch) {
+			filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: rejection})
+			continue
+		}
+		if cand.State == "excluded" {
+			cand.State, cand.ExcludeReason = "unmeasured", ""
+			cand.TopCandidate = rankedKey(item)
+			cand.Weight = poolWeight(policy, pool, 1, item, cand.InFlightCount)
+		}
+	}
+	return cand, filtered
 }
 
 func evaluatePool(req Request, pool BalancePool, top ranked, now time.Time) (quota.PoolBalanceEval, float64) {
@@ -419,7 +473,7 @@ func balanceRepresentativeRank(eval quota.PoolBalanceEval) int {
 	}
 }
 
-func poolWeight(policy *BalancePolicy, pool BalancePool, eval quota.PoolBalanceEval, representative ranked, inflight int) float64 {
+func poolWeight(policy *BalancePolicy, pool BalancePool, throughput float64, representative ranked, inflight int) float64 {
 	base := pool.Weight
 	if base <= 0 {
 		base = 1
@@ -431,6 +485,11 @@ func poolWeight(policy *BalancePolicy, pool BalancePool, eval quota.PoolBalanceE
 			demote = defaultDemoteFactor
 		}
 	}
+	lambda := policy.InflightPenalty
+	return base * demote * throughput * (1 / (1 + lambda*float64(inflight)))
+}
+
+func baseThroughput(eval quota.PoolBalanceEval) float64 {
 	minV := math.Inf(1)
 	for _, window := range eval.Windows {
 		if window.State != quota.WindowKnown {
@@ -443,8 +502,11 @@ func poolWeight(policy *BalancePolicy, pool BalancePool, eval quota.PoolBalanceE
 	if math.IsInf(minV, 1) || minV <= 0 {
 		return 0
 	}
-	lambda := policy.InflightPenalty
-	return base * demote * minV * (1 / (1 + lambda*float64(inflight)))
+	return minV
+}
+
+func weightedPool(pool model.BalancePoolCandidate) bool {
+	return pool.State == "known" || pool.State == "unmeasured"
 }
 
 func pickWeightedPool(req Request, pools []model.BalancePoolCandidate) (string, bool) {
@@ -452,7 +514,7 @@ func pickWeightedPool(req Request, pools []model.BalancePoolCandidate) (string, 
 	bestKey := math.Inf(1)
 	total := 0.0
 	for i := range pools {
-		if pools[i].State != "known" || pools[i].Weight <= 0 {
+		if !weightedPool(pools[i]) || pools[i].Weight <= 0 {
 			continue
 		}
 		total += pools[i].Weight
@@ -479,7 +541,7 @@ func balanceUnit(cardID string, attempt int, poolID string) float64 {
 func assignShares(pools []model.BalancePoolCandidate) {
 	total := 0.0
 	for _, pool := range pools {
-		if pool.State == "known" && pool.Weight > 0 {
+		if weightedPool(pool) && pool.Weight > 0 {
 			total += pool.Weight
 		}
 	}
@@ -487,7 +549,7 @@ func assignShares(pools []model.BalancePoolCandidate) {
 		return
 	}
 	for i := range pools {
-		if pools[i].State == "known" && pools[i].Weight > 0 {
+		if weightedPool(pools[i]) && pools[i].Weight > 0 {
 			pools[i].Share = pools[i].Weight / total
 		}
 	}
@@ -505,17 +567,21 @@ func fillChosen(req Request, policy *BalancePolicy, record *model.BalanceRecord,
 		if pool.PoolID != id {
 			continue
 		}
-		record.BottleneckWindow = pool.BottleneckWindow
-		record.Remaining = cloneFloatPtr(pool.Remaining)
-		record.HardReserve = cloneFloatPtr(pool.HardReserve)
-		record.InFlightReserved = cloneFloatPtr(pool.InFlightReserved)
-		record.Available = cloneFloatPtr(pool.Available)
 		if pool.Weight > 0 {
 			record.Weight = cloneFloat64(pool.Weight)
 		}
 		if pool.Share > 0 {
 			record.Share = cloneFloat64(pool.Share)
 		}
+		if pool.State == "unmeasured" {
+			// Keep the cleared quota fields and unknown confidence.
+			return
+		}
+		record.BottleneckWindow = pool.BottleneckWindow
+		record.Remaining = cloneFloatPtr(pool.Remaining)
+		record.HardReserve = cloneFloatPtr(pool.HardReserve)
+		record.InFlightReserved = cloneFloatPtr(pool.InFlightReserved)
+		record.Available = cloneFloatPtr(pool.Available)
 		if pool.State == "known" {
 			record.Confidence = "confirmed"
 		} else {
@@ -714,6 +780,9 @@ func poolConfig(policy *BalancePolicy, id string) BalancePool {
 // EffectiveUnknownPolicy also covers pools constructed without the config parser.
 // Missing quota cannot prove that every declared reserve will be respected.
 func (pool BalancePool) EffectiveUnknownPolicy() string {
+	if pool.UnknownPolicy == "participate" && len(pool.Windows) != 0 {
+		return "exclude"
+	}
 	if pool.UnknownPolicy != "" {
 		return pool.UnknownPolicy
 	}
@@ -817,7 +886,7 @@ func mergePoolRecords(a, b []model.BalancePoolCandidate) []model.BalancePoolCand
 		if i, ok := seen[pool.PoolID]; ok {
 			// One pool may span bands. An earlier rejected or unknown member
 			// must not hide the later representative that actually won.
-			if pool.State == "known" || (pool.State == "unknown" && out[i].State == "excluded") {
+			if weightedPool(pool) || (pool.State == "unknown" && out[i].State == "excluded") {
 				out[i] = pool
 			}
 			continue

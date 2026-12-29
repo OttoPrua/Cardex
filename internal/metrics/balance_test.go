@@ -300,6 +300,27 @@ func TestComputeBalanceDoesNotTreatUnknownQuotaAsZero(t *testing.T) {
 	}
 }
 
+func TestUnmeasuredPoolCountsAsUnknownWithoutReserveBreach(t *testing.T) {
+	db := openMetricsDB(t)
+	seedObjective(t, db, "o1")
+	mustCard(t, db, model.Card{ID: "c1", Objective: "o1", Kind: model.KindDev, Title: "unmeasured", Status: model.CardDone, Tier: model.TierT2})
+	mustAttempt(t, db, model.Attempt{
+		ID: "a1", Card: "c1", Route: model.Route{Channel: "alpha", Model: "workhorse"},
+		StartedAt: time.Now(), Outcome: model.OutcomePassed,
+		RouteReason: model.RouteReason{Balance: &model.BalanceRecord{
+			Mode: modeBalanced, Applied: true, Chosen: "alpha/workhorse", ChosenPool: "alpha", Confidence: "unknown",
+			Pools: []model.BalancePoolCandidate{{PoolID: "alpha", State: "unmeasured", Weight: 1, Share: 1}},
+		}},
+	})
+	report, err := ComputeBalance(t.Context(), db, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ratio := report.PoolUnknownQuotaRatio["alpha"]; ratio == nil || *ratio != 1 || report.FamilyReserveBreaches != 0 {
+		t.Fatalf("unknown ratio %v breaches %d", ratio, report.FamilyReserveBreaches)
+	}
+}
+
 func TestComputeBalanceLinksUnavailableQualityGateWithoutZero(t *testing.T) {
 	db := openMetricsDB(t)
 	ctx := context.Background()

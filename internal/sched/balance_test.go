@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
@@ -1338,6 +1339,131 @@ func TestPR5ReserveExpiresAtHardLimit(t *testing.T) {
 
 func TestPR5ConcurrentAdmissionTwoStores(t *testing.T) {
 	r, db, obj, now := occupancyFixture(t)
+	checkConcurrentPoolAdmission(t, r, db, obj, now)
+}
+
+const unmeasuredBalanceConfig = `{"balance":{"mode":"balanced","pools":[
+	{"id":"alpha","match":{"channels":["alpha"]},"max_inflight":1,"windows":[],"unknown_policy":"participate"}
+]}}`
+
+func TestParticipateConcurrentAdmissionTwoStores(t *testing.T) {
+	r, db, obj, now := occupancyFixture(t)
+	subscriptionConfig(t, r.Home, unmeasuredBalanceConfig)
+	channels, err := db.ListChannels(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := channelByID(channels, "alpha")
+	policy := r.liveBalancePolicy(channels)
+	if policy == nil || policy.Balance == nil || policy.Signals[ch.ID].State != quota.SignalUsable {
+		t.Fatal("need a usable snapshot with no declared pool windows")
+	}
+	if why := balanceCandidateRefusal(policy, ch, "workhorse", model.TierT2, now); why != "" {
+		t.Fatalf("empty slot refused: %s", why)
+	}
+	checkConcurrentPoolAdmission(t, r, db, obj, now)
+	if err := r.ensureBalanceOccupancy(t.Context(), db, channels, nil); err != nil {
+		t.Fatal(err)
+	}
+	if why := balanceCandidateRefusal(r.attachBalanceOccupancy(policy), ch, "workhorse", model.TierT2, now); why != route.ReasonPoolConcurrency {
+		t.Fatalf("full pool refusal %q, occupancy %+v", why, r.balanceOcc)
+	}
+}
+
+func TestUnmeasuredExhaustionRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		class   model.ErrorClass
+		outcome model.Outcome
+	}{
+		{model.ErrorQuotaHit, model.OutcomeQuotaHit},
+		{model.ErrorSubscriptionExhausted, model.OutcomeSubscriptionExhausted},
+	} {
+		t.Run(string(tc.class), func(t *testing.T) {
+			r, db, objID, now := subscriptionDispatch(t)
+			subscriptionConfig(t, r.Home, unmeasuredBalanceConfig)
+			addPinChannel(t, db, pinChannel{id: "alpha", modelName: "workhorse", pref: 1})
+			ctx := t.Context()
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			channels, err := db.ListChannels(ctx)
+			check(err)
+			pos, err := db.ListPositioning(ctx)
+			check(err)
+			obj, err := db.GetObjective(ctx, objID)
+			check(err)
+			ch, _ := channelByID(channels, "alpha")
+			pool := quota.PoolForChannel(r.Home, ch)
+			r.Dispose = func(context.Context, *model.Card, harvest.Result) error { return nil }
+			occupancy := func(want int) {
+				t.Helper()
+				if !r.balanceOccReady || r.balanceOcc.PoolInFlight["alpha"] != want || len(r.balanceOcc.PoolReserved) != 0 {
+					t.Fatalf("want %d open without reserves, got %+v", want, r.balanceOcc)
+				}
+			}
+			launch := func(id string) model.Attempt {
+				t.Helper()
+				subscriptionCard(t, db, objID, id, model.TierT2, model.KindDev, "")
+				got, err := r.launchCard(loop.WithSubscriptionTick(ctx, r.Home), db, mustCard(t, db, id), obj, channels, pos, map[string]int{}, nil)
+				if err != nil || got != ch.ID {
+					t.Fatalf("launch %s got %q, %v", id, got, err)
+				}
+				a := subscriptionAttempt(t, db, id)
+				if rec := a.RouteReason.Balance; rec == nil || !rec.Applied || rec.ChosenPool != "alpha" ||
+					len(rec.Pools) != 1 || rec.Pools[0].State != "unmeasured" {
+					t.Fatalf("dispatch balance %+v", rec)
+				}
+				occupancy(1) // same tick
+				check(r.ensureBalanceOccupancy(ctx, db, channels, nil))
+				occupancy(1) // reloaded from SQLite
+				return a
+			}
+			finish := func(a model.Attempt, outcome model.Outcome) {
+				t.Helper()
+				card := mustCard(t, db, a.Card)
+				a.EndedAt = *now
+				if outcome != model.OutcomePassed {
+					a.ErrorClass, a.ErrorExcerpt = tc.class, "HTTP 429: usage limit reached"
+					check(r.observePoolFailure(ctx, db, a))
+				}
+				check(r.deliver(ctx, db, &card, &a, harvest.Result{Outcome: outcome}))
+				check(r.ensureBalanceOccupancy(ctx, db, channels, nil))
+				occupancy(0)
+			}
+
+			first := launch("first")
+			finish(first, tc.outcome)
+			subscriptionCard(t, db, objID, "other", model.TierT2, model.KindDev, "")
+			competitor := model.Attempt{ID: "competitor", Card: "other", Route: first.Route}
+			*now = now.Add(quota.ExhaustionRecheckCooldown - time.Second)
+			if !quota.ActiveExhaustion(r.Home, pool, *now).Blocks(pool, first.Route.Model) {
+				t.Fatal("exhaustion did not block during cooldown")
+			}
+			if ok, err := r.claimPoolRecheck(ctx, db, competitor); err != nil || ok {
+				t.Fatalf("admitted during cooldown: %v, %v", ok, err)
+			}
+			*now = now.Add(time.Second)
+			probe := launch("probe")
+			if !quota.OwnsPoolProbe(r.Home, pool, probe.ID, *now) {
+				t.Fatal("first attempt after cooldown must own the probe")
+			}
+			if ok, err := r.claimPoolRecheck(ctx, db, competitor); err != nil || ok {
+				t.Fatalf("competing probe admitted: %v, %v", ok, err)
+			}
+			finish(probe, model.OutcomePassed)
+			recovered := launch("recovered")
+			if quota.OwnsPoolProbe(r.Home, pool, recovered.ID, *now) {
+				t.Fatal("successful probe did not restore ordinary dispatch")
+			}
+		})
+	}
+}
+
+func checkConcurrentPoolAdmission(t *testing.T, r *Runner, db *store.Store, obj string, now time.Time) {
+	t.Helper()
 	ctx := t.Context()
 	db2, err := store.Open(filepath.Join(r.Home, "cardex.db"))
 	if err != nil {

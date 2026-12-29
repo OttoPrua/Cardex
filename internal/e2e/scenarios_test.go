@@ -2352,8 +2352,9 @@ type e2eStart struct {
 }
 
 var (
-	e2eMu      sync.Mutex
-	e2eStarted = map[e2eStartKey]e2eStart{}
+	e2eMu                   sync.Mutex
+	e2eStarted              = map[e2eStartKey]e2eStart{}
+	terminateExecutorJobE2E func(e2eStart) error
 )
 
 func rememberE2E(item e2eStart) {
@@ -2363,17 +2364,6 @@ func rememberE2E(item e2eStart) {
 	e2eMu.Lock()
 	e2eStarted[e2eStartKey{home: item.home, id: item.id}] = item
 	e2eMu.Unlock()
-}
-
-func takeE2E(id string) (e2eStart, bool) {
-	e2eMu.Lock()
-	defer e2eMu.Unlock()
-	for _, item := range e2eStarted {
-		if item.id == id && item.pid > 1 {
-			return item, true
-		}
-	}
-	return e2eStart{}, false
 }
 
 func takeE2EByKey(home, id string, pid int) (e2eStart, bool) {
@@ -2407,24 +2397,31 @@ func executorPGID(home, id string) int {
 	return n
 }
 
-func signalE2E(item e2eStart) {
+func signalE2E(item e2eStart) error {
 	cur, ok := takeE2EByKey(item.home, item.id, item.pid)
 	if !ok || cur.pid <= 1 {
-		return
+		return nil
 	}
 	if cur.done != nil {
 		select {
 		case <-cur.done:
 			forgetE2E(cur.home, cur.id, cur.pid)
-			return
+			return nil
 		default:
 		}
 	}
-	if pgid := executorPGID(cur.home, cur.id); pgid > 1 {
+	var jobErr error
+	if terminateExecutorJobE2E != nil {
+		jobErr = terminateExecutorJobE2E(cur)
+	} else if pgid := executorPGID(cur.home, cur.id); pgid > 1 {
 		_ = host.SignalGroup(pgid, syscall.SIGKILL)
 	}
 	if processAlive(cur.pid) {
-		_ = host.SignalGroup(cur.pid, syscall.SIGKILL)
+		// The Windows executor tree has its own Job. Stop its host directly
+		// before it can finish the attempt while taskkill enumerates the tree.
+		if terminateExecutorJobE2E == nil || jobErr != nil {
+			_ = host.SignalGroup(cur.pid, syscall.SIGKILL)
+		}
 		_ = host.SignalProcess(cur.pid, syscall.SIGKILL)
 	}
 	if cur.done != nil {
@@ -2434,6 +2431,7 @@ func signalE2E(item e2eStart) {
 		}
 	}
 	forgetE2E(cur.home, cur.id, cur.pid)
+	return jobErr
 }
 
 func stopLater(t *testing.T, h *Harness) {

@@ -709,12 +709,21 @@ func waitCard(t *testing.T, h *Harness, cond func() bool, timeout time.Duration)
 	t.Fatalf("condition not met\n%s", diag(h))
 }
 
+var retainExecutorJobE2E func(testing.TB, e2eStart)
+
 func killAttempt(h *Harness, attempt model.Attempt) {
-	item, ok := takeE2E(attempt.ID)
+	item, ok := takeE2EByKey(h.Home, attempt.ID, attempt.PID)
 	if !ok || item.pid != attempt.PID {
 		return
 	}
-	signalE2E(item)
+	if retainExecutorJobE2E != nil {
+		// Keep the Job queryable across both Serve calls even if the host
+		// dies before recording the executor's exit.
+		retainExecutorJobE2E(h.TB, item)
+	}
+	if err := signalE2E(item); err != nil {
+		h.TB.Fatalf("terminate executor for %s: %v", attempt.ID, err)
+	}
 }
 
 func attemptsByIndex(t *testing.T, h *Harness, cardID string) []model.Attempt {

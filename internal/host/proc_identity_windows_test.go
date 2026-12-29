@@ -227,13 +227,18 @@ func ownWindowsJobTestChild(t *testing.T, pid int) {
 }
 
 func TestWindowsJobHostHelper(t *testing.T) {
-	if os.Getenv("CARDEX_TEST_JOB_HOST") != "1" {
+	mode := os.Getenv("CARDEX_TEST_JOB_HOST")
+	if mode != "1" && mode != "clean" {
 		return
 	}
 	commands := bufio.NewReader(os.Stdin)
 	path, err := commands.ReadString('\n')
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode == "clean" {
+		runCleanWindowsExecutor(t, strings.TrimSuffix(path, "\n"))
+		return // Exit without finalizing the attempt in SQLite.
 	}
 	root, input, output := startWindowsJobParent(t)
 	executor, err := persistExecutorGroup(strings.TrimSuffix(path, "\n"), root.Process.Pid)
@@ -259,11 +264,10 @@ func TestWindowsJobHostHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestReconcileWindowsHostExitPreservesLiveDescendant(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+func startWindowsJobHost(t *testing.T, ctx context.Context, mode string) (*exec.Cmd, io.WriteCloser, io.Reader) {
+	t.Helper()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWindowsJobHostHelper$")
-	cmd.Env = append(os.Environ(), "CARDEX_TEST_JOB_HOST=1")
+	cmd.Env = append(os.Environ(), "CARDEX_TEST_JOB_HOST="+mode)
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -282,6 +286,13 @@ func TestReconcileWindowsHostExitPreservesLiveDescendant(t *testing.T) {
 			_ = cmd.Wait()
 		}
 	})
+	return cmd, input, output
+}
+
+func TestReconcileWindowsHostExitPreservesLiveDescendant(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd, input, output := startWindowsJobHost(t, ctx, "1")
 	const attemptID = "att-win-host-exit"
 	home, db, dir := seedProcIdentityAttempt(t, attemptID, cmd.Process.Pid, time.Now().UTC().Add(-time.Minute))
 	markers := seedAttemptResources(t, home, attemptID, dir)
@@ -304,6 +315,12 @@ func TestReconcileWindowsHostExitPreservesLiveDescendant(t *testing.T) {
 	}
 	if state, diag := hostProcessAlive(dir, cmd.Process.Pid); state != hostExited && state != hostRecycled {
 		t.Fatalf("lost host was not recognized as exited: state=%v diagnostic=%q", state, diag)
+	}
+	if _, err := os.Stat(filepath.Join(dir, executorExitedName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abrupt host exit must not leave a drain proof: %v", err)
+	}
+	if _, state, reason, detail, _, legacy := executorGroupAlive(dir); state != executorUnverifiable || reason != "job_unverifiable" || legacy {
+		t.Fatalf("lost Job with a live descendant: state=%v reason=%q detail=%q legacy=%v", state, reason, detail, legacy)
 	}
 	if err := ReconcileWithStore(ctx, db, home); err != nil {
 		t.Fatal(err)
@@ -680,7 +697,8 @@ func TestWindowsPTYGoalStopsOwnedJobAfterLeaderExit(t *testing.T) {
 func TestWindowsExecutorStartAbortTerminatesAndReleasesOwnedJob(t *testing.T) {
 	for _, blockedFile := range []string{executorIdentityName, executorGroupName} {
 		t.Run(blockedFile, func(t *testing.T) {
-			dir := t.TempDir()
+			const attemptID = "att-win-start-abort"
+			home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC())
 			if err := os.Mkdir(filepath.Join(dir, blockedFile), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -713,7 +731,61 @@ func TestWindowsExecutorStartAbortTerminatesAndReleasesOwnedJob(t *testing.T) {
 				t.Fatal("owned Job descendant survived start abort")
 			}
 			assertWindowsJobReleased(t, executor.identity.JobName)
+			if blockedFile != executorGroupName {
+				return
+			}
+
+			// The host published the identity but lost its SQLite claim
+			// update after aborting the start. No PGID file is available.
+			id := *executor.identity
+			if id.WindowsUptime <= 0 || executorFromPreviousWindowsBoot(id) || !hasExecutorExitProof(dir, id) {
+				t.Fatalf("missing same-boot drain proof after start abort: %+v", id)
+			}
+			if state, err := osQueryOwnedJob(id.JobName); state != ownedJobUnverifiable || !errors.Is(err, errOwnedJobNameMissing) {
+				t.Fatalf("expected missing Job after start abort: state=%v err=%v", state, err)
+			}
+			if pid, state, _, detail, _, legacy := executorGroupAlive(dir); pid != id.PID || state != executorGone || legacy {
+				t.Fatalf("aborted executor: pid=%d state=%v detail=%q legacy=%v", pid, state, detail, legacy)
+			}
+			ctx := context.Background()
+			if err := ReconcileWithStore(ctx, db, home); err != nil {
+				t.Fatal(err)
+			}
+			if a, err := db.GetAttempt(ctx, attemptID); err != nil || LiveHost(a) || a.EndedAt.IsZero() {
+				t.Fatalf("aborted executor did not settle: attempt=%+v err=%v", a, err)
+			}
 		})
+	}
+}
+
+func TestWindowsJobDrainsAfterWaitCopyTimeout(t *testing.T) {
+	dir := t.TempDir()
+	child := startProcIdentitySleeper(t)
+	executor, err := persistExecutorGroup(dir, child.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		child.kill()
+		executor.release()
+	})
+
+	// waitCopyBounded disarms the deadline after its final poll, just
+	// before waitCopy releases the handle. Drain the Job in that window.
+	killed := make(chan struct{})
+	close(killed)
+	stop := func() {
+		child.kill()
+		if !waitGroupGoneVerified(child.pid, executor.identity, postKillWaitBound) {
+			t.Fatal("Job did not drain after the last poll")
+		}
+	}
+	if result := executor.waitCopy(nil, stop, killed, child.pid); !result.unreapedGroup {
+		t.Fatalf("expected the group wait to time out: %+v", result)
+	}
+	assertWindowsJobReleased(t, executor.identity.JobName)
+	if !hasExecutorExitProof(dir, *executor.identity) {
+		t.Fatal("released the late-draining Job without publishing its drain proof")
 	}
 }
 
@@ -824,7 +896,8 @@ func TestWindowsExecutorAttachBeforeResumeCapturesImmediateGrandchild(t *testing
 	}
 }
 
-func TestWindowsOwnedJobReleasedAfterCleanExit(t *testing.T) {
+func runCleanWindowsExecutor(t *testing.T, dir string) {
+	t.Helper()
 	cmd := exec.Command("cmd", "/C", "exit", "0")
 	proc.NewGroup(cmd)
 	suspendExecutorStart(cmd)
@@ -832,7 +905,7 @@ func TestWindowsOwnedJobReleasedAfterCleanExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := cmd.Process.Pid
-	executor, err := persistExecutorGroup(t.TempDir(), pid)
+	executor, err := persistExecutorGroup(dir, pid)
 	if err != nil {
 		_ = stopDirectProcess(cmd.Process)
 		_ = cmd.Wait()
@@ -852,6 +925,79 @@ func TestWindowsOwnedJobReleasedAfterCleanExit(t *testing.T) {
 		t.Fatalf("clean executor exit left an unreaped Job: %+v", result)
 	}
 	assertWindowsJobReleased(t, executor.identity.JobName)
+	if !hasExecutorExitProof(dir, *executor.identity) {
+		t.Fatal("released the Job without publishing its drain proof")
+	}
+}
+
+func TestWindowsOwnedJobReleasedAfterCleanExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd, input, output := startWindowsJobHost(t, ctx, "clean")
+	const attemptID = "att-win-clean-job"
+	home, db, dir := seedProcIdentityAttempt(t, attemptID, cmd.Process.Pid, time.Now().UTC())
+	if _, err := fmt.Fprintln(input, dir); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := io.ReadAll(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("clean host: %v\n%s", err, logs)
+	}
+	rec, state, diag := loadRecordedIdentity(filepath.Join(dir, executorIdentityName), readGroupFile(filepath.Join(dir, executorGroupName)))
+	if state != identityFileValid || rec.WindowsUptime <= 0 || executorFromPreviousWindowsBoot(*rec) {
+		t.Fatalf("missing same-boot executor identity: %+v diagnostic=%q", rec, diag)
+	}
+	id := *rec
+	if state, err := osQueryOwnedJob(id.JobName); state != ownedJobUnverifiable || !errors.Is(err, errOwnedJobNameMissing) {
+		t.Fatalf("expected released Job name to be missing: state=%v err=%v", state, err)
+	}
+	path := filepath.Join(dir, executorExitedName)
+	original := path + ".saved"
+	if err := os.Rename(path, original); err != nil {
+		t.Fatal(err)
+	}
+	// The host never committed its final transaction. A different executor's
+	// proof must leave the same running claim intact.
+	for _, field := range []string{"pid", "start_id", "job_name"} {
+		t.Run("wrong "+field, func(t *testing.T) {
+			stale := id
+			switch field {
+			case "pid":
+				stale.PID++
+			case "start_id":
+				stale.StartID = "windows:1"
+			case "job_name":
+				stale.JobName += "-other"
+			}
+			if err := persistProcessIdentityFile(path, stale); err != nil {
+				t.Fatal(err)
+			}
+			if _, state, reason, _, _, legacy := executorGroupAlive(dir); state != executorUnverifiable || reason != "job_unverifiable" || legacy {
+				t.Fatalf("accepted mismatched proof: state=%v reason=%q legacy=%v", state, reason, legacy)
+			}
+			if err := ReconcileWithStore(ctx, db, home); err != nil {
+				t.Fatal(err)
+			}
+			if a, err := db.GetAttempt(ctx, attemptID); err != nil || !LiveHost(a) {
+				t.Fatalf("lost live claim: attempt=%+v err=%v", a, err)
+			}
+		})
+	}
+	if err := os.Rename(original, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, state, _, detail, _, legacy := executorGroupAlive(dir); state != executorGone || legacy {
+		t.Fatalf("drained Job: state=%v detail=%q legacy=%v", state, detail, legacy)
+	}
+	if err := ReconcileWithStore(ctx, db, home); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := db.GetAttempt(ctx, attemptID); err != nil || LiveHost(a) || a.EndedAt.IsZero() {
+		t.Fatalf("drained executor did not settle on the same boot: attempt=%+v err=%v", a, err)
+	}
 }
 
 func assertNoWindowsPIDTermination(t *testing.T) {

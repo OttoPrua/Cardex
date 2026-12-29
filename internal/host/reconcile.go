@@ -471,6 +471,9 @@ func executorGroupLiveness(attemptDir string, pgid int, rec *processIdentity, lo
 			return executorAlive, "", "", false
 		case ownedJobUnverifiable:
 			if errors.Is(jErr, errOwnedJobNameMissing) {
+				if hasExecutorExitProof(attemptDir, *rec) {
+					return executorGone, "", "", false
+				}
 				alive, diagnostic := inspectMissingOwnedJob(*rec)
 				if alive {
 					return executorAlive, "", "", false

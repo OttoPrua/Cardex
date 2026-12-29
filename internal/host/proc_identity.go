@@ -15,6 +15,7 @@ import (
 const (
 	hostIdentityName       = "host.identity"
 	executorIdentityName   = "executor.identity"
+	executorExitedName     = "executor-exited.json"
 	deadlineRefusedLogName = "deadline-kill-refused.log"
 )
 
@@ -54,6 +55,16 @@ func executorFromPreviousWindowsBoot(id processIdentity) bool {
 	}
 	current := osWindowsUptime()
 	return current > 0 && current < id.WindowsUptime
+}
+
+// Only the host that observed an empty Job publishes this file. Its name
+// alone says nothing about a subsequent executor in the same attempt.
+func hasExecutorExitProof(dir string, id processIdentity) bool {
+	if dir == "" || id.JobName == "" {
+		return false
+	}
+	proof, state, _ := loadRecordedIdentity(filepath.Join(dir, executorExitedName), id.PID)
+	return state == identityFileValid && *proof == id
 }
 
 // windowsExecutorJobName returns a Windows object-namespace-safe Job Object

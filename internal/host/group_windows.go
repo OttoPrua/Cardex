@@ -5,7 +5,9 @@ package host
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
@@ -191,10 +193,29 @@ func joinGroupWithIdentity(id processIdentity) (name string, release func(), err
 	}, nil
 }
 
+func init() {
+	releaseDrainedJob = func(dir string, id processIdentity) {
+		jobsMu.Lock()
+		defer jobsMu.Unlock()
+		releaseNamedJobLocked(id.JobName, namedJobs[id.JobName], func() {
+			if dir == "" {
+				return
+			}
+			if err := persistProcessIdentityFile(filepath.Join(dir, executorExitedName), id); err != nil {
+				log.Printf("record drained executor Job %q: %v", id.JobName, err)
+			}
+		})
+	}
+}
+
 func releaseNamedJob(name string, job windows.Handle) {
 	jobsMu.Lock()
 	defer jobsMu.Unlock()
-	if namedJobs[name] != job {
+	releaseNamedJobLocked(name, job, nil)
+}
+
+func releaseNamedJobLocked(name string, job windows.Handle, beforeClose func()) {
+	if job == 0 || namedJobs[name] != job {
 		return
 	}
 	var info jobAccounting
@@ -203,6 +224,9 @@ func releaseNamedJob(name string, job windows.Handle) {
 	}
 	if info.ActiveProcesses != 0 {
 		return
+	}
+	if beforeClose != nil {
+		beforeClose()
 	}
 	delete(namedJobs, name)
 	_ = windows.CloseHandle(job)

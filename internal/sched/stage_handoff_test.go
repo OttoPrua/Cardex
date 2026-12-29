@@ -73,12 +73,12 @@ func TestStageReviewUsesColdFrozenEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("synthetic review prompt bytes: %d; vendor input tokens: unknown; vendor cached tokens: unknown", len(data))
-	for _, want := range []string{"cardex-stage-handoff", frozenBase, head, "change.txt", "git diff --check", "acceptance.log", "Perform this review"} {
+	for _, want := range []string{"cardex-stage-handoff", frozenBase, head, "change.txt", "git diff --check", "acceptance.log", "Perform this review", "SYNTHETIC-AUTHOR-TASK-BODY"} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("no %q in prompt", want)
 		}
 	}
-	for _, unwanted := range []string{"SYNTHETIC-AUTHOR-CONTEXT", "SYNTHETIC-AUTHOR-TASK-BODY", "SYNTHETIC-AUTHOR-DIALOGUE", "SYNTHETIC-AUTHOR-OUTPUT", "SYNTHETIC-PREVIOUS-REVIEW", harvest.StageEvidenceName, `"file":"result.md"`, "冻结的验收说明"} {
+	for _, unwanted := range []string{"SYNTHETIC-AUTHOR-CONTEXT", "SYNTHETIC-AUTHOR-DIALOGUE", "SYNTHETIC-AUTHOR-OUTPUT", "SYNTHETIC-PREVIOUS-REVIEW", harvest.StageEvidenceName, `"file":"result.md"`, "冻结的验收说明"} {
 		if strings.Contains(string(data), unwanted) {
 			t.Errorf("prompt copied %q", unwanted)
 		}
@@ -1255,7 +1255,15 @@ func TestStageAcceptanceSpecBindingBreaksWhenCardOrCandidateChanges(t *testing.T
 	git(t, fx.repo, "add", "change2.txt")
 	git(t, fx.repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "second")
 	head2 := rev(t, fx.repo, "HEAD")
-	stageFixtureAttempt(t, fx.db, fx.home, fx.repo, fx.source, "a-source-2", fx.head, head2, model.OutcomePassed, 1)
+	// Retarget the already bound attempt, even replacing its stage evidence.
+	// A distinct DEV attempt is allowed its own range.
+	fx.attempt.HeadCommit = head2
+	if err := fx.db.UpdateAttempt(t.Context(), &fx.attempt); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := harvest.Harvest(t.Context(), harvest.Input{Attempt: fx.attempt, Card: fx.source, Home: fx.home}); err != nil || result.EvidenceErr != nil {
+		t.Fatalf("replaced evidence: %+v / %v", result, err)
+	}
 	next := fx.review(t, "review-next", head2)
 	if strings.Contains(next, "FROZEN-ACCEPTANCE-PURPOSE") || strings.Contains(next, "冻结的验收说明") {
 		t.Fatal("new candidate reused the previous binding")
@@ -1540,6 +1548,206 @@ func (f acceptanceFixture) review(t *testing.T, id, head string) string {
 	}
 	_, prompt := writeStageTestPrompt(t, f.r, f.db, review, f.obj, f.repo, head, id, 0)
 	return prompt
+}
+
+func (f acceptanceFixture) reviewHandoff(t *testing.T, id, head string) (stageHandoff, string) {
+	t.Helper()
+	rendered := f.review(t, id, head)
+	raw := mustRead(t, filepath.Join(f.home, "attempts", id, stageHandoffName))
+	var h stageHandoff
+	if err := json.Unmarshal(raw, &h); err != nil || h.Stage != "independent_review" || h.FrozenDiff == nil || h.FrozenDiff.Candidate != head {
+		t.Fatalf("invalid review artifact %s: %v", id, err)
+	}
+	if len(raw)-1 > stagePromptLimit || !utf8.Valid(raw) || strings.Contains(string(raw), "�") {
+		t.Fatalf("handoff size or encoding: %d bytes", len(raw))
+	}
+	return h, rendered
+}
+
+func TestCX49ReviewBriefAndSupplementStayCold(t *testing.T) {
+	fx := newAcceptanceFixture(t, nil)
+	ctx := t.Context()
+	latest := fx.source
+	latest.Body = "UPDATED-TASK\n\n<!-- cardex-result -->\nPRIVATE-RESULT"
+	latest.Acceptance = []string{"check-updated", "check-another"}
+	latest.ReworkNote = "PRIVATE-REWORK"
+	if err := fx.db.UpdateCard(ctx, &latest); err != nil {
+		t.Fatal(err)
+	}
+	stageEvent(t, fx.db, "card:"+latest.ID, "review_verdict", map[string]string{"comment": "PRIVATE-VERDICT"})
+	dir := filepath.Dir(fx.attempt.PromptPath)
+	for _, name := range []string{"prompt.txt", "stdout.log", "stderr.log", "proof.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("PRIVATE-"+name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hint := model.ReviewSupplement{CandidateHead: fx.head, Note: "VERIFY-A", EvidencePaths: []string{filepath.Join(dir, "proof.txt")}}
+	if err := fx.db.AppendReviewSupplement(ctx, latest.ID, hint); err != nil {
+		t.Fatal(err)
+	}
+	a, rendered := fx.reviewHandoff(t, "review-a", fx.head)
+	if a.AcceptanceSpec != nil || len(a.ReviewSupplements) != 1 || a.ReviewSupplements[0].CandidateHead != fx.head {
+		t.Fatal("missing candidate A supplement or unexpected acceptance spec")
+	}
+	for _, want := range []string{"UPDATED-TASK", "check-updated", "check-another"} {
+		if !strings.Contains(a.SourceTaskBrief, want) || !strings.Contains(rendered, want) {
+			t.Errorf("missing task requirement %q", want)
+		}
+	}
+	evidencePathJSON, err := json.Marshal(hint.EvidencePaths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"VERIFY-A", string(evidencePathJSON), "不代表批准或 pass", "必须独立核验", "必须返回 blocked"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("missing verification data or instruction %q", want)
+		}
+	}
+	artifact, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{string(artifact), rendered} {
+		for _, empty := range []string{`"decisions":[]`, `"unresolved":[]`, `"repo_references":[]`} {
+			if !strings.Contains(text, empty) {
+				t.Errorf("missing empty field %s", empty)
+			}
+		}
+		for _, unwanted := range []string{"PRIVATE-", "cardex-result --", "SYNTHETIC-AUTHOR-TASK-BODY", "SYNTHETIC-PREVIOUS-REVIEW", "UNTRUSTED-RESULT-SPEC"} {
+			if strings.Contains(text, unwanted) {
+				t.Errorf("leaked %s", unwanted)
+			}
+		}
+	}
+	git(t, fx.repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "--allow-empty", "-m", "next candidate")
+	headB := rev(t, fx.repo, "HEAD")
+	stageFixtureAttempt(t, fx.db, fx.home, fx.repo, fx.source, "a-source-2", fx.head, headB, model.OutcomePassed, 1)
+	b, next := fx.reviewHandoff(t, "review-b", headB)
+	if len(b.ReviewSupplements) > 0 || strings.Contains(next, "VERIFY-A") || strings.Contains(next, "proof.txt") || strings.Contains(next, "review_supplements") {
+		t.Fatal("candidate B received candidate A pointers")
+	}
+	// A stale supplement spliced into a different handoff must also be
+	// rejected by the consumer, independent of the store lookup.
+	b.ReviewSupplements = a.ReviewSupplements
+	stale, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := prompt.Build(ctx, prompt.Input{Card: model.Card{Kind: model.KindReview}, Stage: &prompt.StageContext{Data: stale, Review: true}})
+	if err != nil || strings.Contains(out, "VERIFY-A") || strings.Contains(out, "proof.txt") {
+		t.Fatalf("failed to isolate stale supplement: %v", err)
+	}
+}
+
+func TestCX49ReviewHintsRejectInvalidBinding(t *testing.T) {
+	for _, tc := range []struct{ name, source, candidate string }{
+		{"invalid commit", "not-a-commit", "not-a-commit"},
+		{"source mismatch without base", strings.Repeat("a", 40), strings.Repeat("b", 40)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := fmt.Sprintf(`{
+				"stage":"independent_review", "source":{"candidate":%q},
+				"diff":{"base":%q,"candidate":%q}, "source_task_brief":"STALE-TASK",
+				"review_supplements":[{"candidate_head":%q,"note":"STALE-HINT","evidence_paths":["stale.txt"]}]
+			}`, tc.source, strings.Repeat("c", 40), tc.candidate, tc.candidate)
+			out, err := prompt.Build(t.Context(), prompt.Input{
+				Card:  model.Card{Kind: model.KindReview},
+				Stage: &prompt.StageContext{Data: json.RawMessage(data), Review: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out, "STALE-TASK") || strings.Contains(out, "STALE-HINT") || strings.Contains(out, "stale.txt") {
+				t.Fatal("unbound review data reached the prompt")
+			}
+		})
+	}
+}
+
+func TestCX49ReviewBriefExcludesDiagnosticBodies(t *testing.T) {
+	for _, kind := range []model.CardKind{model.KindRepair, model.KindRebase, model.KindReview} {
+		brief := reviewTaskBrief(model.Card{Kind: kind, Body: "PRIVATE-DIAGNOSTIC", Acceptance: []string{"check"}})
+		if !strings.Contains(brief, "check") || strings.Contains(brief, "PRIVATE-") {
+			t.Fatalf("%s brief %q", kind, brief)
+		}
+	}
+}
+
+func TestCX49ReviewBudgetProtectsFrozenEvidence(t *testing.T) {
+	fx := newAcceptanceFixture(t, nil)
+	latest := fx.source
+	latest.Body = "新任务" + strings.Repeat("证<据>", 3000)
+	if err := fx.db.UpdateCard(t.Context(), &latest); err != nil {
+		t.Fatal(err)
+	}
+	hint := model.ReviewSupplement{CandidateHead: fx.head, Note: strings.Repeat("提示&", 4096), EvidencePaths: []string{"evidence.json"}}
+	if err := fx.db.AppendReviewSupplement(t.Context(), latest.ID, hint); err != nil {
+		t.Fatal(err)
+	}
+	h, rendered := fx.reviewHandoff(t, "review-huge", fx.head)
+	if !strings.Contains(h.SourceTaskBrief, "新任务") || !strings.Contains(h.SourceTaskBrief, "git diff --check") ||
+		len(h.SourceTaskBrief) > 1536 || len(h.ReviewSupplements) != 1 || !strings.HasPrefix(h.ReviewSupplements[0].Note, "提示") ||
+		!strings.Contains(rendered, "evidence.json") || !strings.Contains(string(h.ShortEvidence), "author_session") {
+		t.Fatal("lost task, supplemental data or short pack")
+	}
+	full, _ := json.Marshal(h)
+	base := h
+	base.SourceTaskBrief, base.ReviewSupplements = "", nil
+	plain, _ := json.Marshal(base)
+	if len(full)-len(plain) > 2048 {
+		t.Fatalf("review fields added %d bytes", len(full)-len(plain))
+	}
+	// Leave fewer bytes than the supplement metadata alone requires.
+	h.SourceTask += strings.Repeat("x", stagePromptLimit-len(plain)-32)
+	fitted, err := fitStageHandoff(h)
+	if err != nil || len(fitted) > stagePromptLimit {
+		t.Fatalf("fit size %d, err %v", len(fitted), err)
+	}
+	var got stageHandoff
+	if err := json.Unmarshal(fitted, &got); err != nil || got.FrozenDiff == nil || got.FrozenDiff.Candidate != fx.head ||
+		string(got.ShortEvidence) != string(h.ShortEvidence) || len(got.ReviewSupplements) != 0 {
+		t.Fatalf("optional hints displaced frozen evidence: %v", err)
+	}
+}
+
+func TestCX49AcceptanceSpecReattempt(t *testing.T) {
+	for _, same := range []bool{true, false} {
+		t.Run(fmt.Sprintf("same_head_%t", same), func(t *testing.T) {
+			spec := model.AcceptanceSpec{Version: 1, Purpose: "VERIFY-FROZEN", Requirements: []string{"retain"}, NonGoals: []string{"publish"}}
+			fx := newAcceptanceFixture(t, &spec)
+			first, _ := fx.reviewHandoff(t, "first", fx.head)
+			if first.AcceptanceSpec == nil || first.AcceptanceSpec.SourceAttempt != fx.attempt.ID {
+				t.Fatal("missing first binding")
+			}
+			if !same {
+				git(t, fx.repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "--allow-empty", "-m", "rework")
+			}
+			head := rev(t, fx.repo, "HEAD")
+			attempt := stageFixtureAttempt(t, fx.db, fx.home, fx.repo, fx.source, "a-source-2", fx.head, head, model.OutcomePassed, 1)
+			if err := fx.db.AppendReviewSupplement(t.Context(), fx.source.ID, model.ReviewSupplement{CandidateHead: head, Note: "RECHECK-POINTER"}); err != nil {
+				t.Fatal(err)
+			}
+			second, rendered := fx.reviewHandoff(t, "second", head)
+			bound := second.AcceptanceSpec
+			if bound == nil || !bound.Bound() || bound.SourceAttempt != attempt.ID || bound.Candidate != head ||
+				bound.Base != second.FrozenDiff.Base || bound.SpecDigest != first.AcceptanceSpec.SpecDigest ||
+				bound.TaskVersion != first.AcceptanceSpec.TaskVersion || second.SourceTaskBrief != "" ||
+				!strings.Contains(rendered, spec.Purpose) || !strings.Contains(rendered, "RECHECK-POINTER") {
+				t.Fatalf("incorrect second binding: %+v", bound)
+			}
+			second.ReviewSupplements = nil
+			plain, err := json.Marshal(second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second.SourceTask += strings.Repeat("x", stagePromptLimit-len(plain))
+			second.ReviewSupplements = []model.ReviewSupplement{{CandidateHead: head, Note: "NO-ROOM"}}
+			fitted, err := fitStageHandoff(second)
+			if err != nil || len(fitted) != stagePromptLimit || !strings.Contains(string(fitted), spec.Purpose) || strings.Contains(string(fitted), "NO-ROOM") {
+				t.Fatalf("supplement displaced the bound spec: %v", err)
+			}
+		})
+	}
 }
 
 func assertColdWithoutSpec(t *testing.T, fx acceptanceFixture, id, marker string) {

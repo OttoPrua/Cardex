@@ -209,13 +209,13 @@ func launchColdReview(t *testing.T, spec coldSpec) coldAnchor {
 func anchorPrompt(t *testing.T, text, head string, spec coldSpec) {
 	t.Helper()
 	missing := []string{}
-	for _, want := range []string{"cardex-stage-handoff", head, spec.Acceptance, spec.Token, "acceptance.log"} {
+	for _, want := range []string{"cardex-stage-handoff", head, spec.Acceptance, spec.Token, "acceptance.log", "source_task_brief", "SYNTHETIC-AUTHOR-TASK-BODY"} {
 		if !strings.Contains(text, want) {
 			missing = append(missing, want)
 		}
 	}
 	leaked := []string{}
-	for _, marker := range []string{"SYNTHETIC-AUTHOR-CONTEXT", "SYNTHETIC-AUTHOR-TASK-BODY", "SYNTHETIC-AUTHOR-DIALOGUE", "SYNTHETIC-AUTHOR-OUTPUT"} {
+	for _, marker := range []string{"SYNTHETIC-AUTHOR-CONTEXT", "SYNTHETIC-AUTHOR-DIALOGUE", "SYNTHETIC-AUTHOR-OUTPUT"} {
 		if strings.Contains(text, marker) {
 			leaked = append(leaked, marker)
 		}

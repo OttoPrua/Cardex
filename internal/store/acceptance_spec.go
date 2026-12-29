@@ -12,8 +12,8 @@ var (
 	// ErrAcceptanceSpecFrozen means this card already has a creation-time
 	// spec. A later write cannot replace it.
 	ErrAcceptanceSpecFrozen = errors.New("acceptance spec is already frozen")
-	// ErrAcceptanceSpecBindingConflict means a handoff binding is already
-	// stored for a different attempt or candidate.
+	// ErrAcceptanceSpecBindingConflict indicates a changed freeze or a
+	// different frozen range for an already bound source attempt.
 	ErrAcceptanceSpecBindingConflict = errors.New("acceptance spec binding conflict")
 )
 
@@ -52,11 +52,11 @@ func (s *Store) SaveAcceptanceSpec(ctx context.Context, card model.Card, spec mo
 		return model.ErrAcceptanceSpecInvalid
 	}
 	return s.WithWriteTx(ctx, func(ctx context.Context) error {
-		_, n, err := s.firstEvent(ctx, "card:"+card.ID, model.AcceptanceSpecEvent)
+		exists, err := s.HasEvent(ctx, "card:"+card.ID, model.AcceptanceSpecEvent)
 		if err != nil {
 			return err
 		}
-		if n != 0 {
+		if exists {
 			return ErrAcceptanceSpecFrozen
 		}
 		return s.AppendEvent(ctx, &model.Event{Entity: "card:" + card.ID, Type: model.AcceptanceSpecEvent, Data: mustJSONRaw(rec)})
@@ -68,12 +68,20 @@ func (s *Store) SaveAcceptanceSpec(ctx context.Context, card model.Card, spec mo
 // untrusted, or replaced-by-identity records are not usable. Later events
 // are ignored so they cannot replace the first freeze.
 func (s *Store) LoadAcceptanceSpec(ctx context.Context, card model.Card) (model.AcceptanceSpecRecord, bool, error) {
-	raw, n, err := s.firstEvent(ctx, "card:"+card.ID, model.AcceptanceSpecEvent)
-	if err != nil || n == 0 {
+	rec, ok, err := s.storedAcceptanceSpec(ctx, card.ID)
+	if !ok || rec.TaskVersion != model.AcceptanceTaskVersion(card) {
 		return model.AcceptanceSpecRecord{}, false, err
 	}
-	rec, ok := model.ParseAcceptanceSpecRecord(raw)
-	if !ok || rec.SubjectCard != card.ID || rec.TaskVersion != model.AcceptanceTaskVersion(card) {
+	return rec, true, nil
+}
+
+func (s *Store) storedAcceptanceSpec(ctx context.Context, cardID string) (model.AcceptanceSpecRecord, bool, error) {
+	events, err := s.ListEntityEvents(ctx, "card:"+cardID, model.AcceptanceSpecEvent)
+	if err != nil || len(events) == 0 {
+		return model.AcceptanceSpecRecord{}, false, err
+	}
+	rec, ok := model.ParseAcceptanceSpecRecord(events[0].Data)
+	if !ok || rec.SubjectCard != cardID {
 		return model.AcceptanceSpecRecord{}, false, nil
 	}
 	return rec, true, nil
@@ -82,26 +90,36 @@ func (s *Store) LoadAcceptanceSpec(ctx context.Context, card model.Card) (model.
 // LoadAcceptanceSpecBinding returns the first handoff binding. A later
 // binding event cannot retarget it. A corrupt first event is unusable.
 func (s *Store) LoadAcceptanceSpecBinding(ctx context.Context, cardID string) (model.AcceptanceSpecBinding, AcceptanceBindingState, error) {
-	raw, n, err := s.firstEvent(ctx, "card:"+cardID, model.AcceptanceSpecBindingEvent)
-	if err != nil || n == 0 {
-		return model.AcceptanceSpecBinding{}, AcceptanceBindingAbsent, err
-	}
-	binding, ok := model.ParseAcceptanceSpecBinding(raw)
-	if !ok || binding.SubjectCard != cardID {
-		return model.AcceptanceSpecBinding{}, AcceptanceBindingUnusable, nil
-	}
-	return binding, AcceptanceBindingReady, nil
+	return s.acceptanceBinding(ctx, cardID, nil)
 }
 
-// SaveAcceptanceSpecBinding appends the first handoff binding. The same
-// binding may be saved again. A different candidate or attempt conflicts
-// and is not written.
+// With a requested binding, the first event for that attempt wins. All
+// attempts must still refer to the same creation-time freeze.
+func (s *Store) acceptanceBinding(ctx context.Context, cardID string, want *model.AcceptanceSpecBinding) (model.AcceptanceSpecBinding, AcceptanceBindingState, error) {
+	events, err := s.ListEntityEvents(ctx, "card:"+cardID, model.AcceptanceSpecBindingEvent)
+	if err != nil {
+		return model.AcceptanceSpecBinding{}, AcceptanceBindingAbsent, err
+	}
+	for _, event := range events {
+		b, ok := model.ParseAcceptanceSpecBinding(event.Data)
+		if !ok || b.SubjectCard != cardID || (want != nil && (b.TaskVersion != want.TaskVersion || b.SpecDigest != want.SpecDigest)) {
+			return model.AcceptanceSpecBinding{}, AcceptanceBindingUnusable, nil
+		}
+		if want == nil || b.SourceAttempt == want.SourceAttempt {
+			return b, AcceptanceBindingReady, nil
+		}
+	}
+	return model.AcceptanceSpecBinding{}, AcceptanceBindingAbsent, nil
+}
+
+// SaveAcceptanceSpecBinding atomically checks or appends the first binding
+// for a source attempt. Replaying an identical binding is idempotent.
 func (s *Store) SaveAcceptanceSpecBinding(ctx context.Context, binding model.AcceptanceSpecBinding) error {
 	if !binding.Complete() {
 		return model.ErrAcceptanceSpecInvalid
 	}
 	return s.WithWriteTx(ctx, func(ctx context.Context) error {
-		existing, state, err := s.LoadAcceptanceSpecBinding(ctx, binding.SubjectCard)
+		existing, state, err := s.acceptanceBinding(ctx, binding.SubjectCard, &binding)
 		if err != nil {
 			return err
 		}
@@ -114,31 +132,19 @@ func (s *Store) SaveAcceptanceSpecBinding(ctx context.Context, binding model.Acc
 		case AcceptanceBindingUnusable:
 			return ErrAcceptanceSpecBindingConflict
 		}
+		rec, ok, err := s.storedAcceptanceSpec(ctx, binding.SubjectCard)
+		if err != nil {
+			return err
+		}
+		if !ok || rec.TaskVersion != binding.TaskVersion || rec.SpecDigest != binding.SpecDigest {
+			return ErrAcceptanceSpecBindingConflict
+		}
 		return s.AppendEvent(ctx, &model.Event{
 			Entity: "card:" + binding.SubjectCard,
 			Type:   model.AcceptanceSpecBindingEvent,
 			Data:   mustJSONRaw(binding),
 		})
 	})
-}
-
-func (s *Store) firstEvent(ctx context.Context, entity, typ string) (json.RawMessage, int, error) {
-	events, err := s.ListEvents(ctx, entity)
-	if err != nil {
-		return nil, 0, err
-	}
-	var first json.RawMessage
-	n := 0
-	for _, event := range events {
-		if event.Type != typ {
-			continue
-		}
-		if n == 0 {
-			first = append(json.RawMessage(nil), event.Data...)
-		}
-		n++
-	}
-	return first, n, nil
 }
 
 func mustSpecJSON(spec model.AcceptanceSpec) []byte {

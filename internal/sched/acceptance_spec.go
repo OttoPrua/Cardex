@@ -39,24 +39,11 @@ func frozenAcceptanceForReview(ctx context.Context, db *store.Store, source mode
 	if !want.Complete() {
 		return nil, nil
 	}
-	existing, state, err := db.LoadAcceptanceSpecBinding(ctx, source.ID)
-	if err != nil {
-		return nil, err
-	}
-	switch state {
-	case store.AcceptanceBindingUnusable:
-		return nil, nil
-	case store.AcceptanceBindingReady:
-		if !existing.Same(want) {
+	if err := db.SaveAcceptanceSpecBinding(ctx, want); err != nil {
+		if errors.Is(err, store.ErrAcceptanceSpecBindingConflict) {
 			return nil, nil
 		}
-	default:
-		if err := db.SaveAcceptanceSpecBinding(ctx, want); err != nil {
-			if errors.Is(err, store.ErrAcceptanceSpecBindingConflict) {
-				return nil, nil
-			}
-			return nil, err
-		}
+		return nil, err
 	}
 	frozen := rec.Frozen(want)
 	if !frozen.Bound() {

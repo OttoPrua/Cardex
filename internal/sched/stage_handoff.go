@@ -27,6 +27,8 @@ import (
 const stageHandoffName = "stage-handoff.v1.json"
 const stageHandoffFallback = "stage_handoff_fallback"
 const stagePromptLimit = 12 << 10
+const reviewBriefLimit = 1536
+const reviewHintsLimit = 2 << 10
 const stageReworkNoteReference = "\n[Full review note is available in the card and attempt record.]"
 
 // verifyStageObjectScope is the exact-object check for a review handoff.
@@ -66,7 +68,9 @@ type stageHandoff struct {
 	// AcceptanceSpec is the task-creation freeze for an independent review.
 	// It stays off the handoff when the binding is missing or stale, or when
 	// attaching it would drop frozen diff, source evidence, or a bound short pack.
-	AcceptanceSpec *model.FrozenAcceptanceSpec `json:"acceptance_spec,omitempty"`
+	AcceptanceSpec    *model.FrozenAcceptanceSpec `json:"acceptance_spec,omitempty"`
+	SourceTaskBrief   string                      `json:"source_task_brief,omitempty"`
+	ReviewSupplements []model.ReviewSupplement    `json:"review_supplements,omitempty"`
 }
 
 type stageDiff struct {
@@ -711,8 +715,9 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	if len(data) > stagePromptLimit {
 		return fallback("stage_evidence_exceeds_prompt_budget")
 	}
+	var spec *model.FrozenAcceptanceSpec
 	if link.Mode == "independent_review" {
-		spec, err := frozenAcceptanceForReview(ctx, db, source, sourceAttempt, record.FrozenDiff)
+		spec, err = frozenAcceptanceForReview(ctx, db, source, sourceAttempt, record.FrozenDiff)
 		if err != nil {
 			return nil, false, err
 		}
@@ -746,6 +751,23 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 			}
 			if acceptsReviewScope(data, candidate) {
 				data = candidate
+				record.ReviewScope = scope
+			}
+		}
+	}
+	if link.Mode == "independent_review" {
+		// A valid freeze that didn't fit must not be replaced by card text.
+		if spec == nil {
+			record.SourceTaskBrief = reviewTaskBrief(source)
+		}
+		record.ReviewSupplements, err = db.ListReviewSupplements(ctx, source.ID, record.FrozenDiff.Candidate)
+		if err != nil {
+			return nil, false, err
+		}
+		if record.SourceTaskBrief != "" || len(record.ReviewSupplements) > 0 {
+			data, err = fitStageHandoff(record)
+			if err != nil {
+				return nil, false, err
 			}
 		}
 	}
@@ -755,9 +777,46 @@ func (r *Runner) buildStageContext(ctx context.Context, db *store.Store, card mo
 	return &prompt.StageContext{Data: data, Review: link.Mode == "independent_review", StrictReviewObjects: strictScope, Rework: link.Mode == "review_rework"}, false, nil
 }
 
-// fitStageHandoff applies the existing short-pack ladder. The record is
-// taken by value so a later spec attempt still starts from the full pack.
+func reviewTaskBrief(source model.Card) string {
+	body := source.Body
+	// Merge follow-ups carry diagnostic output in Body. A manually linked
+	// review can carry an earlier opinion. Neither is a task definition.
+	switch source.Kind {
+	case model.KindRepair, model.KindRebase, model.KindReview:
+		body = ""
+	}
+	// Normalization can append a complete result to the stored body. Stop
+	// before runtime material, including the payload after its opening tag.
+	for _, marker := range []string{"<!-- cardex-", "<!-- /cardex-", "<!-- sources:start -->"} {
+		body, _, _ = strings.Cut(body, marker)
+	}
+	body = strings.TrimSpace(body)
+	if len(source.Acceptance) == 0 {
+		return textclip.TruncateHead(body, reviewBriefLimit)
+	}
+	// Reserve space for both fields even when one is much longer than the other.
+	var commands strings.Builder
+	commands.WriteString("验收命令：")
+	for _, command := range source.Acceptance {
+		commands.WriteString("\n- ")
+		commands.WriteString(textclip.TruncateHead(command, reviewBriefLimit))
+		if commands.Len() >= reviewBriefLimit {
+			break
+		}
+	}
+	if body == "" {
+		return textclip.TruncateHead(commands.String(), reviewBriefLimit)
+	}
+	const separator = "\n正文：\n"
+	list := clipStageText(commands.String(), reviewBriefLimit/2)
+	return list + separator + textclip.TruncateHead(body, reviewBriefLimit-len(list)-len(separator))
+}
+
+// Fit the original record first. Optional review fields can only spend
+// remaining bytes, even when the original short pack itself needs trimming.
 func fitStageHandoff(record stageHandoff) ([]byte, error) {
+	brief, hints := record.SourceTaskBrief, record.ReviewSupplements
+	record.SourceTaskBrief, record.ReviewSupplements = "", nil
 	data, err := json.Marshal(record)
 	if err != nil {
 		return nil, err
@@ -786,7 +845,48 @@ func fitStageHandoff(record stageHandoff) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return data, nil
+	if record.Stage != "independent_review" || record.FrozenDiff == nil || (brief == "" && len(hints) == 0) {
+		return data, nil
+	}
+	remaining := min(reviewHintsLimit, stagePromptLimit-len(data))
+	if record.AcceptanceSpec == nil && brief != "" {
+		limit := min(reviewBriefLimit, remaining-len(`,"source_task_brief":""`))
+		if len(hints) > 0 {
+			limit = min(limit, remaining*2/3)
+		}
+		record.SourceTaskBrief = clipStageText(brief, limit)
+		if record.SourceTaskBrief != "" {
+			raw, _ := json.Marshal(record.SourceTaskBrief)
+			remaining -= len(`,"source_task_brief":`) + len(raw)
+		}
+	}
+	// Prefer the most recent pointers, keeping paths whole. Charge escaped
+	// JSON and field names against both the 2 KiB and the overall limit.
+	remaining -= len(`,"review_supplements":[]`)
+	for i := len(hints) - 1; i >= 0 && remaining > 0; i-- {
+		hint := hints[i]
+		if hint.CandidateHead != record.FrozenDiff.Candidate {
+			continue
+		}
+		note := hint.Note
+		hint.Note = ""
+		raw, err := json.Marshal(hint)
+		if err != nil {
+			continue
+		}
+		for len(raw) > remaining && len(hint.EvidencePaths) > 0 {
+			hint.EvidencePaths = hint.EvidencePaths[:len(hint.EvidencePaths)-1]
+			raw, _ = json.Marshal(hint)
+		}
+		hint.Note = clipStageText(note, remaining-len(raw)-len(`,"note":""`))
+		if hint.Note == "" && len(hint.EvidencePaths) == 0 {
+			continue
+		}
+		record.ReviewSupplements = append(record.ReviewSupplements, hint)
+		raw, _ = json.Marshal(hint)
+		remaining -= len(raw) + 1 // separator before the next item
+	}
+	return json.Marshal(record)
 }
 
 func clipStageReworkNote(record stageHandoff, note string) (string, error) {
@@ -795,8 +895,12 @@ func clipStageReworkNote(record stageHandoff, note string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	available := stagePromptLimit - len(base)
-	low, high := 0, len(note)
+	return clipStageText(note, stagePromptLimit-len(base)) + stageReworkNoteReference, nil
+}
+
+// clipStageText budgets a UTF-8 prefix after JSON escaping, excluding quotes.
+func clipStageText(note string, available int) string {
+	low, high := 0, min(len(note), available)
 	for low < high {
 		mid := (low + high + 1) / 2
 		encoded, _ := json.Marshal(textclip.TruncateHead(note, mid))
@@ -806,7 +910,7 @@ func clipStageReworkNote(record stageHandoff, note string) (string, error) {
 			high = mid - 1
 		}
 	}
-	return textclip.TruncateHead(note, low) + stageReworkNoteReference, nil
+	return textclip.TruncateHead(note, low)
 }
 
 func stageFilePresent(dir, name string) bool {

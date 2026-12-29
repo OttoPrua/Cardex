@@ -44,6 +44,11 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 	if err != nil {
 		return nil, err
 	}
+	// Keep projected first-wave reservations local to this preview.
+	preview := &Runner{Home: r.Home, Now: r.Now}
+	if err := preview.ensureBalanceOccupancy(ctx, db, channels, attempts); err != nil {
+		return nil, err
+	}
 	byID := make(map[string]model.Card, len(cards)+len(batch))
 	var occupants []model.Card
 	for _, c := range cards {
@@ -85,9 +90,15 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 			if err != nil {
 				return nil, err
 			}
-			req := launchRequest(probe, goal, available, pos, inUse, quotas, "", r.now())
-			req.SubscriptionPolicy = r.poolPolicy(ctx, available)
-			chosen, _, err := route.Select(ctx, req)
+			req, err := r.launchPolicy(ctx, db, launchRequest(probe, goal, available, pos, inUse, quotas, "", r.now()))
+			if err != nil {
+				return nil, err
+			}
+			req.SubscriptionPolicy, _, err = r.strictBudgetBalanceBypass(ctx, db, c, preview.poolPolicy(ctx, channels))
+			if err != nil {
+				return nil, err
+			}
+			chosen, reason, err := route.Select(ctx, req)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -96,6 +107,7 @@ func (r *Runner) PreviewDispatch(ctx context.Context, db *store.Store, objective
 			} else {
 				forecast = DispatchPreview{Status: "parallel", Channel: chosen.Channel}
 				inUse[chosen.Channel]++
+				preview.noteBalanceLaunch(req.SubscriptionPolicy, c, chosen, reason, channels)
 				if len(c.Claims) != 0 {
 					occupants = append(occupants, c)
 				}

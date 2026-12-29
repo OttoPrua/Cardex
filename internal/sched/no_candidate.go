@@ -253,8 +253,11 @@ func (r *Runner) noteNoCandidate(ctx context.Context, db *store.Store, card mode
 		if readErr != nil {
 			return
 		}
-		req := reviewRequest(ctx, launchRequest(card, obj, channels, pos, inUse, quotas, "", r.now()))
-		req, readErr = r.bindLaunchSpeed(ctx, db, req)
+		req, readErr := r.launchPolicy(ctx, db, launchRequest(card, obj, channels, pos, inUse, quotas, "", r.now()))
+		if readErr != nil {
+			return
+		}
+		req.SubscriptionPolicy, _, readErr = r.strictBudgetBalanceBypass(ctx, db, card, r.poolPolicy(ctx, channels))
 		if readErr != nil {
 			return
 		}

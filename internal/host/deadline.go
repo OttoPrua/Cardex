@@ -52,6 +52,8 @@ type trackedExecutor struct {
 var (
 	errExecutorJobUnconfirmed = errors.New("executor group ownership unconfirmed")
 	attachExecutorJob         = joinGroupWithIdentity
+	// Windows can retain proof of an empty Job before releasing its name.
+	releaseDrainedJob func(dir string, id processIdentity)
 )
 
 const executorStartUnconfirmedName = "executor-start-unconfirmed"
@@ -354,10 +356,13 @@ type waitCopyResult struct {
 // group has been killed, both waits are bounded so a stuck descendant cannot
 // hold the attempt forever.
 func (e trackedExecutor) waitCopy(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int) waitCopyResult {
-	if e.release != nil {
-		defer e.release()
+	result := waitCopyBounded(copied, stop, killed, pgid, postKillWaitBound, makeGroupAliveCheck(e.identity))
+	if !result.unreapedGroup && releaseDrainedJob != nil && e.identity != nil && e.identity.JobName != "" && e.identity.PID == pgid {
+		releaseDrainedJob(e.dir, *e.identity)
+	} else if e.release != nil {
+		e.release()
 	}
-	return waitCopyBounded(copied, stop, killed, pgid, postKillWaitBound, makeGroupAliveCheck(e.identity))
+	return result
 }
 
 func waitCopyBounded(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int, bound time.Duration, alive func(int) bool) (result waitCopyResult) {

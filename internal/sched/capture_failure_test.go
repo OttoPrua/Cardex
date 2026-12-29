@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -833,6 +834,9 @@ func TestCaptureFailureUnreadableReceiptDefersUntilReadable(t *testing.T) {
 		{
 			name: "reconcile defers unreadable receipt permissions",
 			corrupt: func(t *testing.T, path string) func() {
+				if runtime.GOOS == "windows" {
+					t.Skip("Windows chmod 000 does not deny read access")
+				}
 				if os.Geteuid() == 0 {
 					t.Skip("chmod 0000 is readable as root")
 				}
@@ -2102,7 +2106,7 @@ func TestCaptureFailureUnwritableQuotaPoolStillOpensQuestionAndRetriesOnce(t *te
 }
 
 func TestCaptureFailureReceiptAndSQLiteWriteFailureSkipsAcceptanceOnLostHostRecovery(t *testing.T) {
-	if os.Geteuid() == 0 {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 		t.Skip("chmod 0555 attempt dir stays writable as root")
 	}
 	cases := []struct {
@@ -2150,7 +2154,9 @@ func TestCaptureFailureReceiptAndSQLiteWriteFailureSkipsAcceptanceOnLostHostReco
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			if runtime.GOOS != "windows" {
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			}
 			if err := os.WriteFile(filepath.Join(dir, "hard-duration"), []byte("30s"), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -2211,20 +2217,45 @@ func TestCaptureFailureReceiptAndSQLiteWriteFailureSkipsAcceptanceOnLostHostReco
 				t.Fatal(err)
 			}
 
+			receipt := filepath.Join(dir, "capture-failure.json")
+			blocker := filepath.Join(receipt, "block")
 			mgr := &captureFailWorkspace{
 				head: "should-not-stick",
 				err:  errors.New("untracked product file"),
 				onCommit: func() {
-					// Make attemptDir read-only after executor writes output.log so
-					// persistCaptureFailure fails at the same time as SQLite insert.
+					// Block publication only after the executor has written its output.
+					if runtime.GOOS == "windows" {
+						if err := os.Mkdir(receipt, 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
 					if err := os.Chmod(dir, 0o555); err != nil {
 						t.Errorf("chmod attempt dir read-only: %v", err)
 					}
 				},
 			}
 			runErr := host.Run(host.WithWorkspace(ctx, mgr), home, attemptID)
-			if runErr == nil || !strings.Contains(runErr.Error(), "injected workspace_commit write failure") || !errors.Is(runErr, os.ErrPermission) {
-				t.Fatalf("host.Run error = %v, want joined workspace_commit and receipt permission failure", runErr)
+			if runErr == nil || !strings.Contains(runErr.Error(), "injected workspace_commit write failure") {
+				t.Fatalf("host.Run error = %v, want workspace_commit failure", runErr)
+			}
+			if runtime.GOOS == "windows" {
+				var rename *os.LinkError
+				if !errors.As(runErr, &rename) || rename.Op != "rename" || rename.New != receipt {
+					t.Fatalf("host.Run error = %v, want joined receipt rename failure", runErr)
+				}
+				// Recovery must see an absent receipt, not an unreadable directory.
+				if err := os.Remove(blocker); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(receipt); err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(runErr, os.ErrPermission) {
+				t.Fatalf("host.Run error = %v, want joined receipt permission failure", runErr)
 			}
 			if _, ok, receiptErr := host.ReadCaptureFailure(home, attemptID, promptPath); receiptErr != nil || ok {
 				t.Fatalf("expected absent local capture receipt after dual failure, got ok=%v err=%v", ok, receiptErr)

@@ -17,6 +17,8 @@ import (
 )
 
 type RouteSimulation struct {
+	HealthRecovery model.ChannelHealthRecoveryView `json:"health_recovery,omitempty"`
+
 	Card         string                     `json:"card"`
 	Tier         model.Tier                 `json:"tier"`
 	Kind         model.CardKind             `json:"kind"`
@@ -124,7 +126,7 @@ func keepPinnedHealth(req route.Request, channels []model.Channel, filtered []mo
 			}
 		}
 		for _, name := range names {
-			if !ch.HealthBlocksModel(name) {
+			if !ch.HealthBlocksRoute(name, req.HealthProbeEligible) {
 				continue
 			}
 			item := model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: route.ReasonHealth}
@@ -150,6 +152,17 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	if err != nil {
 		return out, err
 	}
+	channels, err := db.ListChannels(ctx)
+	if err != nil {
+		return out, err
+	}
+	now := r.now()
+	out.HealthRecovery, err = loop.LoadHealthRecovery(ctx, db, channels, now)
+	if err != nil {
+		return out, err
+	}
+	eligible := model.HealthProbeEligibleSet(out.HealthRecovery)
+	ctx = context.WithValue(ctx, healthEligibilityKey{}, eligible)
 	if policy == "balanced" {
 		if shot, err := db.SingleShot(ctx, id); err != nil {
 			return out, err
@@ -163,10 +176,6 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 			out.Path = "strict_attempt_budget"
 			return out, nil
 		}
-	}
-	channels, err := db.ListChannels(ctx)
-	if err != nil {
-		return out, err
 	}
 	rows, err := db.ListPositioning(ctx)
 	if err != nil {
@@ -185,7 +194,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 	heldFloor, heldChannel, heldModel, held := loop.ReviewHold(card)
 	homeCfg := loop.LoadConfig(r.Home)
 	cfg := homeCfg.SubscriptionRouting
-	now := r.now()
+	req.HealthProbeEligible = eligible
 	req.Now = now
 	req.Profile, err = homeCfg.EffectiveProfile(ctx, db, card.Objective)
 	if err != nil {
@@ -331,6 +340,7 @@ func (r *Runner) SimulateRoute(ctx context.Context, db *store.Store, id, policy 
 		Objective: obj, Channels: channels, Positioning: rows, Quota: quotas, InUse: inUse,
 		AttemptIndex: len(cardAttempts), UnknownQuota: homeCfg.UnknownQuota, ChannelBilling: homeCfg.ChannelBilling,
 	}, card, now))
+	req.HealthProbeEligible = eligible
 	const shadowOccupancyUnavailableCoverage = "shadow balance trial unavailable: live occupancy projection failed"
 	run := func(cfg loop.SubscriptionRoutingConfig) (*SimulatedRoute, error) {
 		var err error

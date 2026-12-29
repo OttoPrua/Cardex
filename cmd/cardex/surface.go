@@ -801,22 +801,35 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 		exit = 2
 		return errors.New(reason)
 	}
-	err = db.WithTx(context.Background(), func(ctx context.Context) error {
+	err = db.WithWriteTx(context.Background(), func(ctx context.Context) error {
 		ch, err = db.GetChannel(ctx, *id)
 		missing := errors.Is(err, sql.ErrNoRows)
 		if err != nil && !missing {
 			return err
+		}
+		healthChanged := false
+		save := func() error {
+			if healthChanged {
+				if err := loop.AppendHealthRecoveryTx(ctx, db, ch.ID, time.Now().UTC(), model.ModelHealthRecoveryEvent{Action: "cleared"}); err != nil {
+					return err
+				}
+			}
+			if missing {
+				return db.CreateChannel(ctx, &ch)
+			}
+			return db.UpdateChannel(ctx, &ch)
 		}
 		previouslyCompatible := runner.IsCompatibleBinding(ch.EngineProfile)
 		previousBindingID := runner.CompatibleBindingID(ch.EngineProfile)
 		// Disabling is always safe: a broken config or credential must not
 		// prevent the operator from taking this identity out of routing.
 		if previouslyCompatible && deactivationOnly {
+			healthChanged = true
 			ch.Health = requestedHealth
 			if requestedHealth == model.HealthDegraded {
 				ch.LastError = model.MarkManualDegraded(ch.LastError)
 			}
-			return db.UpdateChannel(ctx, &ch)
+			return save()
 		}
 		if missing {
 			raw := strings.TrimSpace(*runnerName)
@@ -870,6 +883,7 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 		if flagSeen(fs, "health") {
 			val := model.Health(strings.TrimSpace(*health))
 			if val.Valid() {
+				healthChanged = true
 				ch.Health = val
 				if val == model.HealthDegraded {
 					ch.LastError = model.MarkManualDegraded(ch.LastError)
@@ -961,14 +975,12 @@ func channelSet(home string, asJSON bool, args []string, stdout, stderr io.Write
 				}
 			}
 			if ch.Health == model.HealthOK {
+				healthChanged = true
 				ch.Health = model.HealthDegraded
 				ch.LastError = model.MarkManualDegraded(ch.LastError)
 			}
 		}
-		if missing {
-			return db.CreateChannel(ctx, &ch)
-		}
-		return db.UpdateChannel(ctx, &ch)
+		return save()
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -1075,7 +1087,7 @@ func channelCheck(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		}
 		return 0
 	}
-	items := channelFindings(db, resolved, true)
+	items, recovery := inspectChannelFindings(db, resolved, true)
 	diagnostics := configDiagnostics(loop.LoadConfig(resolved))
 	if asJSON {
 		findings := make([]map[string]string, 0, len(items))
@@ -1084,9 +1096,11 @@ func channelCheck(home string, asJSON bool, args []string, stdout, stderr io.Wri
 		}
 		return writeJSON(stdout, struct {
 			routeConfigDiagnostics
-			Findings []map[string]string `json:"findings"`
-		}{diagnostics, findings})
+			Findings       []map[string]string             `json:"findings"`
+			HealthRecovery model.ChannelHealthRecoveryView `json:"health_recovery,omitempty"`
+		}{diagnostics, findings, recovery})
 	}
+	writeHealthRecovery(stdout, recovery)
 	diagnostics.writeWarnings(stdout)
 	for _, item := range items {
 		fmt.Fprintf(stdout, "problem: %s\nsuggestion: %s\n", item.problem, item.suggestion)
@@ -1145,6 +1159,7 @@ func cmdRoute(home string, asJSON bool, args []string, stdout, stderr io.Writer)
 	}
 	code := writeJSON(stdout, result)
 	if !asJSON && code == 0 {
+		writeHealthRecovery(stdout, result.HealthRecovery)
 		writeRouteDiagnostics(stdout, result.routeConfigDiagnostics, result.Current)
 		writeBalanceExplain(stdout, result.RouteReason)
 		if result.note != "" {
@@ -1192,6 +1207,7 @@ func simulateWithDiagnostics(home string, asJSON bool, args []string, stdout, st
 	}
 	code = writeJSON(stdout, result)
 	if !asJSON && code == 0 {
+		writeHealthRecovery(stdout, result.HealthRecovery)
 		writeRouteDiagnostics(stdout, result.routeConfigDiagnostics, result.Signals)
 		if result.Current != nil {
 			writeBalanceExplain(stdout, result.Current.Reason)
@@ -1240,6 +1256,8 @@ func routeProfile(home string, asJSON bool, args []string, stdout, stderr io.Wri
 }
 
 type routeExplanation struct {
+	HealthRecovery model.ChannelHealthRecoveryView `json:"health_recovery,omitempty"`
+
 	model.RouteReason
 	routeConfigDiagnostics
 	Comparison          *model.ComparisonResult                      `json:"comparison_result,omitempty"`
@@ -1303,6 +1321,7 @@ func explainRoute(home string, db *store.Store, cardID string, text bool) (route
 	}
 	simulation, simErr := (&sched.Runner{Home: home}).SimulateRoute(ctx, db, cardID, "current")
 	if simErr == nil {
+		out.HealthRecovery = simulation.HealthRecovery
 		out.CurrentPoolRefusals = simulation.PoolRefusals
 		if simulation.Current != nil {
 			if len(attempts) == 0 {

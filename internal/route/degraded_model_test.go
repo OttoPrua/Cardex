@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
 )
@@ -106,5 +107,32 @@ func TestObjectiveChannelPinChecksReplacementModel(t *testing.T) {
 	}
 	if rt.Channel != "web" || rt.Model != "web-m" {
 		t.Fatalf("route %s/%s, want web/web-m; filtered=%+v", rt.Channel, rt.Model, reason.Filtered)
+	}
+}
+
+func TestHealthProbeOnlyAdmitsExactScopedRoute(t *testing.T) {
+	ch := model.Channel{ID: "c", Runner: model.RunnerFake, Models: []string{"a", "b"}, Health: model.HealthDegraded, LastError: model.MarkModelQuarantine("", []string{"a", "b"}, "")}
+	target := model.Route{Channel: "c", Model: "b"}
+	req := Request{Card: model.Card{Kind: model.KindDev, Tier: model.TierT2}, Channels: []model.Channel{ch},
+		Positioning:         []model.Positioning{{Model: "a", Tiers: []model.Tier{model.TierT2}}, {Model: "b", Tiers: []model.Tier{model.TierT2}}},
+		HealthProbeEligible: map[model.Route]bool{target: true}}
+	if !req.healthBlocked(ch, "a"+ChannelModelSeparator+"c") || req.healthBlocked(ch, "b"+ChannelModelSeparator+"c") {
+		t.Fatal("aliased names escaped exact scope")
+	}
+	other := ch
+	other.ID = "other"
+	if !req.healthBlocked(other, "b") {
+		t.Fatal("allowance crossed channels")
+	}
+	for _, pin := range []model.Route{{}, {Channel: "c"}, {Model: "b"}, target} {
+		req.Card.Channel, req.Card.Model = pin.Channel, pin.Model
+		req.Quota = nil
+		if rt, why, err := Select(t.Context(), req); err != nil || rt != target {
+			t.Fatalf("%+v got %+v %+v %v", pin, rt, why, err)
+		}
+		req.Quota = blockedQuotas{reset: time.Now().Add(time.Hour)}
+		if rt, _, err := Select(t.Context(), req); err == nil {
+			t.Fatalf("quota bypass by %+v: %+v", pin, rt)
+		}
 	}
 }

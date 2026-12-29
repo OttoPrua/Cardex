@@ -218,14 +218,7 @@ func (ch Channel) HealthBlocksModel(modelName string) bool {
 	if ch.Health != HealthDegraded {
 		return true
 	}
-	scope, scoped, diagnostic := SplitHealthScope(ch.LastError)
-	if scope == healthScopeManual {
-		return true
-	}
-	failed := scoped
-	if len(failed) == 0 {
-		failed = UnavailableModels(diagnostic)
-	}
+	failed := QuarantinedModels(ch.LastError)
 	if len(failed) == 0 {
 		return true
 	}
@@ -256,4 +249,53 @@ func (ch Channel) FirstUsableModel() string {
 		return ch.Models[0]
 	}
 	return ""
+}
+
+// QuarantinedModels includes the diagnostic-only format used before scoped health.
+func QuarantinedModels(lastError string) []string {
+	scope, names, diagnostic := SplitHealthScope(lastError)
+	if scope == "" {
+		return UnavailableModels(diagnostic)
+	}
+	return names
+}
+
+// RemoveModelQuarantine removes only the recovered model. Never leave a legacy
+// unavailable diagnostic that could be parsed as a new scope.
+func RemoveModelQuarantine(lastError, modelName string) (remaining []string, updated string) {
+	names := QuarantinedModels(lastError)
+	if !containsModel(names, modelName) {
+		return names, lastError
+	}
+	for _, name := range names {
+		if name != modelName {
+			remaining = append(remaining, name)
+		}
+	}
+	diagnostic := ClearHealthScope(lastError)
+	if strings.HasPrefix(diagnostic, unavailableModelPrefix) {
+		diagnostic = ""
+		if len(remaining) > 0 {
+			diagnostic = RecordUnavailableModels(remaining, "")
+		}
+	}
+	return remaining, JoinHealthScope("models", remaining, diagnostic)
+}
+
+// HealthBlocksRoute applies a read-only probe allowance to an exact scoped
+// model. A channel-only pin must still choose a concrete admissible model.
+func (ch Channel) HealthBlocksRoute(name string, eligible map[Route]bool) bool {
+	if !ch.HealthBlocksModel(name) {
+		return false
+	}
+	if ch.Health != HealthDegraded || len(eligible) == 0 {
+		return true
+	}
+	names := QuarantinedModels(ch.LastError)
+	for _, m := range names {
+		if (name == m || name == "" && containsModel(ch.Models, m)) && eligible[Route{Channel: ch.ID, Model: m}] {
+			return false
+		}
+	}
+	return true
 }

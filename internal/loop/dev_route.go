@@ -3,7 +3,9 @@ package loop
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -156,6 +158,11 @@ func routeRequestFrom(ctx context.Context, db *store.Store, card model.Card, obj
 		UnknownQuota: cfg.UnknownQuota, ChannelBilling: cfg.ChannelBilling,
 		ChannelSpeedArgs: cfg.ChannelSpeedArgs,
 	}, probe, now)
+	recovery, err := LoadHealthRecovery(ctx, db, req.Channels, now)
+	if err != nil {
+		return route.Request{}, err
+	}
+	req.HealthProbeEligible = model.HealthProbeEligibleSet(recovery)
 	if card.Kind == model.KindReview {
 		home := rankingDir(ctx)
 		req.ReviewRouting, err = cfg.ReviewModelSelection.Routing(ctx, db, home, card)
@@ -914,4 +921,75 @@ func QuotaBlockObservations(events []model.Event) []quota.LimitObservation {
 		}
 	}
 	return out
+}
+
+// LoadHealthRecovery shares the same read-only projection across dispatch,
+// failover, Inspect and doctor. Only legacy quarantines need strike history.
+func LoadHealthRecovery(ctx context.Context, db *store.Store, channels []model.Channel, now time.Time) (model.ChannelHealthRecoveryView, error) {
+	var out model.ChannelHealthRecoveryView
+	var byChannel map[string][]model.Event
+	var open map[string]model.Attempt
+	for _, ch := range channels {
+		if ch.Health == model.HealthDegraded && len(model.QuarantinedModels(ch.LastError)) > 0 && byChannel == nil {
+			events, err := db.ListEventsByTypes(ctx, model.EventModelHealthRecovery)
+			if err != nil {
+				return nil, err
+			}
+			byChannel = make(map[string][]model.Event)
+			for _, e := range events {
+				byChannel[e.Entity] = append(byChannel[e.Entity], e)
+			}
+			rows, err := db.ListOpenAttempts(ctx)
+			if err != nil {
+				return nil, err
+			}
+			open = make(map[string]model.Attempt, len(rows))
+			for _, a := range rows {
+				open[a.ID] = a
+			}
+		}
+		view, err := channelRecovery(ctx, db, ch, byChannel["channel:"+ch.ID], open, now)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, view...)
+	}
+	return out, nil
+}
+
+func channelRecovery(ctx context.Context, db *store.Store, ch model.Channel, events []model.Event, open map[string]model.Attempt, now time.Time) (model.ChannelHealthRecoveryView, error) {
+	view := model.EvaluateChannelHealthRecovery(ch, events, nil, open, now)
+	for _, state := range view {
+		if state.Model != "" && state.Status == model.HealthManualRecovery {
+			strikes, err := db.ListEntityEvents(ctx, "channel:"+ch.ID, "unavailable_strike")
+			if err != nil {
+				return nil, err
+			}
+			return model.EvaluateChannelHealthRecovery(ch, events, strikes, open, now), nil
+		}
+	}
+	return view, nil
+}
+
+// HealthProbeStateTx reads the current claim under the caller's write lock.
+// Before lease expiry the holder may not even have an attempt row yet.
+func HealthProbeStateTx(ctx context.Context, db *store.Store, ch model.Channel, name string, now time.Time) (model.ModelHealthRecoveryState, error) {
+	events, err := db.ListEntityEvents(ctx, "channel:"+ch.ID, model.EventModelHealthRecovery)
+	if err != nil {
+		return model.ModelHealthRecoveryState{}, err
+	}
+	view, err := channelRecovery(ctx, db, ch, events, nil, now)
+	s := view.ForModel(name)
+	if err != nil || s.ProbeAttempt == "" || now.Before(s.ExpiresAt) {
+		return s, err
+	}
+	a, err := db.GetAttempt(ctx, s.ProbeAttempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s, nil
+	}
+	if err != nil {
+		return s, err
+	}
+	view, err = channelRecovery(ctx, db, ch, events, map[string]model.Attempt{a.ID: a}, now)
+	return view.ForModel(name), err
 }

@@ -65,6 +65,9 @@ func (st *step) disposeAll() error {
 		if err := st.decideHarvest(card, attempt); err != nil {
 			return err
 		}
+		if err := settleHealthProbeTx(st.ctx, st.db, attempt, st.now, st.snap); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -403,17 +406,24 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 		}
 		return st.event("card:"+card.ID, "review_skipped", map[string]string{"card": card.ID, "reason": plan.Why})
 	}
-	if hasPrior && !reviewConstraintMet(st.snap.channels, st.snap.positioning, holdChannel, holdModel, plan.Tier) {
-		reason := reviewHoldUnmetReason(plan.Tier, holdChannel, holdModel)
-		card.WaitReason = reason
-		if _, err := st.blockOnQuestion(&card, false, model.QuestionCustom, reason); err != nil {
+	if hasPrior {
+		recovery, err := LoadHealthRecovery(st.ctx, st.db, st.snap.channels, st.now)
+		if err != nil {
 			return err
 		}
-		wire, _ := model.TranslateLegacyTier(plan.Tier)
-		return st.event("card:"+card.ID, "review_hold_unmet", map[string]string{
-			"card": card.ID, "tier": string(wire), "tier_convention": model.LegacyTierWire,
-			"channel": holdChannel, "model": holdModel, "reason": reason,
-		})
+		req := route.Request{Channels: st.snap.channels, Positioning: st.snap.positioning, HealthProbeEligible: model.HealthProbeEligibleSet(recovery)}
+		if !ReviewRouteFloorMet(req, holdChannel, holdModel, plan.Tier) {
+			reason := reviewHoldUnmetReason(plan.Tier, holdChannel, holdModel)
+			card.WaitReason = reason
+			if _, err := st.blockOnQuestion(&card, false, model.QuestionCustom, reason); err != nil {
+				return err
+			}
+			wire, _ := model.TranslateLegacyTier(plan.Tier)
+			return st.event("card:"+card.ID, "review_hold_unmet", map[string]string{
+				"card": card.ID, "tier": string(wire), "tier_convention": model.LegacyTierWire,
+				"channel": holdChannel, "model": holdModel, "reason": reason,
+			})
+		}
 	}
 	card.Status = model.CardReviewing
 	if err := st.saveCard(card); err != nil {
@@ -1014,6 +1024,9 @@ func (st *step) markAuth(ch model.Channel, excerpt, attemptID string) error {
 	if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
 		return err
 	}
+	if err := st.event("channel:"+ch.ID, model.EventModelHealthRecovery, model.ModelHealthRecoveryEvent{Action: "cleared"}); err != nil {
+		return err
+	}
 	st.snap.putChannel(ch)
 	text := "auth failed"
 	if excerpt != "" {
@@ -1037,54 +1050,68 @@ func (st *step) markAuth(ch model.Channel, excerpt, attemptID string) error {
 // failure is recorded as a strike and only the card moves on; a second
 // strike on the same channel and model within unavailableWindow degrades.
 func (st *step) markUnavailable(ch model.Channel, attempt model.Attempt) error {
-	excerpt := strings.TrimSpace(attempt.ErrorExcerpt)
-	lastError := "unavailable: model " + attempt.Route.Model
-	if excerpt != "" {
-		lastError += ": " + excerpt
+	ch, err := st.db.GetChannel(st.ctx, ch.ID)
+	if err != nil {
+		return err
 	}
-	strikes, err := st.unavailableStrikes(ch.ID, attempt.Route.Model)
+	if ch.Health == model.HealthAuthFailed {
+		return nil
+	}
+	name := attempt.Route.Model
+	events, err := st.db.ListEntityEvents(st.ctx, "channel:"+ch.ID, model.EventModelHealthRecovery)
+	if err != nil {
+		return err
+	}
+	view, err := channelRecovery(st.ctx, st.db, ch, events, nil, st.now)
+	if err != nil {
+		return err
+	}
+	state := view.ForModel(name)
+	probe := attempt.ID != "" && state.ProbeAttempt == attempt.ID
+	if !probe {
+		// Do not turn an old probe into a fresh strike after reset, takeover
+		// or recovery. Nor may an ordinary in-flight task replace a holder.
+		if ch.HealthBlocksModel(name) {
+			return nil
+		}
+		for _, e := range events {
+			var d model.ModelHealthRecoveryEvent
+			if json.Unmarshal(e.Data, &d) == nil && d.Action == "probe_claimed" && d.AttemptID == attempt.ID {
+				return nil
+			}
+		}
+	}
+	strikes, err := st.unavailableStrikes(ch.ID, name)
 	if err != nil {
 		return err
 	}
 	if err := st.event("channel:"+ch.ID, "unavailable_strike", map[string]string{
-		"channel": ch.ID,
-		"model":   attempt.Route.Model,
-		"attempt": attempt.ID,
+		"channel": ch.ID, "model": name, "attempt": attempt.ID,
 	}); err != nil {
 		return err
 	}
-	reachedLimit := strikes+1 >= unavailableStrikeLimit
-	// Keep model quarantines out of the diagnostic text, so a sibling's first
-	// strike or a quota write cannot drop an earlier failed model. A manual
-	// whole-channel degradation stays channel-wide.
-	scope, scoped, diagnostic := model.SplitHealthScope(ch.LastError)
-	named := scoped
-	if len(named) == 0 {
-		named = model.UnavailableModels(diagnostic)
-	}
-	if ch.Health == model.HealthDegraded {
-		if scope == "manual" || (scope == "" && len(named) == 0) {
-			// Manual degradation stays channel-wide.
-		} else if reachedLimit {
-			ch.LastError = model.MarkModelQuarantine(ch.LastError, append(named, attempt.Route.Model), lastError)
+	reachedLimit := probe || strikes+1 >= unavailableStrikeLimit
+	lastError := model.RecordUnavailableModels([]string{name}, attempt.ErrorExcerpt)
+	if reachedLimit {
+		var names []string
+		if ch.Health == model.HealthDegraded {
+			names = model.QuarantinedModels(ch.LastError)
 		}
-	} else if reachedLimit {
-		ch.LastError = model.MarkModelQuarantine("", []string{attempt.Route.Model}, lastError)
-	} else {
+		ch.Health = model.HealthDegraded
+		ch.LastError = model.MarkModelQuarantine("", append(names, name), lastError)
+	} else if ch.Health != model.HealthDegraded {
 		ch.LastError = model.PreserveHealthScope(ch.LastError, lastError)
 	}
-	if !reachedLimit {
-		if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
-			return err
-		}
-		st.snap.putChannel(ch)
-		return nil
-	}
-	ch.Health = model.HealthDegraded
 	if err := st.db.UpdateChannel(st.ctx, &ch); err != nil {
 		return err
 	}
 	st.snap.putChannel(ch)
+	if !reachedLimit {
+		return nil
+	}
+	if err := degradeModelTx(st.ctx, st.db, attempt, state, st.now); err != nil {
+		return err
+	}
 	text := fmt.Sprintf("channel %s unavailable (attempt %s): %s", ch.ID, attempt.ID, ch.LastError)
 	if err := st.noticeEpisode("unavailable-"+ch.ID, "channel_unavailable", text, attempt.ID); err != nil {
 		return err
@@ -1107,14 +1134,14 @@ const (
 // set back to ok still count while inside the window: a repeat soon after a
 // manual reset is a real failure.
 func (st *step) unavailableStrikes(channel, modelName string) (int, error) {
-	events, err := st.db.ListEvents(st.ctx, "channel:"+channel)
+	events, err := st.db.ListEntityEvents(st.ctx, "channel:"+channel, "unavailable_strike")
 	if err != nil {
 		return 0, err
 	}
 	since := st.now.Add(-unavailableWindow)
 	n := 0
 	for _, e := range events {
-		if e.Type != "unavailable_strike" || e.TS.Before(since) {
+		if e.TS.Before(since) {
 			continue
 		}
 		var data map[string]string
@@ -1124,6 +1151,106 @@ func (st *step) unavailableStrikes(channel, modelName string) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// AppendHealthRecoveryTx is called only in the transaction that changed
+// channel health or the ownership of a real task.
+func AppendHealthRecoveryTx(ctx context.Context, db *store.Store, channel string, now time.Time, d model.ModelHealthRecoveryEvent) error {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	return db.AppendEvent(ctx, &model.Event{Entity: "channel:" + channel, Type: model.EventModelHealthRecovery, TS: now.UTC(), Data: data})
+}
+
+func degradeModelTx(ctx context.Context, db *store.Store, a model.Attempt, state model.ModelHealthRecoveryState, now time.Time) error {
+	step := 0
+	if state.ProbeAttempt != "" && state.ProbeAttempt == a.ID {
+		step = min(3, state.BackoffStep+1)
+	}
+	return AppendHealthRecoveryTx(ctx, db, a.Route.Channel, now, model.ModelHealthRecoveryEvent{
+		Action: "degraded", Model: a.Route.Model, AttemptID: a.ID, BackoffStep: step,
+		NextProbeAt: now.UTC().Add(model.ModelDegradedCooldown(step)),
+	})
+}
+
+// Only ownership matters at settlement. An expired lease remains settleable
+// until another task actually claims it under the same SQLite writer lock.
+func healthProbeOwnerTx(ctx context.Context, db *store.Store, a model.Attempt, now time.Time) (model.Channel, model.ModelHealthRecoveryState, error) {
+	var state model.ModelHealthRecoveryState
+	if a.ID == "" || a.Route.Channel == "" {
+		return model.Channel{}, state, nil
+	}
+	ch, err := db.GetChannel(ctx, a.Route.Channel)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ch, state, nil
+	}
+	if err != nil || ch.Health != model.HealthDegraded {
+		return ch, state, err
+	}
+	events, err := db.ListEntityEvents(ctx, "channel:"+ch.ID, model.EventModelHealthRecovery)
+	if err != nil {
+		return ch, state, err
+	}
+	view, err := channelRecovery(ctx, db, ch, events, nil, now)
+	return ch, view.ForModel(a.Route.Model), err
+}
+
+func settleHealthProbeTx(ctx context.Context, db *store.Store, a model.Attempt, now time.Time, snapshot *snap) error {
+	ch, state, err := healthProbeOwnerTx(ctx, db, a, now)
+	if err != nil || a.ID == "" || state.ProbeAttempt != a.ID {
+		return err
+	}
+	d := model.ModelHealthRecoveryEvent{Model: a.Route.Model, AttemptID: a.ID}
+	switch a.Outcome {
+	case model.OutcomePassed:
+		remaining, updated := model.RemoveModelQuarantine(ch.LastError, a.Route.Model)
+		ch.LastError = updated
+		if len(remaining) == 0 {
+			ch.Health = model.HealthOK
+		}
+		d.Action = "recovered"
+	case model.OutcomeUnavailable:
+		// Normal dev disposition has already settled in markUnavailable.
+		// A stale, ranking or single-shot disposition can bypass that path.
+		return degradeModelTx(ctx, db, a, state, now)
+	case model.OutcomeAuthFailed:
+		ch.Health = model.HealthAuthFailed
+		if a.ErrorExcerpt != "" {
+			ch.LastError = model.PreserveHealthScope(ch.LastError, a.ErrorExcerpt)
+		}
+		d = model.ModelHealthRecoveryEvent{Action: "cleared"}
+	default:
+		return releaseHealthProbe(ctx, db, a, state, now, false)
+	}
+	if err := db.UpdateChannel(ctx, &ch); err != nil {
+		return err
+	}
+	if snapshot != nil {
+		snapshot.putChannel(ch)
+	}
+	return AppendHealthRecoveryTx(ctx, db, ch.ID, now, d)
+}
+
+// ReleaseHealthProbeTx handles scheduler closures outside Dispose. A rollback
+// before launch leaves the original deadline intact for another real task.
+func ReleaseHealthProbeTx(ctx context.Context, db *store.Store, a model.Attempt, now time.Time, preStart bool) error {
+	_, state, err := healthProbeOwnerTx(ctx, db, a, now)
+	if err != nil || a.ID == "" || state.ProbeAttempt != a.ID {
+		return err
+	}
+	return releaseHealthProbe(ctx, db, a, state, now, preStart)
+}
+
+func releaseHealthProbe(ctx context.Context, db *store.Store, a model.Attempt, state model.ModelHealthRecoveryState, now time.Time, preStart bool) error {
+	d := model.ModelHealthRecoveryEvent{Action: "probe_released", Model: a.Route.Model, AttemptID: a.ID, Outcome: string(a.Outcome), BackoffStep: state.BackoffStep}
+	if !preStart {
+		d.NextProbeAt = now.UTC().Add(model.ModelDegradedReleaseCooldown)
+		if state.NextProbeAt.After(d.NextProbeAt) {
+			d.NextProbeAt = state.NextProbeAt
+		}
+	}
+	return AppendHealthRecoveryTx(ctx, db, a.Route.Channel, now, d)
 }
 
 func (st *step) isCaptureFailureAttempt(attempt model.Attempt) bool {

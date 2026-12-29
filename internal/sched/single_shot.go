@@ -64,6 +64,7 @@ func (r *Runner) singleShotRoute(ctx context.Context, db *store.Store, ss model.
 	// The existing pin route is used without the generic fallback dispatcher.
 	// Never call a classifier or release the approved channel/model.
 	req := attachAttemptIndex(ctx, db, card.ID, launchRequest(card, obj, []model.Channel{ch}, pos, inUse, quotas, model.DefaultTier(card.Kind), r.now()))
+	req.HealthProbeEligible = healthEligibility(ctx)
 	req, err = r.bindLaunchSpeed(ctx, db, req)
 	if err != nil {
 		return model.Route{}, model.RouteReason{}, true, err

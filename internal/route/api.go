@@ -115,6 +115,8 @@ func (p *DispatchProfile) Record(kind model.CardKind, now time.Time) *model.Prof
 
 // Request is one routing decision.
 type Request struct {
+	HealthProbeEligible map[model.Route]bool // Exact channel/model pairs admitted for a real-task probe.
+
 	Profile        *DispatchProfile
 	Card           model.Card          // 待派发的卡，含 tier、requires 和显式渠道。
 	Objective      model.Objective     // 所属目标，含显式渠道。卡上的指定优先于目标。

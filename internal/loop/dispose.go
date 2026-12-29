@@ -331,6 +331,18 @@ func disposeTx(ctx context.Context, db *store.Store, home string, card *model.Ca
 	if attempt.Card != card.ID {
 		return nil, fmt.Errorf("loop: Dispose: attempt does not belong to card %s", card.ID)
 	}
+	notices, err := disposeHarvestTx(ctx, db, home, card, attempt, res)
+	if err != nil {
+		return nil, err
+	}
+	attempt.Outcome = res.Outcome
+	if attempt.ErrorExcerpt == "" {
+		attempt.ErrorExcerpt = res.Excerpt
+	}
+	return notices, settleHealthProbeTx(ctx, db, attempt, time.Now().UTC(), nil)
+}
+
+func disposeHarvestTx(ctx context.Context, db *store.Store, home string, card *model.Card, attempt model.Attempt, res harvest.Result) ([]Notice, error) {
 	held, err := attemptDispositionHeld(ctx, db, attempt.ID)
 	if err != nil || held || attempt.HistoricalCompatibleHoldQuarantine() {
 		if held || attempt.HistoricalCompatibleHoldQuarantine() {

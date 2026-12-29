@@ -79,6 +79,9 @@ func runStrictBudget(ctx context.Context, db *store.Store, home string, a model.
 		if ok, err := db.GuardPreparedRetainedRetry(tx, a, false); err != nil || !ok {
 			return err
 		}
+		if ok, err := allowHostHealthTx(tx, db, fresh); err != nil || !ok {
+			return err
+		}
 		if err := db.ClaimStrictBudgetPreparation(tx, a); err != nil {
 			return err
 		}

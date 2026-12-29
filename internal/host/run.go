@@ -427,15 +427,14 @@ func run(ctx context.Context, home, attemptID string) error {
 				if err != nil {
 					return err
 				}
-				freshChannel, err := db.GetChannel(tx, fresh.Route.Channel)
-				if err != nil {
-					return err
-				}
-				if freshCard.WaitReason == model.CompatibleHistoricalRecoveryHold || freshChannel.CompatibleRuntimeHeld() {
+				if freshCard.WaitReason == model.CompatibleHistoricalRecoveryHold {
 					return nil
 				}
 			}
 			if !strict {
+				if ok, err := allowHostHealthTx(tx, db, fresh); err != nil || !ok {
+					return err
+				}
 				if ok, err := db.GuardPreparedRetainedRetry(tx, fresh, false); err != nil || !ok {
 					return err
 				}
@@ -1083,6 +1082,37 @@ func cleanupClaudeConfig(db *store.Store, attemptID, dir string) {
 	appendEvent(context.Background(), db, attemptID, "api_channel_cleanup", map[string]any{
 		"removed": err == nil,
 	})
+}
+
+// A detached host can arrive after another attempt has taken the probe.
+// Check the current owner in the PID writer, without acquiring or releasing
+// anything. An unclaimed preparation can only be resumed by the scheduler.
+func allowHostHealthTx(tx context.Context, db *store.Store, a model.Attempt) (bool, error) {
+	ch, err := db.GetChannel(tx, a.Route.Channel)
+	if err != nil || syntheticCompatibleRelay == nil && ch.CompatibleRuntimeHeld() {
+		return false, err
+	}
+	if !ch.HealthBlocksModel(a.Route.Model) {
+		return true, nil
+	}
+	if ch.Health != model.HealthDegraded || a.Route.Model == "" {
+		return false, nil
+	}
+	entity := "channel:" + ch.ID
+	events, err := db.ListEntityEvents(tx, entity, model.EventModelHealthRecovery)
+	if err != nil {
+		return false, err
+	}
+	now := time.Now().UTC()
+	state := model.EvaluateChannelHealthRecovery(ch, events, nil, nil, now).ForModel(a.Route.Model)
+	if state.Status == model.HealthManualRecovery {
+		strikes, err := db.ListEntityEvents(tx, entity, "unavailable_strike")
+		if err != nil {
+			return false, err
+		}
+		state = model.EvaluateChannelHealthRecovery(ch, events, strikes, nil, now).ForModel(a.Route.Model)
+	}
+	return state.Status == model.HealthProbing && state.ProbeAttempt == a.ID, nil
 }
 
 func handoffBeforeClaim(ctx context.Context, db *store.Store, observed store.HostPreclaim, channel model.Channel, reason string) error {

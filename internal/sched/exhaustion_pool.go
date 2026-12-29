@@ -113,9 +113,18 @@ func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card 
 			quota.OwnsSuspectedExhaustionRecheck(r.Home, pool, modelName, a.ID, now)) {
 		return nil
 	}
-	pinned, err := adoptedPoolPin(ctx, db, a, ch, blocked)
-	if err != nil || pinned {
-		return err
+	if ch.HealthBlocksModel(a.Route.Model) {
+		// A probe cannot use a pin to bypass the pool. If health itself
+		// blocks resume, let the writer confirm and close the preparation.
+		state, err := loop.HealthProbeStateTx(ctx, db, ch, a.Route.Model, now)
+		if err != nil || !canClaimHealthProbe(state, a.ID) {
+			return err
+		}
+	} else {
+		pinned, err := adoptedPoolPin(ctx, db, a, ch, blocked)
+		if err != nil || pinned {
+			return err
+		}
 	}
 	return subscriptionRefusal(poolRefusal(ch.ID, a.Route.Model), card, "")
 }
@@ -299,10 +308,21 @@ func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.
 	return allowed, err
 }
 
+// A stale routing snapshot can lose a health claim independently of a pool
+// claim. Keep these refusals out of the subscription pool exclusion set.
+type healthExclusionsKey struct{}
+
+var errLaunchHealthBlocked = errors.New("channel health or probe ownership changed before host start")
+
+func canClaimHealthProbe(state model.ModelHealthRecoveryState, attemptID string) bool {
+	return attemptID != "" && (state.Status == model.HealthProbeEligible ||
+		state.Status == model.HealthProbing && state.ProbeAttempt == attemptID)
+}
+
 func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, func(), error) {
-	allowed := false
-	var release func()
-	cfg := loop.LoadConfig(r.Home)
+	var allowed, healthClaim, poolClaim bool
+	var pool quota.ExhaustionPool
+	var name string
 	err := db.WithWriteTx(ctx, func(tx context.Context) error {
 		ch, err := db.GetChannel(tx, a.Route.Channel)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -312,26 +332,37 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 		if err != nil {
 			return err
 		}
-		pool := quota.PoolForChannel(r.Home, ch)
-		name := route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
-		now := r.now()
-		claimed, held, err := quota.ClaimPoolProbe(r.Home, pool, name, a.ID, now)
-		if err != nil {
+		now := r.now().UTC()
+		var state model.ModelHealthRecoveryState
+		if ch.HealthBlocksModel(a.Route.Model) {
+			state, err = loop.HealthProbeStateTx(tx, db, ch, a.Route.Model, now)
+			if err != nil {
+				return err
+			}
+			if !canClaimHealthProbe(state, a.ID) {
+				if excluded, ok := ctx.Value(healthExclusionsKey{}).(map[model.Route]bool); ok {
+					excluded[routeIdentity(a.Route)] = true
+				}
+				return nil
+			}
+			healthClaim = true
+			// A health probe must not use an explicit pin to skip a pool hold.
+			pinned := false
+			a.RouteReason.PinSelected = &pinned
+		}
+		pool = quota.PoolForChannel(r.Home, ch)
+		name = route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
+		allowed, poolClaim, err = r.claimRecheckFiles(tx, db, a, ch, pool, name, now)
+		if err != nil || !allowed || !healthClaim {
 			return err
 		}
-		// A new cooldown between selection and admission yields neither a
-		// lease nor a competing owner. Only a channel pin may bypass it.
-		blocked := held || !claimed && quota.ActiveExhaustion(r.Home, pool, now).Blocks(pool, name)
-		if claimed || blocked {
-			loop.InvalidateSubscriptionTick(ctx)
-		}
-		if blocked {
-			allowed, err = adoptedPoolPin(tx, db, a, ch, true)
-			return err
-		}
-		releaseBoth := func() {
+		return claimHealthProbeTx(tx, db, a, state, now)
+	})
+	committed := err == nil && allowed
+	var release func()
+	if poolClaim || committed && healthClaim {
+		release = func() {
 			r.cleanupRecheck(ctx, db, a.ID, func(tx context.Context) error {
-				// A racing host may have taken over before deferred cleanup.
 				current, err := db.GetAttempt(tx, a.ID)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
@@ -339,45 +370,112 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 				if current.PID > 0 && current.EndedAt.IsZero() {
 					return nil
 				}
-				return errors.Join(quota.ReleasePoolProbe(r.Home, pool, a.ID), quota.ReleaseSuspectedExhaustionRecheck(r.Home, pool, name, a.ID))
+				if poolClaim {
+					if err := errors.Join(quota.ReleasePoolProbe(r.Home, pool, a.ID), quota.ReleaseSuspectedExhaustionRecheck(r.Home, pool, name, a.ID)); err != nil {
+						return err
+					}
+				}
+				if committed && healthClaim {
+					return loop.ReleaseHealthProbeTx(tx, db, a, r.now(), true)
+				}
+				return nil
 			})
 		}
-		if claimed {
-			release = releaseBoth
-		}
-		if len(quota.SuspectedExhaustions(r.Home, pool)) == 0 {
-			allowed = true
-			return nil
-		}
-		allowed, err = adoptedPoolPin(tx, db, a, ch, false)
-		if err != nil || allowed {
-			return err
-		}
-		native := false
-		if cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
-			channels, err := db.ListChannels(tx)
-			if err != nil {
-				return err
-			}
-			targets, err := usageTargets(r.Home, channels)
-			if err != nil {
-				return err
-			}
-			native = len(targets[pool.Provider]) == 1
-		}
-		allowed, err = quota.ClaimSuspectedExhaustion(r.Home, pool, name, a.ID, now, 2*time.Hour, !native)
-		if err == nil && allowed {
-			loop.InvalidateSubscriptionTick(ctx)
-			release = releaseBoth
-		}
-		return err
-	})
+	}
 	// File renames survive a rejected second claim or failed SQLite commit.
-	if (err != nil || !allowed) && release != nil {
+	if !committed && release != nil {
 		release()
 		release = nil
 	}
-	return allowed, release, err
+	return committed, release, err
+}
+
+func claimHealthProbeTx(tx context.Context, db *store.Store, a model.Attempt, state model.ModelHealthRecoveryState, now time.Time) error {
+	// Expiry preserves the holder for settlement, but no longer fences a
+	// challenger while the host has yet to record its PID.
+	if state.ProbeAttempt == a.ID && state.Status == model.HealthProbing {
+		return nil
+	}
+	return loop.AppendHealthRecoveryTx(tx, db, a.Route.Channel, now, model.ModelHealthRecoveryEvent{
+		Action: "probe_claimed", Model: a.Route.Model, AttemptID: a.ID,
+		ExpiresAt: now.Add(model.ModelDegradedProbeLeaseTTL), BackoffStep: state.BackoffStep,
+	})
+}
+
+// Preparation may outlast the lease. Only renew our own claim here, never
+// take over a different holder or a new degradation after a manual reset.
+func (r *Runner) confirmHealthProbe(ctx context.Context, db *store.Store, a model.Attempt, singleShot bool) (bool, error) {
+	var allowed bool
+	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		ch, err := db.GetChannel(tx, a.Route.Channel)
+		if err != nil {
+			return err
+		}
+		// Single-shot authorization requires the whole channel to be healthy,
+		// including siblings that may have degraded during preparation.
+		if singleShot {
+			allowed = ch.Health == model.HealthOK
+			return nil
+		}
+		if !ch.HealthBlocksModel(a.Route.Model) {
+			allowed = true
+			return nil
+		}
+		now := r.now().UTC()
+		state, err := loop.HealthProbeStateTx(tx, db, ch, a.Route.Model, now)
+		if err != nil || state.ProbeAttempt != a.ID {
+			return err
+		}
+		allowed = state.Status == model.HealthProbing || state.Status == model.HealthProbeEligible
+		if !allowed {
+			return nil
+		}
+		return claimHealthProbeTx(tx, db, a, state, now)
+	})
+	return allowed, err
+}
+
+func (r *Runner) claimRecheckFiles(tx context.Context, db *store.Store, a model.Attempt, ch model.Channel, pool quota.ExhaustionPool, name string, now time.Time) (allowed, claimed bool, err error) {
+	claimed, held, err := quota.ClaimPoolProbe(r.Home, pool, name, a.ID, now)
+	if err != nil {
+		return false, claimed, err
+	}
+	// A new cooldown between selection and admission yields neither a
+	// lease nor a competing owner. Only a channel pin may bypass it.
+	blocked := held || !claimed && quota.ActiveExhaustion(r.Home, pool, now).Blocks(pool, name)
+	if claimed || blocked {
+		loop.InvalidateSubscriptionTick(tx)
+	}
+	if blocked {
+		allowed, err = adoptedPoolPin(tx, db, a, ch, true)
+		return allowed, claimed, err
+	}
+	if len(quota.SuspectedExhaustions(r.Home, pool)) == 0 {
+		return true, claimed, nil
+	}
+	allowed, err = adoptedPoolPin(tx, db, a, ch, false)
+	if err != nil || allowed {
+		return allowed, claimed, err
+	}
+	cfg := loop.LoadConfig(r.Home)
+	native := false
+	if cfg.ScheduledJobs.UsageImport.Enabled && !cfg.ScheduledJobs.UsageImportInvalid && pool.Mapping != "" && cfg.ScheduledJobs.NativeUsageEnabled(pool.Provider) {
+		channels, err := db.ListChannels(tx)
+		if err != nil {
+			return allowed, claimed, err
+		}
+		targets, err := usageTargets(r.Home, channels)
+		if err != nil {
+			return allowed, claimed, err
+		}
+		native = len(targets[pool.Provider]) == 1
+	}
+	allowed, err = quota.ClaimSuspectedExhaustion(r.Home, pool, name, a.ID, now, 2*time.Hour, !native)
+	if err == nil && allowed {
+		loop.InvalidateSubscriptionTick(tx)
+		claimed = true
+	}
+	return allowed, claimed, err
 }
 
 func (r *Runner) cleanupRecheck(ctx context.Context, db *store.Store, id string, release func(context.Context) error) {
@@ -394,7 +492,19 @@ func (r *Runner) releaseAttemptRechecks(ctx context.Context, db *store.Store, id
 	if id == "" || r.Home == "" {
 		return
 	}
-	r.cleanupRecheck(ctx, db, id, func(context.Context) error { return quota.ReleasePoolProbeAll(r.Home, id) })
+	r.cleanupRecheck(ctx, db, id, func(tx context.Context) error {
+		if err := quota.ReleasePoolProbeAll(r.Home, id); err != nil {
+			return err
+		}
+		a, err := db.GetAttempt(tx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil || a.PID > 0 && a.EndedAt.IsZero() {
+			return err
+		}
+		return loop.ReleaseHealthProbeTx(tx, db, a, r.now(), false)
+	})
 }
 
 func (r *Runner) observePoolProbeResult(ctx context.Context, db *store.Store, a model.Attempt) error {

@@ -128,6 +128,11 @@ func TestSingleShotRejectsExplicitQuestionRetry(t *testing.T) {
 
 func prepareDispositionShot(t *testing.T, f *fx) (model.Card, model.Attempt) {
 	t.Helper()
+	return prepareDispositionShotAt(t, f, "", "")
+}
+
+func prepareDispositionShotAt(t *testing.T, f *fx, worktree, base string) (model.Card, model.Attempt) {
+	t.Helper()
 	ctx := context.Background()
 	route := model.Route{Channel: "cursor", Model: "spike-fixture-model"}
 	ch := model.Channel{
@@ -146,7 +151,7 @@ func prepareDispositionShot(t *testing.T, f *fx) (model.Card, model.Attempt) {
 		t.Fatal(err)
 	}
 	expected := f.mustCard(card.ID)
-	a := model.Attempt{ID: "shot-a", Card: card.ID, Route: route}
+	a := model.Attempt{ID: "shot-a", Card: card.ID, Route: route, Worktree: worktree, BaseCommit: base}
 	if ok, err := f.db.ReserveSingleShot(ctx, expected, a.ID, time.Now().UTC()); !ok || err != nil {
 		t.Fatalf("reserve %t %v", ok, err)
 	}

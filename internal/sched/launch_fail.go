@@ -76,7 +76,17 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	}
 	if shot.Enabled() {
 		reason := "single-shot " + step + " failed: " + clipSummary(cause.Error())
-		return "", db.StopSingleShot(ctx, card.ID, shot.AttemptID, reason, r.now())
+		return "", db.WithWriteTx(ctx, func(tx context.Context) error {
+			if err := db.StopSingleShot(tx, card.ID, shot.AttemptID, reason, r.now()); err != nil || attempt == nil {
+				return err
+			}
+			current, err := db.GetAttempt(tx, attempt.ID)
+			if err != nil || current.EndedAt.IsZero() {
+				return err
+			}
+			current.Outcome = model.OutcomeLaunchFailed
+			return loop.ReleaseHealthProbeTx(tx, db, current, r.now(), false)
+		})
 	}
 	if card.StrictDeps {
 		return r.failStrictLaunch(ctx, db, card, attempt, step, cause, rt, scratch)
@@ -130,6 +140,9 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 		}
 		if attempt != nil {
 			if err := db.UpdateAttempt(tx, &failure); err != nil {
+				return err
+			}
+			if err := loop.ReleaseHealthProbeTx(tx, db, failure, r.now(), false); err != nil {
 				return err
 			}
 			if err := markLaunchDisposed(tx, db, r.now(), &failure); err != nil {
@@ -427,6 +440,9 @@ func (r *Runner) failStrictLaunch(ctx context.Context, db *store.Store, card *mo
 			current.Outcome, current.ErrorClass, current.ErrorExcerpt = model.OutcomeLaunchFailed, model.ErrorLaunchFailed, summary
 			current.EndedAt, current.Exit = r.now().UTC(), &exit
 			if err := db.UpdateAttempt(ctx, &current); err != nil {
+				return err
+			}
+			if err := loop.ReleaseHealthProbeTx(ctx, db, current, r.now(), false); err != nil {
 				return err
 			}
 			if err := markLaunchDisposed(ctx, db, r.now(), &current); err != nil {

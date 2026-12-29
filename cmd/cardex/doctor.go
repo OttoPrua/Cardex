@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/homeguard"
+	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/positioning"
 	"github.com/OttoPrua/Cardex/internal/proc"
@@ -267,13 +268,29 @@ func lookupFinding(name, suggestion string) []finding {
 }
 
 func channelFindings(db *store.Store, home string, runProbes bool) []finding {
+	items, _ := inspectChannelFindings(db, home, runProbes)
+	return items
+}
+
+func writeHealthRecovery(w io.Writer, view model.ChannelHealthRecoveryView) {
+	for _, state := range view {
+		next := "-"
+		if !state.NextProbeAt.IsZero() {
+			next = state.NextProbeAt.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(w, "channel=%s model=%s status=%s remaining=%s next_probe_at=%s probe_attempt=%s\n",
+			state.Channel, state.Model, state.Status, state.Remaining.Round(time.Second), next, state.ProbeAttempt)
+	}
+}
+
+func inspectChannelFindings(db *store.Store, home string, runProbes bool) ([]finding, model.ChannelHealthRecoveryView) {
 	var out []finding
 	if db == nil {
 		out = append(out, finding{"channel config cannot be read", "pass a home with an initialized database"})
 		for _, tier := range model.AllTiers() {
 			out = append(out, tierFinding(tier))
 		}
-		return out
+		return out, nil
 	}
 	ctx := context.Background()
 	channels, err := db.ListChannels(ctx)
@@ -299,7 +316,18 @@ func channelFindings(db *store.Store, home string, runProbes bool) []finding {
 			out = append(out, tierFinding(tier))
 		}
 	}
+	recovery, err := loop.LoadHealthRecovery(ctx, db, channels, time.Now().UTC())
+	if err != nil {
+		out = append(out, finding{"model health history cannot be read: " + err.Error(), "check the channel events in cardex.db"})
+	}
 	for _, ch := range channels {
+		if ch.Health == model.HealthDegraded {
+			for _, name := range ch.Models {
+				if !ch.HealthBlocksModel(name) {
+					recovery = append(recovery, model.ModelHealthRecoveryState{Channel: ch.ID, Model: name, Status: "healthy"})
+				}
+			}
+		}
 		// cliFindings already explains ordinary channel-wide auth failures.
 		if h := healthDiagnostic(ch); h.RecoveryCommand != "" &&
 			(ch.Health == model.HealthDegraded || ch.CompatibleRuntimeHeld() || len(h.ScopedModels) != 0) {
@@ -323,7 +351,7 @@ func channelFindings(db *store.Store, home string, runProbes bool) []finding {
 			}
 		}
 	}
-	return out
+	return out, recovery
 }
 
 func tierFinding(tier model.Tier) finding {

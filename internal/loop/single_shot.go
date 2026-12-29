@@ -15,7 +15,9 @@ import (
 // A passed result needs both matching durable executor evidence and a witness
 // from the acceptance process this caller actually ran. Catch-up can close
 // failures, but cannot reconstruct successful acceptance from an outcome row.
-func disposeSingleShot(ctx context.Context, db *store.Store, card model.Card, attemptID string, res harvest.Result) (model.Card, error) {
+// Only a newly consumed attempt can settle a probe, using its persisted outcome.
+func disposeSingleShot(ctx context.Context, db *store.Store, card model.Card, attemptID string, res harvest.Result) (model.Card, *model.Attempt, error) {
+	var consumed *model.Attempt
 	err := db.WithWriteTx(ctx, func(tx context.Context) error {
 		fresh, err := db.GetCard(tx, card.ID)
 		if err != nil {
@@ -121,7 +123,11 @@ func disposeSingleShot(ctx context.Context, db *store.Store, card model.Card, at
 		if err := db.AppendEvent(tx, &model.Event{Entity: "attempt:" + a.ID, Type: "single_shot_disposed", Data: data}); err != nil {
 			return err
 		}
-		return markDevDisposed(tx, db, a, outcome)
+		if err := markDevDisposed(tx, db, a, outcome); err != nil {
+			return err
+		}
+		consumed = &a
+		return nil
 	})
-	return card, err
+	return card, consumed, err
 }

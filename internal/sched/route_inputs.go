@@ -22,7 +22,42 @@ func BuildRouteRequest(view RouteInputs, card model.Card, now time.Time) route.R
 	return loop.BuildRouteRequest(view, card, now)
 }
 
-func (r *Runner) prepareRouteInputs(ctx context.Context, db *store.Store, channels []model.Channel) {
+type healthEligibilityKey struct{}
+
+func healthEligibility(ctx context.Context) map[model.Route]bool {
+	eligible, _ := ctx.Value(healthEligibilityKey{}).(map[model.Route]bool)
+	return eligible
+}
+
+func withHealthEligibility(ctx context.Context, db *store.Store, channels []model.Channel, now time.Time) (context.Context, error) {
+	if db == nil || healthEligibility(ctx) != nil {
+		return ctx, nil
+	}
+	view, err := loop.LoadHealthRecovery(ctx, db, channels, now)
+	if err != nil {
+		return ctx, err
+	}
+	eligible := model.HealthProbeEligibleSet(view)
+	// A known false entry is a temporary refusal. Manual and unscoped
+	// holds stay absent so they keep the existing operator handoff.
+	for _, state := range view {
+		if state.Status == model.HealthCooldown || state.Status == model.HealthProbing {
+			eligible[model.Route{Channel: state.Channel, Model: state.Model}] = false
+		}
+	}
+	return context.WithValue(ctx, healthEligibilityKey{}, eligible), nil
+}
+
+func (r *Runner) prepareRouteInputs(ctx context.Context, db *store.Store, channels []model.Channel) (context.Context, error) {
+	ctx, err := withHealthEligibility(ctx, db, channels, r.now())
+	if err != nil {
+		return ctx, err
+	}
+	r.prepareSubscriptionInputs(ctx, db, channels)
+	return ctx, nil
+}
+
+func (r *Runner) prepareSubscriptionInputs(ctx context.Context, db *store.Store, channels []model.Channel) {
 	now := r.now()
 	p := loop.LoadSubscriptionPolicy(ctx, channels, now)
 	if p == nil {

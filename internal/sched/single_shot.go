@@ -51,6 +51,11 @@ func (r *Runner) singleShotRoute(ctx context.Context, db *store.Store, ss model.
 		ch.EngineProfile != "" || !slices.Contains(ch.Models, ss.Route.Model) {
 		return stop("single-shot approved route or policy is unavailable; create a new explicit authorization after investigating")
 	}
+	// ReserveSingleShot requires the entire approved channel to be healthy.
+	// A one-shot authorization cannot be spent on a recovery probe.
+	if ch.Health != model.HealthOK {
+		return stop("single-shot approved channel requires health ok; check channel health before authorizing a new spike")
+	}
 	bad, _, err := channelUnusable(ctx, ch.ID, ss.Route.Model, channels, quotas, r.now())
 	if err != nil {
 		return model.Route{}, model.RouteReason{}, true, err

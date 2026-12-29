@@ -118,7 +118,7 @@ func savedReviewNeedsSelection(req route.Request, saved model.Route) bool {
 		return false
 	}
 	channel, name := route.EffectivePin(req)
-	return channel == "" && name == "" && !loop.ReviewFloorMet(req.Channels, req.Positioning,
+	return channel == "" && name == "" && !loop.ReviewRouteFloorMet(req,
 		saved.Channel, saved.Model, effectiveRequestTier(req.Card, req.Classified))
 }
 
@@ -133,6 +133,9 @@ func savedRouteTarget(req route.Request, ch model.Channel, saved model.Route) (m
 		if rt.Model == "" {
 			return model.Route{}, false
 		}
+	}
+	if ch.HealthBlocksRoute(rt.Model, req.HealthProbeEligible) {
+		return model.Route{}, false
 	}
 	if req.SubscriptionPolicy.ManualOnly(route.SubscriptionModelName(rt.Model, rt.Channel)) &&
 		!(req.Card.ManualModel != "" && req.Card.Model == rt.Model) {
@@ -212,7 +215,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		// current eligible routes, but also never change an explicit API pin.
 		return r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 	}
-	if !found || ch.HealthBlocksModel(saved.Model) {
+	if !found || ch.HealthBlocksRoute(saved.Model, req.HealthProbeEligible) {
 		why := pinReasonMissing
 		health := ""
 		if found {
@@ -244,7 +247,7 @@ func (r *Runner) reuseSavedRoute(ctx context.Context, db *store.Store, card mode
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, route.ErrPinnedUnavailable
 	}
 	manualModelPin := card.ManualModel != "" && card.Model == rt.Model && !card.StrictComparison()
-	if !manualModelPin {
+	if !manualModelPin || req.HealthProbeEligible[routeIdentity(rt)] {
 		if why := route.CandidateQuotaRefusal(ctx, req, ch, rt.Model); why != "" {
 			chosen, reason, rel, settled, err := r.chooseLaunchRoute(ctx, db, card, obj, channels, pos, inUse, quotas, classified)
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: rt.Channel, Model: rt.Model, Reason: why})
@@ -467,7 +470,7 @@ func (r *Runner) writeRouteDropped(ctx context.Context, db *store.Store, cardID 
 func retryNeedsSelection(ctx context.Context, req route.Request, rt model.Route) bool {
 	// Leave missing and unhealthy carriers to the ordinary drop/release
 	// path, even when they would also fail the review floor.
-	if ch, ok := channelByID(req.Channels, rt.Channel); !ok || ch.HealthBlocksModel(rt.Model) {
+	if ch, ok := channelByID(req.Channels, rt.Channel); !ok || ch.HealthBlocksRoute(rt.Model, req.HealthProbeEligible) {
 		return false
 	}
 	if req.Card.Kind == model.KindReview {
@@ -658,7 +661,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 				if probe.Model != "" && probe.Model != name {
 					continue
 				}
-				if ch.HealthBlocksModel(name) {
+				if ch.HealthBlocksRoute(name, req.HealthProbeEligible) {
 					healthy := ch
 					healthy.Health = model.HealthOK
 					healthy.LastError = ""
@@ -671,7 +674,7 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 					}
 					continue
 				}
-				if loop.ReviewFloorMet([]model.Channel{ch}, pos, ch.ID, name, probe.Tier) {
+				if loop.ReviewRouteFloorMet(req, ch.ID, name, probe.Tier) {
 					eligible = append(eligible, name)
 				}
 			}
@@ -799,6 +802,10 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 	}
 	allFiltered := append(append([]model.FilteredCandidate(nil), preFiltered...), filtered...)
+	if waitingForHealth(req.HealthProbeEligible, allFiltered) {
+		reason.Filtered = allFiltered
+		return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, probe, classified)
+	}
 	reasonText := "no available channel/model meets the retained tier and pins"
 	if detail := formatHeldReviewFiltered(channels, allFiltered); detail != "" {
 		reasonText += "; filtered: " + detail
@@ -860,7 +867,7 @@ func selectHeldReviewRoute(ctx context.Context, req route.Request) (model.Route,
 		profileApplied := reason.Profile != nil && reason.Profile.Applied
 		if (card.Channel != "" && rt.Channel != card.Channel) || (card.Model != "" && rt.Model != card.Model) ||
 			!profileApplied && (reason.SelectedTier(rt).Rank() < card.Tier.Rank() ||
-				!loop.ReviewFloorMet(req.Channels, req.Positioning, rt.Channel, rt.Model, card.Tier)) {
+				!loop.ReviewRouteFloorMet(req, rt.Channel, rt.Model, card.Tier)) {
 			err = route.ErrNoCandidate
 		}
 	}
@@ -974,8 +981,7 @@ func (r *Runner) chooseRouteWithModelPinRecheck(ctx context.Context, req *route.
 
 // chooseLaunchRoute selects the attempt route.
 // Backlog fill keeps today's route errors so a single-channel probe can move on.
-// Any other card whose stored pin cannot be launched is routed without that pin,
-// or marked needs_input with one question when no candidate remains.
+// Other cards try a fallback before waiting for a probe or asking for input.
 func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
 	req, err := r.retryRequest(ctx, db, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
 	if err != nil {
@@ -985,6 +991,7 @@ func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card mo
 }
 
 func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, req route.Request) (model.Route, model.RouteReason, pinRelease, bool, error) {
+	ctx = context.WithValue(ctx, healthEligibilityKey{}, req.HealthProbeEligible)
 	channels, pos, inUse, quotas, classified := req.Channels, req.Positioning, req.InUse, req.Quota, req.Classified
 	if r != nil && !r.balanceOccReady && db != nil {
 		if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
@@ -1223,7 +1230,7 @@ func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card 
 			next = filtered
 		} else {
 			if !rel.released {
-				rel = pinnedRefusal(probe, probeObj, channels, req.RequestedSpeed, req.SpeedSupported)
+				rel = pinnedRefusal(ctx, probe, probeObj, channels, req.RequestedSpeed, req.SpeedSupported)
 			}
 			probe.Channel, probe.Model = "", ""
 			probeObj.Channel, probeObj.Model = "", ""
@@ -1268,10 +1275,38 @@ func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card 
 			return model.Route{}, model.RouteReason{}, pinRelease{}, false, err2
 		}
 	}
+	if excluded, _ := ctx.Value(healthExclusionsKey{}).(map[model.Route]bool); len(excluded) != 0 {
+		return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
+	}
+	if rel.reason == route.ReasonHealth {
+		// The fallback may omit the original pin (e.g. outside its tier).
+		// Keep the stored pin dispatchable while its own probe is pending.
+		for _, ch := range channels {
+			for _, name := range ch.Models {
+				rt := model.Route{Channel: ch.ID, Model: name}
+				if due, known := req.HealthProbeEligible[rt]; known && !due && routeMatchesPin(rt, rel.channel, rel.model) {
+					f := model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: route.ReasonHealth}
+					if !slices.Contains(reason.Filtered, f) {
+						reason.Filtered = append(reason.Filtered, f)
+					}
+					return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
+				}
+			}
+		}
+	}
 	if err := r.settleNoChannel(ctx, db, card, obj, rel.reason); err != nil {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
 	return model.Route{}, model.RouteReason{}, pinRelease{}, true, nil
+}
+
+func waitingForHealth(eligible map[model.Route]bool, filtered []model.FilteredCandidate) bool {
+	for _, f := range filtered {
+		if due, known := eligible[model.Route{Channel: f.Channel, Model: f.Model}]; f.Reason == route.ReasonHealth && known && !due {
+			return true
+		}
+	}
+	return false
 }
 
 // automaticCandidateTier resolves a retained route without letting its stored
@@ -1353,7 +1388,7 @@ func filterChannelBalanceModels(req route.Request, ch model.Channel, internal bo
 	manual := hasManualCardPin(req.Card)
 	checkPool := internal || req.CheckPinnedPool || req.Card.Kind == model.KindSpike
 	for _, name := range ch.Models {
-		if ch.HealthBlocksModel(name) {
+		if ch.HealthBlocksRoute(name, req.HealthProbeEligible) {
 			continue
 		}
 		if req.SubscriptionPolicy.ManualOnly(route.SubscriptionModelName(name, ch.ID)) {
@@ -1406,6 +1441,11 @@ func profileSelectsRetry(req route.Request) bool {
 }
 
 func (r *Runner) launchPolicy(ctx context.Context, db *store.Store, req route.Request) (route.Request, error) {
+	ctx, err := withHealthEligibility(ctx, db, req.Channels, req.Now)
+	if err != nil {
+		return req, err
+	}
+	req.HealthProbeEligible = healthEligibility(ctx)
 	req = reviewRequest(ctx, req)
 	if r == nil || r.Home == "" {
 		return loop.BindSpeed(req, nil), nil
@@ -1598,7 +1638,7 @@ func speedQuotaWaitFilters(ctx context.Context, name string, channels []model.Ch
 	}
 	var out []model.FilteredCandidate
 	for _, ch := range channels {
-		if !channelOffers(ch, name) || ch.HealthBlocksModel(name) || ch.CompatibleRuntimeHeld() || channelLacksSpeed(ch, speed, supported) {
+		if !channelOffers(ch, name) || ch.HealthBlocksRoute(name, healthEligibility(ctx)) || ch.CompatibleRuntimeHeld() || channelLacksSpeed(ch, speed, supported) {
 			continue
 		}
 		blocked, err := quotaBlocked(ctx, quotas, ch.ID, now)
@@ -1619,7 +1659,7 @@ func speedCapableQuotaWait(ctx context.Context, name string, channels []model.Ch
 		return false, nil
 	}
 	for _, ch := range channels {
-		if !channelOffers(ch, name) || ch.HealthBlocksModel(name) || ch.CompatibleRuntimeHeld() || channelLacksSpeed(ch, speed, supported) {
+		if !channelOffers(ch, name) || ch.HealthBlocksRoute(name, healthEligibility(ctx)) || ch.CompatibleRuntimeHeld() || channelLacksSpeed(ch, speed, supported) {
 			continue
 		}
 		blocked, err := quotaBlocked(ctx, quotas, ch.ID, now)
@@ -1657,7 +1697,7 @@ func channelUnusable(ctx context.Context, id, modelName string, channels []model
 	if found.CompatibleRuntimeHeld() {
 		return true, route.ReasonCompatibleRuntime, nil
 	}
-	if found.HealthBlocksModel(modelName) {
+	if found.HealthBlocksRoute(modelName, healthEligibility(ctx)) {
 		return true, route.ReasonHealth, nil
 	}
 	blocked, err := quotaBlocked(ctx, quotas, id, now)
@@ -1685,7 +1725,7 @@ func modelPinUnusable(ctx context.Context, name string, channels []model.Channel
 			continue
 		}
 		saw = true
-		if ch.HealthBlocksModel(name) || ch.CompatibleRuntimeHeld() {
+		if ch.HealthBlocksRoute(name, healthEligibility(ctx)) || ch.CompatibleRuntimeHeld() {
 			continue
 		}
 		held, err := quotaBlocked(ctx, quotas, ch.ID, now)
@@ -1727,7 +1767,7 @@ func quotaBlocked(ctx context.Context, quotas route.Quotas, channelID string, no
 	return est.Blocked && !est.Reset.IsZero() && now.Before(est.Reset), nil
 }
 
-func pinnedRefusal(card model.Card, obj model.Objective, channels []model.Channel, speed string, supported func(model.Channel, string) bool) pinRelease {
+func pinnedRefusal(ctx context.Context, card model.Card, obj model.Objective, channels []model.Channel, speed string, supported func(model.Channel, string) bool) pinRelease {
 	channelID, modelName := card.Channel, card.Model
 	if channelID == "" && modelName == "" {
 		channelID, modelName = obj.Channel, obj.Model
@@ -1740,24 +1780,24 @@ func pinnedRefusal(card model.Card, obj model.Objective, channels []model.Channe
 				continue
 			}
 			reason = route.ReasonHealth
-			if !ch.HealthBlocksModel(modelName) && !ch.CompatibleRuntimeHeld() && channelLacksSpeed(ch, speed, supported) {
+			if !ch.HealthBlocksRoute(modelName, healthEligibility(ctx)) && !ch.CompatibleRuntimeHeld() && channelLacksSpeed(ch, speed, supported) {
 				reason = route.ReasonSpeedUnsupported
 			}
 			break
 		}
-	} else if modelOnlyLacksSpeed(channels, modelName, speed, supported) {
+	} else if modelOnlyLacksSpeed(ctx, channels, modelName, speed, supported) {
 		reason = route.ReasonSpeedUnsupported
 	}
 	return pinRelease{released: true, reason: reason, channel: channelID, model: modelName}
 }
 
-func modelOnlyLacksSpeed(channels []model.Channel, modelName, speed string, supported func(model.Channel, string) bool) bool {
+func modelOnlyLacksSpeed(ctx context.Context, channels []model.Channel, modelName, speed string, supported func(model.Channel, string) bool) bool {
 	if modelName == "" || strings.TrimSpace(speed) == "" {
 		return false
 	}
 	saw := false
 	for _, ch := range channels {
-		if !channelOffers(ch, modelName) || ch.HealthBlocksModel(modelName) || ch.CompatibleRuntimeHeld() {
+		if !channelOffers(ch, modelName) || ch.HealthBlocksRoute(modelName, healthEligibility(ctx)) || ch.CompatibleRuntimeHeld() {
 			continue
 		}
 		if !channelLacksSpeed(ch, speed, supported) {

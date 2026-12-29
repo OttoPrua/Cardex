@@ -18,6 +18,7 @@ import (
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/proc"
+	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
@@ -578,10 +579,12 @@ func reviewHoldUnmetReason(tier model.Tier, channel, modelName string) string {
 // ReviewFloorMet reports whether channel and model can take a review at floor.
 // An empty channel and an empty model means there is no pin to miss.
 func ReviewFloorMet(channels []model.Channel, rows []model.Positioning, channel, modelName string, floor model.Tier) bool {
-	return reviewConstraintMet(channels, rows, channel, modelName, floor)
+	return ReviewRouteFloorMet(route.Request{Channels: channels, Positioning: rows}, channel, modelName, floor)
 }
 
-func reviewConstraintMet(channels []model.Channel, rows []model.Positioning, channel, modelName string, floor model.Tier) bool {
+// ReviewRouteFloorMet checks a held reviewer against the same eligibility as selection.
+func ReviewRouteFloorMet(req route.Request, channel, modelName string, floor model.Tier) bool {
+	channels, rows := req.Channels, req.Positioning
 	if strings.TrimSpace(channel) == "" && strings.TrimSpace(modelName) == "" {
 		return true
 	}
@@ -592,13 +595,7 @@ func reviewConstraintMet(channels []model.Channel, rows []model.Positioning, cha
 		if channel != "" && ch.ID != channel {
 			continue
 		}
-		if modelName != "" && ch.HealthBlocksModel(modelName) {
-			if channel != "" {
-				return false
-			}
-			continue
-		}
-		if modelName == "" && ch.HealthBlocksModel("") {
+		if ch.HealthBlocksRoute(modelName, req.HealthProbeEligible) {
 			if channel != "" {
 				return false
 			}
@@ -612,7 +609,7 @@ func reviewConstraintMet(channels []model.Channel, rows []model.Positioning, cha
 			names = []string{modelName}
 		}
 		for _, name := range names {
-			if ch.HealthBlocksModel(name) {
+			if ch.HealthBlocksRoute(name, req.HealthProbeEligible) {
 				continue
 			}
 			if modelMeetsFloor(rows, ch, name, floor) {

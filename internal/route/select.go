@@ -36,6 +36,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		return model.Route{}, reason, ErrCompatibleRuntimeHeld
 	}
 	if channelID, modelName := EffectivePin(req); channelID != "" || modelName != "" {
+		req.Now = now
 		profile := req.Profile.Record(req.Card.Kind, now)
 		if profile != nil && profile.FallbackReason == "" {
 			profile.FallbackReason = "explicit_pin"
@@ -52,18 +53,16 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		reason.Profile = profile
 		strictReview := req.Card.Kind == model.KindReview && req.ReviewRouting.Mode == RequireDifferent
 		choosePinnedModel := modelName == "" && (strictReview || needsExec(req.Card))
-		if req.CheckPinnedPool && !choosePinnedModel {
+		// A channel-only pin can skip a quota-refused probe. Check its pool
+		// against the actual selection below, without picking a model twice.
+		if req.CheckPinnedPool && modelName != "" {
 			channels := make([]model.Channel, 0, len(req.Channels))
 			for _, ch := range req.Channels {
-				if (channelID != "" && ch.ID != channelID) || (modelName != "" && channelID == "" && !offers(ch, modelName)) {
+				if (channelID != "" && ch.ID != channelID) || (channelID == "" && !offers(ch, modelName)) {
 					continue
 				}
-				name := modelName
-				if name == "" {
-					name = firstAutomaticModel(ch, req)
-				}
-				if req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
-					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: ReasonExhaustionPool})
+				if req.SubscriptionPolicy.PoolBlocked(ch.ID, modelName) {
+					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: modelName, Reason: ReasonExhaustionPool})
 					continue
 				}
 				channels = append(channels, ch)
@@ -93,7 +92,9 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		if choosePinnedModel {
 			var ok bool
-			chosen, ok = chooseChannelModel(req, ch, chosen, &reason)
+			chosen, ok = chooseChannelModel(req, ch, chosen, &reason, func(name string) bool {
+				return quotaAdmissionRefusal(ctx, req, ch, name, now) != ""
+			})
 			if !ok {
 				for _, candidate := range reason.Filtered {
 					if candidate.Reason == ReasonExhaustionPool || candidate.Reason == ReasonSubscriptionRedline {
@@ -105,6 +106,9 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 				}
 				return model.Route{}, reason, ErrPinnedUnavailable
 			}
+		} else if modelName == "" && req.CheckPinnedPool && req.SubscriptionPolicy.PoolBlocked(ch.ID, chosen) {
+			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonExhaustionPool})
+			return model.Route{}, reason, ErrNoCandidate
 		} else if !PinnedRequirementsMet(req, chosen) {
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonCapability})
 			return model.Route{}, reason, ErrPinnedUnavailable
@@ -116,7 +120,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		est, known := fetchEst(ctx, req.Quota, ch.ID)
 		if !manualCardPin(req) {
-			if channelID == "" && modelName != "" {
+			if channelID == "" && modelName != "" || req.healthProbeEligible(ch.ID, chosen) {
 				if req.SubscriptionPolicy.PoolBlocked(ch.ID, chosen) {
 					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonExhaustionPool})
 					reason.Filtered = appendSkippedSpeed(reason.Filtered, req, req.Channels, channelID, modelName, ch.ID)
@@ -229,7 +233,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 
 func hasIndependentBatchReviewer(req Request, tier model.Tier, now time.Time) bool {
 	independent := func(c cand) bool {
-		return c.authorConflict == "" && !c.ch.HealthBlocksModel(c.modelName)
+		return c.authorConflict == "" && !req.healthBlocked(c.ch, c.modelName)
 	}
 	configured, _ := collect(req, tier)
 	if slices.ContainsFunc(configured, independent) {
@@ -398,7 +402,7 @@ func profileCandidateTier(rows []model.Positioning, ch model.Channel, name strin
 	return requested
 }
 
-func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason) (string, bool) {
+func chooseChannelModel(req Request, ch model.Channel, first string, reason *model.RouteReason, quotaRefused func(string) bool) (string, bool) {
 	spike := req.Card.Kind == model.KindSpike
 	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
 	if reason != nil && spike && req.CheckPinnedPool {
@@ -408,8 +412,9 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 	if len(names) == 0 {
 		names = []string{first}
 	}
+	var fallback string
 	for _, name := range names {
-		if ch.HealthBlocksModel(name) {
+		if req.healthBlocked(ch, name) {
 			continue
 		}
 		if manualOnlyBlocked(req, routeSurface(name, ch.ID)) {
@@ -428,12 +433,20 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 		if rejection == "" && !PinnedRequirementsMet(req, name) {
 			rejection = ReasonCapability
 		}
-		if rejection == "" && spike {
+		probe := req.healthProbeEligible(ch.ID, name)
+		if rejection == "" && (spike || probe) {
 			switch {
 			case req.SubscriptionPolicy.PoolBlocked(ch.ID, name):
 				rejection = ReasonExhaustionPool
-			case req.CheckPinnedPool && sub.evaluateRules(ch, name) == RuleExclude:
+			case (req.CheckPinnedPool || probe) && sub.evaluateRules(ch, name) == RuleExclude:
 				rejection = ReasonSubscriptionRedline
+			case probe && quotaRefused != nil && quotaRefused(name):
+				// Keep the first otherwise suitable probe for Select to report
+				// its quota refusal if no sibling can run.
+				if fallback == "" {
+					fallback = name
+				}
+				continue
 			}
 		}
 		if rejection == "" {
@@ -443,7 +456,7 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 			reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: rejection})
 		}
 	}
-	return "", false
+	return fallback, fallback != ""
 }
 
 type ranked struct {
@@ -618,6 +631,11 @@ func selectManualCardPin(ctx context.Context, req Request, channelID, modelName 
 		reason.Filtered = []model.FilteredCandidate{filtered}
 		return model.Route{}, reason, ErrPinnedUnavailable
 	}
+	if why := manualProbeRefusal(ctx, req, ch, chosen); why != "" {
+		reason := emptyReason()
+		reason.Filtered = []model.FilteredCandidate{{Channel: ch.ID, Model: chosen, Reason: why}}
+		return model.Route{}, reason, ErrNoCandidate
+	}
 	est, _ := fetchEst(ctx, req.Quota, ch.ID)
 	pinned := true
 	return model.Route{Channel: ch.ID, Model: chosen}, model.RouteReason{
@@ -628,6 +646,17 @@ func selectManualCardPin(ctx context.Context, req Request, channelID, modelName 
 		Filtered: appendSkippedSpeed(nil, req, req.Channels, channelID, modelName, ch.ID),
 		Scores:   []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
 	}, nil
+}
+
+// Manual pins bypass normal admission only for non-probe routes.
+func manualProbeRefusal(ctx context.Context, req Request, ch model.Channel, name string) string {
+	if !req.healthProbeEligible(ch.ID, name) {
+		return ""
+	}
+	if req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+		return ReasonExhaustionPool
+	}
+	return CandidateQuotaRefusal(ctx, req, ch, name)
 }
 
 func appendSkippedSpeed(filtered []model.FilteredCandidate, req Request, channels []model.Channel, channelID, modelName, chosenChannel string) []model.FilteredCandidate {
@@ -664,12 +693,12 @@ func objectivePinConflicts(req Request, channelID, modelName string) bool {
 	ch, chosen, found := findPinTarget(req, req.Channels, channelID, modelName)
 	if found && channelID != "" && modelName == "" && req.Card.Kind == model.KindSpike {
 		req.SubscriptionPolicy = nil
-		_, ok := chooseChannelModel(req, ch, chosen, nil)
+		_, ok := chooseChannelModel(req, ch, chosen, nil, nil)
 		return !ok
 	}
 	// A model-only pin with no healthy provider stays on the pin path.
 	// matchPinned returns ErrPinnedUnavailable instead of the candidate pool.
-	if channelID == "" && found && ch.HealthBlocksModel(modelName) {
+	if channelID == "" && found && req.healthBlocked(ch, modelName) {
 		return false
 	}
 	modelToUse := modelName
@@ -724,7 +753,7 @@ func findPinTarget(req Request, channels []model.Channel, channelID, modelName s
 			}
 			chosen := modelName
 			if chosen == "" {
-				chosen = firstAutomaticModel(ch, req)
+				chosen = firstAutomaticModel(ch, req, nil)
 			}
 			return ch, chosen, true
 		}
@@ -736,7 +765,7 @@ func findPinTarget(req Request, channels []model.Channel, channelID, modelName s
 		if modelName == "" || !offers(ch, modelName) {
 			continue
 		}
-		if !ch.HealthBlocksModel(modelName) && !ch.CompatibleRuntimeHeld() {
+		if !req.healthBlocked(ch, modelName) && !ch.CompatibleRuntimeHeld() {
 			return ch, modelName, true
 		}
 		if !found {
@@ -775,7 +804,7 @@ func ExplicitCompatibleHold(req Request) []model.FilteredCandidate {
 		}
 		name := modelName
 		if name == "" {
-			name = firstAutomaticModel(ch, req)
+			name = firstAutomaticModel(ch, req, nil)
 			if name == "" && len(ch.Models) != 0 {
 				name = ch.Models[0]
 			}
@@ -786,17 +815,23 @@ func ExplicitCompatibleHold(req Request) []model.FilteredCandidate {
 }
 
 func matchPinned(ctx context.Context, req Request, channels []model.Channel, channelID, modelName string) (model.Channel, string, error) {
+	manual := manualCardPin(req)
 	if channelID != "" {
 		for _, ch := range channels {
 			if ch.ID != channelID {
 				continue
 			}
-			if ch.HealthBlocksModel(modelName) || ch.CompatibleRuntimeHeld() {
+			if req.healthBlocked(ch, modelName) || ch.CompatibleRuntimeHeld() {
 				return model.Channel{}, "", ErrPinnedUnavailable
 			}
 			chosen := modelName
 			if chosen == "" {
-				chosen = firstAutomaticModel(ch, req)
+				chosen = firstAutomaticModel(ch, req, func(name string) bool {
+					if manual {
+						return CandidateQuotaRefusal(ctx, req, ch, name) != ""
+					}
+					return quotaAdmissionRefusal(ctx, req, ch, name, req.Now) != ""
+				})
 				if chosen == "" && req.SubscriptionPolicy != nil && len(req.SubscriptionPolicy.ManualOnlyModels) > 0 {
 					return model.Channel{}, "", ErrPinnedUnavailable
 				}
@@ -804,10 +839,6 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 			return ch, chosen, nil
 		}
 		return model.Channel{}, "", ErrPinnedUnavailable
-	}
-	now := req.Now.UTC()
-	if req.Now.IsZero() {
-		now = time.Now().UTC()
 	}
 	var fallback model.Channel
 	var firstHealthy model.Channel
@@ -817,14 +848,15 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 		if !offers(ch, modelName) || ch.CompatibleRuntimeHeld() {
 			continue
 		}
-		if !ch.HealthBlocksModel(modelName) {
+		if !req.healthBlocked(ch, modelName) {
 			// A speed-unsupported carrier must not occupy firstHealthy. A later
 			// speed-capable carrier that is only pool or quota blocked has to
 			// stay visible so Select can wait instead of refusing the pin.
 			if _, blocked := speedUnsupported(req, ch, modelName); blocked {
 				continue
 			}
-			if !manualCardPin(req) && (req.SubscriptionPolicy.PoolBlocked(ch.ID, modelName) || quotaAdmissionRefusal(ctx, req, ch, modelName, now) != "") {
+			if manual && manualProbeRefusal(ctx, req, ch, modelName) != "" ||
+				!manual && (req.SubscriptionPolicy.PoolBlocked(ch.ID, modelName) || quotaAdmissionRefusal(ctx, req, ch, modelName, req.Now) != "") {
 				if !hasHealthy {
 					firstHealthy = ch
 					hasHealthy = true
@@ -841,7 +873,7 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 	if hasHealthy {
 		return firstHealthy, modelName, nil
 	}
-	if found && fallback.HealthBlocksModel(modelName) {
+	if found && req.healthBlocked(fallback, modelName) {
 		return model.Channel{}, "", ErrPinnedUnavailable
 	}
 	return model.Channel{}, "", ErrPinnedUnavailable
@@ -855,7 +887,7 @@ func pinnedSpeedFilters(req Request, channels []model.Channel, channelID, modelN
 	}
 	var out []model.FilteredCandidate
 	for _, ch := range channels {
-		if !offers(ch, modelName) || ch.CompatibleRuntimeHeld() || ch.HealthBlocksModel(modelName) {
+		if !offers(ch, modelName) || ch.CompatibleRuntimeHeld() || req.healthBlocked(ch, modelName) {
 			continue
 		}
 		if filtered, blocked := speedUnsupported(req, ch, modelName); blocked {
@@ -1073,7 +1105,7 @@ func rejectReason(c cand, req Request, now time.Time, subscriptionBlocked bool) 
 	if req.AvoidChannels[c.ch.ID] {
 		return ReasonPriorFailure
 	}
-	if c.ch.HealthBlocksModel(c.modelName) {
+	if req.healthBlocked(c.ch, c.modelName) {
 		return ReasonHealth
 	}
 	inUse := 0
@@ -1157,21 +1189,42 @@ func manualOnlyBlocked(req Request, modelName string) bool {
 	return !(manualCardPin(req) && strings.TrimSpace(req.Card.ManualModel) != "" && req.Card.Model == modelName)
 }
 
-// firstAutomaticModel is the channel model an empty pin may use. When no
-// manual-only models are configured it keeps FirstUsableModel, including the
-// previous fallback to the first listed model.
-func firstAutomaticModel(ch model.Channel, req Request) string {
-	if req.SubscriptionPolicy == nil || len(req.SubscriptionPolicy.ManualOnlyModels) == 0 {
-		return ch.FirstUsableModel()
-	}
+func (req Request) healthProbeEligible(channel, name string) bool {
+	return req.HealthProbeEligible[model.Route{Channel: channel, Model: routeSurface(name, channel)}]
+}
+
+func (req Request) healthBlocked(ch model.Channel, modelName string) bool {
+	// DevStep disambiguates duplicate models with a channel suffix when
+	// there is no positioning table. Health always uses the real name.
+	return ch.HealthBlocksRoute(routeSurface(modelName, ch.ID), req.HealthProbeEligible)
+}
+
+// Keep a refused probe only as a fallback so the caller can report why the
+// pin must wait when no other model is available.
+func firstAutomaticModel(ch model.Channel, req Request, quotaRefused func(string) bool) string {
+	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
+	var fallback string
 	for _, name := range ch.Models {
-		if ch.HealthBlocksModel(name) {
+		if req.healthBlocked(ch, name) {
 			continue
 		}
 		if req.SubscriptionPolicy.ManualOnly(routeSurface(name, ch.ID)) {
 			continue
 		}
+		if req.healthProbeEligible(ch.ID, name) && (req.SubscriptionPolicy.PoolBlocked(ch.ID, name) ||
+			sub.evaluateRules(ch, name) == RuleExclude || quotaRefused != nil && quotaRefused(name)) {
+			if fallback == "" {
+				fallback = name
+			}
+			continue
+		}
 		return name
+	}
+	if fallback != "" {
+		return fallback
+	}
+	if len(ch.Models) != 0 && (req.SubscriptionPolicy == nil || len(req.SubscriptionPolicy.ManualOnlyModels) == 0) {
+		return ch.Models[0] // Legacy fallback after whole-channel rejection.
 	}
 	return ""
 }

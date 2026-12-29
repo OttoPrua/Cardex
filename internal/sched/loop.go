@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -440,6 +441,9 @@ func (r *Runner) closeCanceledAttempt(ctx context.Context, db *store.Store, card
 			if err := finishSuppressedNormalize(txCtx, db, current, currentAttempt); err != nil {
 				return err
 			}
+		}
+		if err := loop.ReleaseHealthProbeTx(txCtx, db, currentAttempt, r.now(), false); err != nil {
+			return err
 		}
 		freshCard = current
 		freshAttempt = currentAttempt
@@ -1780,6 +1784,9 @@ func (r *Runner) settleTerminalUnavailableAttempt(ctx context.Context, db *store
 				return err
 			}
 		}
+		if err := loop.ReleaseHealthProbeTx(tx, db, currentAttempt, now, false); err != nil {
+			return err
+		}
 		persisted = currentAttempt
 		settled = true
 		updated = true
@@ -2369,7 +2376,10 @@ func (r *Runner) dispatch(ctx context.Context, db *store.Store) (map[string]bool
 		return nil, err
 	}
 	ctx = loop.WithSubscriptionTick(ctx, r.Home)
-	r.prepareRouteInputs(ctx, db, channels)
+	ctx, err = r.prepareRouteInputs(ctx, db, channels)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.ensureBalanceOccupancy(ctx, db, channels, nil); err != nil {
 		return nil, err
 	}
@@ -2509,6 +2519,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		}
 		return ch, err
 	}
+	ctx, err = withHealthEligibility(ctx, db, channels, r.now())
+	if err != nil {
+		return "", err
+	}
 	if rt, blocked, err := earlyStrictBudgetRoute(ctx, db, card, obj); err != nil || blocked {
 		if err != nil {
 			return "", err
@@ -2597,7 +2611,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	dispatchCard, dispatchObj := card, obj
 	var releaseRecheck func()
 	recheckExclusions := map[model.Route]bool{}
+	healthExclusions := map[model.Route]bool{}
 	resolveCtx := context.WithValue(ctx, recheckExclusionsKey{}, recheckExclusions)
+	resolveCtx = context.WithValue(resolveCtx, healthExclusionsKey{}, healthExclusions)
 	if shot.Enabled() {
 		var settled bool
 		rt, reason, settled, err = r.singleShotRoute(ctx, db, shot, card, obj, channels, pos, inUse, quotas)
@@ -2624,6 +2640,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			if card.StrictComparison() {
 				break
 			}
+			if healthExclusions[routeIdentity(rt)] {
+				why := model.RouteReason{Filtered: []model.FilteredCandidate{{Channel: rt.Channel, Model: rt.Model, Reason: route.ReasonHealth}}}
+				return "", newRouteRefusal(route.ErrNoCandidate, why, card, classified)
+			}
 			if recheckExclusions[routeIdentity(rt)] {
 				return "", subscriptionRefusal(poolRefusal(rt.Channel, rt.Model), card, classified)
 			}
@@ -2643,7 +2663,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			reason.PinSelected = &pinned
 			var allowed bool
 			// Dispatch may contain only speed metadata until the pin is persisted below.
-			allowed, releaseRecheck, err = r.reservePoolRecheck(ctx, db, model.Attempt{
+			allowed, releaseRecheck, err = r.reservePoolRecheck(resolveCtx, db, model.Attempt{
 				ID: attemptID, Card: card.ID, Route: rt, RouteReason: model.RouteReason{PinSelected: &pinned},
 			})
 			if err != nil {
@@ -2659,15 +2679,23 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 				}
 				break
 			}
-			recheckExclusions[routeIdentity(rt)] = true
+			if healthExclusions[routeIdentity(rt)] {
+				eligible := maps.Clone(healthEligibility(resolveCtx))
+				// A lost claim is still a temporary hold for this dispatch,
+				// including when a retained review has no alternate route.
+				eligible[routeIdentity(rt)] = false
+				resolveCtx = context.WithValue(resolveCtx, healthEligibilityKey{}, eligible)
+			} else {
+				recheckExclusions[routeIdentity(rt)] = true
+			}
 		}
-		if releaseRecheck != nil {
-			defer func() {
-				if releaseRecheck != nil {
-					releaseRecheck()
-				}
-			}()
-		}
+	}
+	if releaseRecheck != nil {
+		defer func() {
+			if releaseRecheck != nil {
+				releaseRecheck()
+			}
+		}()
 	}
 	if _, err := db.StrictBudgetAdmission(ctx, card, rt); err != nil {
 		if errors.Is(err, store.ErrStrictBudgetBlocked) {
@@ -2675,7 +2703,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		}
 		return "", err
 	}
-	d := dispatchExpectationFor(reviewRequest(resolveCtx, routingRequest(dispatchCard, dispatchObj, channels, pos)), classified)
+	dispatchReq := reviewRequest(resolveCtx, routingRequest(dispatchCard, dispatchObj, channels, pos))
+	dispatchReq.HealthProbeEligible = healthEligibility(resolveCtx)
+	d := dispatchExpectationFor(dispatchReq, classified)
 	if ch, ok := channelByID(channels, rt.Channel); ok {
 		d.Runner = ch.Runner
 		d.CompatibleBindingID = runner.CompatibleBindingID(ch.EngineProfile)
@@ -2686,7 +2716,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	if d.Tier != model.TierNone {
 		selected := reason.SelectedTier(rt)
 		profileApplied := reason.Profile != nil && reason.Profile.Applied
-		if selected != model.TierNone && (profileApplied || loop.ReviewFloorMet(channels, pos, rt.Channel, rt.Model, selected)) {
+		if selected != model.TierNone && (profileApplied || loop.ReviewRouteFloorMet(dispatchReq, rt.Channel, rt.Model, selected)) {
 			d.ActualTier = selected
 		}
 	}
@@ -3059,15 +3089,6 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 		}
 		return r.failLaunch(ctx, db, &card, &attempt, launchStepPrompt, err, rt, scratch)
 	}
-	if shot.Enabled() {
-		ok, err := db.IssueSingleShotLaunch(ctx, attempt, r.now())
-		if err != nil {
-			return "", err
-		}
-		if !ok {
-			return "", db.StopSingleShot(ctx, card.ID, attempt.ID, "single-shot launch no longer matches authorization", r.now())
-		}
-	}
 	if card.StrictDeps {
 		strictView.card = card
 		if err := confirmStrictHostStart(ctx, db, strictView, prepared, attempt); err != nil {
@@ -3079,6 +3100,26 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	}
 	if ok, err := db.GuardPreparedRetainedRetry(ctx, attempt, false); err != nil || !ok {
 		return "", err
+	}
+	// A claim may have been acquired against a newer channel snapshot
+	// than the one used for selection. Check before issuing a one-shot launch.
+	if releaseRecheck != nil || healthEligibility(ctx)[routeIdentity(rt)] || shot.Enabled() {
+		allowed, err := r.confirmHealthProbe(ctx, db, attempt, shot.Enabled())
+		if err != nil {
+			return "", err
+		}
+		if !allowed {
+			return r.failLaunch(ctx, db, &card, &attempt, launchStepHost, errLaunchHealthBlocked, rt, scratch)
+		}
+	}
+	if shot.Enabled() {
+		ok, err := db.IssueSingleShotLaunch(ctx, attempt, r.now())
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", db.StopSingleShot(ctx, card.ID, attempt.ID, "single-shot launch no longer matches authorization", r.now())
+		}
 	}
 	if started, err := r.startAttempt(ctx, db, &attempt, card.StrictDeps || shot.Enabled()); err != nil {
 		return r.failLaunch(ctx, db, &card, &attempt, launchStepHost, err, rt, scratch)
@@ -3286,9 +3327,18 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 	if ok, err := db.GuardPreparedRetainedRetry(ctx, *attempt, false); err != nil || !ok {
 		return "", err
 	}
-	allowed, release, err := r.reservePoolRecheck(ctx, db, *attempt)
-	if err != nil || !allowed {
+	healthExclusions := map[model.Route]bool{}
+	recheckCtx := context.WithValue(ctx, healthExclusionsKey{}, healthExclusions)
+	allowed, release, err := r.reservePoolRecheck(recheckCtx, db, *attempt)
+	if err != nil {
 		return "", err
+	}
+	if !allowed {
+		if healthExclusions[routeIdentity(attempt.Route)] {
+			return r.failLaunch(ctx, db, &card, attempt, launchStepHost, errLaunchHealthBlocked, attempt.Route, scratch)
+		}
+		// The pool can become blocked while the prompt is being prepared.
+		return "", subscriptionRefusal(poolRefusal(attempt.Route.Channel, attempt.Route.Model), card, "")
 	}
 	defer func() {
 		if release != nil {

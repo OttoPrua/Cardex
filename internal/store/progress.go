@@ -61,7 +61,7 @@ func (s *Store) NewProgressWatcher(ctx context.Context) (*ProgressWatcher, error
 	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		db.Close()
+		_ = closeSQLDB(db)
 		return nil, err
 	}
 	return &ProgressWatcher{db, conn, s}, nil
@@ -69,7 +69,7 @@ func (s *Store) NewProgressWatcher(ctx context.Context) (*ProgressWatcher, error
 
 func (w *ProgressWatcher) Close() error {
 	err := w.conn.Close()
-	if e := w.db.Close(); err == nil {
+	if e := closeSQLDB(w.db); err == nil {
 		err = e
 	}
 	return err

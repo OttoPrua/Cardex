@@ -279,6 +279,15 @@ func TestCX49ReviewBlockedRedevAndReject(t *testing.T) {
 }
 
 func TestRereviewBlankChannel(t *testing.T) {
+	checkRereviewBlankPin(t, ManualRoute{SetChannel: true, Channel: "   "}, "--channel")
+}
+
+func TestRereviewBlankModel(t *testing.T) {
+	checkRereviewBlankPin(t, ManualRoute{SetModel: true, Model: "   "}, "--model")
+}
+
+func checkRereviewBlankPin(t *testing.T, pin ManualRoute, flag string) {
+	t.Helper()
 	ctx := t.Context()
 	db := blockedDecision(t, true)
 	snapshot := func() string {
@@ -297,12 +306,12 @@ func TestRereviewBlankChannel(t *testing.T) {
 		return string(raw)
 	}
 	before := snapshot()
-	_, id, err := AnswerReviewBlocked(ctx, New(db, nil), "q", "rereview", ManualRoute{SetChannel: true, Channel: "   "}, "note", nil)
-	if err == nil || !strings.Contains(err.Error(), "--channel") || id != "" {
+	_, id, err := AnswerReviewBlocked(ctx, New(db, nil), "q", "rereview", pin, "note", nil)
+	if err == nil || !strings.Contains(err.Error(), flag+" must not be blank") || id != "" {
 		t.Fatalf("child %q, error %v", id, err)
 	}
 	if snapshot() != before {
-		t.Fatal("blank channel changed question or cards")
+		t.Fatalf("blank %s changed question or cards", flag)
 	}
 	checkDecisionLifecycle(t, db, 0)
 }

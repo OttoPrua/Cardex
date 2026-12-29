@@ -273,7 +273,7 @@ func clipBriefText(raw string) string {
 	}, strings.ToValidUTF8(raw, " "))
 }
 
-// clipBriefData keeps a short payload as JSON. Review coordinates may be
+// clipBriefData keeps a short payload as JSON. Review metadata may be
 // omitted from the brief to keep the verdict and opinion structured.
 func clipBriefData(eventType string, data json.RawMessage) json.RawMessage {
 	if len(data) == 0 {
@@ -284,10 +284,18 @@ func clipBriefData(eventType string, data json.RawMessage) json.RawMessage {
 	}
 	if eventType == "review_verdict" {
 		var verdict map[string]json.RawMessage
-		if json.Unmarshal(data, &verdict) == nil && verdict["verdict_coordinate"] != nil {
-			delete(verdict, "verdict_coordinate")
-			if projected, err := json.Marshal(verdict); err == nil && briefDataFits(projected) {
-				return projected
+		if json.Unmarshal(data, &verdict) == nil {
+			for _, key := range []string{
+				"verdict_coordinate", "opinion_truncated", "review_attempt_id",
+				"review_card_id", "rework_count", "question_opened", "question_id",
+			} {
+				if _, ok := verdict[key]; !ok {
+					continue
+				}
+				delete(verdict, key)
+				if projected, err := json.Marshal(verdict); err == nil && briefDataFits(projected) {
+					return projected
+				}
 			}
 		}
 	}

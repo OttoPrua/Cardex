@@ -102,6 +102,42 @@ func TestBalanceUnknownPolicyDefaults(t *testing.T) {
 	}
 }
 
+func TestParticipateRequiresExplicitEmptyWindows(t *testing.T) {
+	home := t.TempDir()
+	load := func(fields string) Config {
+		t.Helper()
+		raw := `{"subscription_routing":{"balance":{"mode":"balanced","pools":[
+			{"id":"known","match":{"channels":["a"]},"windows":[{"period":"weekly","estimated_cost":0.05}]},
+			{"id":"opt","match":{"channels":["b"]},` + fields + `}
+		]}}}`
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(home)
+	}
+	cfg := load(`"windows":[],"unknown_policy":"participate"`)
+	policy := balancePolicyFrom(cfg.SubscriptionRouting.Balance)
+	if len(cfg.Warnings) != 0 || policy == nil || policy.Mode != "balanced" || len(policy.Pools) != 2 ||
+		policy.Pools[0].UnknownPolicy != "fallback_only" || policy.Pools[1].UnknownPolicy != "participate" || len(policy.Pools[1].Windows) != 0 {
+		t.Fatalf("policy %+v warnings %v", policy, cfg.Warnings)
+	}
+	for _, fields := range []string{
+		`"windows":[{"period":"weekly","reserve":0.2,"estimated_cost":0.05}],"unknown_policy":"participate"`,
+		`"windows":[{"period":"weekly","reserve":0,"estimated_cost":0.05}],"unknown_policy":"participate"`,
+		`"windows":[]`, `"windows":[],"unknown_policy":""`,
+		`"windows":[],"unknown_policy":"fallback_only"`, `"windows":[],"unknown_policy":"exclude"`,
+		`"windows":null,"unknown_policy":"participate"`, `"unknown_policy":"participate"`,
+	} {
+		cfg := load(fields)
+		warnings := strings.Join(cfg.Warnings, "\n")
+		if cfg.SubscriptionRouting.Balance.Mode != "off" || len(cfg.SubscriptionRouting.Balance.Pools) != 0 ||
+			!strings.Contains(warnings, "invalid subscription_routing.balance.pools[1].") ||
+			!strings.Contains(warnings, "windows") || !strings.Contains(warnings, "unknown_policy=participate") {
+			t.Errorf("%s: balance %+v warnings %v", fields, cfg.SubscriptionRouting.Balance, cfg.Warnings)
+		}
+	}
+}
+
 func TestBalanceFailoverConfirmedPoolWithoutSnapshot(t *testing.T) {
 	t.Setenv("GOCACHE", t.TempDir())
 	f := newFx(t, model.ModeManual)

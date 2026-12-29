@@ -21,6 +21,7 @@ type SubscriptionPolicy struct {
 	DefaultRedline                    float64
 	Holds                             map[string]*quota.RedlineHold
 	Confirmations                     map[string]*quota.MappingConfirmation
+	ChannelBilling                    map[string]string
 	ApplySoftAvoid, ShadowSoftAvoid   bool
 	SoftFloor                         float64
 	ResetGrace                        time.Duration

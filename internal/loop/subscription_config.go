@@ -22,6 +22,8 @@ type SubscriptionRoutingConfig struct {
 	// model explicitly may use them.
 	ManualOnlyModels []string
 	Balance          BalanceConfig
+	// Keep the top-level billing map from the same config snapshot as balance.
+	channelBilling map[string]string
 }
 
 func defaultSubscriptionRouting() SubscriptionRoutingConfig {
@@ -112,5 +114,6 @@ func applySubscriptionRouting(cfg *Config, raw json.RawMessage) {
 	}
 	c.ManualOnlyModels = parseManualOnlyModels(body.ManualOnlyModels, &cfg.Warnings)
 	c.Balance = parseBalanceConfig(body.Balance, &cfg.Warnings)
+	c.channelBilling = cfg.ChannelBilling
 	cfg.SubscriptionRouting = c
 }

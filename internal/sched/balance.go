@@ -559,12 +559,20 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	if pool.MaxInflight > 0 && occ.PoolInFlight[poolID] >= pool.MaxInflight {
 		return errPoolReservationChanged
 	}
+	ch, found := channelByID(channels, rt.Channel)
+	// Unmeasured pools have no window costs, but still require billing
+	// evidence from the snapshot loaded before the write transaction.
+	if pool.EffectiveUnknownPolicy() == "participate" {
+		if !found || !route.ParticipateBillingAllowed(ch, policy, policy.ChannelBilling) {
+			return errPoolReservationChanged
+		}
+		return nil
+	}
 	shot, err := db.SingleShot(ctx, card.ID)
 	if err != nil {
 		return err
 	}
 	tier := effectiveBalanceTier(card, rt, reason, shot)
-	ch, _ := channelByID(channels, rt.Channel)
 	redline := ch.Redline
 	if redline == 0 {
 		redline = policy.DefaultRedline
@@ -623,6 +631,12 @@ func balanceCandidateRefusal(policy *route.SubscriptionPolicy, ch model.Channel,
 	}
 	if pool.MaxInflight > 0 && policy.PoolInFlight != nil && policy.PoolInFlight[poolID] >= pool.MaxInflight {
 		return route.ReasonPoolConcurrency
+	}
+	if pool.EffectiveUnknownPolicy() == "participate" {
+		if !route.ParticipateBillingAllowed(ch, policy, policy.ChannelBilling) {
+			return route.ReasonUnknownQuota
+		}
+		return ""
 	}
 	redline := ch.Redline
 	if redline == 0 {
@@ -685,12 +699,7 @@ func (r *Runner) noteBalanceLaunch(policy *route.SubscriptionPolicy, card model.
 		return
 	}
 	shot := model.SingleShot{}
-	costs, ok := attemptBalanceCosts(policy, poolID, card, model.Attempt{Route: rt, RouteReason: reason}, shot)
-	if !ok {
-		r.balanceOcc.ensure()
-		r.balanceOcc.PoolInFlight[poolID]++
-		return
-	}
+	costs, _ := attemptBalanceCosts(policy, poolID, card, model.Attempt{Route: rt, RouteReason: reason}, shot)
 	r.balanceOcc.Add(poolID, costs)
 }
 

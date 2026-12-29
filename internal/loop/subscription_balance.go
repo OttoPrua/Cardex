@@ -258,11 +258,19 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 		}
 		pool.MaxInflight = *body.MaxInflight
 	}
-	if body.UnknownPolicy != "" {
-		if body.UnknownPolicy != "fallback_only" && body.UnknownPolicy != "exclude" {
-			return fail("unknown_policy")
+	switch {
+	case body.UnknownPolicy == "participate":
+		// JSON null and omitted windows are not an explicit empty array.
+		if body.Windows == nil || len(body.Windows) != 0 {
+			return fail("unknown_policy=participate requires explicit windows: []")
 		}
 		pool.UnknownPolicy = body.UnknownPolicy
+	case len(body.Windows) == 0:
+		return fail("windows must be nonempty unless unknown_policy=participate")
+	case body.UnknownPolicy == "fallback_only" || body.UnknownPolicy == "exclude":
+		pool.UnknownPolicy = body.UnknownPolicy
+	case body.UnknownPolicy != "":
+		return fail("unknown_policy")
 	}
 	for i, pattern := range pool.Match.Models {
 		if !model.ValidModelPattern(pattern) {
@@ -271,9 +279,6 @@ func parseBalancePool(raw json.RawMessage, horizons map[string]float64, warnings
 	}
 	if !balanceMatchHasCriterion(pool.Match) {
 		return fail("match")
-	}
-	if len(body.Windows) == 0 {
-		return fail("windows")
 	}
 	seen := map[string]bool{}
 	reserved := false

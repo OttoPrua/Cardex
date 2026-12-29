@@ -114,7 +114,7 @@ func BalanceMetricDefinitions() BalanceDefinitions {
 		AdmissionRecheckConflicts: "counts stored events whose type or payload records a balance pool reservation change. The counter stays null when no such event exists.",
 		ShadowRollout:             "Shadow divergence counts BalanceRecord trials in mode shadow whose baseline and chosen routes differ, plus route_balance_shadow_diverged events. Observed days spans shadow trials with occupancy available. Distributions count recorded baseline and hypothetical routes, using unmanaged for routes outside the pool mapping.",
 		EligibleCards:             "for each pool, eligible_cards_by_pool counts distinct cards eligible for balanced routing with a known eligible candidate in that pool. Repeated attempts by one card count once; ineligible cards and unavailable pools are excluded.",
-		UnknownQuotaRatio:         "for each pool, unknown or excluded-unknown observations divided by observations of that pool. The ratio stays null when the pool has no observations.",
+		UnknownQuotaRatio:         "for each pool, unknown, unmeasured or excluded-unknown observations divided by observations of that pool. The ratio stays null when the pool has no observations.",
 		QualityGate:               "tier_borrow_rate, tokens_per_frozen_node, and no_progress_attempt_rate are copied from Compute. Unavailable values stay null.",
 		RolloutReady:              "true only when shadow observation covers at least 7 days or 30 divergences, family-reserve breaches and manual_only mis-selections are 0, and linked quality-gate values are present. Otherwise false when a hard guard failed, or null when observation is incomplete.",
 		UnknownValues:             "unknown quota, cost, reset, ratios, spans, and unlogged counters stay null. They are never coerced to 0 or 1.",
@@ -340,7 +340,7 @@ func observePools(rec *model.BalanceRecord, obs, unknown map[string]int) {
 			continue
 		}
 		obs[id]++
-		if pool.State == "unknown" || (pool.State == "excluded" && pool.Remaining == nil && pool.Available == nil) {
+		if pool.State == "unknown" || pool.State == "unmeasured" || (pool.State == "excluded" && pool.Remaining == nil && pool.Available == nil) {
 			unknown[id]++
 		}
 	}

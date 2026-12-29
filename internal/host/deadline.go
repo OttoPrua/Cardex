@@ -95,9 +95,7 @@ func (e trackedExecutor) abortStart(process *os.Process, cause error) (groupUnco
 	res := killGroupWithIdentity(pid, e.identity, false, true)
 	if (res.outcome == killCompleted || res.outcome == killRefusedRecycled) &&
 		waitGroupGoneVerified(pid, e.identity, postKillWaitBound) {
-		if e.release != nil {
-			e.release()
-		}
+		e.releaseGroup(pid)
 		return false
 	}
 	// The original process handle can stop the direct child even when the
@@ -357,12 +355,18 @@ type waitCopyResult struct {
 // hold the attempt forever.
 func (e trackedExecutor) waitCopy(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int) waitCopyResult {
 	result := waitCopyBounded(copied, stop, killed, pgid, postKillWaitBound, makeGroupAliveCheck(e.identity))
-	if !result.unreapedGroup && releaseDrainedJob != nil && e.identity != nil && e.identity.JobName != "" && e.identity.PID == pgid {
+	e.releaseGroup(pgid)
+	return result
+}
+
+// A Job can drain after the last poll times out. The locked check just
+// before CloseHandle decides whether to publish proof and release it.
+func (e trackedExecutor) releaseGroup(pgid int) {
+	if releaseDrainedJob != nil && e.identity != nil && e.identity.JobName != "" && e.identity.PID == pgid {
 		releaseDrainedJob(e.dir, *e.identity)
 	} else if e.release != nil {
 		e.release()
 	}
-	return result
 }
 
 func waitCopyBounded(copied <-chan struct{}, stop func(), killed <-chan struct{}, pgid int, bound time.Duration, alive func(int) bool) (result waitCopyResult) {

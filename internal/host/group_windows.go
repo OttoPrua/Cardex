@@ -198,6 +198,9 @@ func init() {
 		jobsMu.Lock()
 		defer jobsMu.Unlock()
 		releaseNamedJobLocked(id.JobName, namedJobs[id.JobName], func() {
+			if dir == "" {
+				return
+			}
 			if err := persistProcessIdentityFile(filepath.Join(dir, executorExitedName), id); err != nil {
 				log.Printf("record drained executor Job %q: %v", id.JobName, err)
 			}

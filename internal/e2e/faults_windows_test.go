@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -20,6 +21,19 @@ var openJobObjectW = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobOb
 func init() {
 	retainExecutorJobE2E = func(t testing.TB, item e2eStart) {
 		t.Helper()
+		// A live host can still be starting its executor. It publishes
+		// executor.identity atomically before writing executor.pgid.
+		deadline := time.Now().Add(20 * time.Second)
+		for executorPGID(item.home, item.id) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for executor.pgid for %s", item.id)
+			}
+			select {
+			case <-item.done:
+				t.Fatalf("host exited before publishing executor.pgid for %s", item.id)
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
 		const jobObjectQuery = 0x0004
 		job, err := openExecutorJobE2E(item, jobObjectQuery)
 		if err != nil {

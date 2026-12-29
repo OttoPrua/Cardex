@@ -697,7 +697,8 @@ func TestWindowsPTYGoalStopsOwnedJobAfterLeaderExit(t *testing.T) {
 func TestWindowsExecutorStartAbortTerminatesAndReleasesOwnedJob(t *testing.T) {
 	for _, blockedFile := range []string{executorIdentityName, executorGroupName} {
 		t.Run(blockedFile, func(t *testing.T) {
-			dir := t.TempDir()
+			const attemptID = "att-win-start-abort"
+			home, db, dir := seedProcIdentityAttempt(t, attemptID, 1, time.Now().UTC())
 			if err := os.Mkdir(filepath.Join(dir, blockedFile), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -730,7 +731,61 @@ func TestWindowsExecutorStartAbortTerminatesAndReleasesOwnedJob(t *testing.T) {
 				t.Fatal("owned Job descendant survived start abort")
 			}
 			assertWindowsJobReleased(t, executor.identity.JobName)
+			if blockedFile != executorGroupName {
+				return
+			}
+
+			// The host published the identity but lost its SQLite claim
+			// update after aborting the start. No PGID file is available.
+			id := *executor.identity
+			if id.WindowsUptime <= 0 || executorFromPreviousWindowsBoot(id) || !hasExecutorExitProof(dir, id) {
+				t.Fatalf("missing same-boot drain proof after start abort: %+v", id)
+			}
+			if state, err := osQueryOwnedJob(id.JobName); state != ownedJobUnverifiable || !errors.Is(err, errOwnedJobNameMissing) {
+				t.Fatalf("expected missing Job after start abort: state=%v err=%v", state, err)
+			}
+			if pid, state, _, detail, _, legacy := executorGroupAlive(dir); pid != id.PID || state != executorGone || legacy {
+				t.Fatalf("aborted executor: pid=%d state=%v detail=%q legacy=%v", pid, state, detail, legacy)
+			}
+			ctx := context.Background()
+			if err := ReconcileWithStore(ctx, db, home); err != nil {
+				t.Fatal(err)
+			}
+			if a, err := db.GetAttempt(ctx, attemptID); err != nil || LiveHost(a) || a.EndedAt.IsZero() {
+				t.Fatalf("aborted executor did not settle: attempt=%+v err=%v", a, err)
+			}
 		})
+	}
+}
+
+func TestWindowsJobDrainsAfterWaitCopyTimeout(t *testing.T) {
+	dir := t.TempDir()
+	child := startProcIdentitySleeper(t)
+	executor, err := persistExecutorGroup(dir, child.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		child.kill()
+		executor.release()
+	})
+
+	// waitCopyBounded disarms the deadline after its final poll, just
+	// before waitCopy releases the handle. Drain the Job in that window.
+	killed := make(chan struct{})
+	close(killed)
+	stop := func() {
+		child.kill()
+		if !waitGroupGoneVerified(child.pid, executor.identity, postKillWaitBound) {
+			t.Fatal("Job did not drain after the last poll")
+		}
+	}
+	if result := executor.waitCopy(nil, stop, killed, child.pid); !result.unreapedGroup {
+		t.Fatalf("expected the group wait to time out: %+v", result)
+	}
+	assertWindowsJobReleased(t, executor.identity.JobName)
+	if !hasExecutorExitProof(dir, *executor.identity) {
+		t.Fatal("released the late-draining Job without publishing its drain proof")
 	}
 }
 

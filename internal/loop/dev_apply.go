@@ -417,7 +417,16 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 		if err != nil {
 			return err
 		}
-		req := route.Request{Channels: st.snap.channels, Positioning: st.snap.positioning, HealthProbeEligible: model.HealthProbeEligibleSet(recovery)}
+		// A retained reviewer can wait for automatic recovery. This allowance
+		// is only for creating the review; dispatch still requires a due probe.
+		recoverable := make(map[model.Route]bool)
+		for _, state := range recovery {
+			switch state.Status {
+			case model.HealthCooldown, model.HealthProbing, model.HealthProbeEligible:
+				recoverable[model.Route{Channel: state.Channel, Model: state.Model}] = true
+			}
+		}
+		req := route.Request{Channels: st.snap.channels, Positioning: st.snap.positioning, HealthProbeEligible: recoverable}
 		if !ReviewRouteFloorMet(req, holdChannel, holdModel, plan.Tier) {
 			reason := reviewHoldUnmetReason(plan.Tier, holdChannel, holdModel)
 			card.WaitReason = reason

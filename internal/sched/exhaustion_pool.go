@@ -404,12 +404,18 @@ func claimHealthProbeTx(tx context.Context, db *store.Store, a model.Attempt, st
 
 // Preparation may outlast the lease. Only renew our own claim here, never
 // take over a different holder or a new degradation after a manual reset.
-func (r *Runner) confirmHealthProbe(ctx context.Context, db *store.Store, a model.Attempt) (bool, error) {
+func (r *Runner) confirmHealthProbe(ctx context.Context, db *store.Store, a model.Attempt, singleShot bool) (bool, error) {
 	var allowed bool
 	err := db.WithWriteTx(ctx, func(tx context.Context) error {
 		ch, err := db.GetChannel(tx, a.Route.Channel)
 		if err != nil {
 			return err
+		}
+		// Single-shot authorization requires the whole channel to be healthy,
+		// including siblings that may have degraded during preparation.
+		if singleShot {
+			allowed = ch.Health == model.HealthOK
+			return nil
 		}
 		if !ch.HealthBlocksModel(a.Route.Model) {
 			allowed = true

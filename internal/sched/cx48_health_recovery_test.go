@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
@@ -456,35 +457,43 @@ func TestCX48RenewBeforeHostClaim(t *testing.T) {
 }
 
 func TestCX48SingleShotHealthChangedDuringPrep(t *testing.T) {
-	r, db, oid, _ := subscriptionDispatch(t)
-	ctx := t.Context()
-	ch := model.Channel{ID: "shot", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
-	cx48Check(t, db.CreateChannel(ctx, &ch))
-	card := newSpeedSpike(t, db, oid, ch, "shot")
-	obj, err := db.GetObjective(ctx, oid)
-	cx48Check(t, err)
-	pos := []model.Positioning{{Model: "m", Tiers: []model.Tier{card.Tier}, Capabilities: []string{"exec"}}}
-	r.Prompt = func(context.Context, prompt.Input) (string, error) {
-		ch.Health = model.HealthAuthFailed
-		cx48Check(t, db.UpdateChannel(ctx, &ch))
-		return "prepared", nil
-	}
-	r.Launch = func(context.Context, string, string) (int, error) {
-		t.Fatal("started after auth failure")
-		return 0, nil
-	}
-	quotas := stubHeldQuotas{ch.ID: {Ratio: 1, LimitTokens: 100}}
-	_, err = r.launchCard(ctx, db, card, obj, []model.Channel{ch}, pos, nil, quotas)
-	cx48Check(t, err)
-	shot, err := db.SingleShot(ctx, card.ID)
-	cx48Check(t, err)
-	if !shot.Stopped || shot.LaunchIssued || shot.AttemptID == "" || ch.Health != model.HealthAuthFailed {
-		t.Fatalf("shot=%+v health=%s", shot, ch.Health)
-	}
-	a, err := db.GetAttempt(ctx, shot.AttemptID)
-	cx48Check(t, err)
-	if a.PID != 0 || a.EndedAt.IsZero() || mustCard(t, db, card.ID).Status != model.CardNeedsInput {
-		t.Fatal("invalid single-shot preparation left open")
+	for _, health := range []model.Health{model.HealthAuthFailed, model.HealthDegraded} {
+		t.Run(string(health), func(t *testing.T) {
+			r, db, oid, _ := subscriptionDispatch(t)
+			ctx := t.Context()
+			ch := model.Channel{ID: "shot", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"m", "sibling"}, Tier: model.TierT2}
+			cx48Check(t, db.CreateChannel(ctx, &ch))
+			card := newSpeedSpike(t, db, oid, ch, "shot")
+			obj, err := db.GetObjective(ctx, oid)
+			cx48Check(t, err)
+			pos := []model.Positioning{{Model: "m", Tiers: []model.Tier{card.Tier}, Capabilities: []string{"exec"}}}
+			r.Prompt = func(context.Context, prompt.Input) (string, error) {
+				ch.Health = health
+				if health == model.HealthDegraded {
+					ch.LastError = model.MarkModelQuarantine("", []string{"sibling"}, "unavailable: model sibling")
+				}
+				cx48Check(t, db.UpdateChannel(ctx, &ch))
+				return "prepared", nil
+			}
+			r.Launch = func(context.Context, string, string) (int, error) {
+				t.Fatal("started after channel health changed")
+				return 0, nil
+			}
+			quotas := stubHeldQuotas{ch.ID: {Ratio: 1, LimitTokens: 100}}
+			_, err = r.launchCard(ctx, db, card, obj, []model.Channel{ch}, pos, nil, quotas)
+			cx48Check(t, err)
+			shot, err := db.SingleShot(ctx, card.ID)
+			cx48Check(t, err)
+			if !shot.Stopped || shot.LaunchIssued || shot.AttemptID == "" || ch.Health != health {
+				t.Fatalf("shot=%+v health=%s", shot, ch.Health)
+			}
+			a, err := db.GetAttempt(ctx, shot.AttemptID)
+			cx48Check(t, err)
+			got := mustCard(t, db, card.ID)
+			if a.PID != 0 || a.EndedAt.IsZero() || got.Status != model.CardNeedsInput || !strings.Contains(got.WaitReason, errLaunchHealthBlocked.Error()) {
+				t.Fatalf("pid=%d ended=%v status=%s reason=%s", a.PID, a.EndedAt, got.Status, got.WaitReason)
+			}
+		})
 	}
 }
 
@@ -534,7 +543,7 @@ func cx48PreparedProbe(t *testing.T, r *Runner, db *store.Store, oid, id string,
 	cx48Check(t, os.WriteFile(filepath.Join(dir, "hard-duration"), []byte("1h"), 0600))
 	script := fmt.Sprintf(`{"attempts":{"0":{"sleep":%q,"output":"done","exit_code":0}}}`, sleep)
 	cx48Check(t, os.WriteFile(filepath.Join(dir, "script.json"), []byte(script), 0600))
-	if ok, err := r.confirmHealthProbe(ctx, db, a); err != nil || !ok {
+	if ok, err := r.confirmHealthProbe(ctx, db, a, false); err != nil || !ok {
 		t.Fatalf("pre-launch confirmation %s: %t %v", id, ok, err)
 	}
 	return a
@@ -616,6 +625,80 @@ func TestCX48LiveExecutorAfterSlowPreparation(t *testing.T) {
 	}
 	if s := cx48State(t, db, ch, started.Add(model.ModelDegradedProbeHardGrace)); s.Status != model.HealthProbeEligible {
 		t.Fatalf("executor receipt removed the zombie ceiling: %+v", s)
+	}
+}
+
+func TestCX48ReworkReviewHealth(t *testing.T) {
+	for _, status := range []string{model.HealthCooldown, model.HealthProbing, model.HealthManualRecovery, string(model.HealthAuthFailed)} {
+		t.Run(status, func(t *testing.T) {
+			r, db, oid, now := subscriptionDispatch(t)
+			ctx := loop.WithStore(loop.WithHome(t.Context(), r.Home), db)
+			addPinChannel(t, db, pinChannel{id: "author", modelName: "draft"})
+			due := now.Add(time.Hour)
+			if status == model.HealthProbing {
+				due = *now
+			}
+			ch := cx48Due(t, db, due.Add(time.Hour))
+			switch status {
+			case model.HealthProbing:
+				other := model.Attempt{ID: "other", Route: model.Route{Channel: ch.ID, Model: "m"}}
+				if ok, err := r.claimPoolRecheck(ctx, db, other); err != nil || !ok {
+					t.Fatalf("initial claim: %t %v", ok, err)
+				}
+				due = due.Add(model.ModelDegradedProbeLeaseTTL)
+			case model.HealthManualRecovery:
+				ch.LastError = model.MarkManualDegraded(ch.LastError)
+				cx48Check(t, db.UpdateChannel(ctx, &ch))
+			case string(model.HealthAuthFailed):
+				ch.Health = model.HealthAuthFailed
+				cx48Check(t, db.UpdateChannel(ctx, &ch))
+			}
+			dev := devCard(oid, "dev")
+			dev.Status, dev.ReworkCount = model.CardHarvesting, 1
+			cx48Check(t, db.CreateCard(ctx, &dev))
+			prior := model.Card{ID: "prior", Objective: oid, Kind: model.KindReview, Status: model.CardDone,
+				Deps: []string{dev.ID}, Tier: model.TierT1, Channel: ch.ID, Model: "m"}
+			cx48Check(t, db.CreateCard(ctx, &prior))
+			fix := model.Attempt{ID: "fix", Card: dev.ID, Index: 1, EndedAt: *now, Route: model.Route{Channel: "author", Model: "draft"}}
+			cx48Check(t, db.CreateAttempt(ctx, &fix))
+			cx48Check(t, loop.Dispose(loop.WithAtomicAttempt(loop.WithAttempt(ctx, fix.ID), &fix), &dev, harvest.Result{Outcome: model.OutcomePassed}))
+
+			dev = mustCard(t, db, dev.ID)
+			reviews := reviewsOf(t, db, dev.ID)
+			unmet, err := db.ListEntityEvents(ctx, "card:"+dev.ID, "review_hold_unmet")
+			cx48Check(t, err)
+			questions, err := db.ListQuestions(ctx, oid)
+			cx48Check(t, err)
+			if status == model.HealthManualRecovery || ch.Health == model.HealthAuthFailed {
+				if dev.Status != model.CardNeedsInput || len(reviews) != 1 || len(unmet) != 1 || len(questions) != 1 {
+					t.Fatalf("manual hold: dev=%s reviews=%d unmet=%d questions=%d", dev.Status, len(reviews), len(unmet), len(questions))
+				}
+				return
+			}
+			if dev.Status != model.CardReviewing || len(reviews) != 2 || len(unmet) != 0 || len(questions) != 0 {
+				t.Fatalf("automatic hold: dev=%s reviews=%d unmet=%d questions=%d", dev.Status, len(reviews), len(unmet), len(questions))
+			}
+			review := reviews[0]
+			if review.ID == prior.ID {
+				review = reviews[1]
+			}
+			tier, channel, name, held := loop.ReviewHold(review)
+			if review.Status != model.CardReady || !held || tier != prior.Tier || channel != prior.Channel || name != prior.Model {
+				t.Fatalf("review lost its hold: %+v", review)
+			}
+			_, err = r.dispatch(ctx, db)
+			cx48Check(t, err)
+			if got := mustCard(t, db, review.ID); got.Status != model.CardReady || !eventHas(t, db, review.ID, "target/m: health degraded") {
+				t.Fatalf("review did not wait for health: %s %s", got.Status, got.WaitReason)
+			}
+			*now = due
+			_, err = r.dispatch(ctx, db)
+			cx48Check(t, err)
+			a := subscriptionAttempt(t, db, review.ID)
+			if a.PID == 0 || a.Route.Channel != prior.Channel || a.Route.Model != prior.Model || cx48State(t, db, ch, *now).ProbeAttempt != a.ID {
+				t.Fatalf("retained review did not launch as probe: %+v", a)
+			}
+		})
 	}
 }
 

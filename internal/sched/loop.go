@@ -3104,7 +3104,7 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 	// A claim may have been acquired against a newer channel snapshot
 	// than the one used for selection. Check before issuing a one-shot launch.
 	if releaseRecheck != nil || healthEligibility(ctx)[routeIdentity(rt)] || shot.Enabled() {
-		allowed, err := r.confirmHealthProbe(ctx, db, attempt)
+		allowed, err := r.confirmHealthProbe(ctx, db, attempt, shot.Enabled())
 		if err != nil {
 			return "", err
 		}

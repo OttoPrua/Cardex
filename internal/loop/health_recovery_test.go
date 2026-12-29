@@ -93,7 +93,8 @@ func TestHealthRecoveryDispose(t *testing.T) {
 	}
 }
 
-func TestHealthRecoveryRanking(t *testing.T) {
+func seedRankingProbe(t *testing.T) (string, *store.Store, model.Attempt) {
+	t.Helper()
 	home, db := rankingHome(t)
 	seedRanking(t, db, "old-model")
 	a := mustAttempt(t, db, "a-rank")
@@ -101,10 +102,58 @@ func TestHealthRecoveryRanking(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedHealthProbe(t, db, a)
+	return home, db, a
+}
+
+func TestHealthRecoveryRanking(t *testing.T) {
+	home, db, a := seedRankingProbe(t)
 	disposeRankingText(t, home, db, a.ID, model.OutcomePassed, model.ErrorPassed, "acceptance=ok", `{"entries":[{"model":"new","family":"f","tiers":["T2"],"capabilities":["web"],"preference":1,"理由":"修正"}]}`)
 	ch, err := db.GetChannel(context.Background(), a.Route.Channel)
 	if err != nil || ch.Health != model.HealthOK || proposalCount(t) != 1 {
 		t.Fatalf("%+v %v", ch, err)
+	}
+}
+
+func TestHealthRecoveryRankingFailure(t *testing.T) {
+	for _, tc := range []struct {
+		evidence string
+		class    model.ErrorClass
+		want     model.Outcome
+	}{
+		{"acceptance=failed", model.ErrorPassed, model.OutcomeTestsFailed},
+		{"acceptance=ok", model.ErrorQuotaHit, model.OutcomeQuotaHit},
+		{"acceptance=ok", model.ErrorTimeout, model.OutcomeTimeout},
+	} {
+		t.Run(string(tc.want), func(t *testing.T) {
+			home, db, a := seedRankingProbe(t)
+			disposeRankingText(t, home, db, a.ID, model.OutcomePassed, tc.class, tc.evidence, "")
+			ch, err := db.GetChannel(t.Context(), a.Route.Channel)
+			if err != nil || ch.Health != model.HealthDegraded {
+				t.Fatalf("failed ranking unblocked model: %+v %v", ch, err)
+			}
+			events, err := db.ListEntityEvents(t.Context(), "channel:"+ch.ID, model.EventModelHealthRecovery)
+			if err != nil || len(events) != 3 {
+				t.Fatalf("events=%+v err=%v", events, err)
+			}
+			var d model.ModelHealthRecoveryEvent
+			if err := json.Unmarshal(events[2].Data, &d); err != nil || d.Action != "probe_released" ||
+				d.Outcome != string(tc.want) || d.NextProbeAt.Sub(events[2].TS) != 5*time.Minute || d.BackoffStep != 0 {
+				t.Fatalf("release=%+v err=%v", d, err)
+			}
+		})
+	}
+}
+
+func TestHealthRecoveryHeldAttemptDoesNotSettle(t *testing.T) {
+	home, db, a := seedRankingProbe(t)
+	ctx := t.Context()
+	if err := db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + a.ID, Type: model.EventStrictBudgetStopped, TS: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	disposeRankingText(t, home, db, a.ID, model.OutcomePassed, model.ErrorPassed, "acceptance=ok", "")
+	events, err := db.ListEntityEvents(ctx, "channel:"+a.Route.Channel, model.EventModelHealthRecovery)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("held attempt settled a probe: events=%+v err=%v", events, err)
 	}
 }
 

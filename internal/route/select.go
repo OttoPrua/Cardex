@@ -116,7 +116,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 		}
 		est, known := fetchEst(ctx, req.Quota, ch.ID)
 		if !manualCardPin(req) {
-			if channelID == "" && modelName != "" || req.HealthProbeEligible[model.Route{Channel: ch.ID, Model: chosen}] {
+			if channelID == "" && modelName != "" || req.healthProbeEligible(ch.ID, chosen) {
 				if req.SubscriptionPolicy.PoolBlocked(ch.ID, chosen) {
 					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: chosen, Reason: ReasonExhaustionPool})
 					reason.Filtered = appendSkippedSpeed(reason.Filtered, req, req.Channels, channelID, modelName, ch.ID)
@@ -618,7 +618,7 @@ func selectManualCardPin(ctx context.Context, req Request, channelID, modelName 
 		reason.Filtered = []model.FilteredCandidate{filtered}
 		return model.Route{}, reason, ErrPinnedUnavailable
 	}
-	if req.HealthProbeEligible[model.Route{Channel: ch.ID, Model: chosen}] {
+	if req.healthProbeEligible(ch.ID, chosen) {
 		why := CandidateQuotaRefusal(ctx, req, ch, chosen)
 		if req.SubscriptionPolicy.PoolBlocked(ch.ID, chosen) {
 			why = ReasonExhaustionPool
@@ -1166,6 +1166,10 @@ func manualOnlyBlocked(req Request, modelName string) bool {
 		return false
 	}
 	return !(manualCardPin(req) && strings.TrimSpace(req.Card.ManualModel) != "" && req.Card.Model == modelName)
+}
+
+func (req Request) healthProbeEligible(channel, name string) bool {
+	return req.HealthProbeEligible[model.Route{Channel: channel, Model: routeSurface(name, channel)}]
 }
 
 func (req Request) healthBlocked(ch model.Channel, modelName string) bool {

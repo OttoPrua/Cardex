@@ -181,7 +181,7 @@ func TestCX48LeaseAndDualClaims(t *testing.T) {
 }
 
 func TestCX48LaunchAndResume(t *testing.T) {
-	for _, mode := range []string{"prompt", "host", "strict-host", "strict-abort", "slow-prep", "resume", "strict-resume", "manual", "auth", "takeover", "cancel", "terminal"} {
+	for _, mode := range []string{"prompt", "host", "strict-host", "strict-abort", "slow-prep", "resume", "strict-resume", "manual", "auth", "takeover", "cancel", "terminal", "review"} {
 		t.Run(mode, func(t *testing.T) {
 			r, db, oid, now := subscriptionDispatch(t)
 			ctx := t.Context()
@@ -192,6 +192,12 @@ func TestCX48LaunchAndResume(t *testing.T) {
 				cx48Check(t, quota.ObserveRuntimeExhaustion(r.Home, pool, "", now.Add(-quota.ExhaustionRecheckCooldown), time.Time{}))
 			}
 			card := model.Card{ID: "job", Objective: oid, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, StrictDeps: mode == "strict-abort" || mode == "strict-resume" || mode == "strict-host"}
+			if mode == "review" {
+				card.Kind, card.Channel, card.Model = model.KindReview, ch.ID, "m"
+			}
+			if mode == "slow-prep" || mode == "takeover" {
+				card.Claims = []model.Claim{{Path: "shared.go"}}
+			}
 			cx48Check(t, db.CreateCard(ctx, &card))
 			card = mustCard(t, db, card.ID)
 			obj, err := db.GetObjective(ctx, oid)
@@ -228,10 +234,17 @@ func TestCX48LaunchAndResume(t *testing.T) {
 			}
 			a := attempts[0]
 			card = mustCard(t, db, card.ID)
+			if mode == "review" {
+				if d := a.RouteReason.Dispatch; got != ch.ID || d == nil || d.ActualTier != card.Tier {
+					t.Fatalf("review dispatch: %+v", d)
+				}
+				return
+			}
 			if mode == "slow-prep" {
 				if s := cx48State(t, db, ch, *now); got != "" || a.PID != 0 || s.ProbeAttempt != "rival" {
 					t.Fatalf("stale launch %q PID %d, state %+v", got, a.PID, s)
 				}
+				cx48CheckFailover(t, r, db, ch, card, a.ID)
 				return
 			}
 			if mode == "terminal" || mode == "cancel" {
@@ -290,7 +303,133 @@ func TestCX48LaunchAndResume(t *testing.T) {
 			if mode != "takeover" && len(events) != 2 {
 				t.Fatalf("duplicate claim %+v", events)
 			}
+			if want == "" {
+				cx48CheckFailover(t, r, db, ch, card, a.ID)
+			}
 		})
+	}
+}
+
+func cx48CheckFailover(t *testing.T, r *Runner, db *store.Store, ch model.Channel, card model.Card, id string) {
+	t.Helper()
+	ctx := t.Context()
+	a, err := db.GetAttempt(ctx, id)
+	cx48Check(t, err)
+	card = mustCard(t, db, card.ID)
+	if a.PID != 0 || a.Outcome != model.OutcomeLaunchFailed || a.EndedAt.IsZero() || card.Status != model.CardWaiting {
+		t.Fatalf("unclosed preparation: pid=%d outcome=%s ended=%v card=%s", a.PID, a.Outcome, a.EndedAt, card.Status)
+	}
+	want := model.Route{Channel: ch.ID, Model: "sibling"}
+	if ch.HealthBlocksModel(want.Model) {
+		want.Channel = "healthy"
+		addPinChannel(t, db, pinChannel{id: want.Channel, modelName: want.Model})
+		// As with any failed launch, retry the same card only once its
+		// retained checkout is available and the backoff has expired.
+		operatorReleaseFailedFixture(t, a)
+		until, ok := backoffUntil(card.WaitReason)
+		if !ok {
+			t.Fatal(card.WaitReason)
+		}
+		r.Now = func() time.Time { return until }
+	} else {
+		ch.Models, ch.Concurrency = append(ch.Models, want.Model), 1
+		cx48Check(t, db.UpdateChannel(ctx, &ch))
+		cx48Check(t, db.CreatePositioning(ctx, &model.Positioning{ID: "sibling", Model: want.Model, Family: ch.Family, Tiers: []model.Tier{card.Tier}}))
+		// Another card can use both the only slot and the same file
+		// immediately, even while the first checkout is retained.
+		next := model.Card{ID: "next", Objective: card.Objective, Kind: card.Kind, Tier: card.Tier, Status: model.CardReady,
+			Claims: []model.Claim{{Path: "shared.go"}}}
+		cx48Check(t, db.CreateCard(ctx, &next))
+	}
+	r.Prompt = func(context.Context, prompt.Input) (string, error) { return "retry", nil }
+	_, err = r.dispatch(ctx, db)
+	cx48Check(t, err)
+	open, err := db.ListOpenAttempts(ctx)
+	cx48Check(t, err)
+	if len(open) != 1 || open[0].Route != want || open[0].PID <= 0 {
+		t.Fatalf("want failover to %+v, open=%+v wait=%q", want, open, mustCard(t, db, card.ID).WaitReason)
+	}
+}
+
+func TestCX48RenewBeforeHostClaim(t *testing.T) {
+	for _, mode := range []string{"slow-prep", "resume", "strict-resume"} {
+		t.Run(mode, func(t *testing.T) {
+			r, db, oid, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			ch := cx48Due(t, db, *now)
+			card := model.Card{ID: "renew", Objective: oid, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady, StrictDeps: mode == "strict-resume"}
+			cx48Check(t, db.CreateCard(ctx, &card))
+			obj, err := db.GetObjective(ctx, oid)
+			cx48Check(t, err)
+			rows, err := db.ListPositioning(ctx)
+			cx48Check(t, err)
+			launch := r.Launch
+			if mode != "slow-prep" {
+				_, err := r.launchCard(ctx, db, mustCard(t, db, card.ID), obj, []model.Channel{ch}, rows, nil, nil)
+				cx48Check(t, err)
+				open, err := db.ListOpenAttempts(ctx)
+				cx48Check(t, err)
+				if len(open) != 1 || open[0].PID == 0 {
+					t.Fatal("missing initial launch")
+				}
+				open[0].PID = 0
+				cx48Check(t, db.UpdateAttempt(ctx, &open[0]))
+				*now = now.Add(16 * time.Minute)
+			} else {
+				r.Prompt = func(context.Context, prompt.Input) (string, error) {
+					*now = now.Add(16 * time.Minute)
+					return "prepared", nil
+				}
+			}
+			r.Launch = func(ctx context.Context, home, id string) (int, error) {
+				s := cx48State(t, db, ch, *now)
+				if s.Status != model.HealthProbing || s.ProbeAttempt != id || !s.ExpiresAt.Equal(now.Add(model.ModelDegradedProbeLeaseTTL)) {
+					t.Fatalf("unprotected before PID: %+v", s)
+				}
+				rival := model.Attempt{ID: "rival", Card: card.ID, Route: model.Route{Channel: ch.ID, Model: "m"}}
+				if ok, err := r.claimPoolRecheck(ctx, db, rival); err != nil || ok {
+					t.Fatalf("rival before PID: %v %v", ok, err)
+				}
+				return launch(ctx, home, id)
+			}
+			got, err := r.launchCard(ctx, db, mustCard(t, db, card.ID), obj, []model.Channel{ch}, rows, nil, nil)
+			if err != nil || got != ch.ID {
+				t.Fatalf("renewed launch got %q %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCX48SingleShotHealthChangedDuringPrep(t *testing.T) {
+	r, db, oid, _ := subscriptionDispatch(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "shot", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	cx48Check(t, db.CreateChannel(ctx, &ch))
+	card := newSpeedSpike(t, db, oid, ch, "shot")
+	obj, err := db.GetObjective(ctx, oid)
+	cx48Check(t, err)
+	pos := []model.Positioning{{Model: "m", Tiers: []model.Tier{card.Tier}, Capabilities: []string{"exec"}}}
+	r.Prompt = func(context.Context, prompt.Input) (string, error) {
+		ch.Health = model.HealthAuthFailed
+		cx48Check(t, db.UpdateChannel(ctx, &ch))
+		return "prepared", nil
+	}
+	r.Launch = func(context.Context, string, string) (int, error) {
+		t.Fatal("started after auth failure")
+		return 0, nil
+	}
+	quotas := stubHeldQuotas{ch.ID: {Ratio: 1, LimitTokens: 100}}
+	_, err = r.launchCard(ctx, db, card, obj, []model.Channel{ch}, pos, nil, quotas)
+	cx48Check(t, err)
+	shot, err := db.SingleShot(ctx, card.ID)
+	cx48Check(t, err)
+	if !shot.Stopped || shot.LaunchIssued || shot.AttemptID == "" || ch.Health != model.HealthAuthFailed {
+		t.Fatalf("shot=%+v health=%s", shot, ch.Health)
+	}
+	a, err := db.GetAttempt(ctx, shot.AttemptID)
+	cx48Check(t, err)
+	if a.PID != 0 || a.EndedAt.IsZero() || mustCard(t, db, card.ID).Status != model.CardNeedsInput {
+		t.Fatal("invalid single-shot preparation left open")
 	}
 }
 

@@ -2,10 +2,12 @@ package route
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/quota"
 )
 
 func TestDegradedChannelKeepsOtherModels(t *testing.T) {
@@ -134,5 +136,35 @@ func TestHealthProbeOnlyAdmitsExactScopedRoute(t *testing.T) {
 		if rt, _, err := Select(t.Context(), req); err == nil {
 			t.Fatalf("quota bypass by %+v: %+v", pin, rt)
 		}
+	}
+}
+
+func TestHealthProbeAliasedPinsRespectQuotaAndPool(t *testing.T) {
+	alias := "m" + ChannelModelSeparator + "c"
+	ch := model.Channel{ID: "c", Runner: model.RunnerFake, Models: []string{alias}, Health: model.HealthDegraded,
+		LastError: model.MarkModelQuarantine("", []string{"m"}, "")}
+	for _, mode := range []string{"fixed", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			req := Request{Card: model.Card{Kind: model.KindDev, Channel: ch.ID, Model: alias}, Channels: []model.Channel{ch},
+				HealthProbeEligible: map[model.Route]bool{{Channel: ch.ID, Model: "m"}: true}}
+			if mode == "manual" {
+				req.Card.ManualChannel, req.Card.ManualModel = ch.ID, alias
+			}
+			if rt, _, err := Select(t.Context(), req); err != nil || rt.Model != alias {
+				t.Fatalf("eligible pin: %+v %v", rt, err)
+			}
+			check := func(want string) {
+				t.Helper()
+				rt, why, err := Select(t.Context(), req)
+				if !errors.Is(err, ErrNoCandidate) || !hasReason(why.Filtered, ch.ID, want) {
+					t.Errorf("want %s, got %+v %+v %v", want, rt, why.Filtered, err)
+				}
+			}
+			req.Quota = blockedQuotas{reset: time.Now().Add(time.Hour)}
+			check(ReasonBlocked)
+			req.Quota = nil
+			req.SubscriptionPolicy = &SubscriptionPolicy{PoolBlocks: map[string]PoolBlock{ch.ID: {Scopes: quota.ExhaustionScopes{"model:m": true}}}}
+			check(ReasonExhaustionPool)
+		})
 	}
 }

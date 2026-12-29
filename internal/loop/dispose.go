@@ -331,6 +331,22 @@ func disposeTx(ctx context.Context, db *store.Store, home string, card *model.Ca
 	if attempt.Card != card.ID {
 		return nil, fmt.Errorf("loop: Dispose: attempt does not belong to card %s", card.ID)
 	}
+	held, err := attemptDispositionHeld(ctx, db, attempt.ID)
+	if err != nil {
+		return nil, err
+	}
+	if held || attempt.HistoricalCompatibleHoldQuarantine() {
+		if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
+			receipt.IgnoredStale = true
+			receipt.HeldAttempt = true
+		}
+		return nil, nil
+	}
+	// A passing ranking harvest can still fail acceptance. Use one effective
+	// result for both disposition and the probe, including stopped cards.
+	if card.Kind == model.KindRanking {
+		res = rankingFailureResult(res)
+	}
 	notices, err := disposeHarvestTx(ctx, db, home, card, attempt, res)
 	if err != nil {
 		return nil, err
@@ -343,16 +359,6 @@ func disposeTx(ctx context.Context, db *store.Store, home string, card *model.Ca
 }
 
 func disposeHarvestTx(ctx context.Context, db *store.Store, home string, card *model.Card, attempt model.Attempt, res harvest.Result) ([]Notice, error) {
-	held, err := attemptDispositionHeld(ctx, db, attempt.ID)
-	if err != nil || held || attempt.HistoricalCompatibleHoldQuarantine() {
-		if held || attempt.HistoricalCompatibleHoldQuarantine() {
-			if receipt, ok := ctx.Value(disposeReceiptKey).(*DispositionReceipt); ok && receipt != nil {
-				receipt.IgnoredStale = true
-				receipt.HeldAttempt = true
-			}
-		}
-		return nil, err
-	}
 	stored, err := db.GetCard(ctx, card.ID)
 	if err != nil {
 		return nil, err
@@ -456,7 +462,7 @@ func disposeRanking(ctx context.Context, db *store.Store, home string, card *mod
 	if done {
 		return refreshDisposedCard(ctx, db, card)
 	}
-	return disposeDev(ctx, db, home, card, attempt, rankingFailureResult(res))
+	return disposeDev(ctx, db, home, card, attempt, res)
 }
 
 func refreshDisposedCard(ctx context.Context, db *store.Store, card *model.Card) ([]Notice, error) {

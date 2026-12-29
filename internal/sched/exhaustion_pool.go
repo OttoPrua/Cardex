@@ -303,6 +303,8 @@ func (r *Runner) claimPoolRecheck(ctx context.Context, db *store.Store, a model.
 // claim. Keep these refusals out of the subscription pool exclusion set.
 type healthExclusionsKey struct{}
 
+var errLaunchHealthBlocked = errors.New("channel health or probe ownership changed before host start")
+
 func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, func(), error) {
 	var allowed, healthClaim, poolClaim bool
 	var pool quota.ExhaustionPool
@@ -323,7 +325,8 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 			if err != nil {
 				return err
 			}
-			if a.ID == "" || (state.Status != model.HealthProbeEligible && state.ProbeAttempt != a.ID) {
+			owned := state.Status == model.HealthProbing && state.ProbeAttempt == a.ID
+			if a.ID == "" || (!owned && state.Status != model.HealthProbeEligible) {
 				if excluded, ok := ctx.Value(healthExclusionsKey{}).(map[model.Route]bool); ok {
 					excluded[routeIdentity(a.Route)] = true
 				}
@@ -337,13 +340,10 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 		pool = quota.PoolForChannel(r.Home, ch)
 		name = route.SubscriptionModelName(pinnedModel([]model.Channel{ch}, ch.ID, a.Route.Model), ch.ID)
 		allowed, poolClaim, err = r.claimRecheckFiles(tx, db, a, ch, pool, name, now)
-		if err != nil || !allowed || !healthClaim || state.ProbeAttempt == a.ID {
+		if err != nil || !allowed || !healthClaim {
 			return err
 		}
-		return loop.AppendHealthRecoveryTx(tx, db, ch.ID, now, model.ModelHealthRecoveryEvent{
-			Action: "probe_claimed", Model: a.Route.Model, AttemptID: a.ID,
-			ExpiresAt: now.Add(model.ModelDegradedProbeLeaseTTL), BackoffStep: state.BackoffStep,
-		})
+		return claimHealthProbeTx(tx, db, a, state, now)
 	})
 	committed := err == nil && allowed
 	var release func()
@@ -375,6 +375,45 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 		release = nil
 	}
 	return committed, release, err
+}
+
+func claimHealthProbeTx(tx context.Context, db *store.Store, a model.Attempt, state model.ModelHealthRecoveryState, now time.Time) error {
+	// Expiry preserves the holder for settlement, but no longer fences a
+	// challenger while the host has yet to record its PID.
+	if state.ProbeAttempt == a.ID && state.Status == model.HealthProbing {
+		return nil
+	}
+	return loop.AppendHealthRecoveryTx(tx, db, a.Route.Channel, now, model.ModelHealthRecoveryEvent{
+		Action: "probe_claimed", Model: a.Route.Model, AttemptID: a.ID,
+		ExpiresAt: now.Add(model.ModelDegradedProbeLeaseTTL), BackoffStep: state.BackoffStep,
+	})
+}
+
+// Preparation may outlast the lease. Only renew our own claim here, never
+// take over a different holder or a new degradation after a manual reset.
+func (r *Runner) confirmHealthProbe(ctx context.Context, db *store.Store, a model.Attempt) (bool, error) {
+	var allowed bool
+	err := db.WithWriteTx(ctx, func(tx context.Context) error {
+		ch, err := db.GetChannel(tx, a.Route.Channel)
+		if err != nil {
+			return err
+		}
+		if !ch.HealthBlocksModel(a.Route.Model) {
+			allowed = true
+			return nil
+		}
+		now := r.now().UTC()
+		state, err := loop.HealthProbeStateTx(tx, db, ch, a.Route.Model, now)
+		if err != nil || state.ProbeAttempt != a.ID {
+			return err
+		}
+		allowed = state.Status == model.HealthProbing || state.Status == model.HealthProbeEligible
+		if !allowed {
+			return nil
+		}
+		return claimHealthProbeTx(tx, db, a, state, now)
+	})
+	return allowed, err
 }
 
 func (r *Runner) claimRecheckFiles(tx context.Context, db *store.Store, a model.Attempt, ch model.Channel, pool quota.ExhaustionPool, name string, now time.Time) (allowed, claimed bool, err error) {

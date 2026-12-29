@@ -89,7 +89,9 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 		IdleTimeout:       60 * time.Second,
 	}
 	serverErr := make(chan error, 1)
+	serverDone := make(chan struct{})
 	go func() {
+		defer close(serverDone)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 			cancel()
@@ -113,6 +115,7 @@ func serve(ctx context.Context, home, addr string, now func() time.Time, wait fu
 	shut, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = srv.Shutdown(shut)
 	shutCancel()
+	<-serverDone
 	stopBackup()
 	stopJobs()
 	stopLifecycle()

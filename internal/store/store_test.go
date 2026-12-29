@@ -804,3 +804,42 @@ func openAt(t *testing.T, path string) *Store {
 	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
+
+func TestCloseAfterCanceledSnapshotAndTx(t *testing.T) {
+	db := openDB(t)
+	ctx := t.Context()
+	obj := model.Objective{ID: "o", Status: model.ObjectiveActive, Mode: model.ModeManual, FreezeMode: model.FreezeSafe}
+	if err := db.CreateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateQuestion(ctx, &model.Question{ID: "q", Objective: obj.ID, Kind: model.QuestionCustom, Text: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, stop := context.WithCancel(ctx)
+	defer stop()
+	_, err := db.ProgressSnapshots(snapshot, nil, func(model.Question) bool {
+		stop()
+		return false
+	})
+	if snapshot.Err() == nil || (err != nil && !errors.Is(err, context.Canceled)) {
+		t.Fatalf("snapshot cancellation: %v, error %v", snapshot.Err(), err)
+	}
+	tx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = db.WithTx(tx, func(context.Context) error {
+		cancel()
+		return tx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("transaction cancellation: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := db.db.Stats().OpenConnections; n != 0 {
+		t.Fatalf("%d connections after Close", n)
+	}
+	if err := os.Remove(db.path); err != nil {
+		t.Fatal(err)
+	}
+}

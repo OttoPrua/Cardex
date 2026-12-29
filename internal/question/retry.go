@@ -214,6 +214,9 @@ func (s *svc) openRereview(ctx context.Context, q model.Question, parent model.C
 			return "", err
 		}
 	}
+	if prior.Review == "" {
+		prior.Review = string(model.ReviewFull)
+	}
 	prior.RetainReviewFloor(attempt)
 	hold := &prior
 	if pin.Set() {

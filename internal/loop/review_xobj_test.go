@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -106,34 +105,6 @@ func testReworkLimitUsesQuestionID(t *testing.T, foreign bool) {
 
 	const result = "## 复核结论\nrework\nstill broken\n"
 	worktree := writeResult(t, result)
-	readEvents := func() map[string]map[string]int {
-		files, err := filepath.Glob(filepath.Join(f.home, "inbox", "lifecycle-*.txt"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		events := map[string]map[string]int{"rework_limit": {}, "needs_input": {}}
-		for _, file := range files {
-			raw, err := os.ReadFile(file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			header, payload, _ := strings.Cut(string(raw), "\n\n")
-			var event store.Pulse
-			if err := json.Unmarshal([]byte(payload), &event); err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(header, "\nobjective: "+f.obj.ID+"\norigin: "+f.obj.Origin) ||
-				event.ID != dev.ID || event.Model != candidate.Route.Model || event.SHA != candidate.HeadCommit || events[event.Status] == nil {
-				t.Fatalf("unexpected notification %s", raw)
-			}
-			if event.Reason != "rework_count would exceed 2 (review rework): still broken" {
-				t.Errorf("%s notification reason %q", event.Status, event.Reason)
-			}
-			events[event.Status][event.QuestionID]++
-		}
-		return events
-	}
-
 	var firstID string
 	for round := 0; round < 3; round++ {
 		review := f.card(model.Card{
@@ -168,13 +139,13 @@ func testReworkLimitUsesQuestionID(t *testing.T, foreign bool) {
 		if (round == 1 && pending.ID != firstID) || (round == 2 && pending.ID == firstID) {
 			t.Fatalf("round %d: got question %q, first question was %q", round, pending.ID, firstID)
 		}
-		for status, counts := range readEvents() {
+		for status, counts := range reworkLifecycle(t, f, dev.ID, candidate) {
 			expected := 1
 			if round == 2 {
 				expected = 2
 			}
 			if len(counts) != expected || counts[pending.ID] != 1 || (round == 2 && counts[firstID] != 1) {
-				t.Errorf("round %d: %s deliveries %v, current question %s", round, status, counts, pending.ID)
+				t.Errorf("round %d: %s lifecycle rows %v, current question %s", round, status, counts, pending.ID)
 			}
 		}
 		pulse, err := f.db.CardPulse(f.ctx, f.mustCard(dev.ID))
@@ -206,4 +177,35 @@ func testReworkLimitUsesQuestionID(t *testing.T, foreign bool) {
 			}
 		}
 	}
+}
+
+func reworkLifecycle(t *testing.T, f *fx, cardID string, candidate model.Attempt) map[string]map[string]int {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(f.home, "inbox", "lifecycle-*.txt"))
+	if err != nil || len(files) != 0 {
+		t.Fatalf("lifecycle files %v, error %v", files, err)
+	}
+	rows, err := f.db.ListLifecycle(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]map[string]int{"rework_limit": {}, "needs_input": {}}
+	for _, row := range rows {
+		var event store.LifecyclePayload
+		if err := json.Unmarshal([]byte(row.Payload), &event); err != nil {
+			t.Fatal(err)
+		}
+		if row.Done != store.LifecycleRetired || row.Objective != f.obj.ID || row.Origin != f.obj.Origin ||
+			event.ID != cardID || event.CardID != cardID || event.Model != candidate.Route.Model || event.SHA != candidate.HeadCommit ||
+			event.QuestionID == "" || counts[event.Status] == nil || event.Reason != "rework_count would exceed 2 (review rework): still broken" {
+			t.Fatalf("unexpected lifecycle row %+v", row)
+		}
+		retired, err := f.db.ListEntityEvents(f.ctx, fmt.Sprintf("lifecycle:%d", row.ID), "lifecycle_retired")
+		var data map[string]string
+		if err != nil || len(retired) != 1 || json.Unmarshal(retired[0].Data, &data) != nil || data["question_id"] != event.QuestionID || data["reason"] != "question_covered" {
+			t.Fatalf("row %d retirement %+v, error %v", row.ID, retired, err)
+		}
+		counts[event.Status][event.QuestionID]++
+	}
+	return counts
 }

@@ -2,15 +2,12 @@ package loop
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/OttoPrua/Cardex/internal/model"
-	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 func TestReviewRoundsKeepVerdictsAndNote(t *testing.T) {
@@ -139,25 +136,10 @@ func TestReworkLimitMarksBothEvents(t *testing.T) {
 	if got.ReworkCount != 2 || got.Status != model.CardNeedsInput || got.ReworkNote != "still broken" || len(f.questions()) != 1 {
 		t.Fatalf("card %+v questions %+v", got, f.questions())
 	}
-	files, err := filepath.Glob(filepath.Join(f.home, "inbox", "lifecycle-*.txt"))
-	if err != nil || len(files) != 2 {
-		t.Fatalf("lifecycle files %v, error %v", files, err)
-	}
-	statuses := map[string]bool{}
-	for _, path := range files {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
+	for status, counts := range reworkLifecycle(t, f, got.ID, model.Attempt{}) {
+		if len(counts) != 1 || counts[f.questions()[0].ID] != 1 {
+			t.Fatalf("%s lifecycle rows %v", status, counts)
 		}
-		_, payload, _ := strings.Cut(string(raw), "\n\n")
-		var event store.Pulse
-		if err := json.Unmarshal([]byte(payload), &event); err != nil || event.ID != got.ID || event.QuestionID != f.questions()[0].ID {
-			t.Fatalf("lifecycle event %+v, error %v", event, err)
-		}
-		statuses[event.Status] = true
-	}
-	if !statuses["needs_input"] || !statuses["rework_limit"] {
-		t.Fatalf("lifecycle statuses %v", statuses)
 	}
 	verdicts := f.events("review_verdict")
 	reworks := f.events("rework")

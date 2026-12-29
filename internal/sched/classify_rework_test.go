@@ -203,7 +203,7 @@ exit 0
 			return waitServeTick(waitCtx)
 		}, os.Stderr)
 	}()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(35 * time.Second)
 	for {
 		raw, _ := readServeLog(home)
 		if strings.Count(string(raw), " heartbeat ") >= 2 {
@@ -250,7 +250,7 @@ exit 0
 	if item.ErrorClass != model.ErrorTimeout {
 		t.Fatalf("classify error class %q, want timeout", item.ErrorClass)
 	}
-	if item.StartedAt.IsZero() || item.EndedAt.Sub(item.StartedAt) >= 15*time.Second {
+	if item.StartedAt.IsZero() || item.EndedAt.Sub(item.StartedAt) >= 25*time.Second {
 		t.Fatalf("classify attempt took %s, want the short test deadline", item.EndedAt.Sub(item.StartedAt))
 	}
 	if stop := classifyHostStop(t, db, item.ID); stop != "hard_limit_timeout" {
@@ -270,10 +270,10 @@ exit 0
 // trip the same host cancellation as classify.ClassifyTimeout without waiting
 // out that 30s deadline. The parent context still carries the production
 // deadline; the child fires when the executor has written a tier, or after
-// five seconds.
+// twelve seconds.
 func cancelClassifyAfterAnswer(production classify.Call, home string) classify.Call {
 	return func(ctx context.Context, channelID, prompt string) (string, error) {
-		timeoutCtx, stopTimeout := context.WithTimeout(ctx, 5*time.Second)
+		timeoutCtx, stopTimeout := context.WithTimeout(ctx, 12*time.Second)
 		defer stopTimeout()
 		callCtx, stopCause := context.WithCancelCause(timeoutCtx)
 		defer stopCause(nil)

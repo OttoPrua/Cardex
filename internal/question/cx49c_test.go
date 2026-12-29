@@ -277,3 +277,67 @@ func TestCX49ReviewBlockedRedevAndReject(t *testing.T) {
 		})
 	}
 }
+
+func TestRereviewBlankChannel(t *testing.T) {
+	checkRereviewBlankPin(t, ManualRoute{SetChannel: true, Channel: "   "}, "--channel")
+}
+
+func TestRereviewBlankModel(t *testing.T) {
+	checkRereviewBlankPin(t, ManualRoute{SetModel: true, Model: "   "}, "--model")
+}
+
+func checkRereviewBlankPin(t *testing.T, pin ManualRoute, flag string) {
+	t.Helper()
+	ctx := t.Context()
+	db := blockedDecision(t, true)
+	snapshot := func() string {
+		q, err := db.GetQuestion(ctx, "q")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cards, err := db.ListCards(ctx, "o")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal([]any{q, cards})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	before := snapshot()
+	_, id, err := AnswerReviewBlocked(ctx, New(db, nil), "q", "rereview", pin, "note", nil)
+	if err == nil || !strings.Contains(err.Error(), flag+" must not be blank") || id != "" {
+		t.Fatalf("child %q, error %v", id, err)
+	}
+	if snapshot() != before {
+		t.Fatalf("blank %s changed question or cards", flag)
+	}
+	checkDecisionLifecycle(t, db, 0)
+}
+
+func TestRereviewEmptyModeDefaultsToFull(t *testing.T) {
+	ctx := t.Context()
+	db := blockedDecision(t, true)
+	prior, err := db.GetCard(ctx, "rv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior.Review = ""
+	if err := db.UpdateCard(ctx, &prior); err != nil {
+		t.Fatal(err)
+	}
+	_, id, err := AnswerReviewBlocked(ctx, New(db, nil), "q", "rereview", ManualRoute{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := db.GetCard(ctx, id)
+	if err != nil || child.Review != string(model.ReviewFull) {
+		t.Fatalf("review mode %q, error %v", child.Review, err)
+	}
+	events, err := db.ListEntityEvents(ctx, "card:dev", "review_planned")
+	var plan map[string]string
+	if err != nil || len(events) != 1 || json.Unmarshal(events[0].Data, &plan) != nil || plan["review"] != id || plan["mode"] != "review" {
+		t.Fatalf("plan %+v, error %v", events, err)
+	}
+}

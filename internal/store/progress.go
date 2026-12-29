@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"strings"
 	"sync/atomic"
@@ -60,7 +61,7 @@ func (s *Store) NewProgressWatcher(ctx context.Context) (*ProgressWatcher, error
 	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		db.Close()
+		_ = closeSQLDB(db)
 		return nil, err
 	}
 	return &ProgressWatcher{db, conn, s}, nil
@@ -68,7 +69,7 @@ func (s *Store) NewProgressWatcher(ctx context.Context) (*ProgressWatcher, error
 
 func (w *ProgressWatcher) Close() error {
 	err := w.conn.Close()
-	if e := w.db.Close(); err == nil {
+	if e := closeSQLDB(w.db); err == nil {
 		err = e
 	}
 	return err
@@ -149,17 +150,26 @@ func progressText(s string) string {
 // before any file I/O. Missing keys were deleted. Nil values retain a final
 // snapshot without revisiting its cards or questions.
 func (s *Store) ProgressSnapshots(ctx context.Context, previous map[string]string, ownerOnly func(model.Question) bool) (map[string]*ProgressSnapshot, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	// Own rollback synchronously even when cancellation races shutdown.
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
 	each := func(query string, arg string, visit func(*sql.Rows) error) error {
 		var args []any
 		if arg != "" {
 			args = append(args, arg)
 		}
-		rows, err := tx.QueryContext(ctx, query, args...)
+		rows, err := conn.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}

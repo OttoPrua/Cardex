@@ -1947,9 +1947,23 @@ func TestCaptureFailureUnwritableQuotaPoolStillOpensQuestionAndRetriesOnce(t *te
 				t.Fatal(err)
 			}
 
+			ch, err := db.GetChannel(ctx, "cha")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool := quota.PoolForChannel(home, ch)
+			if err := quota.ObserveRuntimeExhaustion(home, pool, "", ended.Add(-quota.ExhaustionRecheckCooldown), time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			if claimed, _, err := quota.ClaimPoolProbe(home, pool, attempt.Route.Model, attempt.ID, ended); err != nil || !claimed {
+				t.Fatalf("claim before capture: %v %v", claimed, err)
+			}
 			// Make quota pool storage unwritable across all users/platforms by
 			// placing a regular file where subscription-usage/ must be created.
 			usageRoot := filepath.Join(home, "subscription-usage")
+			if err := os.Rename(usageRoot, usageRoot+".saved"); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(usageRoot, []byte("unwritable\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -2010,6 +2024,9 @@ func TestCaptureFailureUnwritableQuotaPoolStillOpensQuestionAndRetriesOnce(t *te
 			if err := os.Remove(usageRoot); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.Rename(usageRoot+".saved", usageRoot); err != nil {
+				t.Fatal(err)
+			}
 			if err := r.Tick(ctx); err != nil {
 				events, _ := db.ListEventsByTypes(ctx, model.EventTickError)
 				t.Fatalf("recovery tick failed: %v events=%s", err, tickErrorText(events))
@@ -2019,11 +2036,9 @@ func TestCaptureFailureUnwritableQuotaPoolStillOpensQuestionAndRetriesOnce(t *te
 				t.Fatalf("repeat tick after recovery failed: %v events=%s", err, tickErrorText(events))
 			}
 
-			ch, err := db.GetChannel(ctx, "cha")
-			if err != nil {
-				t.Fatal(err)
+			if quota.OwnsPoolProbe(home, pool, attempt.ID, ended) {
+				t.Fatal("pending capture recovery left the probe leased")
 			}
-			pool := quota.PoolForChannel(home, ch)
 			if tc.suspected {
 				states := quota.SuspectedExhaustions(home, pool)
 				if len(states) != 1 || states[0].Model != "model-a" || states[0].Count != 1 {

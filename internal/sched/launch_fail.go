@@ -160,6 +160,7 @@ func (r *Runner) failLaunch(ctx context.Context, db *store.Store, card *model.Ca
 	*card = fresh
 	if attempt != nil {
 		*attempt = failure
+		r.releaseAttemptRechecks(ctx, db, failure.ID)
 	}
 	reportServeError(ctx, "launch", cause)
 	reportServeEvent(ctx, "transition state=launch_backoff")
@@ -454,6 +455,7 @@ func (r *Runner) failStrictLaunch(ctx context.Context, db *store.Store, card *mo
 	if !changed {
 		return "", nil
 	}
+	r.releaseAttemptRechecks(ctx, db, attemptID)
 	reportServeError(ctx, "launch", cause)
 	reportServeEvent(ctx, "transition state=launch_backoff")
 	if attempt != nil {

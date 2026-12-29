@@ -1594,7 +1594,11 @@ func TestCX49ReviewBriefAndSupplementStayCold(t *testing.T) {
 			t.Errorf("missing task requirement %q", want)
 		}
 	}
-	for _, want := range []string{"VERIFY-A", hint.EvidencePaths[0], "不代表批准或 pass", "必须独立核验", "必须返回 blocked"} {
+	evidencePathJSON, err := json.Marshal(hint.EvidencePaths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"VERIFY-A", string(evidencePathJSON), "不代表批准或 pass", "必须独立核验", "必须返回 blocked"} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("missing verification data or instruction %q", want)
 		}

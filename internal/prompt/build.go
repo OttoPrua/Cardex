@@ -213,13 +213,16 @@ func presentReviewHints(data json.RawMessage) (json.RawMessage, string) {
 		return data, ""
 	}
 	var stage, brief string
-	var diff struct {
+	var source, diff struct {
 		Candidate string `json:"candidate"`
 	}
 	var hints []model.ReviewSupplement
-	_, head, _ := stageBinding(doc)
+	// stageBinding falls back to the diff when source.base is missing.
+	// A supplied source candidate must still agree with the frozen head.
 	if json.Unmarshal(doc["stage"], &stage) == nil && stage == "independent_review" &&
-		json.Unmarshal(doc["diff"], &diff) == nil && head != "" && diff.Candidate == head {
+		json.Unmarshal(doc["diff"], &diff) == nil && harvest.IsCommitID(diff.Candidate) &&
+		(doc["source"] == nil || json.Unmarshal(doc["source"], &source) == nil) &&
+		(source.Candidate == "" || source.Candidate == diff.Candidate) {
 		if doc["acceptance_spec"] == nil {
 			_ = json.Unmarshal(doc["source_task_brief"], &brief)
 		}

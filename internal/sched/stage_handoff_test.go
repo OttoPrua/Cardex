@@ -1635,6 +1635,31 @@ func TestCX49ReviewBriefAndSupplementStayCold(t *testing.T) {
 	}
 }
 
+func TestCX49ReviewHintsRejectInvalidBinding(t *testing.T) {
+	for _, tc := range []struct{ name, source, candidate string }{
+		{"invalid commit", "not-a-commit", "not-a-commit"},
+		{"source mismatch without base", strings.Repeat("a", 40), strings.Repeat("b", 40)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := fmt.Sprintf(`{
+				"stage":"independent_review", "source":{"candidate":%q},
+				"diff":{"base":%q,"candidate":%q}, "source_task_brief":"STALE-TASK",
+				"review_supplements":[{"candidate_head":%q,"note":"STALE-HINT","evidence_paths":["stale.txt"]}]
+			}`, tc.source, strings.Repeat("c", 40), tc.candidate, tc.candidate)
+			out, err := prompt.Build(t.Context(), prompt.Input{
+				Card:  model.Card{Kind: model.KindReview},
+				Stage: &prompt.StageContext{Data: json.RawMessage(data), Review: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out, "STALE-TASK") || strings.Contains(out, "STALE-HINT") || strings.Contains(out, "stale.txt") {
+				t.Fatal("unbound review data reached the prompt")
+			}
+		})
+	}
+}
+
 func TestCX49ReviewBriefExcludesDiagnosticBodies(t *testing.T) {
 	for _, kind := range []model.CardKind{model.KindRepair, model.KindRebase, model.KindReview} {
 		brief := reviewTaskBrief(model.Card{Kind: kind, Body: "PRIVATE-DIAGNOSTIC", Acceptance: []string{"check"}})

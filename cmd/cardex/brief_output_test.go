@@ -957,6 +957,7 @@ func openBriefDB(t *testing.T, home string) *store.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 

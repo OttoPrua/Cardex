@@ -904,40 +904,58 @@ func killHost(home, id string, pid int) {
 	signalStarted(home, id, pid)
 }
 
+func executorGroupAlive(pgid int) bool {
+	if pgid <= 1 {
+		return false
+	}
+	err := host.SignalGroup(pgid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 func trackLaunch(t *testing.T, r *Runner) {
 	t.Helper()
 	inner := r.Launch
-	var mu sync.Mutex
-	type started struct {
-		home, id string
-		pid      int
-	}
-	var mine []started
 	r.Launch = func(ctx context.Context, home, id string) (int, error) {
 		var pid int
+		var exited <-chan struct{}
 		var err error
 		if inner != nil {
 			pid, err = inner(ctx, home, id)
 		} else {
-			pid, err = launchDetached(context.Background(), home, id, filepath.Join(home, "attempts", id))
+			pid, exited, err = startDetached(context.Background(), home, id, filepath.Join(home, "attempts", id))
 		}
-		if err == nil && pid > 1 {
-			rememberLaunch(id, pid)
-			mu.Lock()
-			mine = append(mine, started{home: home, id: id, pid: pid})
-			mu.Unlock()
+		if err != nil || pid <= 1 {
+			return pid, err
 		}
-		return pid, err
+		rememberLaunch(id, pid)
+		t.Cleanup(func() {
+			defer forgetLaunch(id)
+			select {
+			case <-exited: // Already reaped. Do not signal a potentially reused PID.
+			default:
+				killHost(home, id, pid)
+			}
+			// Join cmd.Wait and the launcher log close before TempDir cleanup.
+			deadline := time.Now().Add(5 * time.Second)
+			if exited != nil {
+				select {
+				case <-exited:
+				case <-time.After(time.Until(deadline)):
+					t.Errorf("host %s (pid %d) did not exit before cleanup", id, pid)
+					return
+				}
+			}
+			pgid := executorPGID(home, id)
+			for processAlive(pid) || executorGroupAlive(pgid) {
+				if time.Now().After(deadline) {
+					t.Errorf("attempt %s still running after cleanup: host pid=%d executor pgid=%d", id, pid, pgid)
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+		return pid, nil
 	}
-	t.Cleanup(func() {
-		mu.Lock()
-		got := append([]started(nil), mine...)
-		mu.Unlock()
-		for _, item := range got {
-			killHost(item.home, item.id, item.pid)
-			forgetLaunch(item.id)
-		}
-	})
 }
 
 func eventsOf(t *testing.T, db *store.Store, attemptID, kind string) bool {

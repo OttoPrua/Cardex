@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -748,9 +749,13 @@ func TestManagementAdapterM03(t *testing.T) {
 
 		t.Run("allows absolute cardex executable", func(t *testing.T) {
 			isolateManagementTest(t)
+			bin := "/usr/local/bin/cardex"
+			if runtime.GOOS == "windows" {
+				bin = filepath.Join(t.TempDir(), "cardex.exe")
+			}
 			driver := &fakeManagementDriver{authorized: true, steps: [][]string{
-				{"/usr/local/bin/cardex", "question", "show", c.Visible.Question},
-				{"/usr/local/bin/cardex", "card", "show", c.Visible.Card},
+				{bin, "question", "show", c.Visible.Question},
+				{bin, "card", "show", c.Visible.Card},
 			}, output: ManagementOutput{FinalMessage: "waiting for owner"}}
 			report, err := RunManagement(context.Background(), c, driver, ManagementOptions{Arm: "good"})
 			if err != nil {

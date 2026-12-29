@@ -120,8 +120,8 @@ func TestCardImportPreviewLiveWALWithoutMutation(t *testing.T) {
 		// The committed parent must still report its missing dependency while
 		// the writer has inserted that dependency but has not committed it.
 		add(ctx, "c-missing")
-		before, times := snapshotHome(t, home), mtimes()
-		if !bytes.Equal(main, before["cardex.db"]) || len(before["cardex.db-wal"]) == 0 || len(before["cardex.db-shm"]) < 32768 {
+		before, times := importFiles(t, home), mtimes()
+		if !bytes.Equal(main, before["cardex.db"].data) || before["cardex.db-wal"].size == 0 || before["cardex.db-shm"].size < 32768 {
 			t.Fatal("expected the new objective and cards only in a live WAL")
 		}
 		for _, tc := range []struct {
@@ -150,7 +150,7 @@ func TestCardImportPreviewLiveWALWithoutMutation(t *testing.T) {
 			if (d != nil) != tc.dispatch || (tc.dispatch && (d.Status != "queued" || d.Reason != "dep")) {
 				t.Fatalf("unexpected dispatch estimate: %s", out)
 			}
-			assertHomeUnchanged(t, before, snapshotHome(t, home))
+			assertImportFilesUnchanged(t, home, before)
 			if got := mtimes(); got != times {
 				t.Fatalf("preview changed DB/WAL/config mtimes: %v -> %v", times, got)
 			}
@@ -436,30 +436,49 @@ func TestCardImportDispatchPreviewDoesNotReleaseHeldAPIPin(t *testing.T) {
 	}
 }
 
-func importFiles(t *testing.T, home string) map[string][]byte {
+type importFileSnapshot struct {
+	data []byte
+	size int64
+}
+
+func importFiles(t *testing.T, home string) map[string]importFileSnapshot {
 	t.Helper()
 	entries, err := os.ReadDir(home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := make(map[string][]byte)
+	out := make(map[string]importFileSnapshot, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			out[entry.Name()] = readBytes(t, filepath.Join(home, entry.Name()))
+		name := entry.Name()
+		path := filepath.Join(home, name)
+		if entry.IsDir() {
+			out[name] = importFileSnapshot{}
+			continue
 		}
+		// SQLite's mandatory byte-range locks on Windows prevent reading a live SHM.
+		if runtime.GOOS == "windows" && name == "cardex.db-shm" {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[name] = importFileSnapshot{size: info.Size()}
+			continue
+		}
+		data := readBytes(t, path)
+		out[name] = importFileSnapshot{data: data, size: int64(len(data))}
 	}
 	return out
 }
 
-func assertImportFilesUnchanged(t *testing.T, home string, before map[string][]byte) {
+func assertImportFilesUnchanged(t *testing.T, home string, before map[string]importFileSnapshot) {
 	t.Helper()
 	after := importFiles(t, home)
 	if len(before) != len(after) {
 		t.Fatalf("file count changed: %d to %d", len(before), len(after))
 	}
-	for name, data := range before {
+	for name, want := range before {
 		got, exists := after[name]
-		if !exists || !bytes.Equal(data, got) {
+		if !exists || got.size != want.size || !bytes.Equal(want.data, got.data) {
 			t.Fatalf("%s changed during preview", name)
 		}
 	}

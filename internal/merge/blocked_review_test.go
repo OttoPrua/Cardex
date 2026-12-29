@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/store"
@@ -81,24 +83,37 @@ func TestBlockedReviewApproveDoesNotPass(t *testing.T) {
 	}
 }
 
+func TestCX49RecoveryRejectsUnboundLegacyQuestion(t *testing.T) {
+	ctx := t.Context()
+	db, _, obj, card, base, head := blockedCandidate(t, "legacy-question")
+	setRecoverySwitch(t, db, true)
+	a, err := db.GetAttempt(ctx, "a-"+card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.BaseCommit, a.HeadCommit, a.Outcome = base, head, model.OutcomePassed
+	if err := db.UpdateAttempt(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	appendVerdictEvent(t, db, card.ID, `{"review_card_id":"rv-old","verdict":"blocked"}`)
+	q := openBlockedQuestion(t, db, obj, card.ID)
+	card.Status, card.WaitQuestionID = model.CardNeedsInput, q.ID
+	if err := db.UpdateCard(ctx, &card.Card); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := New(db).RecoverBlockedReview(ctx, card.ID, BlockedRecoveryRequest{Base: base, Head: head}); err == nil || result.ReviewID != "" {
+		t.Fatalf("unbound recovery %+v %v", result, err)
+	}
+	if saved, err := db.GetQuestion(ctx, q.ID); err != nil || saved.Answer != "" || len(cardsOfKind(t, db, obj, model.KindReview)) != 0 {
+		t.Fatalf("unbound question changed %+v %v", saved, err)
+	}
+}
+
 func TestBlockedFrozenReviewRereviewAfterEvidence(t *testing.T) {
 	ctx := context.Background()
 	db, repo, obj, card, base, head := blockedCandidate(t, "c-restore")
 	setRecoverySwitch(t, db, true)
-	if err := setAttemptCoordinate(ctx, db, "a-"+card.ID, base, head); err != nil {
-		t.Fatal(err)
-	}
-	appendVerdictEvent(t, db, card.ID, `{"review_card_id":"rv-old","verdict":"blocked","opinion":"OLD-BLOCKED-OPINION"}`)
-	question := openBlockedQuestion(t, db, obj, card.ID)
-	fresh, err := db.GetCard(ctx, card.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fresh.Status = model.CardNeedsInput
-	fresh.WaitQuestionID = question.ID
-	if err := db.UpdateCard(ctx, &fresh); err != nil {
-		t.Fatal(err)
-	}
+	question := blockReviewRound(t, db, card.Card, base, head, "")
 	q := New(db)
 	rejected, err := q.RecoverBlockedReview(ctx, card.ID, BlockedRecoveryRequest{
 		Base: "0123456789abcdef0123456789abcdef01234567", Head: head,
@@ -138,11 +153,11 @@ func TestBlockedFrozenReviewRereviewAfterEvidence(t *testing.T) {
 		t.Fatalf("blocked verdict changed: %v", verdicts)
 	}
 	saved, err := db.GetQuestion(ctx, question.ID)
-	if err != nil || saved.Answer != "" {
-		t.Fatalf("unanswered question changed: %+v %v", saved, err)
+	if err != nil || saved.Answer != "rereview" {
+		t.Fatalf("blocked decision not answered: %+v %v", saved, err)
 	}
 	reviews := cardsOfKind(t, db, obj, model.KindReview)
-	if len(reviews) != 1 || reviews[0].ID != opened.ReviewID {
+	if len(reviews) != 2 || review.Review != "check" || review.AuthorFamily != "author" {
 		t.Fatalf("reviews %+v", reviews)
 	}
 	if err := q.Enqueue(ctx, card.ID); err != nil {
@@ -261,44 +276,16 @@ func TestBlockedReviewSecondRoundOpensReadyReview(t *testing.T) {
 	ctx := context.Background()
 	db, _, obj, card, base, head := blockedCandidate(t, "c-round")
 	setRecoverySwitch(t, db, true)
-	if err := setAttemptCoordinate(ctx, db, "a-"+card.ID, base, head); err != nil {
-		t.Fatal(err)
-	}
-	appendVerdictEvent(t, db, card.ID, `{"review_card_id":"rv-old","verdict":"blocked"}`)
-	question := openBlockedQuestion(t, db, obj, card.ID)
-	fresh, err := db.GetCard(ctx, card.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fresh.Status = model.CardNeedsInput
-	fresh.WaitQuestionID = question.ID
-	if err := db.UpdateCard(ctx, &fresh); err != nil {
-		t.Fatal(err)
-	}
+	question := blockReviewRound(t, db, card.Card, base, head, "")
 	q := New(db)
 	first, err := q.RecoverBlockedReview(ctx, card.ID, BlockedRecoveryRequest{Base: base, Head: head})
 	if err != nil || first.ReviewID == "" {
 		t.Fatalf("first recovery %+v %v", first, err)
 	}
-	finished, err := db.GetCard(ctx, first.ReviewID)
-	if err != nil {
-		t.Fatal(err)
+	nextQuestion := blockReviewRound(t, db, card.Card, base, head, first.ReviewID)
+	if nextQuestion.ID == question.ID {
+		t.Fatal("second round reused the first decision")
 	}
-	finished.Status = model.CardDone
-	if err := db.UpdateCard(ctx, &finished); err != nil {
-		t.Fatal(err)
-	}
-	parent, err := db.GetCard(ctx, card.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parent.Status = model.CardNeedsInput
-	parent.WaitQuestionID = question.ID
-	parent.WaitReason = "review blocked"
-	if err := db.UpdateCard(ctx, &parent); err != nil {
-		t.Fatal(err)
-	}
-	appendVerdictEvent(t, db, card.ID, `{"review_card_id":"`+first.ReviewID+`","verdict":"blocked"}`)
 	second, err := q.RecoverBlockedReview(ctx, card.ID, BlockedRecoveryRequest{Base: base, Head: head})
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +297,7 @@ func TestBlockedReviewSecondRoundOpensReadyReview(t *testing.T) {
 	if err != nil || again.ReviewID != second.ReviewID {
 		t.Fatalf("open review was not reused: %+v %v", again, err)
 	}
-	parent, err = db.GetCard(ctx, card.ID)
+	parent, err := db.GetCard(ctx, card.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,8 +327,8 @@ func TestBlockedReviewSecondRoundOpensReadyReview(t *testing.T) {
 		t.Fatalf("verdicts %v", verdicts)
 	}
 	saved, err := db.GetQuestion(ctx, question.ID)
-	if err != nil || saved.Answer != "" {
-		t.Fatalf("unanswered question changed: %+v %v", saved, err)
+	if err != nil || saved.Answer != "rereview" {
+		t.Fatalf("blocked decision not answered: %+v %v", saved, err)
 	}
 }
 
@@ -449,14 +436,56 @@ func openBlockedQuestion(t *testing.T, db *store.Store, obj, cardID string) mode
 	return question
 }
 
-func setAttemptCoordinate(ctx context.Context, db *store.Store, id, base, head string) error {
-	attempt, err := db.GetAttempt(ctx, id)
-	if err != nil {
-		return err
+func blockReviewRound(t *testing.T, db *store.Store, parent model.Card, base, head, priorID string) model.Question {
+	t.Helper()
+	ctx := t.Context()
+	var prior model.Card
+	if priorID == "" {
+		source, err := db.GetAttempt(ctx, "a-"+parent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.BaseCommit, source.HeadCommit, source.Outcome = base, head, model.OutcomePassed
+		if err := db.UpdateAttempt(ctx, &source); err != nil {
+			t.Fatal(err)
+		}
+		parent.AuthorFamily, parent.Status = "author", model.CardReviewing
+		if err := db.UpdateCard(ctx, &parent); err != nil {
+			t.Fatal(err)
+		}
+		prior = model.Card{ID: "rv-old", Objective: parent.Objective, Kind: model.KindReview, Status: model.CardRunning,
+			Review: "check", Deps: []string{parent.ID}, Tier: model.TierT2}
+		if err := db.CreateCard(ctx, &prior); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		var err error
+		prior, err = db.GetCard(ctx, priorID)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	attempt.BaseCommit = base
-	attempt.HeadCommit = head
-	return db.UpdateAttempt(ctx, &attempt)
+	text := "## 复核结论\nblocked OLD-BLOCKED-OPINION\n"
+	a := model.Attempt{Card: prior.ID, Worktree: t.TempDir(), BaseCommit: head, Outcome: model.OutcomePassed, EndedAt: time.Now()}
+	if err := os.WriteFile(filepath.Join(a.Worktree, ".cardex-result.md"), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAttempt(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	ctx = loop.WithStore(loop.WithAttempt(loop.WithHome(ctx, db.Home()), a.ID), db)
+	if err := loop.Dispose(ctx, &prior, harvest.Result{Outcome: model.OutcomePassed, ResultText: text}); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := db.GetCard(ctx, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := db.GetQuestion(ctx, parent.WaitQuestionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
 }
 
 func verdictList(t *testing.T, db *store.Store, cardID string) []string {

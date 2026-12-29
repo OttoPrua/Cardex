@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/proc"
 	"github.com/OttoPrua/Cardex/internal/route"
 	"github.com/OttoPrua/Cardex/internal/store"
+	"github.com/OttoPrua/Cardex/internal/textclip"
 )
 
 // RetryResult is the compact acknowledgment of an answer and a queued retry.
@@ -63,7 +68,8 @@ func RetryApprovedAutoRoutePin(ctx context.Context, db *store.Store, cardID stri
 	return queueRetry(ctx, db, "", "approve", cardID, routePin)
 }
 
-// AnswerWithManualRoute saves a card-scoped approve and writes an operator
+// AnswerWithManualRoute routes a blocked decision to the selected stage.
+// For a card-scoped approve it saves the answer and writes an operator
 // channel/model pin in one transaction. Returning the card to ready follows
 // resumeApprovedCardQuestion: the card must be waiting on this question, the
 // question must not be a retry offer, and no other blocker may remain.
@@ -73,6 +79,10 @@ func AnswerWithManualRoute(ctx context.Context, db *store.Store, svc Service, id
 	}
 	if !routePin.Set() {
 		return svc.Answer(ctx, id, option)
+	}
+	if option == "rereview" || option == "redev" {
+		q, _, err := AnswerReviewBlocked(ctx, svc, id, option, routePin, "", nil)
+		return q, err
 	}
 	var q model.Question
 	err := db.WithWriteTx(ctx, func(ctx context.Context) error {
@@ -97,6 +107,240 @@ func AnswerWithManualRoute(ctx context.Context, db *store.Store, svc Service, id
 		return q, err
 	}
 	return q, nil
+}
+
+type rereviewReceipt struct {
+	ReviewCardID    string `json:"review_card_id"`
+	CandidateHead   string `json:"candidate_head"`
+	SourceAttemptID string `json:"source_attempt_id"`
+}
+
+// answerBlockedReview runs inside Answer's writer transaction. An answer
+// belongs to a single round, even when another round reviews the same SHA.
+func (s *svc) answerBlockedReview(ctx context.Context, q *model.Question, events []model.Event, option string, pin ManualRoute, note string, evidence []string) (string, error) {
+	var binding model.ReviewBlockedDecision
+	if len(events) != 1 || json.Unmarshal(events[0].Data, &binding) != nil ||
+		q.Kind != model.QuestionCustom || q.ScopeKind != "card" || q.Scope == "" || q.Scope != binding.ParentCardID ||
+		binding.ReviewCardID == "" || binding.ReviewAttemptID == "" || !containsOption(q.Options, option) {
+		return "", errors.New("question: missing or invalid review_blocked_decision binding")
+	}
+	if option != "rereview" && option != "redev" && option != "reject" {
+		return "", errors.New("question: blocked review requires rereview, redev or reject")
+	}
+	parent, err := s.store.GetCard(ctx, binding.ParentCardID)
+	if err != nil {
+		return "", err
+	}
+	if q.Answer != "" {
+		if q.Answer != option {
+			return "", errors.New("question: blocked review already answered")
+		}
+		target := parent
+		var reviewID string
+		if option == "rereview" {
+			target, err = s.liveRereview(ctx, q.ID, parent, binding)
+			if err != nil {
+				return "", err
+			}
+			reviewID = target.ID
+		}
+		if (pin.SetChannel && strings.TrimSpace(pin.Channel) != target.ManualChannel) ||
+			(pin.SetModel && strings.TrimSpace(pin.Model) != target.ManualModel) {
+			return "", errors.New("question: already answered, --channel/--model does not match the recorded manual pin")
+		}
+		if note != "" || len(evidence) > 0 {
+			if err := s.checkSupplementReplay(ctx, binding, note, evidence); err != nil {
+				return "", err
+			}
+		}
+		return reviewID, nil
+	}
+	if parent.Status != model.CardNeedsInput || parent.WaitQuestionID != q.ID {
+		return "", errors.New("question: parent is no longer waiting on this blocked review")
+	}
+	if option == "reject" {
+		return "", s.saveAnswer(ctx, q, option)
+	}
+	switch parent.Kind {
+	case model.KindDev, model.KindSkeleton, model.KindRepair, model.KindRebase, model.KindBacklog:
+	default:
+		return "", errors.New("question: blocked review has no development parent")
+	}
+	if option == "rereview" {
+		if err := s.verifyReviewCandidate(ctx, parent, binding); err != nil {
+			return "", err
+		}
+	}
+	if err := s.saveAnswer(ctx, q, option); err != nil {
+		return "", err
+	}
+	if blocker, err := s.resumeBlocker(ctx, parent); err != nil {
+		return "", err
+	} else if blocker != "" {
+		return "", fmt.Errorf("question: cannot %s while %s", option, blocker)
+	}
+	parent.WaitQuestionID, parent.WaitReason = "", ""
+	if option == "redev" {
+		if pin.Set() {
+			if err := writeManualRoute(ctx, s.store, &parent, pin); err != nil {
+				return "", err
+			}
+		}
+		parent.Status = model.CardReady
+		return "", s.store.UpdateCard(ctx, &parent)
+	}
+	return s.openRereview(ctx, *q, parent, binding, pin, note, evidence)
+}
+
+func (s *svc) openRereview(ctx context.Context, q model.Question, parent model.Card, binding model.ReviewBlockedDecision, pin ManualRoute, note string, evidence []string) (string, error) {
+	prior, err := s.store.GetCard(ctx, binding.ReviewCardID)
+	if err != nil {
+		return "", err
+	}
+	attempt, err := s.store.GetAttempt(ctx, binding.ReviewAttemptID)
+	if err != nil {
+		return "", err
+	}
+	subject, _ := model.ReviewSubject(prior)
+	if prior.Kind != model.KindReview || subject != parent.ID || prior.Objective != q.Objective || attempt.Card != prior.ID ||
+		(attempt.BaseCommit != "" && attempt.BaseCommit != binding.CandidateHead && attempt.BaseCommit != binding.CandidateBase) {
+		return "", errors.New("question: prior review does not match the blocked decision")
+	}
+	if note != "" || len(evidence) > 0 {
+		if err := s.store.AppendReviewSupplement(ctx, parent.ID, model.ReviewSupplement{
+			CandidateHead: binding.CandidateHead, SourceAttemptID: binding.SourceAttemptID,
+			Note: note, EvidencePaths: evidence, AddedBy: "manager", At: time.Now().UTC(),
+		}); err != nil {
+			return "", err
+		}
+	}
+	prior.RetainReviewFloor(attempt)
+	hold := &prior
+	if pin.Set() {
+		hold = nil
+	}
+	body := "复核模式：review（正常复核）。\n"
+	if prior.Review == string(model.ReviewCheck) {
+		body = "复核模式：check（完成度检查）。只核对目标和交付物清单，不评审代码质量。\n"
+	}
+	body += "请独立复核当前候选，核实补充证据。\n"
+	review := model.NewReviewChild(parent, prior.Review, prior.Tier, body, hold)
+	review.Budget = prior.Budget
+	if pin.Set() {
+		// CreateCard records the manual pin once it has allocated the child ID.
+		applyManualRoute(&review, pin)
+	}
+	if err := s.store.CreateCard(ctx, &review); err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(rereviewReceipt{review.ID, binding.CandidateHead, binding.SourceAttemptID})
+	if err != nil {
+		return "", err
+	}
+	if err := s.store.AppendEvent(ctx, &model.Event{Entity: "question:" + q.ID, Type: model.EventBlockedReviewRereview, Data: data}); err != nil {
+		return "", err
+	}
+	// ReviewProgress follows the latest plan on the parent, even for the same SHA.
+	wire, _ := model.TranslateLegacyTier(review.Tier)
+	plan, err := json.Marshal(map[string]string{
+		"card": parent.ID, "review": review.ID, "mode": review.Review, "reason": "rereview",
+		"tier": string(wire), "tier_convention": model.LegacyTierWire,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := s.store.AppendEvent(ctx, &model.Event{Entity: "card:" + parent.ID, Type: "review_planned", Data: plan}); err != nil {
+		return "", err
+	}
+	parent.Status = model.CardReviewing
+	return review.ID, s.store.UpdateCard(ctx, &parent)
+}
+
+func (s *svc) verifyReviewCandidate(ctx context.Context, parent model.Card, binding model.ReviewBlockedDecision) error {
+	attempts, err := s.store.ListAttempts(ctx, parent.ID)
+	if err != nil {
+		return err
+	}
+	var latest model.Attempt
+	for _, a := range attempts {
+		if latest.ID == "" || a.Index > latest.Index || (a.Index == latest.Index && a.ID > latest.ID) {
+			latest = a
+		}
+	}
+	if latest.Outcome != model.OutcomePassed || latest.ID != binding.SourceAttemptID ||
+		latest.HeadCommit == "" || latest.HeadCommit != binding.CandidateHead ||
+		latest.BaseCommit == "" || latest.BaseCommit != binding.CandidateBase {
+		return errors.New("question: blocked candidate no longer matches the latest passed attempt")
+	}
+	obj, err := s.store.GetObjective(ctx, parent.Objective)
+	if err != nil || obj.Project == "" {
+		return err
+	}
+	project, err := s.store.GetProject(ctx, obj.Project)
+	if err != nil || project.RepoPath == "" {
+		return err
+	}
+	if !harvest.IsCommitID(binding.CandidateBase) || !harvest.IsCommitID(binding.CandidateHead) ||
+		proc.Git(proc.WithExactGitObjects(ctx), nil, "-C", project.RepoPath, "merge-base", "--is-ancestor", binding.CandidateBase, binding.CandidateHead).Run() != nil {
+		return errors.New("question: cannot verify candidate base is an ancestor of the reviewed head")
+	}
+	return nil
+}
+
+func (s *svc) liveRereview(ctx context.Context, qid string, parent model.Card, binding model.ReviewBlockedDecision) (model.Card, error) {
+	events, err := s.store.ListEntityEvents(ctx, "question:"+qid, model.EventBlockedReviewRereview)
+	if err != nil {
+		return model.Card{}, err
+	}
+	var receipt rereviewReceipt
+	if parent.Status != model.CardReviewing || len(events) != 1 || json.Unmarshal(events[0].Data, &receipt) != nil ||
+		receipt.CandidateHead != binding.CandidateHead || receipt.SourceAttemptID != binding.SourceAttemptID {
+		return model.Card{}, errors.New("question: no matching rereview in flight")
+	}
+	review, err := s.store.GetCard(ctx, receipt.ReviewCardID)
+	if err != nil {
+		return model.Card{}, err
+	}
+	if review.Kind != model.KindReview || review.Objective != parent.Objective || !slices.Equal(review.Deps, []string{parent.ID}) ||
+		review.Status == model.CardDone || review.Status == model.CardMerged || review.Status == model.CardFailed || review.Status == model.CardCanceled {
+		return model.Card{}, errors.New("question: recorded rereview is no longer active")
+	}
+	return review, nil
+}
+
+func (s *svc) checkSupplementReplay(ctx context.Context, binding model.ReviewBlockedDecision, note string, evidence []string) error {
+	hints, err := s.store.ListReviewSupplements(ctx, binding.ParentCardID, binding.CandidateHead)
+	if err != nil {
+		return err
+	}
+	// Compare the bounded values returned by ListReviewSupplements. Mirror
+	// store.normalizeReviewSupplement without mutating a shared request slice.
+	note = strings.TrimSpace(textclip.TruncateHead(strings.TrimSpace(note), 1024))
+	var paths []string
+	for _, path := range evidence {
+		path = strings.TrimSpace(path)
+		if path == "" || len(path) > 512 || strings.ContainsAny(path, "\x00\r\n") {
+			continue
+		}
+		path = filepath.Clean(path)
+		if !slices.Contains(paths, path) {
+			paths = append(paths, path)
+			if len(paths) == 8 {
+				break
+			}
+		}
+	}
+	if note == "" && len(paths) == 0 {
+		return errors.New("question: rereview supplement requires a note or evidence path")
+	}
+	for _, hint := range hints {
+		if hint.SourceAttemptID == binding.SourceAttemptID && hint.AddedBy == "manager" &&
+			(note == "" || hint.Note == note) &&
+			(len(paths) == 0 || slices.Equal(hint.EvidencePaths, paths)) {
+			return nil
+		}
+	}
+	return errors.New("question: already answered, --note/--evidence does not match a recorded review supplement")
 }
 
 func queueRetry(ctx context.Context, db *store.Store, id, option, approvedCard string, routePin ManualRoute) (RetryResult, error) {
@@ -389,6 +633,11 @@ func hasRetryOffer(ctx context.Context, db *store.Store, questionID, cardID stri
 }
 
 func writeManualRoute(ctx context.Context, db *store.Store, c *model.Card, routePin ManualRoute) error {
+	applyManualRoute(c, routePin)
+	return db.SetManualPin(ctx, c)
+}
+
+func applyManualRoute(c *model.Card, routePin ManualRoute) {
 	if routePin.SetChannel {
 		c.Channel = strings.TrimSpace(routePin.Channel)
 	}
@@ -396,5 +645,4 @@ func writeManualRoute(ctx context.Context, db *store.Store, c *model.Card, route
 		c.Model = strings.TrimSpace(routePin.Model)
 	}
 	c.ManualChannel, c.ManualModel = c.Channel, c.Model
-	return db.SetManualPin(ctx, c)
 }

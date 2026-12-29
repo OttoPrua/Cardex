@@ -174,8 +174,30 @@ func (s *svc) questionOrigin(ctx context.Context, q model.Question) (string, err
 }
 
 func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, error) {
+	q, _, err := s.answer(ctx, id, option, ManualRoute{}, "", nil)
+	return q, err
+}
+
+// AnswerReviewBlocked is the same answer transaction with optional review
+// evidence and a pin for the selected stage. It returns the in-flight review ID.
+func AnswerReviewBlocked(ctx context.Context, service Service, id, option string, pin ManualRoute, note string, evidence []string) (model.Question, string, error) {
+	s, ok := service.(*svc)
+	if !ok || (option != "rereview" && option != "redev" && option != "reject") {
+		return model.Question{}, "", errors.New("question: expected a blocked review decision")
+	}
+	if option == "reject" && pin.Set() {
+		return model.Question{}, "", errors.New("question: reject cannot pin a route")
+	}
+	if option != "rereview" && (note != "" || len(evidence) != 0) {
+		return model.Question{}, "", errors.New("question: --note and --evidence require rereview")
+	}
+	return s.answer(ctx, id, option, pin, note, evidence)
+}
+
+func (s *svc) answer(ctx context.Context, id, option string, pin ManualRoute, note string, evidence []string) (model.Question, string, error) {
+	var reviewID string
 	if s.store == nil {
-		return model.Question{}, errors.New("question: nil store")
+		return model.Question{}, "", errors.New("question: nil store")
 	}
 	var q model.Question
 	var denied bool
@@ -221,6 +243,20 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 				decision.LandingProof = proof
 			}
 		}
+		if !manual && (q.Kind == model.QuestionCustom || option == "rereview" || option == "redev") {
+			events, err := s.store.ListEntityEvents(txCtx, "question:"+q.ID, model.EventReviewBlockedDecision)
+			if err != nil {
+				return err
+			}
+			if len(events) > 0 || option == "rereview" || option == "redev" {
+				answered := q
+				reviewID, err = s.answerBlockedReview(txCtx, &answered, events, option, pin, note, evidence)
+				if err == nil {
+					q = answered
+				}
+				return err
+			}
+		}
 		if q.Answer == option {
 			if !manual {
 				if err := s.store.ResumeUnchangedMergeRepair(txCtx, q); err != nil {
@@ -249,35 +285,7 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 				return nil
 			}
 		} else {
-			q.Answer = option
-			if err := s.store.UpdateQuestion(txCtx, &q); err != nil {
-				return err
-			}
-			retired, err := s.store.RetireLifecycleForQuestion(txCtx, q.ID)
-			if err != nil {
-				return err
-			}
-			now := time.Now().UTC()
-			answer, err := json.Marshal(map[string]any{
-				"answer": q.Answer, "at_ms": now.UnixMilli(), "retired_lifecycle_rows": retired,
-			})
-			if err != nil {
-				return err
-			}
-			if err := s.store.AppendEvent(txCtx, &model.Event{
-				Entity: "question:" + q.ID, Type: "question_answered", TS: now, Data: answer,
-			}); err != nil {
-				return err
-			}
-			body, err := json.Marshal(struct {
-				Question string `json:"question"`
-			}{q.ID})
-			if err != nil {
-				return err
-			}
-			if err := s.store.AppendEvent(txCtx, &model.Event{
-				Entity: "objective:" + q.Objective, Type: model.EventObjectiveDecision, Data: body,
-			}); err != nil {
+			if err := s.saveAnswer(txCtx, &q, option); err != nil {
 				return err
 			}
 			if !manual {
@@ -293,17 +301,49 @@ func (s *svc) Answer(ctx context.Context, id, option string) (model.Question, er
 		}
 		return s.store.AppendEvent(txCtx, &model.Event{Entity: "objective:" + q.Objective, Type: model.EventManualIntegrationDecision, Data: body})
 	}); err != nil {
-		return q, err
+		return q, "", err
 	}
 	if denied {
-		return q, errors.New("manual integration decision is no longer authorized by the current handoff")
+		return q, "", errors.New("manual integration decision is no longer authorized by the current handoff")
 	}
 	if s.after != nil {
 		if err := s.after(ctx, q); err != nil {
-			return q, err
+			return q, "", err
 		}
 	}
-	return q, nil
+	return q, reviewID, nil
+}
+
+func (s *svc) saveAnswer(ctx context.Context, q *model.Question, option string) error {
+	q.Answer = option
+	if err := s.store.UpdateQuestion(ctx, q); err != nil {
+		return err
+	}
+	retired, err := s.store.RetireLifecycleForQuestion(ctx, q.ID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	answer, err := json.Marshal(map[string]any{
+		"answer": q.Answer, "at_ms": now.UnixMilli(), "retired_lifecycle_rows": retired,
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.store.AppendEvent(ctx, &model.Event{
+		Entity: "question:" + q.ID, Type: "question_answered", TS: now, Data: answer,
+	}); err != nil {
+		return err
+	}
+	body, err := json.Marshal(struct {
+		Question string `json:"question"`
+	}{q.ID})
+	if err != nil {
+		return err
+	}
+	return s.store.AppendEvent(ctx, &model.Event{
+		Entity: "objective:" + q.Objective, Type: model.EventObjectiveDecision, Data: body,
+	})
 }
 
 // resumeApprovedCardQuestion returns a card-level needs_input wait to ready
@@ -328,24 +368,32 @@ func (s *svc) resumeApprovedCardQuestion(ctx context.Context, q model.Question) 
 	if card.Objective != q.Objective || card.Status != model.CardNeedsInput || card.WaitQuestionID != q.ID {
 		return nil
 	}
-	if other, err := s.store.FindPendingCardQuestion(ctx, card.ID); err != nil {
+	if blocker, err := s.resumeBlocker(ctx, card); err != nil || blocker != "" {
 		return err
-	} else if other != nil {
-		return nil
-	}
-	questions, err := s.store.ListQuestions(ctx, card.Objective)
-	if err != nil {
-		return err
-	}
-	for _, other := range questions {
-		if other.Kind == model.QuestionBudget && other.Scope == card.Objective && strings.TrimSpace(other.Answer) == "" {
-			return nil
-		}
 	}
 	card.Status = model.CardReady
 	card.WaitQuestionID = ""
 	card.WaitReason = ""
 	return s.store.UpdateCard(ctx, &card)
+}
+
+// Called after the current answer has been stored in the writer transaction.
+func (s *svc) resumeBlocker(ctx context.Context, card model.Card) (string, error) {
+	if other, err := s.store.FindPendingCardQuestion(ctx, card.ID); err != nil {
+		return "", err
+	} else if other != nil {
+		return "another card question is open", nil
+	}
+	questions, err := s.store.ListQuestions(ctx, card.Objective)
+	if err != nil {
+		return "", err
+	}
+	for _, other := range questions {
+		if other.Kind == model.QuestionBudget && other.Scope == card.Objective && strings.TrimSpace(other.Answer) == "" {
+			return "an objective budget question is open", nil
+		}
+	}
+	return "", nil
 }
 
 func questionHasRetryOffer(ctx context.Context, db *store.Store, questionID string) (bool, error) {

@@ -2,21 +2,19 @@ package merge
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/OttoPrua/Cardex/internal/harvest"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
+	"github.com/OttoPrua/Cardex/internal/question"
 	"github.com/OttoPrua/Cardex/internal/store"
 )
 
 const (
-	blockedReviewRereviewEvent = "blocked_review_rereview"
 	blockedReviewScopeRejected = "blocked_review_scope_rejected"
 	blockedReviewHeldEvent     = "blocked_review_held"
 )
@@ -40,11 +38,9 @@ type BlockedRecoveryResult struct {
 	ScopeRejected bool
 }
 
-// RecoverBlockedReview opens a new review when restored base and head match
-// the current candidate. It never rewrites a blocked verdict to pass, never
-// answers the blocked question, and never reuses a recorded base or head that
-// does not match the current candidate. The switch defaults off; an empty
-// config writes nothing.
+// RecoverBlockedReview answers a typed blocked decision only after restored
+// evidence matches. The switch defaults off. Legacy unbound questions cannot
+// authorize a new review, and approval alone never changes a verdict.
 func (q *Service) RecoverBlockedReview(ctx context.Context, cardID string, req BlockedRecoveryRequest) (BlockedRecoveryResult, error) {
 	if q == nil || q.DB == nil || !loop.LoadConfig(q.DB.Home()).BlockedReviewRecovery {
 		return BlockedRecoveryResult{}, nil
@@ -125,7 +121,7 @@ func (q *Service) holdBlockedReview(ctx context.Context, card *model.Card) (bool
 	if err != nil {
 		return false, err
 	}
-	recordedBase, recordedHead, bound := recordedReviewCoordinate(verdict)
+	recordedBase, recordedHead, bound := recordedReviewCoordinate(verdict.mergeVerdictReceipt)
 	// An unknown or absent coordinate is not a recorded scope. A pass that
 	// never bound a base and head keeps the existing merge path.
 	if !bound {
@@ -197,115 +193,26 @@ func (q *Service) rejectReusedScope(ctx context.Context, card *model.Card, missi
 	})
 }
 
-func (q *Service) openRereview(ctx context.Context, card *model.Card, verdict mergeVerdictReceipt, base, head string) (string, error) {
-	var opened string
+// Use the same transaction and receipt for CLI and evidence recovery. The
+// verdict's question ID also identifies an already-open round after the
+// parent has cleared its wait, including repeated blocks of the same SHA.
+func (q *Service) openRereview(ctx context.Context, card *model.Card, verdict reviewVerdictWithQuestion, base, head string) (string, error) {
+	var id string
 	err := q.DB.WithWriteTx(ctx, func(ctx context.Context) error {
-		fresh, err := q.DB.GetCard(ctx, card.ID)
+		events, err := q.DB.ListEntityEvents(ctx, "question:"+verdict.QuestionID, model.EventReviewBlockedDecision)
 		if err != nil {
 			return err
 		}
-		events, err := q.DB.ListEvents(ctx, "card:"+fresh.ID)
-		if err != nil {
-			return err
+		var binding model.ReviewBlockedDecision
+		if verdict.QuestionID == "" || len(events) != 1 || json.Unmarshal(events[0].Data, &binding) != nil ||
+			binding.ParentCardID != card.ID || binding.ReviewCardID != verdict.ReviewCardID || binding.ReviewAttemptID != verdict.ReviewAttemptID ||
+			binding.CandidateBase != base || binding.CandidateHead != head {
+			return errors.New("merge: restored evidence does not match a bound review decision")
 		}
-		reviewID, create, ok, err := q.liveRereview(ctx, fresh.ID, head, events)
-		if err != nil || !ok {
-			return err
-		}
-		existing, err := q.DB.GetCard(ctx, reviewID)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			create = true
-		case err != nil:
-			return err
-		case reviewTerminal(existing.Status):
-			// A finished review with this id cannot advance the parent.
-			// Leave the parent where it is instead of parking it on reviewing.
-			return nil
-		default:
-			create = false
-		}
-		if create {
-			tier := fresh.Tier
-			if prior, perr := q.DB.GetCard(ctx, strings.TrimSpace(verdict.ReviewCardID)); perr == nil && prior.Tier != "" {
-				tier = prior.Tier
-			}
-			review := model.Card{
-				ID:        reviewID,
-				Objective: fresh.Objective,
-				Node:      fresh.Node,
-				Kind:      model.KindReview,
-				Title:     "重新复核 " + fresh.Title,
-				Body:      "这是补齐冻结差异后的新复核。先前 blocked 结论保持不变，不能写成 pass。只核对当前候选，不沿用与当前候选不一致的旧复核范围。\n",
-				Tier:      tier,
-				Status:    model.CardReady,
-				Deps:      []string{fresh.ID},
-				Review:    fresh.Review,
-			}
-			if err := q.DB.CreateCard(ctx, &review); err != nil {
-				return err
-			}
-		}
-		if fresh.Status == model.CardNeedsInput || fresh.Status == model.CardMergeQueued || fresh.Status == model.CardReady {
-			fresh.Status = model.CardReviewing
-			fresh.WaitReason = ""
-			if err := q.DB.UpdateCard(ctx, &fresh); err != nil {
-				return err
-			}
-		}
-		opened = reviewID
-		if rereviewRecorded(events, reviewID, head) {
-			return nil
-		}
-		return appendEvent(ctx, q.DB, fresh.ID, blockedReviewRereviewEvent, map[string]any{
-			"card":          fresh.ID,
-			"review":        reviewID,
-			"base":          base,
-			"head":          head,
-			"prior_verdict": "blocked",
-		})
+		_, id, err = question.AnswerReviewBlocked(ctx, question.New(q.DB, nil), verdict.QuestionID, "rereview", question.ManualRoute{}, "", nil)
+		return err
 	})
-	return opened, err
-}
-
-// liveRereview reuses the open review for this candidate, or allocates the
-// next round. A finished review is never reused: the same id must not be
-// what moves the parent back to reviewing.
-func (q *Service) liveRereview(ctx context.Context, cardID, head string, events []model.Event) (id string, create, ok bool, err error) {
-	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Type != blockedReviewRereviewEvent {
-			continue
-		}
-		var body struct {
-			Review string `json:"review"`
-			Head   string `json:"head"`
-		}
-		if json.Unmarshal(events[i].Data, &body) != nil || strings.TrimSpace(body.Review) == "" || body.Head != head {
-			continue
-		}
-		existing, getErr := q.DB.GetCard(ctx, body.Review)
-		if errors.Is(getErr, sql.ErrNoRows) {
-			break
-		}
-		if getErr != nil {
-			return "", false, false, getErr
-		}
-		if !reviewTerminal(existing.Status) {
-			return existing.ID, false, true, nil
-		}
-		break
-	}
-	for seq := 1; seq < 10000; seq++ {
-		id = blockedRereviewID(cardID, seq)
-		_, getErr := q.DB.GetCard(ctx, id)
-		if errors.Is(getErr, sql.ErrNoRows) {
-			return id, true, true, nil
-		}
-		if getErr != nil {
-			return "", false, false, getErr
-		}
-	}
-	return "", false, false, fmt.Errorf("merge: no free rereview id for %s", cardID)
+	return id, err
 }
 
 func (q *Service) cardRepo(ctx context.Context, card *model.Card) (string, error) {
@@ -344,21 +251,26 @@ func (q *Service) appendCardEvent(ctx context.Context, cardID, eventType string,
 	})
 }
 
-func latestReviewVerdict(events []model.Event) (mergeVerdictReceipt, bool) {
+type reviewVerdictWithQuestion struct {
+	mergeVerdictReceipt
+	QuestionID string `json:"question_id"`
+}
+
+func latestReviewVerdict(events []model.Event) (reviewVerdictWithQuestion, bool) {
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Type == model.EventBatchReviewDeferred {
-			return mergeVerdictReceipt{}, false
+			return reviewVerdictWithQuestion{}, false
 		}
 		if events[i].Type != "review_verdict" {
 			continue
 		}
-		var receipt mergeVerdictReceipt
+		var receipt reviewVerdictWithQuestion
 		if json.Unmarshal(events[i].Data, &receipt) != nil || strings.TrimSpace(receipt.Verdict) == "" {
 			continue
 		}
 		return receipt, true
 	}
-	return mergeVerdictReceipt{}, false
+	return reviewVerdictWithQuestion{}, false
 }
 
 func recordedReviewCoordinate(receipt mergeVerdictReceipt) (string, string, bool) {
@@ -420,35 +332,6 @@ func unansweredCardQuestion(ctx context.Context, db *store.Store, card model.Car
 		}
 	}
 	return "", nil
-}
-
-func rereviewRecorded(events []model.Event, reviewID, head string) bool {
-	for _, event := range events {
-		if event.Type != blockedReviewRereviewEvent {
-			continue
-		}
-		var body struct {
-			Review string `json:"review"`
-			Head   string `json:"head"`
-		}
-		if json.Unmarshal(event.Data, &body) == nil && body.Review == reviewID && body.Head == head {
-			return true
-		}
-	}
-	return false
-}
-
-func blockedRereviewID(cardID string, seq int) string {
-	return fmt.Sprintf("rv-rereview-%s-%d", cardID, seq)
-}
-
-func reviewTerminal(status model.CardStatus) bool {
-	switch status {
-	case model.CardDone, model.CardMerged, model.CardFailed, model.CardCanceled:
-		return true
-	default:
-		return false
-	}
 }
 
 func appendEvent(ctx context.Context, db *store.Store, cardID, eventType string, payload map[string]any) error {

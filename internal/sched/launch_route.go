@@ -769,8 +769,10 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 	if blocked := subscriptionRefusal(reason, probe, classified); errors.Is(err, route.ErrNoCandidate) && blocked != nil {
 		return model.Route{}, reason, pinRelease{}, false, blocked
 	}
-	if blocked := balanceRefusal(reason, probe, classified); blocked != nil {
-		return model.Route{}, reason, pinRelease{}, false, blocked
+	// A retained pin filtered by pool admission can be retried. In particular,
+	// unknown_quota alone doesn't distinguish billing from ordinary quota filters.
+	if len(balanceFiltered) != 0 || route.HasBalanceRefusal(reason) {
+		return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, probe, classified)
 	}
 	if req.ReviewRouting.Mode == route.RequireDifferent && probe.Channel == "" && probe.Model == "" &&
 		errors.Is(err, route.ErrNoCandidate) {

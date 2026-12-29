@@ -113,6 +113,7 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 	if !legacy && len(c.Rules) == 0 {
 		p := &route.SubscriptionPolicy{
 			PoolBlocks: blocks, ProtectedChannels: c.ProtectedChannels,
+			ChannelBilling:   c.channelBilling,
 			DefaultRedline:   c.DefaultRedline,
 			ManualOnlyModels: append([]string(nil), c.ManualOnlyModels...),
 			Balance:          balancePolicyFrom(c.Balance),
@@ -133,6 +134,7 @@ func SubscriptionPolicyFor(home string, channels []model.Channel, now time.Time,
 	}
 	p := &route.SubscriptionPolicy{
 		PoolBlocks: blocks, ProtectedChannels: c.ProtectedChannels,
+		ChannelBilling: c.channelBilling,
 		EnforceRedline: c.RedlineMode == "enforce", ShadowRedline: c.RedlineMode == "shadow",
 		ApplySoftAvoid: c.Mode == "soft", ShadowSoftAvoid: c.Mode != "off",
 		ApplyResetBoost: c.ResetBoostMode == "on", ShadowResetBoost: c.ResetBoostMode == "shadow",

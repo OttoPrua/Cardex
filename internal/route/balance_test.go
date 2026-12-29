@@ -382,9 +382,16 @@ func TestUnmeasuredMeanUsesBaseBottlenecksInBand(t *testing.T) {
 	req.Positioning = append(req.Positioning, model.Positioning{Model: "sidekick", Tiers: []model.Tier{model.TierT2}, Preference: 1})
 	p.Balance.Pools = append(p.Balance.Pools, poolFixture("gamma", "gamma", "other", 1))
 	p.Signals["gamma"] = knownSignal(now, "other", .8)
+	for _, id := range []string{"reserved", "unknown"} {
+		req.Channels = append(req.Channels, model.Channel{ID: id, Health: model.HealthOK, Models: []string{"workhorse"}})
+		req.ChannelBilling[id] = string(BillingSubscription)
+		p.Balance.Pools = append(p.Balance.Pools, poolFixture(id, id, "week", 1))
+	}
+	p.Signals["reserved"] = knownSignal(now, "week", .22)
 	p.PoolInFlight = map[string]int{"gamma": 5}
 	p.RuleHits = map[string]map[string][]model.SubscriptionRuleHit{
-		"beta": {"workhorse": {{Mode: "on", Action: RuleDemote, Channel: "beta", Model: "workhorse"}}},
+		"alpha": {"workhorse": {{Mode: "on", Action: RuleDemote, Channel: "alpha", Model: "workhorse"}}},
+		"beta":  {"workhorse": {{Mode: "on", Action: RuleDemote, Channel: "beta", Model: "workhorse"}}},
 	}
 	for _, tc := range []struct {
 		pref   int
@@ -392,9 +399,39 @@ func TestUnmeasuredMeanUsesBaseBottlenecksInBand(t *testing.T) {
 	}{{1, .1875}, {2, .125}} {
 		req.Positioning[1].Preference = tc.pref
 		_, why, err := Select(t.Context(), req)
-		if err != nil || math.Abs(poolWeightOf(why.Balance, "beta")-tc.anchor*defaultDemoteFactor) > 1e-9 {
+		if err != nil || !filteredHas(why, "reserved", ReasonBalanceReserve) || poolState(why.Balance, "unknown") != "unknown" ||
+			math.Abs(poolWeightOf(why.Balance, "alpha")-.125*10*.25) > 1e-9 ||
+			math.Abs(poolWeightOf(why.Balance, "beta")-tc.anchor*.25) > 1e-9 {
 			t.Fatalf("preference %d: balance %+v err %v", tc.pref, why.Balance, err)
 		}
+	}
+}
+
+func TestUnmeasuredRejectsInvalidWindowThroughput(t *testing.T) {
+	for _, invalid := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0, -1} {
+		eval := quota.PoolBalanceEval{Windows: []quota.WindowBalance{
+			{State: quota.WindowKnown, Throughput: 2},
+			{State: quota.WindowKnown, Throughput: invalid},
+		}}
+		if got := baseThroughput(eval); got != 0 {
+			t.Errorf("throughput with second window %v = %v, want 0", invalid, got)
+		}
+	}
+}
+
+func TestUnmeasuredMeanOverflowKeepsUnitThroughput(t *testing.T) {
+	req := fourPoolRequest(time.Now())
+	pools := req.SubscriptionPolicy.Balance.Pools
+	pools[0].Windows, pools[0].UnknownPolicy = nil, "participate"
+	// Each base throughput is 1.25e308. Only their unweighted sum overflows.
+	for i := 1; i < len(pools); i++ {
+		pools[i].Windows[0].EstimatedCost = 1e-310
+		pools[i].Weight = .25
+	}
+	_, why, err := Select(t.Context(), req)
+	if err != nil || why.Balance == nil || poolWeightOf(why.Balance, "p10") < 1e307 ||
+		poolWeightOf(why.Balance, "p40") != 40 || math.IsNaN(poolShare(why.Balance, "p40")) {
+		t.Fatalf("overflowed mean: balance %+v err %v", why.Balance, err)
 	}
 }
 
@@ -469,6 +506,14 @@ func TestParticipateProfileAdmission(t *testing.T) {
 	rt, why, err = Select(t.Context(), req)
 	if err != nil || rt.Channel != "alpha" || why.Profile.Applied || why.Profile.FallbackReason != ReasonPoolConcurrency {
 		t.Fatalf("full pool profile %+v route %+v err %v", why.Profile, rt, err)
+	}
+	req.SubscriptionPolicy.PoolInFlight = nil
+	req.UnknownQuota = "allow"
+	req.ChannelBilling["beta"] = string(BillingMeteredAPI)
+	rt, why, err = Select(t.Context(), req)
+	if err != nil || rt.Channel != "alpha" || why.Profile.Applied || why.Profile.FallbackReason != ReasonUnknownQuota ||
+		!filteredHas(why, "beta", ReasonUnknownQuota) {
+		t.Fatalf("metered profile %+v route %+v filtered %+v err %v", why.Profile, rt, why.Filtered, err)
 	}
 }
 

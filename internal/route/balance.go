@@ -403,9 +403,11 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 	// Without a known pool the unit throughput used by unmeasuredPool stands.
 	if knownCount > 0 {
 		mean := throughputSum / float64(knownCount)
-		for i := range pools {
-			if pools[i].State == "unmeasured" {
-				pools[i].Weight *= mean
+		if !math.IsNaN(mean) && !math.IsInf(mean, 0) && mean > 0 {
+			for i := range pools {
+				if pools[i].State == "unmeasured" {
+					pools[i].Weight *= mean
+				}
 			}
 		}
 	}
@@ -418,6 +420,17 @@ func aggregatePools(req Request, policy *BalancePolicy, items []ranked, now time
 	return pools, filtered
 }
 
+// ParticipateBillingAllowed requires subscription or synthetic billing even
+// when a local estimate or unknown_quota=allow would pass ordinary admission.
+func ParticipateBillingAllowed(ch model.Channel, policy *SubscriptionPolicy, billing map[string]string) bool {
+	if billing == nil && policy != nil {
+		billing = policy.ChannelBilling
+	}
+	return ch.ID != "" && !excludeUnknown(Request{
+		UnknownQuota: "auto", SubscriptionPolicy: policy, ChannelBilling: billing,
+	}, ch)
+}
+
 func unmeasuredPool(req Request, policy *BalancePolicy, pool BalancePool, group []ranked) (model.BalancePoolCandidate, []model.FilteredCandidate) {
 	inflight := poolInFlight(req, pool.ID)
 	rejection := ReasonUnknownQuota
@@ -428,12 +441,9 @@ func unmeasuredPool(req Request, policy *BalancePolicy, pool BalancePool, group 
 		PoolID: pool.ID, InFlightCount: inflight, TopCandidate: rankedKey(group[0]),
 		State: "excluded", ExcludeReason: rejection,
 	}
-	// Reuse the auto policy's validated confirmation and ClassifyChannelBilling
-	// on every member, even with a local estimate or an explicit global allow.
-	req.UnknownQuota = "auto"
 	var filtered []model.FilteredCandidate
 	for _, item := range group {
-		if rejection == ReasonPoolConcurrency || excludeUnknown(req, item.ch) {
+		if rejection == ReasonPoolConcurrency || !ParticipateBillingAllowed(item.ch, req.SubscriptionPolicy, req.ChannelBilling) {
 			filtered = append(filtered, model.FilteredCandidate{Channel: item.ch.ID, Model: item.modelName, Reason: rejection})
 			continue
 		}
@@ -492,14 +502,14 @@ func poolWeight(policy *BalancePolicy, pool BalancePool, throughput float64, rep
 func baseThroughput(eval quota.PoolBalanceEval) float64 {
 	minV := math.Inf(1)
 	for _, window := range eval.Windows {
-		if window.State != quota.WindowKnown {
+		if window.State != quota.WindowKnown || math.IsNaN(window.Throughput) || math.IsInf(window.Throughput, 0) || window.Throughput <= 0 {
 			return 0
 		}
 		if window.Throughput < minV {
 			minV = window.Throughput
 		}
 	}
-	if math.IsInf(minV, 1) || minV <= 0 {
+	if math.IsInf(minV, 1) {
 		return 0
 	}
 	return minV

@@ -559,9 +559,13 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 	if pool.MaxInflight > 0 && occ.PoolInFlight[poolID] >= pool.MaxInflight {
 		return errPoolReservationChanged
 	}
-	// An explicitly unmeasured pool occupies a slot but has no window costs
-	// to recheck, even if the channel also has a usable subscription signal.
+	ch, found := channelByID(channels, rt.Channel)
+	// Unmeasured pools have no window costs, but still require billing
+	// evidence from the snapshot loaded before the write transaction.
 	if pool.EffectiveUnknownPolicy() == "participate" {
+		if !found || !route.ParticipateBillingAllowed(ch, policy, policy.ChannelBilling) {
+			return errPoolReservationChanged
+		}
 		return nil
 	}
 	shot, err := db.SingleShot(ctx, card.ID)
@@ -569,7 +573,6 @@ func (r *Runner) verifyPoolAdmissionTx(ctx context.Context, db *store.Store, cha
 		return err
 	}
 	tier := effectiveBalanceTier(card, rt, reason, shot)
-	ch, _ := channelByID(channels, rt.Channel)
 	redline := ch.Redline
 	if redline == 0 {
 		redline = policy.DefaultRedline
@@ -630,6 +633,9 @@ func balanceCandidateRefusal(policy *route.SubscriptionPolicy, ch model.Channel,
 		return route.ReasonPoolConcurrency
 	}
 	if pool.EffectiveUnknownPolicy() == "participate" {
+		if !route.ParticipateBillingAllowed(ch, policy, policy.ChannelBilling) {
+			return route.ReasonUnknownQuota
+		}
 		return ""
 	}
 	redline := ch.Redline

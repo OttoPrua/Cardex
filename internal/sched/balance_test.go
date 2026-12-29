@@ -1346,6 +1346,161 @@ const unmeasuredBalanceConfig = `{"balance":{"mode":"balanced","pools":[
 	{"id":"alpha","match":{"channels":["alpha"]},"max_inflight":1,"windows":[],"unknown_policy":"participate"}
 ]}}`
 
+func writeParticipateBilling(t *testing.T, home string, billing route.BillingMode) {
+	t.Helper()
+	settings := `"unknown_quota":"allow"`
+	if billing != route.BillingUnknown {
+		settings = `"channel_billing":{"alpha":"` + string(billing) + `"}`
+	}
+	config := `{"schedules":[],` + settings + `,"subscription_routing":` + unmeasuredBalanceConfig + `}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParticipateBillingAdmission(t *testing.T) {
+	for _, billing := range []route.BillingMode{route.BillingMeteredAPI, route.BillingUnknown, route.BillingSubscription} {
+		t.Run(string(billing), func(t *testing.T) {
+			r, db, objID, now := subscriptionDispatch(t)
+			isolateCX07Env(t, r.Home)
+			ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+			check := func(t *testing.T, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			addPinChannel(t, db, pinChannel{id: "alpha", modelName: "workhorse", pref: 1})
+			addPinChannel(t, db, pinChannel{id: "beta", modelName: "sidekick", pref: 2})
+			ch, err := db.GetChannel(ctx, "alpha")
+			check(t, err)
+			ch.Runner = model.RunnerCodex
+			check(t, db.UpdateChannel(ctx, &ch))
+			writeParticipateBilling(t, r.Home, billing)
+			quotas := stubHeldQuotas{}
+			if billing == route.BillingMeteredAPI {
+				// A local estimate passes ordinary quota admission. Even a valid
+				// confirmation must not override explicit metered billing.
+				quotas[ch.ID] = quota.Estimate{LimitTokens: 1000, UsedTokens: 100, Ratio: .9}
+				_, err := quota.SaveMappingConfirmation(r.Home, ch, "codex", *now)
+				check(t, err)
+			}
+			channels, err := db.ListChannels(ctx)
+			check(t, err)
+			pos, err := db.ListPositioning(ctx)
+			check(t, err)
+			obj, err := db.GetObjective(ctx, objID)
+			check(t, err)
+			policy := loop.LoadSubscriptionPolicy(ctx, channels, *now)
+			target := model.Route{Channel: ch.ID, Model: "workhorse"}
+			cfg := loop.LoadConfig(r.Home)
+			req := route.Request{Now: *now, Quota: quotas, UnknownQuota: cfg.UnknownQuota, ChannelBilling: cfg.ChannelBilling, SubscriptionPolicy: policy}
+			if why := route.CandidateQuotaRefusal(ctx, req, ch, target.Model); why != "" {
+				t.Fatalf("ordinary quota check refused before balance: %s", why)
+			}
+			reject := billing != route.BillingSubscription
+			want := ""
+			if reject {
+				want = route.ReasonUnknownQuota
+			}
+			if got := balanceCandidateRefusal(r.poolPolicy(ctx, channels), ch, target.Model, model.TierT2, *now); got != want {
+				t.Errorf("candidate refusal = %q, want %q", got, want)
+			}
+			for _, path := range []string{"saved", "system-pin", "held-review"} {
+				t.Run(path, func(t *testing.T) {
+					card := model.Card{ID: path, Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+					pinned := path != "saved"
+					switch path {
+					case "system-pin":
+						card.Channel = ch.ID
+					case "held-review":
+						card.Kind, card.Channel, card.Model = model.KindReview, ch.ID, target.Model
+						card.Body = loop.AppendReviewHold("review", card.Tier, ch.ID, target.Model)
+					}
+					check(t, db.CreateCard(ctx, &card))
+					if path == "saved" {
+						check(t, db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID,
+							Type: model.EventLaunchFailed, Data: balanceEventJSON(target)}))
+					} else if path == "system-pin" {
+						check(t, db.AppendEvent(ctx, &model.Event{TS: *now, Entity: "card:" + card.ID,
+							Type: "retry_backoff", Data: []byte(`{"channel":"alpha","pin":""}`)}))
+					}
+					live, age := r.liveBalanceAdmissionConfig(channels)
+					err := db.WithWriteTx(ctx, func(tx context.Context) error {
+						return r.verifyPoolAdmissionTx(tx, db, channels, live, age, card, target, model.RouteReason{PinSelected: &pinned}, *now)
+					})
+					if (reject && !errors.Is(err, errPoolReservationChanged)) || (!reject && err != nil) {
+						t.Errorf("transaction admission = %v, want rejection %t", err, reject)
+					}
+					refusal := model.FilteredCandidate{Channel: ch.ID, Model: target.Model, Reason: route.ReasonUnknownQuota}
+					sim, err := r.SimulateRoute(ctx, db, card.ID, "balanced")
+					if err != nil || slices.Contains(sim.PoolRefusals, refusal) != reject {
+						t.Errorf("simulation path %s refusals %+v, err %v", sim.Path, sim.PoolRefusals, err)
+					}
+					rt, reason, _, settled, err := r.resolveLaunchRoute(ctx, db, card, obj, channels, pos, nil, quotas, card.Tier)
+					if settled || slices.Contains(reason.Filtered, refusal) != reject {
+						t.Fatalf("route %+v settled %t filtered %+v, err %v", rt, settled, reason.Filtered, err)
+					}
+					if !reject {
+						if err != nil || rt != target {
+							t.Fatalf("subscription route %+v, err %v", rt, err)
+						}
+					} else if path == "held-review" {
+						if !errors.Is(err, route.ErrNoCandidate) || rt != (model.Route{}) {
+							t.Fatalf("held review route %+v, err %v", rt, err)
+						}
+					} else if err != nil || rt.Channel != "beta" {
+						t.Fatalf("fallback route %+v, err %v", rt, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestParticipateLiveBillingChange(t *testing.T) {
+	r, db, objID, now := subscriptionDispatch(t)
+	isolateCX07Env(t, r.Home)
+	ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
+	card := model.Card{ID: "live", Objective: objID, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+	if err := db.CreateCard(ctx, &card); err != nil {
+		t.Fatal(err)
+	}
+	ch := model.Channel{ID: "alpha", Runner: model.RunnerCodex, Models: []string{"workhorse"}, Health: model.HealthOK}
+	channels := []model.Channel{ch}
+	writeParticipateBilling(t, r.Home, route.BillingSubscription)
+	policy := loop.LoadSubscriptionPolicy(ctx, channels, *now)
+	rt, why, err := route.Select(ctx, route.Request{
+		Card: card, Now: *now, Channels: channels, SubscriptionPolicy: policy, ChannelBilling: policy.ChannelBilling,
+		Positioning: []model.Positioning{{Model: "workhorse", Tiers: []model.Tier{card.Tier}}},
+	})
+	if err != nil || rt.Channel != ch.ID || why.Balance == nil || !why.Balance.Applied {
+		t.Fatalf("subscription selection %+v balance %+v err %v", rt, why.Balance, err)
+	}
+	verify := func(channels []model.Channel, policy *route.SubscriptionPolicy, age time.Duration) error {
+		return db.WithWriteTx(ctx, func(tx context.Context) error {
+			return r.verifyPoolAdmissionTx(tx, db, channels, policy, age, card, rt, why, *now)
+		})
+	}
+	writeParticipateBilling(t, r.Home, route.BillingMeteredAPI)
+	live, age := r.liveBalanceAdmissionConfig(channels)
+	if err := r.precheckPoolAdmission(ctx, db, channels, card, rt, why); !errors.Is(err, errPoolReservationChanged) {
+		t.Fatalf("metered precheck after subscription selection = %v", err)
+	}
+	// Changing config again must not change the preloaded write-tx decision.
+	writeParticipateBilling(t, r.Home, route.BillingSubscription)
+	if err := verify(channels, live, age); !errors.Is(err, errPoolReservationChanged) {
+		t.Fatalf("preloaded metered admission = %v", err)
+	}
+	live, age = r.liveBalanceAdmissionConfig(channels)
+	if err := verify(nil, live, age); !errors.Is(err, errPoolReservationChanged) {
+		t.Fatalf("missing channel with explicit subscription = %v", err)
+	}
+	if err := verify(channels, live, age); err != nil {
+		t.Fatalf("restored subscription admission = %v", err)
+	}
+}
+
 func TestParticipateConcurrentAdmissionTwoStores(t *testing.T) {
 	r, db, obj, now := occupancyFixture(t)
 	subscriptionConfig(t, r.Home, unmeasuredBalanceConfig)

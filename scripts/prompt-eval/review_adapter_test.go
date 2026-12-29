@@ -501,11 +501,22 @@ func TestReviewAdapterParentContextCancelAndTimeoutClassifyInfra(t *testing.T) {
 	})
 
 	t.Run("parent_timeout_r01", func(t *testing.T) {
-		parentCtx, cancelParent := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		// The parent also covers worktree setup, rev-parse and diff. Allow
+		// for git.exe startup while keeping its deadline before req.Timeout.
+		parentTimeout := time.Second
+		if runtime.GOOS == "windows" {
+			parentTimeout = 4 * time.Second
+		}
+		parentCtx, cancelParent := context.WithTimeout(context.Background(), parentTimeout)
 		defer cancelParent()
+		var driverErr error
 		driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("context expired before review started: %v", err)
+			}
 			<-ctx.Done()
-			return ctx.Err()
+			driverErr = ctx.Err()
+			return driverErr
 		})
 		req := replayRequest(repoR01, "R01", "parent_timeout", repoR01.base, driver)
 		req.OutputDir = t.TempDir()
@@ -513,6 +524,9 @@ func TestReviewAdapterParentContextCancelAndTimeoutClassifyInfra(t *testing.T) {
 		got, err := RunReviewReplay(parentCtx, req)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if parentCtx.Err() != context.DeadlineExceeded || driverErr != context.DeadlineExceeded {
+			t.Fatalf("expected parent timeout during review: parent=%v driver=%v", parentCtx.Err(), driverErr)
 		}
 		if got.Outcome != OutcomeInfra {
 			t.Fatalf("parent timeout outcome = %s, want %s: %+v", got.Outcome, OutcomeInfra, got)

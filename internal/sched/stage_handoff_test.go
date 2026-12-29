@@ -1164,7 +1164,7 @@ func TestWritePromptMetricsColdReviewRegressions(t *testing.T) {
 		git(t, repo, "add", rel)
 		git(t, repo, "-c", "user.name=cardex", "-c", "user.email=cardex@cardex.invalid", "commit", "-m", "add sha256 context")
 		base := gitOutput(t, repo, "rev-parse", "HEAD")
-		wantBlob := gitOutput(t, repo, "rev-parse", "HEAD:"+rel)
+		wantBlob := gitOutput(t, repo, "rev-parse", "HEAD:"+filepath.ToSlash(rel))
 		if len(wantBlob) != 64 {
 			t.Fatalf("expected 64-char sha256 blob oid, got %q", wantBlob)
 		}

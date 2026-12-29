@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -840,8 +841,12 @@ func TestSubscriptionRuleDispatchHoldLifecycle(t *testing.T) {
 			if len(files) != 1 {
 				t.Fatalf("expected one model-window hold: %v", files)
 			}
-			if info, err := os.Stat(files[0]); err != nil || info.Mode().Perm() != 0600 {
-				t.Fatalf("hold permissions: %v %v", info, err)
+			info, err := os.Stat(files[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+				t.Fatalf("hold permissions: %v", info.Mode().Perm())
 			}
 			*now = now.Add(20 * time.Minute)
 			sim, err = r.SimulateRoute(ctx, db, "work", "current")

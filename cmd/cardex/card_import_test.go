@@ -47,7 +47,9 @@ func TestCardImportHelpExample(t *testing.T) {
 }
 
 func TestCardImportMissingDB(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "missing")
+	parent := t.TempDir()
+	home := filepath.Join(parent, "missing")
+	before := importFiles(t, parent)
 	manifest := writeManifest(t, t.TempDir(), map[string]any{
 		"version": 1,
 		"cards": []any{map[string]any{
@@ -66,47 +68,159 @@ func TestCardImportMissingDB(t *testing.T) {
 		if _, err := os.Stat(home); !os.IsNotExist(err) {
 			t.Fatalf("apply %v created a home: %v", apply, err)
 		}
+		assertImportFilesUnchanged(t, parent, before)
 	}
+	code, _, errb := callCLI(t, []string{"--home", parent, "card", "import", "--objective", "o1", "--file", manifest})
+	if code == 0 || !strings.Contains(errb, "cardex.db not found") {
+		t.Fatalf("empty home: exit %d stderr %s", code, errb)
+	}
+	assertImportFilesUnchanged(t, parent, before)
 }
 
-func TestCardImportPreviewRefusesLiveWALWithoutMutation(t *testing.T) {
+func TestCardImportPreviewLiveWALWithoutMutation(t *testing.T) {
 	home, dbPath := seedImportHome(t)
-	raw, err := sql.Open("sqlite", importFixtureURI(dbPath, "_pragma=busy_timeout(5000)"))
+	db := openHome(t, home)
+	t.Cleanup(func() { _ = db.Close() })
+	main := readBytes(t, dbPath)
+	ctx := t.Context()
+	obj := model.Objective{ID: "o-wal", Project: "p1", Title: "WAL objective", Mode: model.ModeManual, FreezeMode: model.FreezeSafe, Status: model.ObjectiveActive}
+	if err := db.CreateObjective(ctx, &obj); err != nil {
+		t.Fatal(err)
+	}
+	add := func(ctx context.Context, id string, deps ...string) {
+		t.Helper()
+		c := model.Card{ID: id, Objective: obj.ID, Kind: model.KindDev, Title: id, Tier: model.TierT2, Status: model.CardReady, Deps: deps}
+		if err := db.CreateCard(ctx, &c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(ctx, "c-dep")
+	add(ctx, "c-parent", "c-missing")
+	args := func(id string, deps ...string) []string {
+		file := writeManifest(t, t.TempDir(), map[string]any{
+			"version": 1,
+			"cards":   []any{map[string]any{"id": id, "kind": "dev", "title": "card", "body": "from manifest", "deps": deps}},
+		})
+		return []string{"--home", home, "--json", "card", "import", "--objective", obj.ID, "--file", file}
+	}
+	valid := args("c-wal", "c-dep")
+	mtimes := func() [3]time.Time {
+		t.Helper()
+		var times [3]time.Time
+		for i, name := range []string{"cardex.db", "cardex.db-wal", "config.json"} {
+			info, err := os.Stat(filepath.Join(home, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			times[i] = info.ModTime()
+		}
+		return times
+	}
+	err := db.WithTx(ctx, func(ctx context.Context) error {
+		// The committed parent must still report its missing dependency while
+		// the writer has inserted that dependency but has not committed it.
+		add(ctx, "c-missing")
+		before, times := importFiles(t, home), mtimes()
+		if !bytes.Equal(main, before["cardex.db"].data) || before["cardex.db-wal"].size == 0 || before["cardex.db-shm"].size < 32768 {
+			t.Fatal("expected the new objective and cards only in a live WAL")
+		}
+		for _, tc := range []struct {
+			args     []string
+			dispatch bool
+			conflict string
+		}{
+			{valid, false, ""},
+			{append(valid, "--dispatch-preview"), true, ""},
+			{args("c-dep"), false, "card c-dep already exists"},
+			{args("c-new", "c-parent"), false, "dependency c-missing of c-parent not found"},
+		} {
+			code, out, errb := callCLI(t, tc.args)
+			var report cardImportReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil || report.Mode != "preview" || report.Objective != obj.ID || len(report.Cards) != 1 {
+				t.Fatalf("preview: %d %s %s", code, out, errb)
+			}
+			if tc.conflict != "" {
+				if code != 1 || len(report.Conflicts) != 1 || report.Conflicts[0] != tc.conflict {
+					t.Fatalf("want %q: %d %s %s", tc.conflict, code, out, errb)
+				}
+			} else if code != 0 || errb != "" || len(report.Conflicts) != 0 || report.Cards[0].ID != "c-wal" {
+				t.Fatalf("preview: %d %s %s", code, out, errb)
+			}
+			d := report.Cards[0].Dispatch
+			if (d != nil) != tc.dispatch || (tc.dispatch && (d.Status != "queued" || d.Reason != "dep")) {
+				t.Fatalf("unexpected dispatch estimate: %s", out)
+			}
+			assertImportFilesUnchanged(t, home, before)
+			if got := mtimes(); got != times {
+				t.Fatalf("preview changed DB/WAL/config mtimes: %v -> %v", times, got)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer raw.Close()
-	raw.SetMaxOpenConns(1)
-	if _, err := raw.Exec("PRAGMA wal_autocheckpoint = 0"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(`INSERT INTO objectives(id, project_id, title, acceptance, soft_tokens, hard_tokens, priority, mode, freeze_mode, origin, status, integration_branch, channel, model, review) VALUES ('o-wal','p1','WAL objective','{"commands":[],"checklist":[]}',0,0,0,'manual','safe','','active','','','','')`); err != nil {
-		t.Fatal(err)
-	}
-	before := importFiles(t, home)
-	if len(before["cardex.db-wal"]) == 0 {
-		t.Fatal("expected an uncheckpointed WAL")
-	}
-	file := writeManifest(t, t.TempDir(), map[string]any{
-		"version": 1,
-		"cards":   []any{map[string]any{"id": "c-wal", "kind": "dev", "title": "card", "body": ""}},
-	})
-	args := []string{"--home", home, "--json", "card", "import", "--objective", "o-wal", "--file", file}
-	code, out, errb := callCLI(t, args)
-	if code != 1 || out != "" || !strings.Contains(errb, "preview unavailable") {
-		t.Fatalf("expected an explicit unavailable result, got %d %s %s", code, out, errb)
-	}
-	assertImportFilesUnchanged(t, home, before)
 
-	// Apply reads the actual WAL transactionally, not a stale copy of the
-	// main database. The objective above was created only in the live WAL.
-	code, out, errb = callCLI(t, append(args, "--apply"))
+	code, out, errb := callCLI(t, append(valid, "--apply"))
 	if code != 0 || !strings.Contains(out, "applied") {
 		t.Fatalf("apply to live WAL: %d %s %s", code, out, errb)
 	}
-	var count int
-	if err := raw.QueryRow(`SELECT COUNT(*) FROM cards WHERE objective_id='o-wal' AND id='c-wal'`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("WAL apply count=%d err=%v", count, err)
+	got := mustGetCard(t, db, "c-wal")
+	if got.Objective != obj.ID || got.Kind != model.KindDev || got.Title != "card" || got.Body != "from manifest" || len(got.Deps) != 1 || got.Deps[0] != "c-dep" {
+		t.Fatalf("unexpected WAL apply row: %+v", got)
+	}
+}
+
+func TestCardImportPreviewRejectsInvalidSidecars(t *testing.T) {
+	file := writeManifest(t, t.TempDir(), map[string]any{
+		"version": 1,
+		"cards":   []any{map[string]any{"id": "c-new", "kind": "dev", "title": "card", "body": ""}},
+	})
+	wal, shm := []byte("stray WAL"), make([]byte, 32768)
+	for _, tc := range []struct {
+		name     string
+		wal, shm []byte
+		journal  bool
+		rollback bool
+	}{
+		{"orphan WAL", wal, nil, false, false},
+		{"orphan SHM", nil, shm, false, false},
+		{"short SHM", wal, shm[:32767], false, false},
+		{"journal", nil, nil, true, false},
+		{"journal with WAL and SHM", wal, shm, true, false},
+		{"delete mode with WAL and SHM", wal, shm, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, path := seedImportHome(t)
+			if tc.rollback {
+				db := openImportSQLite(t, path, "mode=rw")
+				var mode string
+				if err := db.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode); err != nil || mode != "delete" {
+					t.Fatalf("rollback fixture: mode=%s err=%v", mode, err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.journal {
+				if err := os.WriteFile(path+"-journal", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for suffix, body := range map[string][]byte{"-wal": tc.wal, "-shm": tc.shm} {
+				if body != nil {
+					if err := os.WriteFile(path+suffix, body, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := importFiles(t, home)
+			code, out, errb := callCLI(t, []string{"--home", home, "--json", "card", "import", "--objective", "o1", "--file", file})
+			if code != 1 || out != "" || !strings.Contains(errb, "card import preview unavailable") {
+				t.Fatalf("expected unavailable: %d %s %s", code, out, errb)
+			}
+			assertImportFilesUnchanged(t, home, before)
+		})
 	}
 }
 
@@ -322,30 +436,49 @@ func TestCardImportDispatchPreviewDoesNotReleaseHeldAPIPin(t *testing.T) {
 	}
 }
 
-func importFiles(t *testing.T, home string) map[string][]byte {
+type importFileSnapshot struct {
+	data []byte
+	size int64
+}
+
+func importFiles(t *testing.T, home string) map[string]importFileSnapshot {
 	t.Helper()
 	entries, err := os.ReadDir(home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := make(map[string][]byte)
+	out := make(map[string]importFileSnapshot, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			out[entry.Name()] = readBytes(t, filepath.Join(home, entry.Name()))
+		name := entry.Name()
+		path := filepath.Join(home, name)
+		if entry.IsDir() {
+			out[name] = importFileSnapshot{}
+			continue
 		}
+		// SQLite's mandatory byte-range locks on Windows prevent reading a live SHM.
+		if runtime.GOOS == "windows" && name == "cardex.db-shm" {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[name] = importFileSnapshot{size: info.Size()}
+			continue
+		}
+		data := readBytes(t, path)
+		out[name] = importFileSnapshot{data: data, size: int64(len(data))}
 	}
 	return out
 }
 
-func assertImportFilesUnchanged(t *testing.T, home string, before map[string][]byte) {
+func assertImportFilesUnchanged(t *testing.T, home string, before map[string]importFileSnapshot) {
 	t.Helper()
 	after := importFiles(t, home)
 	if len(before) != len(after) {
 		t.Fatalf("file count changed: %d to %d", len(before), len(after))
 	}
-	for name, data := range before {
+	for name, want := range before {
 		got, exists := after[name]
-		if !exists || !bytes.Equal(data, got) {
+		if !exists || got.size != want.size || !bytes.Equal(want.data, got.data) {
 			t.Fatalf("%s changed during preview", name)
 		}
 	}
@@ -899,7 +1032,6 @@ func seedNamedHome(t *testing.T, home, keepID string) {
 func literalCardIDs(t *testing.T, home string) []string {
 	t.Helper()
 	db := openLiteralSQLite(t, home)
-	defer db.Close()
 	rows, err := db.Query(`SELECT id FROM cards ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
@@ -922,7 +1054,6 @@ func literalCardIDs(t *testing.T, home string) []string {
 func literalCardBody(t *testing.T, home, id string) string {
 	t.Helper()
 	db := openLiteralSQLite(t, home)
-	defer db.Close()
 	var body string
 	if err := db.QueryRow(`SELECT body FROM cards WHERE id=?`, id).Scan(&body); err != nil {
 		t.Fatal(err)
@@ -938,21 +1069,25 @@ func importFixtureURI(path, query string) string {
 	return (&url.URL{Scheme: "file", Path: p, RawQuery: query}).String()
 }
 
-func openLiteralSQLite(t *testing.T, home string) *sql.DB {
+func openImportSQLite(t *testing.T, path, query string) *sql.DB {
 	t.Helper()
-	path := filepath.Join(home, "cardex.db")
-	db, err := sql.Open("sqlite", importFixtureURI(path, "mode=ro&immutable=1"))
+	db, err := sql.Open("sqlite", importFixtureURI(path, query))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func openLiteralSQLite(t *testing.T, home string) *sql.DB {
+	t.Helper()
+	db := openImportSQLite(t, filepath.Join(home, "cardex.db"), "mode=ro&immutable=1")
 	db.SetMaxOpenConns(1)
 	var opened string
 	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&opened); err != nil {
-		_ = db.Close()
 		t.Fatal(err)
 	}
 	if !strings.Contains(opened, filepath.Base(home)) {
-		_ = db.Close()
 		t.Fatalf("opened %s, want a file inside %s", opened, home)
 	}
 	return db
@@ -1123,11 +1258,7 @@ func originCount(t *testing.T, home, id string) int {
 
 func TestCardImportRollbackAfterPartialWrite(t *testing.T) {
 	home, dbPath := seedImportHome(t)
-	raw, err := sql.Open("sqlite", importFixtureURI(dbPath, "mode=rw"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
+	raw := openImportSQLite(t, dbPath, "mode=rw")
 	if _, err := raw.Exec(`CREATE TRIGGER reject_second_origin BEFORE INSERT ON events
 		WHEN NEW.entity='card:c-second' AND NEW.event_type='origin'
 		BEGIN SELECT RAISE(ABORT, 'fixture origin failure'); END;`); err != nil {
@@ -1315,11 +1446,7 @@ func TestCardImportDenseCycleReportsOneEdgeAndWritesNothing(t *testing.T) {
 
 func TestCardImportRejectsOversizedGraphBeforeWriterLock(t *testing.T) {
 	home, dbPath := seedImportHome(t)
-	db, err := sql.Open("sqlite", importFixtureURI(dbPath, "mode=rw&_txlock=immediate"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openImportSQLite(t, dbPath, "mode=rw&_txlock=immediate")
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -1419,7 +1546,7 @@ func TestCardImportExistingStrictGraphUsesLogicalDependencies(t *testing.T) {
 		t.Fatalf("apply: %d %s %s", code, out, errb)
 	}
 	db := openHome(t, home)
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	got := mustGetCard(t, db, "downstream")
 	if len(got.Deps) != 2 || got.Deps[0] != "strict-empty" || got.Deps[1] != "strict-bound" || got.StrictDeps {
 		t.Fatalf("changed downstream declared deps: %+v", got)
@@ -1462,7 +1589,7 @@ func TestCardImportFreezesExplicitAcceptanceSpec(t *testing.T) {
 		t.Fatalf("apply: %d %s", code, errb)
 	}
 	db := openHome(t, home)
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	got := mustGetCard(t, db, "c-frozen")
 	if got.Body != body || len(got.Acceptance) != 1 || got.Acceptance[0] != "go test ./internal/model" {
 		t.Fatalf("spec replaced the card: %+v", got)
@@ -1726,7 +1853,6 @@ func importNode(t *testing.T, home, id string) (model.DesignNode, error) {
 func literalCardNodeID(t *testing.T, home, id string) string {
 	t.Helper()
 	db := openLiteralSQLite(t, home)
-	defer db.Close()
 	var node string
 	if err := db.QueryRow(`SELECT node_id FROM cards WHERE id=?`, id).Scan(&node); err != nil {
 		t.Fatal(err)

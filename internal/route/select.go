@@ -60,7 +60,7 @@ func Select(ctx context.Context, req Request) (model.Route, model.RouteReason, e
 				}
 				name := modelName
 				if name == "" {
-					name = firstAutomaticModel(ch, req)
+					name = firstAutomaticModel(ch, req, nil)
 				}
 				if req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
 					reason.Filtered = append(reason.Filtered, model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: ReasonExhaustionPool})
@@ -428,11 +428,12 @@ func chooseChannelModel(req Request, ch model.Channel, first string, reason *mod
 		if rejection == "" && !PinnedRequirementsMet(req, name) {
 			rejection = ReasonCapability
 		}
-		if rejection == "" && spike {
+		probe := req.healthProbeEligible(ch.ID, name)
+		if rejection == "" && (spike || probe) {
 			switch {
 			case req.SubscriptionPolicy.PoolBlocked(ch.ID, name):
 				rejection = ReasonExhaustionPool
-			case req.CheckPinnedPool && sub.evaluateRules(ch, name) == RuleExclude:
+			case (req.CheckPinnedPool || probe) && sub.evaluateRules(ch, name) == RuleExclude:
 				rejection = ReasonSubscriptionRedline
 			}
 		}
@@ -618,16 +619,10 @@ func selectManualCardPin(ctx context.Context, req Request, channelID, modelName 
 		reason.Filtered = []model.FilteredCandidate{filtered}
 		return model.Route{}, reason, ErrPinnedUnavailable
 	}
-	if req.healthProbeEligible(ch.ID, chosen) {
-		why := CandidateQuotaRefusal(ctx, req, ch, chosen)
-		if req.SubscriptionPolicy.PoolBlocked(ch.ID, chosen) {
-			why = ReasonExhaustionPool
-		}
-		if why != "" {
-			reason := emptyReason()
-			reason.Filtered = []model.FilteredCandidate{{Channel: ch.ID, Model: chosen, Reason: why}}
-			return model.Route{}, reason, ErrNoCandidate
-		}
+	if why := manualProbeRefusal(ctx, req, ch, chosen); why != "" {
+		reason := emptyReason()
+		reason.Filtered = []model.FilteredCandidate{{Channel: ch.ID, Model: chosen, Reason: why}}
+		return model.Route{}, reason, ErrNoCandidate
 	}
 	est, _ := fetchEst(ctx, req.Quota, ch.ID)
 	pinned := true
@@ -639,6 +634,17 @@ func selectManualCardPin(ctx context.Context, req Request, channelID, modelName 
 		Filtered: appendSkippedSpeed(nil, req, req.Channels, channelID, modelName, ch.ID),
 		Scores:   []model.RouteScore{{Channel: ch.ID, Model: chosen, Score: 0}},
 	}, nil
+}
+
+// Manual pins bypass normal admission only for non-probe routes.
+func manualProbeRefusal(ctx context.Context, req Request, ch model.Channel, name string) string {
+	if !req.healthProbeEligible(ch.ID, name) {
+		return ""
+	}
+	if req.SubscriptionPolicy.PoolBlocked(ch.ID, name) {
+		return ReasonExhaustionPool
+	}
+	return CandidateQuotaRefusal(ctx, req, ch, name)
 }
 
 func appendSkippedSpeed(filtered []model.FilteredCandidate, req Request, channels []model.Channel, channelID, modelName, chosenChannel string) []model.FilteredCandidate {
@@ -735,7 +741,7 @@ func findPinTarget(req Request, channels []model.Channel, channelID, modelName s
 			}
 			chosen := modelName
 			if chosen == "" {
-				chosen = firstAutomaticModel(ch, req)
+				chosen = firstAutomaticModel(ch, req, nil)
 			}
 			return ch, chosen, true
 		}
@@ -786,7 +792,7 @@ func ExplicitCompatibleHold(req Request) []model.FilteredCandidate {
 		}
 		name := modelName
 		if name == "" {
-			name = firstAutomaticModel(ch, req)
+			name = firstAutomaticModel(ch, req, nil)
 			if name == "" && len(ch.Models) != 0 {
 				name = ch.Models[0]
 			}
@@ -797,6 +803,7 @@ func ExplicitCompatibleHold(req Request) []model.FilteredCandidate {
 }
 
 func matchPinned(ctx context.Context, req Request, channels []model.Channel, channelID, modelName string) (model.Channel, string, error) {
+	manual := manualCardPin(req)
 	if channelID != "" {
 		for _, ch := range channels {
 			if ch.ID != channelID {
@@ -807,7 +814,9 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 			}
 			chosen := modelName
 			if chosen == "" {
-				chosen = firstAutomaticModel(ch, req)
+				chosen = firstAutomaticModel(ch, req, func(name string) bool {
+					return manual && CandidateQuotaRefusal(ctx, req, ch, name) != ""
+				})
 				if chosen == "" && req.SubscriptionPolicy != nil && len(req.SubscriptionPolicy.ManualOnlyModels) > 0 {
 					return model.Channel{}, "", ErrPinnedUnavailable
 				}
@@ -835,7 +844,8 @@ func matchPinned(ctx context.Context, req Request, channels []model.Channel, cha
 			if _, blocked := speedUnsupported(req, ch, modelName); blocked {
 				continue
 			}
-			if !manualCardPin(req) && (req.SubscriptionPolicy.PoolBlocked(ch.ID, modelName) || quotaAdmissionRefusal(ctx, req, ch, modelName, now) != "") {
+			if manual && manualProbeRefusal(ctx, req, ch, modelName) != "" ||
+				!manual && (req.SubscriptionPolicy.PoolBlocked(ch.ID, modelName) || quotaAdmissionRefusal(ctx, req, ch, modelName, now) != "") {
 				if !hasHealthy {
 					firstHealthy = ch
 					hasHealthy = true
@@ -1178,8 +1188,11 @@ func (req Request) healthBlocked(ch model.Channel, modelName string) bool {
 	return ch.HealthBlocksRoute(routeSurface(modelName, ch.ID), req.HealthProbeEligible)
 }
 
-// firstAutomaticModel uses the same health decision as matchPinned.
-func firstAutomaticModel(ch model.Channel, req Request) string {
+// Keep a refused probe only as a fallback so the caller can report why the
+// pin must wait when no other model is available.
+func firstAutomaticModel(ch model.Channel, req Request, quotaRefused func(string) bool) string {
+	sub := subscriptionSelection{policy: req.SubscriptionPolicy}
+	var fallback string
 	for _, name := range ch.Models {
 		if req.healthBlocked(ch, name) {
 			continue
@@ -1187,7 +1200,17 @@ func firstAutomaticModel(ch model.Channel, req Request) string {
 		if req.SubscriptionPolicy.ManualOnly(routeSurface(name, ch.ID)) {
 			continue
 		}
+		if req.healthProbeEligible(ch.ID, name) && (req.SubscriptionPolicy.PoolBlocked(ch.ID, name) ||
+			sub.evaluateRules(ch, name) == RuleExclude || quotaRefused != nil && quotaRefused(name)) {
+			if fallback == "" {
+				fallback = name
+			}
+			continue
+		}
 		return name
+	}
+	if fallback != "" {
+		return fallback
 	}
 	if len(ch.Models) != 0 && (req.SubscriptionPolicy == nil || len(req.SubscriptionPolicy.ManualOnlyModels) == 0) {
 		return ch.Models[0] // Legacy fallback after whole-channel rejection.

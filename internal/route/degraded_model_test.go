@@ -168,3 +168,71 @@ func TestHealthProbeAliasedPinsRespectQuotaAndPool(t *testing.T) {
 		})
 	}
 }
+
+func TestHealthProbePinFallback(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	probe := model.Route{Channel: "c1", Model: "m1"}
+	for _, tc := range []struct {
+		name, refusal                      string
+		modelOnly, manual, exec, checkPool bool
+	}{
+		{name: "manual model pool", modelOnly: true, manual: true, refusal: ReasonExhaustionPool},
+		{name: "manual model quota", modelOnly: true, manual: true, refusal: ReasonBlocked},
+		{name: "manual model concurrency", modelOnly: true, manual: true, refusal: ReasonConcurrency},
+		{name: "channel pool", refusal: ReasonExhaustionPool},
+		{name: "internal channel pool", checkPool: true, refusal: ReasonExhaustionPool},
+		{name: "exec channel pool", exec: true, refusal: ReasonExhaustionPool},
+		{name: "channel subscription", refusal: ReasonSubscriptionRedline},
+		{name: "exec channel subscription", exec: true, refusal: ReasonSubscriptionRedline},
+		{name: "manual channel pool", manual: true, refusal: ReasonExhaustionPool},
+		{name: "manual channel redline", manual: true, refusal: ReasonRedline},
+		{name: "manual channel quota", manual: true, refusal: ReasonBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := model.Channel{ID: probe.Channel, Runner: model.RunnerFake, Health: model.HealthDegraded,
+				LastError: model.MarkModelQuarantine("", []string{probe.Model}, ""), Concurrency: 1, Redline: 0.2,
+				Models: []string{"m1", "m2"}}
+			req := Request{Card: model.Card{Kind: model.KindDev, Channel: ch.ID}, Channels: []model.Channel{ch},
+				Now: now, HealthProbeEligible: map[model.Route]bool{probe: true}, CheckPinnedPool: tc.checkPool}
+			want := model.Route{Channel: ch.ID, Model: "m2"}
+			if tc.modelOnly {
+				req.Card.Channel, req.Card.Model = "", probe.Model
+				req.Channels[0].Models = []string{probe.Model}
+				req.Channels = append(req.Channels, model.Channel{ID: "c2", Runner: model.RunnerFake, Health: model.HealthOK, Models: []string{probe.Model}})
+				want = model.Route{Channel: "c2", Model: probe.Model}
+			}
+			if tc.manual {
+				req.Card = markManualPin(req.Card)
+			}
+			if tc.exec {
+				req.Card.Requires = []string{"exec"}
+				req.Positioning = []model.Positioning{{Model: "m1", Capabilities: req.Card.Requires}, {Model: "m2", Capabilities: req.Card.Requires}}
+			}
+			if rt, why, err := Select(t.Context(), req); err != nil || rt != probe {
+				t.Fatalf("admissible probe: got %+v, filtered=%+v err=%v", rt, why.Filtered, err)
+			}
+			switch tc.refusal {
+			case ReasonExhaustionPool:
+				req.SubscriptionPolicy = &SubscriptionPolicy{PoolBlocks: map[string]PoolBlock{ch.ID: {Scopes: quota.ExhaustionScopes{"model:m1": true}}}}
+			case ReasonSubscriptionRedline:
+				req.SubscriptionPolicy = &SubscriptionPolicy{RuleHits: map[string]map[string][]model.SubscriptionRuleHit{
+					ch.ID: {"m1": {{Mode: "on", Action: RuleExclude}}},
+				}}
+			case ReasonBlocked:
+				req.Quota = fixedQuota{ch.ID: {Blocked: true, Reset: now.Add(time.Hour)}}
+			case ReasonRedline:
+				req.Quota = fixedQuota{ch.ID: {LimitTokens: 100, UsedTokens: 90}}
+			case ReasonConcurrency:
+				req.InUse = map[string]int{ch.ID: ch.Concurrency}
+			}
+			if rt, why, err := Select(t.Context(), req); err != nil || rt != want {
+				t.Errorf("want fallback %+v, got %+v, filtered=%+v err=%v", want, rt, why.Filtered, err)
+			}
+			req.Channels = req.Channels[:1]
+			req.Channels[0].Models = []string{probe.Model}
+			if rt, why, err := Select(t.Context(), req); !errors.Is(err, ErrNoCandidate) || !hasReason(why.Filtered, ch.ID, tc.refusal) {
+				t.Errorf("want no candidate (%s), got %+v, filtered=%+v err=%v", tc.refusal, rt, why.Filtered, err)
+			}
+		})
+	}
+}

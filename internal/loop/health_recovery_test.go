@@ -3,6 +3,9 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -90,6 +93,122 @@ func TestHealthRecoveryDispose(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHealthRecoverySingleShot(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop string
+		code int
+		want model.CardStatus
+	}{
+		{"running", "", 0, model.CardRunning},
+		{"missing-witness", "", 0, model.CardFailed},
+		{"deadline", "deadline", -1, model.CardFailed},
+		{"canceled", "canceled", -1, model.CardCanceled},
+		{"nonzero", "", 23, model.CardFailed},
+		{"catch-up", "", 0, model.CardFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFx(t, model.ModeManual)
+			card, a := prepareDispositionShot(t, f)
+			seedHealthProbe(t, f.db, a)
+			ctx := WithStore(WithAttempt(WithHome(f.ctx, f.home), a.ID), f.db)
+			if tc.want != model.CardRunning {
+				a.EndedAt = time.Now().UTC()
+				if err := f.db.FinishSingleShotHost(ctx, &a, model.SingleShotExit{
+					Started: true, GroupGone: true, Elapsed: time.Millisecond, Exit: &tc.code, Stop: tc.stop,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "catch-up" {
+				// Simulate a legacy pending pass in the snapshot. Current storage
+				// refuses to write an unverified pass to a single-shot attempt.
+				err := f.db.WithWriteTx(ctx, func(tx context.Context) error {
+					s, err := loadSnap(tx, f.db, f.obj.ID)
+					if err != nil {
+						return err
+					}
+					a.Outcome = model.OutcomePassed
+					putAttempt(s, a)
+					st := step{ctx: tx, db: f.db, snap: s, now: time.Now().UTC()}
+					return st.disposeAll()
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for range 2 {
+					if err := Dispose(WithAtomicAttempt(ctx, &a), &card, harvest.Result{Outcome: model.OutcomePassed}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			ch, err := f.db.GetChannel(ctx, a.Route.Channel)
+			if err != nil || ch.Health != model.HealthDegraded || !ch.HealthBlocksModel(a.Route.Model) {
+				t.Fatalf("single-shot pass cleared quarantine: health=%s err=%v", ch.Health, err)
+			}
+			if got := f.mustCard(card.ID).Status; got != tc.want {
+				t.Fatalf("card=%s want %s", got, tc.want)
+			}
+			saved := mustAttempt(t, f.db, a.ID)
+			events, err := f.db.ListEntityEvents(ctx, "channel:"+ch.ID, model.EventModelHealthRecovery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == model.CardRunning {
+				if saved.Outcome != "" || len(events) != 2 {
+					t.Fatalf("live attempt settled: outcome=%s events=%d", saved.Outcome, len(events))
+				}
+				return
+			}
+			if saved.Outcome != model.OutcomeNoOutput || len(events) != 3 {
+				t.Fatalf("outcome=%s events=%d", saved.Outcome, len(events))
+			}
+			var d model.ModelHealthRecoveryEvent
+			if err := json.Unmarshal(events[2].Data, &d); err != nil || d.Action != "probe_released" ||
+				d.AttemptID != a.ID || d.Outcome != string(saved.Outcome) || d.BackoffStep != 0 || d.NextProbeAt.Sub(events[2].TS) != 5*time.Minute {
+				t.Fatalf("release=%+v err=%v", d, err)
+			}
+		})
+	}
+}
+
+func TestHealthRecoverySingleShotVerified(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX acceptance fixture")
+	}
+	f := newFx(t, model.ModeManual)
+	repo, _, head := holdRepo(t)
+	dir := t.TempDir()
+	holdGit(t, repo, "clone", "--quiet", repo, dir)
+	card, a := prepareDispositionShotAt(t, f, dir, head)
+	seedHealthProbe(t, f.db, a)
+	ctx := WithStore(WithAttempt(WithHome(f.ctx, f.home), a.ID), f.db)
+	zero := 0
+	exit := model.SingleShotExit{Started: true, GroupGone: true, Elapsed: time.Millisecond, Exit: &zero}
+	a.EndedAt = time.Now().UTC()
+	if err := f.db.FinishSingleShotHost(ctx, &a, exit); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".cardex-result.md"), []byte("## 结论\nverified\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := harvest.Harvest(ctx, harvest.Input{
+		Home: f.home, Attempt: a, Card: card, SingleShot: true,
+		SingleShotVerifierRepo: repo, SingleShotDuration: 15 * time.Minute, SingleShotExit: exit,
+	})
+	if err != nil || !res.VerifiesSingleShotPass(a, card) {
+		t.Fatalf("harvest=%+v err=%v", res, err)
+	}
+	if err := Dispose(ctx, &card, res); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := f.db.GetChannel(ctx, a.Route.Channel)
+	if err != nil || ch.Health != model.HealthOK || card.Status != model.CardDone || mustAttempt(t, f.db, a.ID).Outcome != model.OutcomePassed {
+		t.Fatalf("health=%s card=%s err=%v", ch.Health, card.Status, err)
 	}
 }
 

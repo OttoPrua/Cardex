@@ -292,6 +292,8 @@ func TestCX48LaunchAndResume(t *testing.T) {
 				if ok, err := r.claimPoolRecheck(ctx, db, rival); err != nil || !ok {
 					t.Fatalf("takeover: %v %v", ok, err)
 				}
+				// A simultaneous pool wait must not hide loss of ownership.
+				cx48Check(t, quota.ObserveRuntimeExhaustion(r.Home, pool, "m", *now, now.Add(time.Hour)))
 				want = ""
 			}
 			got, err = r.resumeAttempt(ctx, db, card, obj, &a)
@@ -348,6 +350,56 @@ func cx48CheckFailover(t *testing.T, r *Runner, db *store.Store, ch model.Channe
 	cx48Check(t, err)
 	if len(open) != 1 || open[0].Route != want || open[0].PID <= 0 {
 		t.Fatalf("want failover to %+v, open=%+v wait=%q", want, open, mustCard(t, db, card.ID).WaitReason)
+	}
+}
+
+func TestCX48ResumePoolRefusal(t *testing.T) {
+	for _, mode := range []string{"before-prep", "during-prep"} {
+		t.Run(mode, func(t *testing.T) {
+			r, db, oid, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			ch := cx48Due(t, db, *now)
+			obj, err := db.GetObjective(ctx, oid)
+			cx48Check(t, err)
+			card := model.Card{ID: "prepared", Objective: oid, Kind: model.KindDev, Tier: model.TierT2, Status: model.CardReady}
+			cx48Check(t, db.CreateCard(ctx, &card))
+			card = mustCard(t, db, card.ID)
+			a := model.Attempt{ID: "holder", Card: card.ID, Route: model.Route{Channel: ch.ID, Model: "m"}}
+			ok, err := r.claimPoolRecheck(ctx, db, a)
+			if err != nil || !ok {
+				t.Fatalf("initial claim: %v %v", ok, err)
+			}
+			cx48Check(t, db.CreateAttempt(ctx, &a))
+			block := func() {
+				cx48Check(t, quota.ObserveRuntimeExhaustion(r.Home, quota.PoolForChannel(r.Home, ch), "", *now, now.Add(time.Hour)))
+			}
+			if mode == "before-prep" {
+				block()
+			}
+			r.Prompt = func(context.Context, prompt.Input) (string, error) {
+				if mode == "before-prep" {
+					t.Error("prepared prompt while pool was already blocked")
+				}
+				block()
+				return "prepared", nil
+			}
+			got, err := r.resumeAttempt(ctx, db, card, obj, &a)
+			var refusal routeRefusal
+			if got != "" || !errors.Is(err, route.ErrNoCandidate) || !errors.As(err, &refusal) ||
+				len(refusal.reason.Filtered) != 1 || refusal.reason.Filtered[0].Reason != route.ReasonExhaustionPool {
+				t.Fatalf("resume=%q err=%v filtered=%+v", got, err, refusal.reason.Filtered)
+			}
+			r.noteNoCandidate(ctx, db, card, obj, []model.Channel{ch}, nil, nil, nil, err)
+			if !eventHas(t, db, card.ID, ch.ID+"/m: "+route.ReasonExhaustionPool) {
+				t.Fatal("missing route_no_candidate pool diagnostic")
+			}
+			if mode == "before-prep" && mustCard(t, db, card.ID).Status != card.Status {
+				t.Fatal("pool refusal moved card to running")
+			}
+			if s := cx48State(t, db, ch, *now); s.ProbeAttempt != a.ID || s.Status != model.HealthProbing {
+				t.Fatalf("lost health claim while waiting for pool: %+v", s)
+			}
+		})
 	}
 }
 

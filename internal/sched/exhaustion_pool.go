@@ -113,9 +113,18 @@ func (r *Runner) preparedPoolRefusal(ctx context.Context, db *store.Store, card 
 			quota.OwnsSuspectedExhaustionRecheck(r.Home, pool, modelName, a.ID, now)) {
 		return nil
 	}
-	pinned, err := adoptedPoolPin(ctx, db, a, ch, blocked)
-	if err != nil || pinned {
-		return err
+	if ch.HealthBlocksModel(a.Route.Model) {
+		// A probe cannot use a pin to bypass the pool. If health itself
+		// blocks resume, let the writer confirm and close the preparation.
+		state, err := loop.HealthProbeStateTx(ctx, db, ch, a.Route.Model, now)
+		if err != nil || !canClaimHealthProbe(state, a.ID) {
+			return err
+		}
+	} else {
+		pinned, err := adoptedPoolPin(ctx, db, a, ch, blocked)
+		if err != nil || pinned {
+			return err
+		}
 	}
 	return subscriptionRefusal(poolRefusal(ch.ID, a.Route.Model), card, "")
 }
@@ -305,6 +314,11 @@ type healthExclusionsKey struct{}
 
 var errLaunchHealthBlocked = errors.New("channel health or probe ownership changed before host start")
 
+func canClaimHealthProbe(state model.ModelHealthRecoveryState, attemptID string) bool {
+	return attemptID != "" && (state.Status == model.HealthProbeEligible ||
+		state.Status == model.HealthProbing && state.ProbeAttempt == attemptID)
+}
+
 func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a model.Attempt) (bool, func(), error) {
 	var allowed, healthClaim, poolClaim bool
 	var pool quota.ExhaustionPool
@@ -325,8 +339,7 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 			if err != nil {
 				return err
 			}
-			owned := state.Status == model.HealthProbing && state.ProbeAttempt == a.ID
-			if a.ID == "" || (!owned && state.Status != model.HealthProbeEligible) {
+			if !canClaimHealthProbe(state, a.ID) {
 				if excluded, ok := ctx.Value(healthExclusionsKey{}).(map[model.Route]bool); ok {
 					excluded[routeIdentity(a.Route)] = true
 				}

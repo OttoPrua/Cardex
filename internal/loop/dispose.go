@@ -146,6 +146,12 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 	var notices []Notice
 	receipt, _ := ctx.Value(disposeReceiptKey).(*DispositionReceipt)
 	atomicAttempt, _ := ctx.Value(disposeAtomicAttemptKey).(*model.Attempt)
+	// An internal disposition can own attempt writeback even when the
+	// caller did not request a receipt.
+	if atomicAttempt != nil && receipt == nil {
+		receipt = &DispositionReceipt{}
+		ctx = WithDispositionReceipt(ctx, receipt)
+	}
 	const maxDisposeGitPrepAttempts = 3
 	for prepAttempt := 0; prepAttempt < maxDisposeGitPrepAttempts; prepAttempt++ {
 		if receipt != nil {
@@ -180,7 +186,7 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 				return callErr
 			}
 			notices = n
-			if atomicAttempt != nil && (receipt == nil || !receipt.HeldAttempt) {
+			if atomicAttempt != nil && !receipt.HeldAttempt {
 				atomicAttempt.Outcome = res.Outcome
 				if res.ErrorClass != "" {
 					atomicAttempt.ErrorClass = res.ErrorClass
@@ -191,9 +197,7 @@ func Dispose(ctx context.Context, card *model.Card, res harvest.Result) error {
 				if err := db.UpdateAttempt(ctx, atomicAttempt); err != nil {
 					return err
 				}
-				if receipt != nil {
-					receipt.PersistedAttempt = true
-				}
+				receipt.PersistedAttempt = true
 			}
 			return nil
 		})
@@ -342,31 +346,13 @@ func disposeTx(ctx context.Context, db *store.Store, home string, card *model.Ca
 		}
 		return nil, nil
 	}
-	// A passing ranking harvest can still fail acceptance. Use one effective
-	// result for both disposition and the probe, including stopped cards.
-	if card.Kind == model.KindRanking {
-		res = rankingFailureResult(res)
-	}
-	notices, err := disposeHarvestTx(ctx, db, home, card, attempt, res)
+	var notices []Notice
+	shot, err := db.SingleShot(ctx, card.ID)
 	if err != nil {
 		return nil, err
 	}
-	attempt.Outcome = res.Outcome
-	if attempt.ErrorExcerpt == "" {
-		attempt.ErrorExcerpt = res.Excerpt
-	}
-	return notices, settleHealthProbeTx(ctx, db, attempt, time.Now().UTC(), nil)
-}
-
-func disposeHarvestTx(ctx context.Context, db *store.Store, home string, card *model.Card, attempt model.Attempt, res harvest.Result) ([]Notice, error) {
-	stored, err := db.GetCard(ctx, card.ID)
-	if err != nil {
-		return nil, err
-	}
-	if shot, err := db.SingleShot(ctx, stored.ID); err != nil {
-		return nil, err
-	} else if shot.Enabled() {
-		current, err := disposeSingleShot(ctx, db, stored, attempt.ID, res)
+	if shot.Enabled() {
+		current, consumed, err := disposeSingleShot(ctx, db, *card, attempt.ID, res)
 		if err != nil {
 			return nil, err
 		}
@@ -375,7 +361,32 @@ func disposeHarvestTx(ctx context.Context, db *store.Store, home string, card *m
 			receipt.PersistedCard = true
 			receipt.HeldAttempt = true
 		}
-		return nil, nil
+		if consumed == nil {
+			return nil, nil
+		}
+		attempt = *consumed
+	} else {
+		// A passing ranking harvest can still fail acceptance. Use one effective
+		// result for both disposition and the probe, including stopped cards.
+		if card.Kind == model.KindRanking {
+			res = rankingFailureResult(res)
+		}
+		notices, err = disposeHarvestTx(ctx, db, home, card, attempt, res)
+		if err != nil {
+			return nil, err
+		}
+		attempt.Outcome = res.Outcome
+		if attempt.ErrorExcerpt == "" {
+			attempt.ErrorExcerpt = res.Excerpt
+		}
+	}
+	return notices, settleHealthProbeTx(ctx, db, attempt, time.Now().UTC(), nil)
+}
+
+func disposeHarvestTx(ctx context.Context, db *store.Store, home string, card *model.Card, attempt model.Attempt, res harvest.Result) ([]Notice, error) {
+	stored, err := db.GetCard(ctx, card.ID)
+	if err != nil {
+		return nil, err
 	}
 	if stored.StrictComparison() || card.StrictComparison() || attempt.StrictComparison() {
 		// Strict evidence is handled atomically by the isolated result store.

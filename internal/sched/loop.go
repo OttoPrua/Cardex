@@ -3226,9 +3226,7 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 	if chErr == nil && ch.CompatibleRuntimeHeld() {
 		return "", db.HoldPreparedCompatibleAttempt(ctx, card, *attempt, &obj, r.now())
 	}
-	// A pool wait must not hide a lost health claim. For quarantined
-	// routes the writer below checks health first, then the pool.
-	if chErr == nil && !ch.HealthBlocksModel(attempt.Route.Model) {
+	if chErr == nil {
 		if err := r.preparedPoolRefusal(ctx, db, card, ch, *attempt); err != nil {
 			return "", err
 		}
@@ -3344,7 +3342,8 @@ func (r *Runner) resumeAttempt(ctx context.Context, db *store.Store, card model.
 		if healthExclusions[routeIdentity(attempt.Route)] {
 			return r.failLaunch(ctx, db, &card, attempt, launchStepHost, errLaunchHealthBlocked, attempt.Route, scratch)
 		}
-		return "", nil
+		// The pool can become blocked while the prompt is being prepared.
+		return "", subscriptionRefusal(poolRefusal(attempt.Route.Channel, attempt.Route.Model), card, "")
 	}
 	defer func() {
 		if release != nil {

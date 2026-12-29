@@ -62,7 +62,24 @@ func (st *step) disposeAll() error {
 			continue
 		}
 		attempt := st.attempt(item.cardID, item.attemptID)
-		if err := st.decideHarvest(card, attempt); err != nil {
+		shot, err := st.db.SingleShot(st.ctx, card.ID)
+		if err != nil {
+			return err
+		}
+		if shot.Enabled() {
+			fresh, consumed, err := disposeSingleShot(st.ctx, st.db, card, attempt.ID, harvest.Result{
+				Outcome: attempt.Outcome, ErrorClass: attempt.ErrorClass, Excerpt: attempt.ErrorExcerpt,
+			})
+			if err != nil {
+				return err
+			}
+			st.snap.putCard(fresh)
+			if consumed == nil {
+				continue
+			}
+			attempt = *consumed
+			putAttempt(st.snap, attempt)
+		} else if err := st.decideHarvest(card, attempt); err != nil {
 			return err
 		}
 		if err := settleHealthProbeTx(st.ctx, st.db, attempt, st.now, st.snap); err != nil {
@@ -86,17 +103,6 @@ func (st *step) attempt(cardID, attemptID string) model.Attempt {
 func (st *step) decideHarvest(card model.Card, attempt model.Attempt) error {
 	if card.StrictComparison() || attempt.StrictComparison() {
 		return nil
-	}
-	if shot, err := st.db.SingleShot(st.ctx, card.ID); err != nil {
-		return err
-	} else if shot.Enabled() {
-		fresh, err := disposeSingleShot(st.ctx, st.db, card, attempt.ID, harvest.Result{
-			Outcome: attempt.Outcome, ErrorClass: attempt.ErrorClass, Excerpt: attempt.ErrorExcerpt,
-		})
-		if err == nil {
-			st.snap.putCard(fresh)
-		}
-		return err
 	}
 	if designOriginal(card.Kind) || card.Kind == model.KindNormalize {
 		d := Deps{Store: st.db}

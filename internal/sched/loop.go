@@ -2621,13 +2621,6 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			return "", err
 		}
 		classified = reason.SelectedTier(rt)
-		if healthEligibility(ctx)[routeIdentity(rt)] {
-			var allowed bool
-			allowed, releaseRecheck, err = r.reservePoolRecheck(ctx, db, model.Attempt{ID: attemptID, Card: card.ID, Route: rt, RouteReason: reason})
-			if err != nil || !allowed {
-				return "", err
-			}
-		}
 	} else {
 		if !card.StrictComparison() {
 			resolveCtx, err = r.withReviewRouting(resolveCtx, db, card)
@@ -2688,7 +2681,9 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 			if healthExclusions[routeIdentity(rt)] {
 				eligible := maps.Clone(healthEligibility(resolveCtx))
-				delete(eligible, routeIdentity(rt))
+				// A lost claim is still a temporary hold for this dispatch,
+				// including when a retained review has no alternate route.
+				eligible[routeIdentity(rt)] = false
 				resolveCtx = context.WithValue(resolveCtx, healthEligibilityKey{}, eligible)
 			} else {
 				recheckExclusions[routeIdentity(rt)] = true

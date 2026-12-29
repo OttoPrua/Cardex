@@ -37,7 +37,15 @@ func withHealthEligibility(ctx context.Context, db *store.Store, channels []mode
 	if err != nil {
 		return ctx, err
 	}
-	return context.WithValue(ctx, healthEligibilityKey{}, model.HealthProbeEligibleSet(view)), nil
+	eligible := model.HealthProbeEligibleSet(view)
+	// A known false entry is a temporary refusal. Manual and unscoped
+	// holds stay absent so they keep the existing operator handoff.
+	for _, state := range view {
+		if state.Status == model.HealthCooldown || state.Status == model.HealthProbing {
+			eligible[model.Route{Channel: state.Channel, Model: state.Model}] = false
+		}
+	}
+	return context.WithValue(ctx, healthEligibilityKey{}, eligible), nil
 }
 
 func (r *Runner) prepareRouteInputs(ctx context.Context, db *store.Store, channels []model.Channel) (context.Context, error) {

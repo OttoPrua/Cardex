@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/loop"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/prompt"
@@ -508,5 +511,199 @@ func TestCX48SavedAndPinnedRoutes(t *testing.T) {
 		if err != nil || settled || rel.released || got != want {
 			t.Fatalf("pin %+v got %+v released=%v settled=%v %v", pin, got, rel.released, settled, err)
 		}
+	}
+}
+
+// Leave a real, runnable Fake preparation between scheduler confirmation
+// and the native host's independent PID transaction.
+func cx48PreparedProbe(t *testing.T, r *Runner, db *store.Store, oid, id string, strict bool, sleep string) model.Attempt {
+	t.Helper()
+	ctx := t.Context()
+	card := model.Card{ID: id, Objective: oid, Kind: model.KindDev, Status: model.CardRunning, StrictDeps: strict, Sandbox: "off"}
+	cx48Check(t, db.CreateCard(ctx, &card))
+	dir := filepath.Join(r.Home, "attempts", id)
+	cx48Check(t, os.MkdirAll(dir, 0700))
+	a := model.Attempt{ID: id, Card: id, Route: model.Route{Channel: "target", Model: "m"},
+		StartedAt: r.now(), Worktree: t.TempDir(), PromptPath: filepath.Join(dir, "prompt.txt")}
+	ok, err := r.claimPoolRecheck(ctx, db, a)
+	if err != nil || !ok {
+		t.Fatalf("claim %s: %t %v", id, ok, err)
+	}
+	cx48Check(t, db.CreateAttempt(ctx, &a))
+	cx48Check(t, os.WriteFile(a.PromptPath, []byte("fixture"), 0600))
+	cx48Check(t, os.WriteFile(filepath.Join(dir, "hard-duration"), []byte("1h"), 0600))
+	script := fmt.Sprintf(`{"attempts":{"0":{"sleep":%q,"output":"done","exit_code":0}}}`, sleep)
+	cx48Check(t, os.WriteFile(filepath.Join(dir, "script.json"), []byte(script), 0600))
+	if ok, err := r.confirmHealthProbe(ctx, db, a); err != nil || !ok {
+		t.Fatalf("pre-launch confirmation %s: %t %v", id, ok, err)
+	}
+	return a
+}
+
+func TestCX48HostRejectsReplacedProbe(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict=%t", strict), func(t *testing.T) {
+			r, db, oid, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			*now = now.Add(-16 * time.Minute)
+			ch := cx48Due(t, db, *now)
+			old := cx48PreparedProbe(t, r, db, oid, "old", strict, "0s")
+			*now = now.Add(16 * time.Minute)
+			next := cx48PreparedProbe(t, r, db, oid, "next", strict, "0s")
+			for _, a := range []model.Attempt{old, next} {
+				cx48Check(t, host.Run(ctx, r.Home, a.ID))
+				got, err := db.GetAttempt(ctx, a.ID)
+				cx48Check(t, err)
+				executors, err := db.ListEntityEvents(ctx, "attempt:"+a.ID, "executor_pgid")
+				cx48Check(t, err)
+				if a.ID == old.ID {
+					if got.PID != 0 || len(executors) != 0 {
+						t.Errorf("replaced host took PID %d and started %d executors", got.PID, len(executors))
+					}
+				} else if got.PID == 0 || got.Exit == nil || *got.Exit != 0 || len(executors) != 1 {
+					t.Errorf("new host failed: %+v executors=%d", got, len(executors))
+				}
+			}
+			if s := cx48State(t, db, ch, *now); s.ProbeAttempt != next.ID {
+				t.Fatalf("new claim lost: %+v", s)
+			}
+		})
+	}
+}
+
+func TestCX48LiveExecutorAfterSlowPreparation(t *testing.T) {
+	r, db, oid, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	*now = now.Add(-10 * time.Minute)
+	ch := cx48Due(t, db, *now)
+	a := cx48PreparedProbe(t, r, db, oid, "slow", false, "2s")
+	hostCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- host.Run(hostCtx, r.Home, a.ID) }()
+	defer func() { cx48Check(t, <-done) }()
+	var started time.Time
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		events, err := db.ListEntityEvents(ctx, "attempt:"+a.ID, "executor_pgid")
+		cx48Check(t, err)
+		if len(events) == 1 {
+			started = events[0].TS
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("missing executor receipt")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	*now = a.StartedAt.Add(65 * time.Minute)
+	if s := cx48State(t, db, ch, *now); s.Status != model.HealthProbing || s.ProbeAttempt != a.ID {
+		t.Errorf("live executor shown as reclaimable: %+v", s)
+	}
+	card := model.Card{ID: "challenger", Objective: oid, Kind: model.KindDev, Status: model.CardReady}
+	cx48Check(t, db.CreateCard(ctx, &card))
+	rival := model.Attempt{ID: "rival", Card: card.ID, Route: a.Route}
+	if ok, err := r.claimPoolRecheck(ctx, db, rival); err != nil || ok {
+		t.Errorf("claimed while executor running: %t %v", ok, err)
+	}
+	got, err := db.GetAttempt(ctx, a.ID)
+	cx48Check(t, err)
+	if !host.LiveHost(got) {
+		t.Fatal("executor was no longer running during challenge")
+	}
+	if !got.StartedAt.Equal(a.StartedAt) {
+		t.Fatal("the checkout preparation timestamp changed")
+	}
+	if s := cx48State(t, db, ch, started.Add(model.ModelDegradedProbeHardGrace)); s.Status != model.HealthProbeEligible {
+		t.Fatalf("executor receipt removed the zombie ceiling: %+v", s)
+	}
+}
+
+func TestCX48PinnedWaitsForProbe(t *testing.T) {
+	for _, mode := range []string{"cooldown", "busy", "model-only", "held-review", "held-contention", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			r, db, oid, now := subscriptionDispatch(t)
+			ctx := t.Context()
+			ch := cx48Due(t, db, now.Add(2*time.Hour))
+			card := model.Card{ID: "pin", Objective: oid, Kind: model.KindDev, Tier: model.TierT2,
+				Status: model.CardReady, Channel: ch.ID, Model: "m"}
+			switch mode {
+			case "manual":
+				ch.LastError = model.MarkManualDegraded(ch.LastError)
+				cx48Check(t, db.UpdateChannel(ctx, &ch))
+			case "model-only":
+				card.Channel = ""
+			case "held-review", "held-contention":
+				card.Kind = model.KindReview
+				card.Body = loop.AppendReviewHold("review", card.Tier, card.Channel, card.Model)
+			}
+			cx48Check(t, db.CreateCard(ctx, &card))
+			due := now.Add(time.Hour)
+			dispatchCtx := ctx
+			if mode == "busy" || mode == "held-contention" {
+				*now = due
+				if mode == "held-contention" {
+					// Another scheduler wins after the review saw a due probe.
+					var err error
+					dispatchCtx, err = withHealthEligibility(ctx, db, []model.Channel{ch}, *now)
+					cx48Check(t, err)
+				}
+				other := model.Attempt{ID: "other", Route: model.Route{Channel: ch.ID, Model: "m"}}
+				if ok, err := r.claimPoolRecheck(ctx, db, other); err != nil || !ok {
+					t.Fatalf("initial claim: %t %v", ok, err)
+				}
+				due = due.Add(model.ModelDegradedProbeLeaseTTL)
+			}
+			_, err := r.dispatch(dispatchCtx, db)
+			cx48Check(t, err)
+			got := mustCard(t, db, card.ID)
+			questions, err := db.ListQuestions(ctx, oid)
+			cx48Check(t, err)
+			if mode == "manual" {
+				if got.Status != model.CardNeedsInput || len(questions) != 1 {
+					t.Fatalf("manual hold: status=%s questions=%d", got.Status, len(questions))
+				}
+				return
+			}
+			if got.Status != model.CardReady || got.Channel != card.Channel || got.Model != card.Model || len(questions) != 0 ||
+				!eventHas(t, db, card.ID, "target/m: health degraded") {
+				t.Fatalf("waiting pin: status=%s route=%s/%s questions=%d", got.Status, got.Channel, got.Model, len(questions))
+			}
+			*now = due
+			_, err = r.dispatch(ctx, db)
+			cx48Check(t, err)
+			open, err := db.ListOpenAttempts(ctx)
+			cx48Check(t, err)
+			s := cx48State(t, db, ch, *now)
+			if len(open) != 1 || open[0].Card != card.ID || open[0].PID == 0 || s.ProbeAttempt != open[0].ID {
+				t.Fatalf("pin did not resume: open=%+v state=%+v", open, s)
+			}
+		})
+	}
+}
+
+func TestCX48SingleShotCannotProbe(t *testing.T) {
+	r, db, oid, now := subscriptionDispatch(t)
+	ctx := t.Context()
+	ch := model.Channel{ID: "shot", Runner: model.RunnerCursor, Health: model.HealthOK, Models: []string{"m"}, Tier: model.TierT2}
+	ch.QuotaWindows = []model.QuotaWindow{windowWithRemaining("5h", now.Add(time.Hour), 1)}
+	cx48Check(t, db.CreateChannel(ctx, &ch))
+	card := newSpeedSpike(t, db, oid, ch, "approved")
+	ch.Health = model.HealthDegraded
+	ch.LastError = model.MarkModelQuarantine("", ch.Models, "unavailable: model m")
+	cx48Check(t, db.UpdateChannel(ctx, &ch))
+	cx48Check(t, loop.AppendHealthRecoveryTx(ctx, db, ch.ID, now.Add(-time.Hour), model.ModelHealthRecoveryEvent{
+		Action: "degraded", Model: "m", NextProbeAt: *now}))
+	cx48Check(t, db.CreatePositioning(ctx, &model.Positioning{ID: "shot", Model: "m", Tiers: []model.Tier{card.Tier}, Capabilities: []string{"exec"}}))
+	_, err := r.dispatch(ctx, db)
+	cx48Check(t, err)
+	shot, err := db.SingleShot(ctx, card.ID)
+	cx48Check(t, err)
+	got := mustCard(t, db, card.ID)
+	events, err := db.ListEntityEvents(ctx, "channel:"+ch.ID, model.EventModelHealthRecovery)
+	cx48Check(t, err)
+	if !shot.Stopped || shot.AttemptID != "" || got.Status != model.CardNeedsInput ||
+		!strings.Contains(got.WaitReason, "health") || len(events) != 1 {
+		t.Fatalf("stopped=%t attempt=%q status=%s reason=%q recovery events=%d", shot.Stopped, shot.AttemptID, got.Status, got.WaitReason, len(events))
 	}
 }

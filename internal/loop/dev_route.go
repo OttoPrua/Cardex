@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OttoPrua/Cardex/internal/host"
 	"github.com/OttoPrua/Cardex/internal/model"
 	"github.com/OttoPrua/Cardex/internal/quota"
 	"github.com/OttoPrua/Cardex/internal/route"
@@ -958,15 +959,40 @@ func LoadHealthRecovery(ctx context.Context, db *store.Store, channels []model.C
 }
 
 func channelRecovery(ctx context.Context, db *store.Store, ch model.Channel, events []model.Event, open map[string]model.Attempt, now time.Time) (model.ChannelHealthRecoveryView, error) {
+	var strikes []model.Event
 	view := model.EvaluateChannelHealthRecovery(ch, events, nil, open, now)
 	for _, state := range view {
 		if state.Model != "" && state.Status == model.HealthManualRecovery {
-			strikes, err := db.ListEntityEvents(ctx, "channel:"+ch.ID, "unavailable_strike")
+			var err error
+			strikes, err = db.ListEntityEvents(ctx, "channel:"+ch.ID, "unavailable_strike")
 			if err != nil {
 				return nil, err
 			}
-			return model.EvaluateChannelHealthRecovery(ch, events, strikes, open, now), nil
+			view = model.EvaluateChannelHealthRecovery(ch, events, strikes, open, now)
+			break
 		}
+	}
+	// Ordinary StartedAt binds the checkout preparation receipt. Use the
+	// host's executor start for the live deadline only in this projection.
+	// Missing execution evidence still has the bounded StartedAt fallback.
+	var adjusted bool
+	for _, state := range view {
+		a, ok := open[state.ProbeAttempt]
+		if !ok || now.Before(state.ExpiresAt) || !host.LiveHost(a) || a.Outcome != "" {
+			continue
+		}
+		starts, err := db.ListEntityEvents(ctx, "attempt:"+a.ID, "executor_pgid")
+		if err != nil {
+			return nil, err
+		}
+		if n := len(starts); n > 0 && starts[n-1].TS.After(a.StartedAt) {
+			a.StartedAt = starts[n-1].TS
+			open[a.ID] = a
+			adjusted = true
+		}
+	}
+	if adjusted {
+		view = model.EvaluateChannelHealthRecovery(ch, events, strikes, open, now)
 	}
 	return view, nil
 }

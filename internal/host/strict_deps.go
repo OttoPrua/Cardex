@@ -201,6 +201,11 @@ func strictLaunchGateWithOptions(ctx context.Context, db *store.Store, attempt *
 			return db.AppendEvent(ctx, &model.Event{Entity: "attempt:" + a.ID, Type: EventDependencyDeferred, Data: raw})
 		}
 		if stage == strictClaim {
+			if a.Route.Channel != "" {
+				if ok, err := allowHostHealthTx(ctx, db, a); err != nil || !ok {
+					return err
+				}
+			}
 			if attemptDir != "" {
 				if err := persistHostIdentity(attemptDir, os.Getpid()); err != nil {
 					return err

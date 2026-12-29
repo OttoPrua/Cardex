@@ -800,6 +800,10 @@ func (r *Runner) chooseHeldReviewRoute(ctx context.Context, db *store.Store, car
 		}
 	}
 	allFiltered := append(append([]model.FilteredCandidate(nil), preFiltered...), filtered...)
+	if waitingForHealth(req.HealthProbeEligible, allFiltered) {
+		reason.Filtered = allFiltered
+		return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, probe, classified)
+	}
 	reasonText := "no available channel/model meets the retained tier and pins"
 	if detail := formatHeldReviewFiltered(channels, allFiltered); detail != "" {
 		reasonText += "; filtered: " + detail
@@ -975,8 +979,7 @@ func (r *Runner) chooseRouteWithModelPinRecheck(ctx context.Context, req *route.
 
 // chooseLaunchRoute selects the attempt route.
 // Backlog fill keeps today's route errors so a single-channel probe can move on.
-// Any other card whose stored pin cannot be launched is routed without that pin,
-// or marked needs_input with one question when no candidate remains.
+// Other cards try a fallback before waiting for a probe or asking for input.
 func (r *Runner) chooseLaunchRoute(ctx context.Context, db *store.Store, card model.Card, obj model.Objective, channels []model.Channel, pos []model.Positioning, inUse map[string]int, quotas route.Quotas, classified model.Tier) (model.Route, model.RouteReason, pinRelease, bool, error) {
 	req, err := r.retryRequest(ctx, db, launchRequest(card, obj, channels, pos, inUse, quotas, classified, r.now()))
 	if err != nil {
@@ -1273,10 +1276,35 @@ func (r *Runner) choosePreparedRoute(ctx context.Context, db *store.Store, card 
 	if excluded, _ := ctx.Value(healthExclusionsKey{}).(map[model.Route]bool); len(excluded) != 0 {
 		return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
 	}
+	if rel.reason == route.ReasonHealth {
+		// The fallback may omit the original pin (e.g. outside its tier).
+		// Keep the stored pin dispatchable while its own probe is pending.
+		for _, ch := range channels {
+			for _, name := range ch.Models {
+				rt := model.Route{Channel: ch.ID, Model: name}
+				if due, known := req.HealthProbeEligible[rt]; known && !due && routeMatchesPin(rt, rel.channel, rel.model) {
+					f := model.FilteredCandidate{Channel: ch.ID, Model: name, Reason: route.ReasonHealth}
+					if !slices.Contains(reason.Filtered, f) {
+						reason.Filtered = append(reason.Filtered, f)
+					}
+					return model.Route{}, reason, pinRelease{}, false, newRouteRefusal(route.ErrNoCandidate, reason, card, classified)
+				}
+			}
+		}
+	}
 	if err := r.settleNoChannel(ctx, db, card, obj, rel.reason); err != nil {
 		return model.Route{}, model.RouteReason{}, pinRelease{}, false, err
 	}
 	return model.Route{}, model.RouteReason{}, pinRelease{}, true, nil
+}
+
+func waitingForHealth(eligible map[model.Route]bool, filtered []model.FilteredCandidate) bool {
+	for _, f := range filtered {
+		if due, known := eligible[model.Route{Channel: f.Channel, Model: f.Model}]; f.Reason == route.ReasonHealth && known && !due {
+			return true
+		}
+	}
+	return false
 }
 
 // automaticCandidateTier resolves a retained route without letting its stored

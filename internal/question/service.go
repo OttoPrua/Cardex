@@ -115,10 +115,10 @@ func (s *svc) deliverQuestion(ctx context.Context, q *model.Question) error {
 		Origin:      origin,
 		Text:        q.Text,
 		RecordEvent: s.store.AppendEvent,
-		ShouldDeliver: func(ctx context.Context) bool {
+		ShouldDeliver: notify.DeliveryGuard(func(ctx context.Context) (bool, error) {
 			current, err := s.store.GetQuestion(ctx, q.ID)
-			return err == nil && current.Answer == ""
-		},
+			return current.Answer == "", err
+		}),
 	}); err != nil {
 		return err
 	}

@@ -196,13 +196,13 @@ func (s *Store) queueCardNote(ctx context.Context, note cardNote) {
 const effectiveEvents = `CASE o.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' WHEN 'off' THEN 'off'
     ELSE CASE p.events WHEN 'on' THEN 'on' WHEN 'blockers' THEN 'blockers' ELSE 'off' END END`
 
-// LifecycleQuestionTarget prefers the queued question, then the current
-// binding. An older row may predate either a binding or the question itself.
+// LifecycleQuestionTarget prefers the queued card question, even if answered
+// since claim. Only an unbound row may fall back to a current open question.
 func (s *Store) LifecycleQuestionTarget(ctx context.Context, claim LifecycleDelivery) (model.Question, string, error) {
 	var q model.Question
 	var p LifecyclePayload
-	if json.Unmarshal([]byte(claim.Payload), &p) != nil {
-		return q, "", nil
+	if err := json.Unmarshal([]byte(claim.Payload), &p); err != nil {
+		return q, "", err
 	}
 	switch p.Status {
 	case string(model.CardNeedsInput), eventReworkLimit, string(model.CardFailed):
@@ -213,13 +213,12 @@ func (s *Store) LifecycleQuestionTarget(ctx context.Context, claim LifecycleDeli
 		p.CardID = p.ID
 	}
 	var origin string
-	err := s.q(ctx).QueryRowContext(ctx, `SELECT q.id, q.objective_id, q.scope_kind, q.kind, COALESCE(r.origin,'')
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT q.id, q.objective_id, q.scope_kind, q.kind, q.answer, COALESCE(r.origin,'')
 		FROM cards c JOIN questions q ON q.scope=c.id AND q.scope_kind IN ('card','')
 		LEFT JOIN objectives r ON r.id=q.objective_id
-		WHERE c.objective_id=?1 AND c.id=?2 AND q.answer=''
-		  AND NOT EXISTS (SELECT 1 FROM questions original WHERE original.id=?3 AND original.answer<>'')
+		WHERE c.objective_id=?1 AND c.id=?2 AND (q.answer='' OR q.id=?3)
 		ORDER BY (q.id=?3) DESC, (q.id=c.wait_question_id) DESC, q.rowid DESC LIMIT 1`,
-		claim.Objective, p.CardID, p.QuestionID).Scan(&q.ID, &q.Objective, &q.ScopeKind, &q.Kind, &origin)
+		claim.Objective, p.CardID, p.QuestionID).Scan(&q.ID, &q.Objective, &q.ScopeKind, &q.Kind, &q.Answer, &origin)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -245,7 +244,7 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 			return 0, nil
 		}
 	}
-	pulse, attempt, err := s.cardPulse(ctx, note.card)
+	pulse, attempt, cardQuestion, err := s.cardPulse(ctx, note.card)
 	if err != nil {
 		return 0, err
 	}
@@ -294,7 +293,7 @@ func (s *Store) persistLifecycle(ctx context.Context, note cardNote) (int64, err
 		return 0, err
 	}
 	var digest *LifecycleDigestEvent
-	if events == "on" && !(note.kind == string(model.CardFailed) && pulse.QuestionID != "") {
+	if events == "on" && !(note.kind == string(model.CardFailed) && cardQuestion) {
 		digest, err = s.lifecycleDigestEvent(ctx, note, pulse, attempt)
 		if err != nil {
 			return 0, err
@@ -341,22 +340,22 @@ func lifecycleCommandArg(id string) string {
 
 // CardPulse reports observed attempt metadata and unanswered question, if any.
 func (s *Store) CardPulse(ctx context.Context, card model.Card) (Pulse, error) {
-	pulse, _, err := s.cardPulse(ctx, card)
+	pulse, _, _, err := s.cardPulse(ctx, card)
 	return pulse, err
 }
 
-func (s *Store) cardPulse(ctx context.Context, card model.Card) (Pulse, model.Attempt, error) {
+func (s *Store) cardPulse(ctx context.Context, card model.Card) (Pulse, model.Attempt, bool, error) {
 	pulse := Pulse{ID: card.ID, Status: string(card.Status), Reason: card.WaitReason}
 	attempt, err := scanAttempt(s.q(ctx).QueryRowContext(ctx, attemptSelect+
 		` WHERE card_id=? ORDER BY attempt_index DESC, ended_at DESC, id DESC LIMIT 1`, card.ID))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return pulse, attempt, err
+		return pulse, attempt, false, err
 	}
 	pulse.Model = attempt.Route.Model
 	pulse.SHA = firstCommit(attempt.HeadCommit, attempt.BaseCommit)
 	question, err := s.pendingLifecycleQuestion(ctx, card.Objective, card.ID, card.WaitQuestionID)
 	if err != nil {
-		return pulse, attempt, err
+		return pulse, attempt, false, err
 	}
 	pulse.QuestionID = question.ID
 	if pulse.Reason == "" {
@@ -371,7 +370,8 @@ func (s *Store) cardPulse(ctx context.Context, card model.Card) (Pulse, model.At
 		}
 	}
 	pulse.Reason = compactReason(pulse.Reason)
-	return pulse, attempt, nil
+	cardQuestion := question.ID != "" && question.Scope == card.ID && (question.ScopeKind == "card" || question.ScopeKind == "")
+	return pulse, attempt, cardQuestion, nil
 }
 
 // ObjectivePulse uses the objective's latest observed attempt when its own state is reported.
@@ -407,12 +407,12 @@ func firstCommit(head, base string) string {
 func (s *Store) pendingLifecycleQuestion(ctx context.Context, objectiveID, cardID, boundID string) (model.Question, error) {
 	var q model.Question
 	// An answered bound question must not be replaced by an unrelated pending one.
-	err := s.q(ctx).QueryRowContext(ctx, `SELECT id, scope, text FROM questions
+	err := s.q(ctx).QueryRowContext(ctx, `SELECT id, scope, scope_kind, text FROM questions
 		WHERE answer='' AND ((?3<>'' AND id=?3 AND scope=?2)
 			OR (?3='' AND ((objective_id=?1 AND (scope IN ('', ?1, ?2) OR ?2=''))
 				OR (?2<>'' AND scope_kind='card' AND scope=?2))))
 		ORDER BY (scope=?2) DESC, rowid DESC LIMIT 1`, objectiveID, cardID, boundID).
-		Scan(&q.ID, &q.Scope, &q.Text)
+		Scan(&q.ID, &q.Scope, &q.ScopeKind, &q.Text)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -445,15 +445,21 @@ const lifecycleCanDeliver = `CASE ` + effectiveEvents + `
     WHEN 'blockers' THEN json_extract(l.payload,'$.status') IN
         ('blocked','decision_required','needs_input','rework_limit','failed') END`
 
-const lifecycleAnswered = `EXISTS (SELECT 1 FROM questions q
-	WHERE q.id=json_extract(l.payload,'$.question_id') AND q.answer<>'')`
+// A pulse may mention a pending objective question for context. Only a
+// blocker for the question's own card becomes obsolete with its answer.
+const lifecycleAnsweredBinding = `q.id=json_extract(l.payload,'$.question_id') AND q.answer<>''
+	AND json_extract(l.payload,'$.status') IN ('needs_input','rework_limit','failed')
+	AND q.scope_kind IN ('card','')
+	AND q.scope=COALESCE(NULLIF(json_extract(l.payload,'$.card_id'),''),json_extract(l.payload,'$.id'))`
+
+const lifecycleAnswered = `EXISTS (SELECT 1 FROM questions q WHERE ` + lifecycleAnsweredBinding + `)`
 
 // RetireLifecycleForQuestion joins the answer transaction, including leased rows.
 func (s *Store) RetireLifecycleForQuestion(ctx context.Context, questionID string) (int64, error) {
 	if questionID == "" {
 		return 0, nil
 	}
-	return s.retireLifecycle(ctx, questionID, "answered", `json_extract(payload,'$.question_id')=?`, questionID)
+	return s.retireLifecycle(ctx, questionID, "answered", `json_extract(l.payload,'$.question_id')=? AND `+lifecycleAnswered, questionID)
 }
 
 // RetireLifecycleClaim also handles late bindings absent from the queued payload.
@@ -465,7 +471,7 @@ func (s *Store) RetireLifecycleClaim(ctx context.Context, id int64, attempt int,
 func (s *Store) retireLifecycle(ctx context.Context, questionID, reason, where string, args ...any) (int64, error) {
 	var ids []int64
 	err := s.WithWriteTx(ctx, func(tx context.Context) error {
-		rows, err := s.q(tx).QueryContext(tx, `UPDATE lifecycle_outbox SET done=3 WHERE done=0 AND `+where+` RETURNING id`, args...)
+		rows, err := s.q(tx).QueryContext(tx, `UPDATE lifecycle_outbox AS l SET done=3 WHERE done=0 AND `+where+` RETURNING id`, args...)
 		if err != nil {
 			return err
 		}
@@ -502,7 +508,7 @@ const lifecycleOrdinary = `json_extract(payload,'$.lifecycle_digest_event') IS N
 
 const lifecycleAvailable = `done=0 AND attempts < ? AND available_at <= ? AND ` + lifecycleOrdinary
 const dueLifecycleSQL = `SELECT l.id, ` + lifecycleDecision + `, q.id
-	FROM lifecycle_outbox l LEFT JOIN questions q ON q.id=json_extract(l.payload,'$.question_id') AND q.answer<>''
+	FROM lifecycle_outbox l LEFT JOIN questions q ON ` + lifecycleAnsweredBinding + `
 	WHERE l.done=0 AND (q.id IS NOT NULL OR (` + lifecycleAvailable + `)) ORDER BY l.id`
 const stuckLifecycleSQL = lifecycleStateSelect + ` WHERE done=0 AND attempts>=? AND available_at<=? AND ` + lifecycleOrdinary + ` ORDER BY id`
 

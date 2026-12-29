@@ -257,10 +257,6 @@ func pendingLifecycleHops(ctx context.Context, db *store.Store, id int64, claim 
 	if db == nil {
 		return hops, "", nil
 	}
-	var pulse store.Pulse
-	if err := json.Unmarshal([]byte(claim.Payload), &pulse); err != nil {
-		return nil, "", err
-	}
 	entity := fmt.Sprintf("lifecycle:%d", id)
 	delivered, covered := map[string]bool{}, map[string]bool{}
 	if id > 0 {
@@ -289,14 +285,17 @@ func pendingLifecycleHops(ctx context.Context, db *store.Store, id int64, claim 
 		return (h.Kind != "hermes" && delivered[h.Key]) || (len(covered) > 0 && covered[addressKey(h.Address)])
 	})
 	if len(hops) == 0 {
-		return hops, pulse.QuestionID, nil
+		return hops, "", nil
 	}
 	q, questionOrigin, err := db.LifecycleQuestionTarget(ctx, claim)
 	if err != nil {
 		return nil, "", err
 	}
 	if q.ID == "" {
-		return hops, pulse.QuestionID, nil
+		return hops, "", nil
+	}
+	if q.Answer != "" {
+		return nil, q.ID, db.RetireLifecycleClaim(ctx, id, claim.Attempts, q.ID, "answered")
 	}
 	if cardOrigin != "" && q.ScopeKind == "card" {
 		questionOrigin = cardOrigin

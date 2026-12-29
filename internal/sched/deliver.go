@@ -2,6 +2,7 @@ package sched
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -56,6 +57,9 @@ func (r *Runner) fillDelivery(ctx context.Context, db *store.Store, msg *notify.
 	}
 	q, err := db.GetQuestion(ctx, msg.QuestionID)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		if strings.TrimSpace(msg.Origin) == "" && strings.TrimSpace(msg.Objective) != "" {
 			if obj, objErr := db.GetObjective(ctx, msg.Objective); objErr == nil {
 				msg.Origin = strings.TrimSpace(obj.Origin)
@@ -65,15 +69,20 @@ func (r *Runner) fillDelivery(ctx context.Context, db *store.Store, msg *notify.
 		}
 		return nil
 	}
-	if q.Answer != "" {
-		*msg = notify.Message{ShouldDeliver: func(context.Context) bool { return false }}
-		return nil
-	}
+	// A pinned batch still needs the routes of answered members. Suppress
+	// their ordinary deliveries without discarding the routing information.
 	msg.RecordEvent = db.AppendEvent
-	msg.ShouldDeliver = func(ctx context.Context) bool {
+	msg.ShouldDeliver = notify.DeliveryGuard(func(ctx context.Context) (bool, error) {
+		if q.Answer != "" {
+			return false, nil
+		}
 		current, err := db.GetQuestion(ctx, q.ID)
-		return err == nil && current.Answer == "" && !cardFinished(ctx, db, current)
-	}
+		if err != nil || current.Answer != "" {
+			return false, err
+		}
+		finished, err := checkCardFinished(ctx, db, current)
+		return !finished, err
+	})
 	msg.Kind = string(q.Kind)
 	msg.OwnerOnly = ownerOnlyQuestion(q)
 	if msg.Objective == "" {
@@ -213,7 +222,7 @@ func (r *Runner) noteNotifyWarning(ctx context.Context, db *store.Store, fallbac
 // Both notes still return nil so the design step does not store design_error.
 // ErrNotImplemented is left for the scheduler to continue past.
 func (r *Runner) handoffDelivery(ctx context.Context, db *store.Store, msg notify.Message, cause error) error {
-	if cause == nil || errors.Is(cause, notify.ErrNotImplemented) {
+	if cause == nil || errors.Is(cause, notify.ErrNotImplemented) || errors.Is(cause, notify.ErrDeliveryCheck) {
 		return cause
 	}
 	var unknown *notify.UnknownAdapterError

@@ -158,12 +158,12 @@ func TestQuestionWakeCapAndRestartRetry(t *testing.T) {
 	}
 	now = now.Add(2 * time.Minute)
 	run()
-	// Keep the outstanding members in their original order, excluding the
-	// question answered while transport was offline.
-	original := strings.Split(bodies[0], "\n")
-	want := fmt.Sprintf("%d CardeX questions (a). Answer each separately.\n%s", stallWakeCap-1, strings.Join(original[2:], "\n"))
-	if len(bodies) != 2 || bodies[1] != want {
-		t.Fatalf("restart/reordered duplicate changed the pending manifest: %v", bodies)
+	if len(bodies) != 2 || bodies[0] != bodies[1] {
+		t.Fatalf("restart/reordered duplicate altered or lost the manifest: %v", bodies)
+	}
+	ledger, err = loadQuestionWakes(ctx, db)
+	if err != nil || len(ledger.batches) != 1 || len(ledger.replaced) != 0 {
+		t.Fatalf("answered member split an authorized batch: %+v %v", ledger, err)
 	}
 	now = now.Add(stallWakeWindow)
 	run()

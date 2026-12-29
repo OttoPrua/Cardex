@@ -168,6 +168,110 @@ func TestCX49LifecycleAnswerGates(t *testing.T) {
 	}
 }
 
+func TestCX49LifecycleKeepsUnrelatedEvents(t *testing.T) {
+	for _, mode := range []string{"off", "30m"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db := openLifeDB(t, t.TempDir())
+			db.SetLifecycleWake(func() {})
+			seedLife(t, db, "", "on")
+			calls := collectLifecycleDigest(t)
+			if err := db.SetLifecycleDigest(ctx, "o1", mode); err != nil {
+				t.Fatal(err)
+			}
+			q := model.Question{ID: "budget", ScopeKind: "objective", Scope: "o1", Objective: "o1", Kind: model.QuestionBudget, Text: "extend?"}
+			if err := db.CreateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			lifeDigestCard(t, db, "merged", model.CardMerged, "", model.ErrorNone)
+			lifeDigestCard(t, db, "failed", model.CardFailed, "tests failed", model.ErrorTestsFailed)
+			if err := db.NoteChannelDegraded(ctx, mustLifeCard(t, db), model.Attempt{ID: "down"}, "offline"); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := db.ListLifecycle(ctx)
+			if err != nil || len(rows) != 3 {
+				t.Fatalf("queued rows=%v err=%v", rows, err)
+			}
+			for _, row := range rows {
+				p := mustLifecyclePayload(t, row.Payload)
+				if p.QuestionID != q.ID || (p.Digest != nil) != (mode == "30m") {
+					t.Fatalf("wrong handling of contextual question: %+v", p)
+				}
+			}
+			q.Answer = "yes"
+			if err := db.UpdateQuestion(ctx, &q); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := db.RetireLifecycleForQuestion(ctx, q.ID); err != nil || n != 0 {
+				t.Fatalf("retired %d unrelated rows: %v", n, err)
+			}
+			if err := flushLifecycle(ctx, db, time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			seen := map[string]int{}
+			for _, body := range *calls {
+				event := digestBody(t, body)
+				if mode == "30m" && event.Count != 1 {
+					t.Fatalf("missing digest member: %s", body)
+				}
+				seen[event.Status]++
+			}
+			for _, status := range []string{"merged", "failed", "channel_degraded"} {
+				if seen[status] != 1 {
+					t.Fatalf("after objective answer: %v", seen)
+				}
+			}
+		})
+	}
+}
+
+func TestCX49HermesPollingDoesNotRecordNewDeliveries(t *testing.T) {
+	ctx := t.Context()
+	db := openLifeDB(t, t.TempDir())
+	msg := rootMessage(db.Home(), t.TempDir())
+	msg.Fallback, msg.RecordEvent = "codex:thread", db.AppendEvent
+	now := time.Unix(1000, 0)
+	calls := 0
+	svc := New(func(context.Context, []string) error { calls++; return nil }, func() time.Time { return now })
+	poll := func() {
+		t.Helper()
+		if err := svc.Deliver(ctx, msg); err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
+			t.Fatalf("expected pending wake: %v", err)
+		}
+	}
+	poll()
+	initial, err := os.Stat(reminderPath(msg.Home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wake := svc.sent[msg.QuestionID].wakes[0]
+	path := hermesInboundPath(wake.Root, wake.Sub, wake.WakeID)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		now = now.Add(time.Second)
+		poll()
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("missing rewrite: %v", err)
+	}
+	current, err := os.Stat(reminderPath(msg.Home))
+	if err != nil || !os.SameFile(initial, current) || !initial.ModTime().Equal(current.ModTime()) {
+		t.Fatalf("poll replaced the reminder ledger: %v", err)
+	}
+	events, err := db.ListEvents(ctx, "question:"+msg.QuestionID)
+	if err != nil || len(events) != 3 || calls != 1 {
+		t.Fatalf("events=%d calls=%d err=%v", len(events), calls, err)
+	}
+	state := svc.sent[msg.QuestionID]
+	for key, count := range state.sendCounts {
+		if count != 1 || state.lastSentAt[key] != time.Unix(1000, 0).UnixMilli() {
+			t.Fatalf("unexpected counts or timestamps: %v %v", state.sendCounts, state.lastSentAt)
+		}
+	}
+}
+
 func TestCX49AnsweredHermesRewrite(t *testing.T) {
 	msg := rootMessage(t.TempDir(), t.TempDir())
 	svc := New(nil, nil)

@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -193,7 +194,107 @@ func TestCX49QuestionAnsweredBetweenHops(t *testing.T) {
 		t.Fatalf("unexpected post-answer delivery or error: %+v %v", events, err)
 	}
 	filled, err := r.deliveryMessage(ctx, db, q)
-	if err != nil || filled.QuestionID != "" {
+	if err != nil || filled.QuestionID != q.ID || filled.ShouldDeliver == nil || filled.ShouldDeliver(ctx) {
 		t.Fatalf("stale fill: %+v %v", filled, err)
+	}
+}
+
+func TestCX49StallWakeRetryWithAnsweredMember(t *testing.T) {
+	ctx := t.Context()
+	db, home := stallWakeTestDB(t)
+	now := time.Unix(4000, 0).UTC()
+	for _, id := range []string{"first", "second"} {
+		q := plantWakeQuestion(t, db, "a", id, model.QuestionBreaker, "breaker: "+model.StallBreakerReason)
+		plantStallEvent(t, db, home, q, model.StallNotice{
+			Objective: q.Objective, Node: q.Scope, Question: q.ID, Episode: "fixture",
+		}, now.Add(-stallWakeWindow))
+	}
+	var bodies []string
+	run := func() {
+		t.Helper()
+		r := New(home)
+		r.Now = func() time.Time { return now }
+		r.mail = notify.New(func(_ context.Context, argv []string) error {
+			if argv[3] != "owner-a" {
+				t.Fatalf("changed route: %q", argv)
+			}
+			bodies = append(bodies, argv[5])
+			if len(bodies) == 1 {
+				return errors.New("offline")
+			}
+			return nil
+		}, r.Now)
+		if err := r.notify(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	q, err := db.GetQuestion(ctx, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Answer = "approve"
+	if err := db.UpdateQuestion(ctx, &q); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute + time.Second)
+	run()
+	now = now.Add(time.Hour)
+	run()
+	if len(bodies) != 2 || bodies[0] != bodies[1] || !strings.Contains(bodies[1], "question second") {
+		t.Fatalf("lost or changed pinned retry: %q", bodies)
+	}
+}
+
+func TestCX49QuestionCheckFailure(t *testing.T) {
+	ctx := t.Context()
+	db, home := stallWakeTestDB(t)
+	q := plantWakeQuestion(t, db, "a", "lookup", model.QuestionCustom, "choose")
+	msg, err := New(home).deliveryMessage(ctx, db, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	svc := notify.New(func(context.Context, []string) error {
+		t.Fatal("sent without verifying question")
+		return nil
+	}, nil)
+	if err := svc.Deliver(ctx, msg); err == nil {
+		t.Fatal("failed question lookup reported as a successful handoff")
+	}
+}
+
+type cancelBeforeQuestionHop struct{}
+
+func (cancelBeforeQuestionHop) Deliver(ctx context.Context, msg notify.Message) error {
+	// Cancel only the hop's context after Deliver starts. The caller still
+	// has a usable transaction for any receipt it incorrectly tries to write.
+	hop, cancel := context.WithCancel(ctx)
+	defer cancel()
+	return notify.New(nil, func() time.Time {
+		cancel()
+		return time.Now()
+	}).Deliver(hop, msg)
+}
+
+func TestCX49CanceledQuestionCheckHasNoReceipt(t *testing.T) {
+	ctx := t.Context()
+	db, home := stallWakeTestDB(t)
+	q, err := question.New(db, cancelBeforeQuestionHop{}).Create(ctx, model.Question{
+		ID: "cancel", Objective: "a", Scope: "node", ScopeKind: "node", Kind: model.QuestionCustom, Text: "choose",
+	})
+	if !errors.Is(err, context.Canceled) || len(q.Deliveries) != 0 {
+		t.Fatalf("creation handoff: %+v %v", q, err)
+	}
+	r := New(home)
+	r.mail = cancelBeforeQuestionHop{}
+	if err := r.notify(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := db.GetQuestion(ctx, q.ID)
+	if err != nil || len(stored.Deliveries) != 0 {
+		t.Fatalf("scheduler handoff: %+v %v", stored, err)
 	}
 }

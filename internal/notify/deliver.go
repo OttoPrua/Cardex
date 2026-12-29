@@ -170,7 +170,7 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 		next.wakes, next.wakeRoot, next.wakeSub, next.wakeKey = nil, "", "", ""
 		next.wakeID, next.digest = "", ""
 	} else {
-		if !stopped {
+		if !stopped && !errors.Is(err, ErrDeliveryCheck) {
 			settled, settleErr := s.settleHermes(ctx, home, msg, now, &next)
 			attempted = attempted || settled
 			if errors.Is(settleErr, errDeliveryStopped) {
@@ -296,11 +296,11 @@ func (s *Service) settleHermes(ctx context.Context, home string, msg Message, no
 				retryMsg.OwnerOnly = false
 			}
 		}
-		attempted, _, err := s.tryHop(ctx, retryMsg, hop, now, seq, key, state, true)
-		if errors.Is(err, errDeliveryStopped) {
+		updated, _, err := s.tryHop(ctx, retryMsg, hop, now, seq, key, state, true)
+		if errors.Is(err, errDeliveryStopped) || errors.Is(err, ErrDeliveryCheck) {
 			return changed, err
 		}
-		changed = changed || attempted
+		changed = changed || updated
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -369,7 +369,7 @@ func (s *Service) deliverRound(ctx context.Context, msg Message, now time.Time, 
 		}
 		external = external || !local
 		tried, written, err := s.tryHop(ctx, msg, hop, now, seq, key, state, false)
-		if errors.Is(err, errDeliveryStopped) {
+		if errors.Is(err, errDeliveryStopped) || errors.Is(err, ErrDeliveryCheck) {
 			return completed, roundDue && sent, attempted, err
 		}
 		delivered, known := state.delivered[key]
@@ -402,6 +402,7 @@ func (s *Service) deliverRound(ctx context.Context, msg Message, now time.Time, 
 	return completed, opened, attempted, errors.Join(errs...)
 }
 
+// tryHop reports whether delivery state changed and whether transport wrote.
 func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Time, seq int, key string, state *deliveryState, rewrite bool) (bool, bool, error) {
 	retry := state.retries[key]
 	if retry.Gap != 0 && now.Sub(retry.At) <= retry.Gap {
@@ -417,7 +418,6 @@ func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Tim
 		round, mode = max(round, state.sendCounts[key]+1), "escalation"
 		if hop.Kind == "codex" || hop.Kind == "lark" {
 			msg.Text = reminderText(msg, round)
-			msg.OwnerOnly = false // The reminder must stay on one line.
 		}
 	}
 	if hop.Kind == "hermes" {
@@ -426,13 +426,23 @@ func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Tim
 	if retry.Gap != 0 || rewrite {
 		mode = "retry"
 	}
-	if msg.ShouldDeliver != nil && !msg.ShouldDeliver(ctx) {
+	if ok, err := msg.CheckDelivery(ctx); err != nil {
+		return false, false, err
+	} else if !ok {
 		return false, false, errDeliveryStopped
 	}
 	before := len(s.hops)
 	err := s.deliverHop(ctx, msg, hop, now, seq)
 	// A written Hermes wake counts even if its ack is pending.
 	written := err == nil || len(s.hops) > before
+	if rewrite && written && retry.Gap == 0 {
+		// Polling refreshes the same wake. Only persist a newly observed ACK.
+		if err == nil && !state.completed[hop.Key] {
+			state.complete(hop.Key)
+			return true, true, nil
+		}
+		return false, true, err
+	}
 	if written {
 		delete(state.retries, key)
 		if state.delivered == nil {

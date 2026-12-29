@@ -299,27 +299,21 @@ func TestLifecycleReworkAndChannelOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(matches) != 3 {
-		t.Fatalf("inbox files %d, want 3 (needs_input, rework_limit, channel_degraded once)", len(matches))
+	if len(matches) != 1 || !strings.Contains(mustReadLifecycleInbox(t, home), `"status":"channel_degraded"`) {
+		t.Fatalf("only the unrelated channel event should reach the inbox: %v", matches)
 	}
-	var text string
-	for _, match := range matches {
-		body, err := os.ReadFile(match)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(body), `"status":"rework_limit"`) && !strings.Contains(string(body), `"question_id":"q-rework"`) {
-			t.Fatalf("wrong rework question in %s", body)
-		}
-		text += string(body)
+	rows, err := db.ListLifecycle(ctx)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("outbox: %+v %v", rows, err)
 	}
-	for _, status := range []string{`"status":"needs_input"`, `"status":"rework_limit"`, `"status":"channel_degraded"`} {
-		if !strings.Contains(text, status) {
-			t.Fatalf("missing %s in %s", status, text)
+	for i, status := range []string{"needs_input", "rework_limit", "channel_degraded"} {
+		payload := mustLifecyclePayload(t, rows[i].Payload)
+		if payload.Status != status || payload.Model != "real-model" || payload.SHA != "sha-1" {
+			t.Fatalf("pulse fields %+v", payload)
 		}
-	}
-	if !strings.Contains(text, "real-model") || !strings.Contains(text, "sha-1") || !strings.Contains(text, "q-rework") {
-		t.Fatalf("pulse fields %s", text)
+		if i < 2 && (rows[i].Done != store.LifecycleRetired || payload.QuestionID != "q-rework") {
+			t.Fatalf("expected covered rework question: %+v", rows[i])
+		}
 	}
 }
 
@@ -453,14 +447,27 @@ func testLifecycleHermesPayload(t *testing.T, pending bool) {
 		t.Fatalf("objective codex origin was delivered: %d", *calls)
 	}
 	states, err := db.ListLifecycle(ctx)
-	if err != nil || len(states) != 1 || states[0].Done != store.LifecycleDelivered || states[0].Origin != "codex:thread-1" {
+	want := store.LifecycleDelivered
+	if pending {
+		want = store.LifecycleRetired
+	}
+	if err != nil || len(states) != 1 || states[0].Done != want || states[0].Origin != "codex:thread-1" {
 		t.Fatalf("outbox %+v %v", states, err)
 	}
-	inbox := mustReadLifecycleInbox(t, home)
+	inbox := states[0].Payload
+	if !pending {
+		inbox = mustReadLifecycleInbox(t, home)
+	}
 	if !strings.Contains(inbox, `"status":"`+string(card.Status)+`"`) || !strings.Contains(inbox, `"id":"c1"`) ||
 		!strings.Contains(inbox, `"card_id":"c1"`) || !strings.Contains(inbox, `"attempt_id":"`+attemptID+`"`) ||
 		!strings.Contains(inbox, `"question_id":"`+questionID+`"`) || !strings.Contains(inbox, `"next_command":"`+command+`"`) || strings.Contains(inbox, `"cursor"`) {
 		t.Fatalf("inbox %s", inbox)
+	}
+	if pending {
+		if files, err := os.ReadDir(hermesInboxDir(home, "example-manager")); len(files) != 0 || (err != nil && !os.IsNotExist(err)) {
+			t.Fatalf("unexpected lifecycle wakes for a covered question: %v %v", files, err)
+		}
+		return
 	}
 	entries, err := os.ReadDir(hermesInboxDir(home, "example-manager"))
 	if err != nil || len(entries) == 0 {

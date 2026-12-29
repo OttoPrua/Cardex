@@ -23,10 +23,20 @@ const (
 	firstReminderGap     = time.Minute
 	maxReminderGap       = 6 * time.Hour
 	maxQuestionReminders = 4
-	regularRoundsSpent   = firstReminderGap << maxQuestionReminders
+	firstEscalationGap   = 15 * time.Minute
+	regularRoundsSpent   = firstEscalationGap << maxQuestionReminders
 )
 
-// ReminderGap doubles the wait for the next reminder, up to six hours.
+// escalationGap advances only after a successful round. The value after
+// 120 minutes marks the end of regular reminders, not a fifth interval.
+func escalationGap(previous time.Duration) time.Duration {
+	if previous == 0 {
+		return firstEscalationGap
+	}
+	return min(previous*2, regularRoundsSpent)
+}
+
+// ReminderGap doubles the transport retry delay, up to six hours.
 func ReminderGap(previous time.Duration) time.Duration {
 	if previous >= maxReminderGap/2 {
 		return maxReminderGap
@@ -60,6 +70,8 @@ type deliveryState struct {
 	gap          time.Duration
 	retries      map[string]transportRetry
 	delivered    map[string]bool
+	sendCounts   map[string]int
+	lastSentAt   map[string]int64
 	legacy       bool            // absent destination receipts may hide legacy successes
 	legacyFirst  bool            // loaded a first-round legacy snapshot
 	completed    map[string]bool // destination key -> that hop succeeded
@@ -116,6 +128,8 @@ func New(exec Exec, now func() time.Time) *Service {
 
 var _ Deliverer = (*Service)(nil)
 
+var errDeliveryStopped = errors.New("question no longer pending")
+
 // Deliver opens up to five regular rounds and a six-hour tail for decisions.
 // A failed round backs off without spending a reminder. An authorized unacked
 // Hermes wake can be rewritten without opening a new round.
@@ -133,23 +147,38 @@ func (s *Service) Deliver(ctx context.Context, msg Message) error {
 	if msg.Once {
 		return errors.Join(diag, s.deliverOneShotLocked(ctx, msg, home, now, state))
 	}
+	// Older ordinary ledgers encoded the same five rounds as 1/2/4/8/16m.
+	// One-shot ledgers above use the gap for retry and must be left alone.
+	if state.gap > 0 && state.gap <= legacyRoundsSpent && state.gap != firstEscalationGap {
+		state.gap = state.gap / firstReminderGap * firstEscalationGap
+	}
 	s.hops = nil
 	roundDue := state.roundDue(msg, now)
 	next := state
 	completed, opened, attempted, err := s.deliverRound(ctx, msg, now, max(1, state.wakeSeq+1), roundDue, &next)
 	freshWakes := s.hops
+	stopped := errors.Is(err, errDeliveryStopped)
+	if stopped {
+		diag, err = nil, nil
+	}
 	if opened {
 		next.at = now
 		if state.gap < regularRoundsSpent {
-			next.gap = ReminderGap(state.gap)
+			next.gap = escalationGap(state.gap)
 		}
 		next.completed = completed
 		next.wakes, next.wakeRoot, next.wakeSub, next.wakeKey = nil, "", "", ""
 		next.wakeID, next.digest = "", ""
 	} else {
-		settled, settleErr := s.settleHermes(ctx, home, msg, now, &next)
-		attempted = attempted || settled
-		diag = errors.Join(diag, settleErr)
+		if !stopped {
+			settled, settleErr := s.settleHermes(ctx, home, msg, now, &next)
+			attempted = attempted || settled
+			if errors.Is(settleErr, errDeliveryStopped) {
+				diag, err = nil, nil
+			} else {
+				diag = errors.Join(diag, settleErr)
+			}
+		}
 		for key := range completed {
 			next.complete(key)
 		}
@@ -259,7 +288,6 @@ func (s *Service) settleHermes(ctx context.Context, home string, msg Message, no
 			continue
 		}
 		key := transportKey(hop)
-		_, retrying := state.retries[key]
 		seq := max(1, wake.Seq)
 		retryMsg := msg
 		if msg.OwnerOnly {
@@ -268,10 +296,11 @@ func (s *Service) settleHermes(ctx context.Context, home string, msg Message, no
 				retryMsg.OwnerOnly = false
 			}
 		}
-		attempted, written, err := s.tryHop(ctx, retryMsg, hop, now, seq, key, state)
-		if attempted && (!written || retrying) {
-			changed = true
+		attempted, _, err := s.tryHop(ctx, retryMsg, hop, now, seq, key, state, true)
+		if errors.Is(err, errDeliveryStopped) {
+			return changed, err
 		}
+		changed = changed || attempted
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -330,11 +359,19 @@ func (s *Service) deliverRound(ctx context.Context, msg Message, now time.Time, 
 			continue
 		}
 		local := hop.Address == inboxAddress
-		if !debt && local && state.completed["inbox"] && external && !sent {
+		// A file origin/fallback aliases the explicit home inbox hop.
+		if local && hop.Key != "inbox" {
+			continue
+		}
+		if local && (state.delivered[key] || state.completed["inbox"]) {
+			completed["inbox"] = true
 			continue
 		}
 		external = external || !local
-		tried, written, err := s.tryHop(ctx, msg, hop, now, seq, key, state)
+		tried, written, err := s.tryHop(ctx, msg, hop, now, seq, key, state, false)
+		if errors.Is(err, errDeliveryStopped) {
+			return completed, roundDue && sent, attempted, err
+		}
 		delivered, known := state.delivered[key]
 		if !debt && !written && !delivered && (known || !state.legacy) && state.retries[key].Gap != 0 {
 			firstFailures = append(firstFailures, key)
@@ -365,10 +402,32 @@ func (s *Service) deliverRound(ctx context.Context, msg Message, now time.Time, 
 	return completed, opened, attempted, errors.Join(errs...)
 }
 
-func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Time, seq int, key string, state *deliveryState) (bool, bool, error) {
+func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Time, seq int, key string, state *deliveryState, rewrite bool) (bool, bool, error) {
 	retry := state.retries[key]
 	if retry.Gap != 0 && now.Sub(retry.At) <= retry.Gap {
 		return false, false, nil
+	}
+	round, mode := 1, "initial"
+	if state.delivered[key] {
+		// Older ledgers have a round delay and no per-hop counts. Continue
+		// their numbering, including when a destination missed a round.
+		for gap := firstEscalationGap; gap <= state.gap && gap <= regularRoundsSpent; gap *= 2 {
+			round++
+		}
+		round, mode = max(round, state.sendCounts[key]+1), "escalation"
+		if hop.Kind == "codex" || hop.Kind == "lark" {
+			msg.Text = reminderText(msg, round)
+			msg.OwnerOnly = false // The reminder must stay on one line.
+		}
+	}
+	if hop.Kind == "hermes" {
+		round = seq
+	}
+	if retry.Gap != 0 || rewrite {
+		mode = "retry"
+	}
+	if msg.ShouldDeliver != nil && !msg.ShouldDeliver(ctx) {
+		return false, false, errDeliveryStopped
 	}
 	before := len(s.hops)
 	err := s.deliverHop(ctx, msg, hop, now, seq)
@@ -380,6 +439,14 @@ func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Tim
 			state.delivered = map[string]bool{}
 		}
 		state.delivered[key] = true
+		if state.sendCounts == nil {
+			state.sendCounts = map[string]int{}
+		}
+		if state.lastSentAt == nil {
+			state.lastSentAt = map[string]int64{}
+		}
+		state.sendCounts[key]++
+		state.lastSentAt[key] = now.UnixMilli()
 	} else {
 		if state.retries == nil {
 			state.retries = map[string]transportRetry{}
@@ -387,7 +454,33 @@ func (s *Service) tryHop(ctx context.Context, msg Message, hop Hop, now time.Tim
 		retry.At, retry.Gap = now, ReminderGap(retry.Gap)
 		state.retries[key] = retry
 	}
+	if msg.RecordEvent != nil {
+		err = errors.Join(err, msg.recordDelivery(ctx, hop, round, mode, err == nil, now))
+	}
 	return true, written, err
+}
+
+func (msg Message) recordDelivery(ctx context.Context, hop Hop, round int, mode string, ok bool, now time.Time) error {
+	raw, err := json.Marshal(map[string]any{
+		"round": round, "mode": mode, "hop": hop.Key, "address": hop.Address,
+		"ok": ok, "at_ms": now.UnixMilli(),
+	})
+	if err != nil {
+		return err
+	}
+	return msg.RecordEvent(ctx, &model.Event{
+		Entity: "question:" + msg.QuestionID, Type: "question_delivery", TS: now.UTC(), Data: raw,
+	})
+}
+
+func reminderText(msg Message, round int) string {
+	qid := strings.Join(strings.Fields(msg.QuestionID), " ")
+	objective := strings.Join(strings.Fields(msg.Objective), " ")
+	arg := qid
+	if !isTaskID(arg) {
+		arg = "'" + strings.ReplaceAll(arg, "'", `'"'"'`) + "'"
+	}
+	return fmt.Sprintf("[reminder #%d] question %s still awaiting answer (objective=%s); run: cardex --json question show -- %s", round, qid, objective, arg)
 }
 
 func (s *Service) deliverHop(ctx context.Context, msg Message, hop Hop, now time.Time, seq int) error {

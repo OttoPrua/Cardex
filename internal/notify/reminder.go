@@ -37,6 +37,8 @@ type reminderRecord struct {
 	Completed   map[string]bool                `json:"completed,omitempty"`
 	Retries     map[string]transportRetry      `json:"retries,omitempty"`
 	Delivered   map[string]bool                `json:"delivered,omitempty"`
+	SendCounts  map[string]int                 `json:"send_counts,omitempty"`
+	LastSentAt  map[string]int64               `json:"last_sent_at,omitempty"`
 	Legacy      bool                           `json:"legacy_history,omitempty"`
 	Codex       map[string]legacyCodexProgress `json:"codex,omitempty"`
 	CodexBudget *legacyCodexProgress           `json:"codex_budget,omitempty"`
@@ -208,6 +210,8 @@ func recordFromState(st deliveryState) reminderRecord {
 		Completed:  st.completed,
 		Retries:    st.retries,
 		Delivered:  st.delivered,
+		SendCounts: st.sendCounts,
+		LastSentAt: st.lastSentAt,
 		Legacy:     st.legacy,
 	}
 	for _, hop := range st.wakes {
@@ -219,27 +223,31 @@ func recordFromState(st deliveryState) reminderRecord {
 	return rec
 }
 
+const legacyRoundsSpent = firstReminderGap << maxQuestionReminders
+
 func stateFromRecord(rec reminderRecord) deliveryState {
 	st := deliveryState{
-		at:        time.Unix(0, rec.AtUnixNano).UTC(),
-		gap:       time.Duration(rec.GapNS),
-		wakeSeq:   rec.WakeSeq,
-		wakeID:    rec.WakeID,
-		digest:    rec.Digest,
-		wakeRoot:  rec.WakeRoot,
-		wakeSub:   rec.WakeSub,
-		wakeKey:   rec.WakeKey,
-		completed: rec.Completed,
-		retries:   rec.Retries,
-		delivered: rec.Delivered,
-		legacy:    rec.Legacy,
+		at:         time.Unix(0, rec.AtUnixNano).UTC(),
+		gap:        time.Duration(rec.GapNS),
+		wakeSeq:    rec.WakeSeq,
+		wakeID:     rec.WakeID,
+		digest:     rec.Digest,
+		wakeRoot:   rec.WakeRoot,
+		wakeSub:    rec.WakeSub,
+		wakeKey:    rec.WakeKey,
+		completed:  rec.Completed,
+		retries:    rec.Retries,
+		delivered:  rec.Delivered,
+		sendCounts: rec.SendCounts,
+		lastSentAt: rec.LastSentAt,
+		legacy:     rec.Legacy,
 	}
 	// Earlier counters could cover different rounds. Without route history,
 	// count them conservatively rather than assuming they all overlapped.
 	inherit := func(gap time.Duration, at time.Time) {
 		if gap > 0 {
-			for spent := firstReminderGap; spent <= gap && st.gap < regularRoundsSpent; spent <<= 1 {
-				st.gap = ReminderGap(st.gap)
+			for spent := firstReminderGap; spent <= gap && st.gap < legacyRoundsSpent; spent <<= 1 {
+				st.gap = nextBackoff(st.gap)
 			}
 			if at.After(st.at) {
 				st.at = at

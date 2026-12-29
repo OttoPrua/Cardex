@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -13,10 +14,20 @@ func TestDecisionReminderLongTail(t *testing.T) {
 		t.Run(string(kind), func(t *testing.T) {
 			ctx := context.Background()
 			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-			msg := Message{Home: t.TempDir(), QuestionID: "q", Kind: string(kind), Origin: "codex:manager"}
+			msg := Message{Home: t.TempDir(), QuestionID: "q", Text: "decision body", Objective: "o", Kind: string(kind), Origin: "codex:manager"}
 			calls := 0
 			newService := func() *Service {
-				return New(func(context.Context, []string) error { calls++; return nil }, func() time.Time { return now })
+				return New(func(_ context.Context, argv []string) error {
+					calls++
+					want := msg.Text
+					if calls > 1 {
+						want = "[reminder #" + strconv.Itoa(calls) + "] question q still awaiting answer (objective=o); run: cardex --json question show -- q"
+					}
+					if argv[5] != want {
+						t.Fatalf("round %d: %q", calls, argv[5])
+					}
+					return nil
+				}, func() time.Time { return now })
 			}
 			svc := newService()
 			deliver := func(want int) {
@@ -29,7 +40,7 @@ func TestDecisionReminderLongTail(t *testing.T) {
 				}
 			}
 			deliver(1)
-			for i, gap := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute} {
+			for i, gap := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour} {
 				now = now.Add(gap)
 				deliver(i + 1)
 				now = now.Add(time.Nanosecond)

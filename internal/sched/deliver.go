@@ -65,6 +65,15 @@ func (r *Runner) fillDelivery(ctx context.Context, db *store.Store, msg *notify.
 		}
 		return nil
 	}
+	if q.Answer != "" {
+		*msg = notify.Message{ShouldDeliver: func(context.Context) bool { return false }}
+		return nil
+	}
+	msg.RecordEvent = db.AppendEvent
+	msg.ShouldDeliver = func(ctx context.Context) bool {
+		current, err := db.GetQuestion(ctx, q.ID)
+		return err == nil && current.Answer == "" && !cardFinished(ctx, db, current)
+	}
 	msg.Kind = string(q.Kind)
 	msg.OwnerOnly = ownerOnlyQuestion(q)
 	if msg.Objective == "" {

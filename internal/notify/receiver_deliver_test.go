@@ -46,14 +46,21 @@ func TestHermesRewriteFailureBackoffSurvivesRestart(t *testing.T) {
 	if err := os.Rename(saved, root); err != nil {
 		t.Fatal(err)
 	}
-	// A due new round respects the same destination timer as a rewrite.
+	// An unacked rewrite respects the destination retry timer.
 	now = start.Add(time.Minute + time.Nanosecond)
 	if err := svc.Deliver(ctx, msg); err != nil {
 		t.Fatalf("opened a round while the destination was still backing off: %v", err)
 	}
 	now = start.Add(time.Minute + 2*time.Second)
 	if err := svc.Deliver(ctx, msg); err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
-		t.Fatalf("expected a new wake after recovery and the round deadline: %v", err)
+		t.Fatalf("expected the original wake after recovery: %v", err)
+	}
+	if got := svc.sent[msg.QuestionID].wakes[0]; got.WakeID != wake.WakeID {
+		t.Fatalf("retry advanced the round: %+v", got)
+	}
+	now = start.Add(15*time.Minute + time.Nanosecond)
+	if err := svc.Deliver(ctx, msg); err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
+		t.Fatalf("expected a new wake after the round deadline: %v", err)
 	}
 	got := svc.sent[msg.QuestionID].wakes[0]
 	if got.Seq != wake.Seq+1 || got.WakeID == wake.WakeID {
@@ -88,7 +95,7 @@ func TestLegacyHermesWakeDoesNotHideFailedCodexFirstDelivery(t *testing.T) {
 	}
 	recovered := 0
 	exec := func(context.Context, []string) error {
-		if now.Sub(start) < 17*time.Minute {
+		if now.Sub(start) < 226*time.Minute {
 			return errors.New("queue offline")
 		}
 		recovered++
@@ -98,7 +105,7 @@ func TestLegacyHermesWakeDoesNotHideFailedCodexFirstDelivery(t *testing.T) {
 	svc := New(exec, clock)
 	for minute := 1; minute < 24*60; minute++ {
 		now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
-		if minute == 17 {
+		if minute == 226 {
 			svc = New(exec, clock)
 		}
 		_ = svc.Deliver(context.Background(), msg)
@@ -143,9 +150,9 @@ func TestHermesFirstDeliveryDebtIsBoundToSession(t *testing.T) {
 			exec := func(context.Context, []string) error { healthy++; return nil }
 			clock := func() time.Time { return now }
 			svc := New(exec, clock)
-			for minute := 0; minute < 60; minute++ {
+			for minute := 0; minute < 300; minute++ {
 				now = start.Add(time.Duration(minute) * (time.Minute + time.Nanosecond))
-				if minute == 17 {
+				if minute == 226 {
 					msg.Receivers[0].Target = "profile/" + tc.session
 					if tc.resolveOrigin {
 						other := msg.Receivers[0]
@@ -268,7 +275,7 @@ func TestRemovedHermesSubscriptionDoesNotRewriteLastReminder(t *testing.T) {
 	now := start
 	clock := func() time.Time { return now }
 	svc := New(nil, clock)
-	for i, minutes := range []int{0, 1, 3, 7, 15} {
+	for i, minutes := range []int{0, 15, 45, 105, 225} {
 		now = start.Add(time.Duration(minutes) * (time.Minute + time.Nanosecond))
 		if err := svc.Deliver(context.Background(), msg); err == nil || !strings.Contains(err.Error(), "hermes_ack_missing") {
 			t.Fatalf("delivery %d did not write an unacked wake: %v", i, err)

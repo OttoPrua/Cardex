@@ -42,8 +42,8 @@ func TestTerminalObjectiveStopsOnlyLongTailDecisionReminders(t *testing.T) {
 			if err := db.UpdateObjective(ctx, &obj); err != nil {
 				t.Fatal(err)
 			}
-			for range 4 {
-				now = now.Add(9 * time.Minute)
+			for _, gap := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour} {
+				now = now.Add(gap + time.Nanosecond)
 				wake()
 			}
 			if deliveries != 5 {

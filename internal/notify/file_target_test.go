@@ -193,12 +193,21 @@ func TestFileDedupWritesReceiverAndInbox(t *testing.T) {
 			if err := os.Remove(target); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Remove(inboxPath(home, msg.QuestionID)); err != nil {
+			inbox := inboxPath(home, msg.QuestionID)
+			if err := os.Remove(inbox); err != nil {
 				t.Fatal(err)
 			}
 			st := svc.sent[msg.QuestionID]
 			cur = st.at.Add(st.gap + time.Nanosecond)
-			check()
+			if err := svc.Deliver(context.Background(), msg); err != nil {
+				t.Fatal(err)
+			}
+			if body, err := os.ReadFile(target); err != nil || strings.Count(string(body), text) != 1 {
+				t.Fatalf("receiver file %v %s", err, body)
+			}
+			if _, err := os.Stat(inbox); !os.IsNotExist(err) {
+				t.Fatalf("consumed inbox was recreated: %v", err)
+			}
 		})
 	}
 }

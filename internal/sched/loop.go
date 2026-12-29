@@ -4122,6 +4122,9 @@ func (r *Runner) notifyQuestions(ctx context.Context, db *store.Store, questions
 		if err != nil {
 			return err
 		}
+		if msg.QuestionID == "" {
+			continue // Answered while resolving the delivery.
+		}
 		msg.SuppressCodex = suppressCodex[q.ID]
 		if r.Notify != nil {
 			err = r.Notify(ctx, msg)

@@ -4,6 +4,8 @@ package notify
 import (
 	"context"
 	"errors"
+
+	"github.com/OttoPrua/Cardex/internal/model"
 )
 
 // ErrNotImplemented is returned by this package's Stub, used as a test double and fallback.
@@ -40,6 +42,9 @@ type Message struct {
 	OnceDestinations []string
 	OnceAllowed      []string
 	hermesHeader     string
+	// Runtime hooks for ordinary questions. Never persist a store or callback.
+	ShouldDeliver func(context.Context) bool                `json:"-"`
+	RecordEvent   func(context.Context, *model.Event) error `json:"-"`
 }
 
 // Deliverer sends a message once and reminds later if it is still unanswered.

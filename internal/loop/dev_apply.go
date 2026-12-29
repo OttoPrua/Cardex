@@ -378,10 +378,8 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 		}
 	}
 	derived := st.reviewFamily(attempt)
-	family := card.AuthorFamily
 	if derived != "" && derived != card.AuthorFamily {
 		card.AuthorFamily = derived
-		family = derived
 	}
 	var stat *diffStat
 	if reviewModeFor(card, st.snap.obj, st.snap.project) == model.ReviewFull {
@@ -444,37 +442,20 @@ func (st *step) ensureReview(card model.Card, attempt model.Attempt) error {
 	if err := st.saveCard(card); err != nil {
 		return err
 	}
-	title := "review " + card.Title
-	if plan.Mode == model.ReviewCheck {
-		title = "check " + card.Title
-	}
-	body := reviewBody(plan, family)
+	var hold *model.Card
 	if hasPrior {
-		body = AppendReviewHold(body, plan.Tier, holdChannel, holdModel)
+		hold = &prior
 	}
+	review := model.NewReviewChild(card, string(plan.Mode), plan.Tier, reviewBody(plan, card.AuthorFamily), hold)
 	admission, err := st.postFixReviewAdmission(card, attempt, plan)
 	if err != nil {
 		return err
 	}
 	if admission.Mode == reviewAdmissionIncremental {
-		if !strings.HasSuffix(body, "\n") {
-			body += "\n"
+		if !strings.HasSuffix(review.Body, "\n") {
+			review.Body += "\n"
 		}
-		body += admission.Note
-	}
-	review := model.Card{
-		Objective:    card.Objective,
-		Node:         card.Node,
-		Kind:         model.KindReview,
-		Title:        title,
-		Body:         body,
-		Tier:         plan.Tier,
-		Status:       model.CardReady,
-		Deps:         []string{card.ID},
-		AuthorFamily: family,
-		Review:       string(plan.Mode),
-		Channel:      holdChannel,
-		Model:        holdModel,
+		review.Body += admission.Note
 	}
 	created, err := st.createCard(review)
 	if err != nil {
@@ -530,24 +511,8 @@ func (st *step) priorReview(cardID string) (model.Card, bool) {
 			})
 		}
 		best.Channel, best.Model = channel, modelName
-		if d.Tier.Rank() > best.Tier.Rank() {
-			best.Tier = d.Tier
-		}
 	}
-	if floor, channel, name, held := ReviewHold(best); held {
-		if floor.Rank() > best.Tier.Rank() {
-			best.Tier = floor
-		}
-		if channel != "" || name != "" {
-			best.Channel, best.Model = channel, name
-		}
-	}
-	if actual := bestAttempt.RouteReason.SelectedTier(bestAttempt.Route); actual.Rank() > best.Tier.Rank() {
-		best.Tier = actual
-	}
-	if best.Tier == model.TierNone {
-		best.Tier = model.DefaultTier(model.KindReview)
-	}
+	best.RetainReviewFloor(bestAttempt)
 	return best, found
 }
 
@@ -1364,14 +1329,17 @@ func (st *step) openFreshQuestion(kind model.QuestionKind, scope, scopeKind, tex
 	return st.openFreshQuestionWithWake(kind, scope, scopeKind, text, deliver, "", false)
 }
 
-func (st *step) openFreshQuestionWithWake(kind model.QuestionKind, scope, scopeKind, text string, deliver bool, stallEpisode string, urgentBreaker bool) (string, error) {
+func (st *step) openFreshQuestionWithWake(kind model.QuestionKind, scope, scopeKind, text string, deliver bool, stallEpisode string, urgentBreaker bool, options ...string) (string, error) {
+	if len(options) == 0 {
+		options = []string{"approve", "reject"}
+	}
 	question := model.Question{
 		Objective: st.snap.obj.ID,
 		Scope:     scope,
 		ScopeKind: scopeKind,
 		Kind:      kind,
 		Text:      text,
-		Options:   []string{"approve", "reject"},
+		Options:   options,
 	}
 	if deliver {
 		question.Deliveries = []model.Delivery{{
@@ -1803,7 +1771,26 @@ func (st *step) absorbReview(card model.Card, attempt model.Attempt) error {
 		if opinion != "" {
 			text += ": " + opinion
 		}
-		if _, err := st.blockOnQuestion(&parent, foreign, model.QuestionCustom, text); err != nil {
+		qid, err := st.openFreshQuestionWithWake(model.QuestionCustom, parent.ID, "card", text, true, "", false, "rereview", "redev", "reject")
+		if err != nil {
+			return err
+		}
+		parent.Status, parent.WaitQuestionID = model.CardNeedsInput, qid
+		if err := st.saveDep(parent, foreign); err != nil {
+			return err
+		}
+		attempts := st.snap.attempts[parent.ID]
+		if foreign {
+			attempts, err = st.db.ListAttempts(st.ctx, parent.ID)
+			if err != nil {
+				return err
+			}
+		}
+		source := reviewSourceAttempt(attempts, attempt.BaseCommit)
+		if err := st.event("question:"+qid, model.EventReviewBlockedDecision, model.ReviewBlockedDecision{
+			ParentCardID: parent.ID, SourceAttemptID: source.ID, CandidateBase: source.BaseCommit,
+			CandidateHead: source.HeadCommit, ReviewCardID: card.ID, ReviewAttemptID: attempt.ID,
+		}); err != nil {
 			return err
 		}
 		if err := st.noteReviewVerdict(parent, card, attempt, verdict, stored, true); err != nil {
@@ -1908,7 +1895,7 @@ func reworkLimitQuestion(text string) bool {
 
 func (st *step) noteReviewVerdict(parent, review model.Card, attempt model.Attempt, verdict, opinion string, questionOpened bool) error {
 	text, truncated := truncateOpinion(opinion)
-	return st.event("card:"+parent.ID, "review_verdict", map[string]any{
+	fields := map[string]any{
 		"review_card_id":     review.ID,
 		"review_attempt_id":  attempt.ID,
 		"verdict":            verdict,
@@ -1917,7 +1904,11 @@ func (st *step) noteReviewVerdict(parent, review model.Card, attempt model.Attem
 		"rework_count":       parent.ReworkCount,
 		"question_opened":    questionOpened,
 		"verdict_coordinate": st.boundVerdictCoordinate(parent, attempt),
-	})
+	}
+	if questionOpened {
+		fields["question_id"] = parent.WaitQuestionID
+	}
+	return st.event("card:"+parent.ID, "review_verdict", fields)
 }
 
 // boundVerdictCoordinate reads the short pack for the candidate this review
@@ -1947,22 +1938,25 @@ func (st *step) shortEvidenceAttempt(subject model.Card, review model.Attempt) (
 	if subject.ID == review.Card {
 		return review, review.ID != ""
 	}
-	want := strings.TrimSpace(review.BaseCommit)
+	chosen := reviewSourceAttempt(st.snap.attempts[subject.ID], review.BaseCommit)
+	return chosen, chosen.ID != ""
+}
+
+func reviewSourceAttempt(attempts []model.Attempt, reviewed string) model.Attempt {
+	want := strings.TrimSpace(reviewed)
 	var chosen model.Attempt
-	found := false
-	for _, attempt := range st.snap.attempts[subject.ID] {
+	for _, attempt := range attempts {
 		if attempt.ID == "" || strings.TrimSpace(attempt.BaseCommit) == "" {
 			continue
 		}
 		if want != "" && attempt.HeadCommit != want && attempt.BaseCommit != want {
 			continue
 		}
-		if !found || attempt.Index > chosen.Index {
+		if chosen.ID == "" || attempt.Index > chosen.Index {
 			chosen = attempt
-			found = true
 		}
 	}
-	return chosen, found
+	return chosen
 }
 
 func (st *step) noteRework(card model.Card, attempt model.Attempt, source string, questionOpened bool) error {

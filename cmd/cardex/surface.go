@@ -358,7 +358,7 @@ purpose: answer goes through question.Service and stores only a listed option
 parameters:
   list    --objective --pending --status --limit --since --json
   show    <id> --json
-  answer  <id> <option> [--retry] [--channel <id>] [--model <id>] --json
+  answer  <id> <option> [--retry] [--channel <id>] [--model <id>] [--note <text>] [--evidence <path> ...] --json
   answer  --file <answers.json> --json
 `
 
@@ -545,17 +545,21 @@ func questionShow(home string, asJSON bool, args []string, stdout, stderr io.Wri
 }
 
 func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("question answer", "save a stored option or a JSON batch of answers", "<id> <option> [--retry] [--channel <id>] [--model <id>] --json\n  --file <answers.json> --json", stdout, stderr)
+	const usage = "<id> <option> [--retry] [--channel <id>] [--model <id>] [--note <text>] [--evidence <path> ...]"
+	fs := newFlagSet("question answer", "save a stored option or a JSON batch of answers", usage+" --json\n  --file <answers.json> --json", stdout, stderr)
 	retry := fs.Bool("retry", false, "atomically save approve and return this card to the ready queue")
 	file := fs.String("file", "", "read [{\"id\":\"question-id\",\"option\":\"answer\"}]; save in order, stop at the first error")
-	channel := fs.String("channel", "", "write this channel to the target card's manual pin and return a needs_input card to ready")
-	modelName := fs.String("model", "", "write this model to the target card's manual pin and return a needs_input card to ready")
+	channel := fs.String("channel", "", "pin the new reviewer for rereview, or the target card for redev or approve")
+	modelName := fs.String("model", "", "pin the model for the selected stage")
+	note := fs.String("note", "", "supplemental verification note for rereview")
+	var evidence stringsFlag
+	fs.Var(&evidence, "evidence", "read-only evidence path for rereview (repeatable)")
 	for _, arg := range args {
 		if arg == "--" {
 			break
 		}
 		switch flagToken(arg) {
-		case "retry", "channel", "model":
+		case "retry", "channel", "model", "note", "evidence":
 			args = hoistFlags(fs, args)
 		default:
 			continue
@@ -569,6 +573,11 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 		Channel: *channel, Model: *modelName,
 		SetChannel: flagSeen(fs, "channel"), SetModel: flagSeen(fs, "model"),
 	}
+	supplement := flagSeen(fs, "note") || flagSeen(fs, "evidence")
+	if supplement && (flagSeen(fs, "file") || fs.Arg(1) != "rereview" || *retry) {
+		fmt.Fprintln(stderr, "--note and --evidence are only valid for question answer <id> rereview")
+		return 2
+	}
 	if flagSeen(fs, "file") {
 		if *file == "" || flagSeen(fs, "retry") || routePin.SetChannel || routePin.SetModel || fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "question answer --file <answers.json> cannot be combined with an id, option, --retry, --channel, or --model")
@@ -576,8 +585,8 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 		}
 		return questionAnswerFile(home, asJSON, *file, stdout, stderr)
 	}
-	if fs.NArg() < 1 || ((*retry || routePin.Set()) && fs.NArg() != 2) {
-		fmt.Fprintln(stderr, "question answer <id> <option> [--retry] [--channel <id>] [--model <id>]")
+	if fs.NArg() < 1 || ((*retry || routePin.Set() || supplement) && fs.NArg() != 2) {
+		fmt.Fprintln(stderr, "question answer "+usage)
 		return 2
 	}
 	option := ""
@@ -601,7 +610,9 @@ func questionAnswer(home string, asJSON bool, args []string, stdout, stderr io.W
 	}
 	svc := loop.GuardOptionalCompletionAnswers(db, question.New(db, nil))
 	var q model.Question
-	if routePin.Set() {
+	if option == "rereview" || option == "redev" {
+		q, _, err = question.AnswerReviewBlocked(ctx, svc, fs.Arg(0), option, routePin, *note, evidence)
+	} else if routePin.Set() {
 		q, err = question.AnswerWithManualRoute(ctx, db, svc, fs.Arg(0), option, routePin)
 	} else {
 		q, err = svc.Answer(ctx, fs.Arg(0), option)

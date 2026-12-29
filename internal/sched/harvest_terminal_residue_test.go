@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -962,6 +963,9 @@ func TestHarvestPermissionAndNestedGitfileErrorsDoNotSettle(t *testing.T) {
 	})
 
 	t.Run("permission denied on worktree and git internals does not settle", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows chmod 000 does not deny directory access")
+		}
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses 0000 directory permissions")
 		}
@@ -1074,6 +1078,9 @@ func TestHarvestPermissionAndNestedGitfileErrorsDoNotSettle(t *testing.T) {
 		})
 
 		t.Run("separate-git-dir with trailing space is valid checkoutPresent and not settled as unavailable", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows paths do not preserve a trailing space in a directory name")
+			}
 			ctx := context.Background()
 			parent := t.TempDir()
 			metaDir := filepath.Join(parent, "meta ")

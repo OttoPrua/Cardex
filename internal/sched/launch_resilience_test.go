@@ -547,10 +547,16 @@ func TestLaunchResilienceServeStaysUp(t *testing.T) {
 			t.Error("serve did not stop before cleanup")
 		}
 	})
-	deadline := time.Now().Add(5 * time.Second)
+	// Heartbeats can precede both asynchronous merge results.
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		body, _ := readServeLog(home)
-		if strings.Count(string(body), " heartbeat ") >= 2 {
+		merged, err := db.GetCard(ctx, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tickErrors := countEvents(t, db, "objective:bado", model.EventTickError)
+		if strings.Count(string(body), " heartbeat ") >= 2 && merged.Status == model.CardMerged && tickErrors >= 1 {
 			break
 		}
 		select {
@@ -559,7 +565,7 @@ func TestLaunchResilienceServeStaysUp(t *testing.T) {
 		default:
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("serve log %s", body)
+			t.Fatalf("m status=%s, bado tick_error count=%d, serve log %s", merged.Status, tickErrors, body)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -580,17 +586,7 @@ func TestLaunchResilienceServeStaysUp(t *testing.T) {
 	if err != nil || stuck.Status != model.CardMergeQueued {
 		t.Fatalf("stuck %+v %v", stuck, err)
 	}
-	events, err := db.ListEvents(ctx, "objective:bado")
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for _, ev := range events {
-		if ev.Type == model.EventTickError {
-			n++
-		}
-	}
-	if n != 1 {
+	if n := countEvents(t, db, "objective:bado", model.EventTickError); n != 1 {
 		t.Fatalf("tick_error count %d", n)
 	}
 }

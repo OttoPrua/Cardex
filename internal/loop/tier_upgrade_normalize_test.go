@@ -2,6 +2,7 @@ package loop
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,9 @@ func TestTierUpgradeRejectsOutstandingNormalizationAfterDispose(t *testing.T) {
 	for _, kind := range []model.CardKind{model.KindPlan, model.KindReplan} {
 		t.Run(string(kind), func(t *testing.T) {
 			f := newFx(t, model.ModeAuto)
+			if err := os.MkdirAll(filepath.Join(f.home, "backups"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			src := f.card(model.Card{ID: "src", Kind: kind, Status: model.CardReady})
 			// This ambiguous old-format plan carries a tier that would acquire
 			// the opposite meaning if copied into a new normalization result.
@@ -50,13 +54,13 @@ func TestTierUpgradeRejectsOutstandingNormalizationAfterDispose(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer raw.Close()
+			t.Cleanup(func() { _ = raw.Close() })
 			if _, err := raw.Exec("DELETE FROM schema_migrations WHERE version>=?", store.TierConventionSchema); err != nil {
 				t.Fatal(err)
 			}
 			if upgraded, err := store.OpenTierUpgrade(path); err == nil || !strings.Contains(err.Error(), "pending legacy normalization") {
 				if upgraded != nil {
-					_ = upgraded.Close()
+					t.Cleanup(func() { _ = upgraded.Close() })
 				}
 				t.Fatalf("pending plan normalization did not block migration: %v", err)
 			}
@@ -71,7 +75,7 @@ func TestTierUpgradeRejectsOutstandingNormalizationAfterDispose(t *testing.T) {
 			if err != nil {
 				t.Fatalf("canceled and never-executed normalizer should not block activation: %v", err)
 			}
-			_ = upgraded.Close()
+			t.Cleanup(func() { _ = upgraded.Close() })
 		})
 	}
 }

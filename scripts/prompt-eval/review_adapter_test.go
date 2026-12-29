@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -500,11 +501,22 @@ func TestReviewAdapterParentContextCancelAndTimeoutClassifyInfra(t *testing.T) {
 	})
 
 	t.Run("parent_timeout_r01", func(t *testing.T) {
-		parentCtx, cancelParent := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		// The parent also covers worktree setup, rev-parse and diff. Allow
+		// for git.exe startup while keeping its deadline before req.Timeout.
+		parentTimeout := time.Second
+		if runtime.GOOS == "windows" {
+			parentTimeout = 4 * time.Second
+		}
+		parentCtx, cancelParent := context.WithTimeout(context.Background(), parentTimeout)
 		defer cancelParent()
+		var driverErr error
 		driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("context expired before review started: %v", err)
+			}
 			<-ctx.Done()
-			return ctx.Err()
+			driverErr = ctx.Err()
+			return driverErr
 		})
 		req := replayRequest(repoR01, "R01", "parent_timeout", repoR01.base, driver)
 		req.OutputDir = t.TempDir()
@@ -512,6 +524,9 @@ func TestReviewAdapterParentContextCancelAndTimeoutClassifyInfra(t *testing.T) {
 		got, err := RunReviewReplay(parentCtx, req)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if parentCtx.Err() != context.DeadlineExceeded || driverErr != context.DeadlineExceeded {
+			t.Fatalf("expected parent timeout during review: parent=%v driver=%v", parentCtx.Err(), driverErr)
 		}
 		if got.Outcome != OutcomeInfra {
 			t.Fatalf("parent timeout outcome = %s, want %s: %+v", got.Outcome, OutcomeInfra, got)
@@ -644,8 +659,13 @@ func TestReviewAdapterToolEnvUsesPrivateTempDir(t *testing.T) {
 	customTmp := t.TempDir()
 	t.Setenv("TMPDIR", customTmp)
 	t.Setenv("GOTMPDIR", filepath.Join(customTmp, "ignored-parent"))
-	t.Setenv("TEMP", "/should-not-leak")
-	t.Setenv("TMP", "/should-not-leak")
+	parentTmp := "/should-not-leak"
+	if runtime.GOOS == "windows" {
+		// The parent replay also needs a usable os.TempDir on Windows.
+		parentTmp = t.TempDir()
+	}
+	t.Setenv("TEMP", parentTmp)
+	t.Setenv("TMP", parentTmp)
 
 	privateTmp := filepath.Join(customTmp, "private-tmp")
 	env := reviewToolEnv(filepath.Join(customTmp, "home"), filepath.Join(customTmp, "cache"), privateTmp)
@@ -656,7 +676,7 @@ func TestReviewAdapterToolEnvUsesPrivateTempDir(t *testing.T) {
 		}
 	}
 	for _, key := range []string{"TMPDIR", "GOTMPDIR", "TEMP", "TMP"} {
-		if got[key] != privateTmp {
+		if got[key] != privateTmp || got[key] == parentTmp {
 			t.Fatalf("reviewToolEnv %s = %q, want %q", key, got[key], privateTmp)
 		}
 	}
@@ -716,14 +736,14 @@ func TestReviewAdapterPreservesExecBitAndSkipsSymlinks(t *testing.T) {
 	replayCommit(t, repo.dir, "add executable and external symlinks")
 	repo.candidate = replayGit(t, repo.dir, "rev-parse", "HEAD")
 	wantExecPerm := mustModePerm(t, execPath)
-	if wantExecPerm&0o100 == 0 {
+	if runtime.GOOS != "windows" && wantExecPerm&0o100 == 0 {
 		t.Fatalf("source executable lost exec bit: %o", wantExecPerm)
 	}
 
 	driver := ReviewDriverFunc(func(ctx context.Context, in ReviewDriverInput) error {
 		wtExec := filepath.Join(in.Worktree, "scripts", "check.sh")
 		gotPerm := mustModePerm(t, wtExec)
-		if gotPerm&0o100 == 0 {
+		if runtime.GOOS != "windows" && gotPerm&0o100 == 0 {
 			t.Fatalf("worktree executable lost exec bit during replay: %o", gotPerm)
 		}
 		if gotPerm&0o222 != 0 {
@@ -778,8 +798,12 @@ func TestReviewAdapterPreservesExecBitAndSkipsSymlinks(t *testing.T) {
 	if err := makeReviewTreeReadOnly(tree); err != nil {
 		t.Fatalf("makeReviewTreeReadOnly: %v", err)
 	}
-	if perm := mustModePerm(t, treeExec); perm&0o111 != 0o111 || perm&0o222 != 0 {
-		t.Fatalf("treeExec read-only perm = %o, want exec bits kept and write bits cleared", perm)
+	perm := mustModePerm(t, treeExec)
+	if perm&0o222 != 0 {
+		t.Fatalf("treeExec remained writable: %o", perm)
+	}
+	if runtime.GOOS != "windows" && perm&0o111 != 0o111 {
+		t.Fatalf("treeExec lost exec bits: %o", perm)
 	}
 	if perm := mustModePerm(t, outsideFile); perm != wantFilePerm {
 		t.Fatalf("makeReviewTreeReadOnly modified symlink target: got %o, want %o", perm, wantFilePerm)
@@ -787,8 +811,12 @@ func TestReviewAdapterPreservesExecBitAndSkipsSymlinks(t *testing.T) {
 	if err := makeReviewTreeWritable(tree); err != nil {
 		t.Fatalf("makeReviewTreeWritable: %v", err)
 	}
-	if perm := mustModePerm(t, treeExec); perm != 0o755 {
+	perm = mustModePerm(t, treeExec)
+	if runtime.GOOS != "windows" && perm != 0o755 {
 		t.Fatalf("treeExec writable perm = %o, want 0755", perm)
+	}
+	if perm&0o200 == 0 {
+		t.Fatalf("treeExec remained read-only: %o", perm)
 	}
 	if perm := mustModePerm(t, outsideFile); perm != wantFilePerm {
 		t.Fatalf("makeReviewTreeWritable modified symlink target: got %o, want %o", perm, wantFilePerm)

@@ -103,6 +103,9 @@ func TestLaunchClassifiesEmptyTier(t *testing.T) {
 			if len(attempts) != 1 {
 				t.Fatalf("attempts %d, want the launch path to route once", len(attempts))
 			}
+			if !knownLaunch(attempts[0].ID, attempts[0].PID) {
+				t.Fatalf("attempt %s host pid %d is not tracked for cleanup", attempts[0].ID, attempts[0].PID)
+			}
 			if attempts[0].Route.Channel == "" {
 				t.Fatal("route channel empty")
 			}

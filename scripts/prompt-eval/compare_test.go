@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -468,6 +469,9 @@ func TestCompareCLIWithoutLiveAuthorizationNeverLaunchesModel(t *testing.T) {
 	isolateComparisonTest(t)
 	root := t.TempDir()
 	binary := filepath.Join(root, "prompt-eval")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
 	build := exec.Command("go", "build", "-mod=readonly", "-o", binary, "./scripts/prompt-eval/cmd/prompt-eval")
 	build.Dir = moduleRoot(t)
 	captureEnv()
@@ -489,8 +493,13 @@ func TestCompareCLIWithoutLiveAuthorizationNeverLaunchesModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(root, "model-launched")
+	launcherPath := filepath.Join(fakeBin, "model-cli")
 	launcher := fmt.Sprintf("#!/bin/sh\nprintf launched > %q\n", marker)
-	if err := os.WriteFile(filepath.Join(fakeBin, "model-cli"), []byte(launcher), 0o700); err != nil {
+	if runtime.GOOS == "windows" {
+		launcherPath += ".cmd"
+		launcher = fmt.Sprintf("@echo launched > \"%s\"\r\n", marker)
+	}
+	if err := os.WriteFile(launcherPath, []byte(launcher), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	outDir := filepath.Join(root, "out")
@@ -500,6 +509,14 @@ func TestCompareCLIWithoutLiveAuthorizationNeverLaunchesModel(t *testing.T) {
 		"HOME=" + root,
 		"CARDEX_HOME=" + filepath.Join(root, "offline-home"),
 		"GOCACHE=" + os.Getenv("GOCACHE"),
+	}
+	if runtime.GOOS == "windows" {
+		for _, key := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"} {
+			if value, ok := os.LookupEnv(key); ok {
+				command.Env = append(command.Env, key+"="+value)
+			}
+		}
+		command.Env = append(command.Env, "TEMP="+root, "TMP="+root)
 	}
 	output, err := command.CombinedOutput()
 	if err != nil {

@@ -1498,6 +1498,21 @@ func assertRankingTick(t *testing.T, config string, want bool) {
 	t.Setenv("CARDEX_HOME", h.Home)
 	useDefaultRunner(t, h)
 	stopLater(t, h)
+	// Let the host reap its fake runner and release prompt.txt on Windows.
+	// Cleanup runs before stopLater's forced stop and the harness teardown.
+	t.Cleanup(func() {
+		for _, attempt := range attemptsOf(t, h, "") {
+			item, ok := takeE2EByKey(h.Home, attempt.ID, 0)
+			if !ok || item.done == nil {
+				continue
+			}
+			select {
+			case <-item.done:
+			case <-time.After(10 * time.Second):
+				t.Errorf("ranking host for %s did not exit", attempt.ID)
+			}
+		}
+	})
 	ctx := context.Background()
 	_, obj := bindProject(t, h, "true")
 	// The default ranking card needs an approved row with web; without one the

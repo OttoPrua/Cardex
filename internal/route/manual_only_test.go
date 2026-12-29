@@ -90,7 +90,7 @@ func TestChooseChannelModelSkipsManualOnly(t *testing.T) {
 			{Model: "workhorse", Kinds: []model.CardKind{model.KindSpike}, Capabilities: []string{"exec"}},
 		},
 	}
-	got, ok := chooseChannelModel(req, ch, "scarce-high", nil)
+	got, ok := chooseChannelModel(req, ch, "scarce-high", nil, nil)
 	if !ok || got != "workhorse" {
 		t.Fatalf("chooseChannelModel=%q ok=%v", got, ok)
 	}

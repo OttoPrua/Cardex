@@ -172,22 +172,35 @@ func TestHealthProbeAliasedPinsRespectQuotaAndPool(t *testing.T) {
 func TestHealthProbePinFallback(t *testing.T) {
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	probe := model.Route{Channel: "c1", Model: "m1"}
-	for _, tc := range []struct {
+	type pinCase struct {
 		name, refusal                      string
 		modelOnly, manual, exec, checkPool bool
-	}{
+		strictReview, rule                 bool
+	}
+	cases := []pinCase{
 		{name: "manual model pool", modelOnly: true, manual: true, refusal: ReasonExhaustionPool},
 		{name: "manual model quota", modelOnly: true, manual: true, refusal: ReasonBlocked},
 		{name: "manual model concurrency", modelOnly: true, manual: true, refusal: ReasonConcurrency},
 		{name: "channel pool", refusal: ReasonExhaustionPool},
 		{name: "internal channel pool", checkPool: true, refusal: ReasonExhaustionPool},
 		{name: "exec channel pool", exec: true, refusal: ReasonExhaustionPool},
-		{name: "channel subscription", refusal: ReasonSubscriptionRedline},
-		{name: "exec channel subscription", exec: true, refusal: ReasonSubscriptionRedline},
+		{name: "channel subscription", rule: true, refusal: ReasonSubscriptionRedline},
+		{name: "exec channel subscription", exec: true, rule: true, refusal: ReasonSubscriptionRedline},
 		{name: "manual channel pool", manual: true, refusal: ReasonExhaustionPool},
 		{name: "manual channel redline", manual: true, refusal: ReasonRedline},
 		{name: "manual channel quota", manual: true, refusal: ReasonBlocked},
+	}
+	for _, pin := range []pinCase{
+		{name: "channel"}, {name: "checkPool", checkPool: true},
+		{name: "exec", exec: true}, {name: "strictReview", strictReview: true},
 	} {
+		for _, refusal := range []string{ReasonRedline, ReasonBlocked, ReasonCutoff, ReasonSubscriptionRedline} {
+			tc := pin
+			tc.name, tc.refusal = pin.name+"/"+refusal, refusal
+			cases = append(cases, tc)
+		}
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ch := model.Channel{ID: probe.Channel, Runner: model.RunnerFake, Health: model.HealthDegraded,
 				LastError: model.MarkModelQuarantine("", []string{probe.Model}, ""), Concurrency: 1, Redline: 0.2,
@@ -208,6 +221,10 @@ func TestHealthProbePinFallback(t *testing.T) {
 				req.Card.Requires = []string{"exec"}
 				req.Positioning = []model.Positioning{{Model: "m1", Capabilities: req.Card.Requires}, {Model: "m2", Capabilities: req.Card.Requires}}
 			}
+			if tc.strictReview {
+				req.Card.Kind = model.KindReview
+				req.ReviewRouting = ReviewRouting{Mode: RequireDifferent, AuthorModel: "author"}
+			}
 			if rt, why, err := Select(t.Context(), req); err != nil || rt != probe {
 				t.Fatalf("admissible probe: got %+v, filtered=%+v err=%v", rt, why.Filtered, err)
 			}
@@ -215,6 +232,11 @@ func TestHealthProbePinFallback(t *testing.T) {
 			case ReasonExhaustionPool:
 				req.SubscriptionPolicy = &SubscriptionPolicy{PoolBlocks: map[string]PoolBlock{ch.ID: {Scopes: quota.ExhaustionScopes{"model:m1": true}}}}
 			case ReasonSubscriptionRedline:
+				if !tc.rule {
+					req.SubscriptionPolicy = &SubscriptionPolicy{Groups: map[string]bool{"*": true}, EnforceRedline: true,
+						Signals: map[string]quota.SubscriptionSignal{ch.ID: subscriptionSignal(quota.SubscriptionKey(ch.SourceGroup, ch.ID), now, .1, .1, now.Add(time.Hour), 10080)}}
+					break
+				}
 				req.SubscriptionPolicy = &SubscriptionPolicy{RuleHits: map[string]map[string][]model.SubscriptionRuleHit{
 					ch.ID: {"m1": {{Mode: "on", Action: RuleExclude}}},
 				}}
@@ -222,11 +244,21 @@ func TestHealthProbePinFallback(t *testing.T) {
 				req.Quota = fixedQuota{ch.ID: {Blocked: true, Reset: now.Add(time.Hour)}}
 			case ReasonRedline:
 				req.Quota = fixedQuota{ch.ID: {LimitTokens: 100, UsedTokens: 90}}
+			case ReasonCutoff:
+				req.Channels[0].Redline = 0
+				req.Quota = fixedQuota{ch.ID: {LimitTokens: 100, UsedTokens: 99}}
 			case ReasonConcurrency:
 				req.InUse = map[string]int{ch.ID: ch.Concurrency}
 			}
 			if rt, why, err := Select(t.Context(), req); err != nil || rt != want {
 				t.Errorf("want fallback %+v, got %+v, filtered=%+v err=%v", want, rt, why.Filtered, err)
+			}
+			if tc.checkPool && tc.refusal == ReasonBlocked {
+				req.SubscriptionPolicy = &SubscriptionPolicy{PoolBlocks: map[string]PoolBlock{ch.ID: {Scopes: quota.ExhaustionScopes{"model:m2": true}}}}
+				rt, why, err := Select(t.Context(), req)
+				if !errors.Is(err, ErrNoCandidate) || len(why.Filtered) != 1 || why.Filtered[0].Model != "m2" || why.Filtered[0].Reason != ReasonExhaustionPool {
+					t.Errorf("want pool refusal for m2, got %+v, filtered=%+v err=%v", rt, why.Filtered, err)
+				}
 			}
 			req.Channels = req.Channels[:1]
 			req.Channels[0].Models = []string{probe.Model}

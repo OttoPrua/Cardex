@@ -3,6 +3,8 @@ package sched
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,9 +16,15 @@ import (
 )
 
 func TestCX40PoolProbeDispatch(t *testing.T) {
-	for _, outcome := range []string{"pass", "cancel", "prompt", "quota", "failure", "pin", "manual-model", "manual-spike", "resume-failure", "takeover", "terminal"} {
+	for _, outcome := range []string{"pass", "cancel", "prompt", "quota", "failure", "pin", "objective-speed", "manual-model", "manual-spike", "resume-failure", "takeover", "terminal"} {
 		t.Run(outcome, func(t *testing.T) {
 			r, db, objID, now := subscriptionDispatch(t)
+			if outcome == "objective-speed" {
+				config := `{"channel_speed_args":{"primary":{"fast":["--effort","max"]}}}`
+				if err := os.WriteFile(filepath.Join(r.Home, "config.json"), []byte(config), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			ctx := loop.WithSubscriptionTick(t.Context(), r.Home)
 			check := func(err error) {
 				t.Helper()
@@ -98,8 +106,14 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 					t.Fatalf("lost live attempt: %+v", a)
 				}
 				return
-			case "pin", "manual-model", "manual-spike":
+			case "pin", "objective-speed", "manual-model", "manual-spike":
 				switch outcome {
+				case "objective-speed":
+					obj.Channel = ch.ID
+					check(db.UpdateObjective(ctx, &obj))
+					check(db.SetCardSpeed(ctx, second.ID, model.SpeedFast))
+					second, err = db.GetCard(ctx, second.ID)
+					check(err)
 				case "manual-model":
 					second.Kind, second.Channel = model.KindDev, ""
 					second.Model, second.ManualModel = a.Route.Model, a.Route.Model
@@ -125,7 +139,7 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 					second.Channel = ch.ID
 				}
 				check(db.UpdateCard(ctx, &second))
-				if outcome != "pin" {
+				if outcome == "manual-model" || outcome == "manual-spike" {
 					check(db.SetManualPin(ctx, &second))
 				}
 				launch(second, ch.ID)
@@ -135,6 +149,9 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 					t.Fatalf("pinned attempts=%d", len(rows))
 				}
 				a = rows[0]
+				if outcome == "objective-speed" && (a.Route.Speed != model.SpeedFast || !quota.OwnsPoolProbe(r.Home, pool, attempts[0].ID, *now)) {
+					t.Fatal("objective pin lost speed or displaced probe")
+				}
 				card, err = db.GetCard(ctx, second.ID)
 				check(err)
 				fallthrough
@@ -203,6 +220,9 @@ func TestCX40PoolProbeDispatch(t *testing.T) {
 				t.Fatal("leaked lease")
 			}
 			if outcome == "quota" {
+				if ok, err := r.claimPoolRecheck(ctx, db, model.Attempt{ID: "stale", Card: second.ID, Route: a.Route}); err != nil || ok {
+					t.Fatalf("stale route admitted during cooldown: %v %v", ok, err)
+				}
 				if !quota.ActiveExhaustion(r.Home, pool, now.Add(quota.ExhaustionRecheckCooldown-time.Second)).Blocks(pool, "limited") {
 					t.Fatal("cooldown missing")
 				}

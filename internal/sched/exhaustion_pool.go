@@ -319,10 +319,13 @@ func (r *Runner) reservePoolRecheck(ctx context.Context, db *store.Store, a mode
 		if err != nil {
 			return err
 		}
-		if claimed || held {
+		// A new cooldown between selection and admission yields neither a
+		// lease nor a competing owner. Only a channel pin may bypass it.
+		blocked := held || !claimed && quota.ActiveExhaustion(r.Home, pool, now).Blocks(pool, name)
+		if claimed || blocked {
 			loop.InvalidateSubscriptionTick(ctx)
 		}
-		if held {
+		if blocked {
 			allowed, err = adoptedPoolPin(tx, db, a, ch, true)
 			return err
 		}

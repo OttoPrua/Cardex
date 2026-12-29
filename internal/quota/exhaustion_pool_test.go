@@ -349,6 +349,45 @@ func TestPoolProbeWindowRearm(t *testing.T) {
 	if err != nil || !o.Empty || !o.RetryAfter.Equal(now.Add(ExhaustionRecheckCooldown)) || records["window:weekly"].Probe != "" || !records["window:weekly"].Lease.IsZero() {
 		t.Fatalf("window rearm %+v %v", records, err)
 	}
+	if claimed, held, err := ClaimPoolProbe(home, pool, "any", "pinned", now.Add(time.Minute)); err != nil || claimed || held {
+		t.Fatalf("claim during cooldown = %v %v %v", claimed, held, err)
+	}
+	if records["window:weekly"].Empty {
+		t.Fatal("expired window survived runtime cooldown")
+	}
+}
+
+func TestPoolProbeOverlappingHold(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	at := now.Add(-ExhaustionRecheckCooldown)
+	for _, kind := range []string{"cooldown", "known-reset"} {
+		t.Run(kind, func(t *testing.T) {
+			home, pool := t.TempDir(), ExhaustionPool{Key: kind}
+			reset := time.Time{}
+			until := now.Add(ExhaustionRecheckCooldown)
+			if kind == "known-reset" {
+				reset = now.Add(time.Hour)
+				until = reset
+			}
+			records := map[string]exhaustionObservation{
+				"runtime:*":           {Scope: "*", At: now, Empty: true, Reset: reset},
+				"runtime:model:alpha": {Scope: "model:alpha", At: at, Empty: true},
+				"window:group:alpha":  {Scope: "group:alpha", At: at, Empty: true},
+			}
+			if err := writeSubscriptionRecord(exhaustionPoolPath(home, pool), ".pool-*", records); err != nil {
+				t.Fatal(err)
+			}
+			if claimed, held, err := ClaimPoolProbe(home, pool, "alpha", "pinned", until.Add(-time.Second)); err != nil || claimed || held {
+				t.Fatalf("blocked claim = %v %v %v", claimed, held, err)
+			}
+			if OwnsPoolProbe(home, pool, "pinned", until) {
+				t.Fatal("pin acquired overlapping lease")
+			}
+			if claimed, held, err := ClaimPoolProbe(home, pool, "alpha", "next", until); err != nil || !claimed || held {
+				t.Fatalf("due claim = %v %v %v", claimed, held, err)
+			}
+		})
+	}
 }
 
 func TestPoolProbeAttemptExhaustionPreservesKnownReset(t *testing.T) {

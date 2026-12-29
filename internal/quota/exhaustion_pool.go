@@ -341,12 +341,12 @@ func observeRuntimeExhaustion(home string, pool ExhaustionPool, scope string, at
 	} else if keepPrev || !putPoolObservation(records, id, observation) {
 		return nil
 	}
-	if effective := records[id]; effective.Empty && effective.Reset.After(ref) {
+	if effective := records[id]; effective.inCooldown(ref) {
 		for key, record := range records {
 			if !strings.HasPrefix(key, "window:") || record.Scope != scope || !record.Empty || !record.Reset.IsZero() {
 				continue
 			}
-			if !record.due(ref) && record.At.After(effective.At) {
+			if !record.due(ref) && (effective.Reset.IsZero() || record.At.After(effective.At)) {
 				continue
 			}
 			if effective.At.After(record.At) {
@@ -523,6 +523,10 @@ func (o exhaustionObservation) due(now time.Time) bool {
 	return o.Empty && o.Reset.IsZero() && !o.retryAt().After(now)
 }
 
+func (o exhaustionObservation) inCooldown(now time.Time) bool {
+	return o.Empty && (o.Reset.After(now) || o.Reset.IsZero() && o.retryAt().After(now))
+}
+
 func activePoolScopes(records map[string]exhaustionObservation, now time.Time) ExhaustionScopes {
 	return blockedScopes(records, now, "")
 }
@@ -530,14 +534,7 @@ func activePoolScopes(records map[string]exhaustionObservation, now time.Time) E
 func blockedScopes(records map[string]exhaustionObservation, now time.Time, owner string) ExhaustionScopes {
 	var scopes ExhaustionScopes
 	for _, o := range records {
-		if !o.Empty {
-			continue
-		}
-		active := o.Reset.After(now)
-		if o.Reset.IsZero() {
-			active = !o.due(now) || (o.Probe != "" && o.Probe != owner && o.Lease.After(now))
-		}
-		if active {
+		if o.inCooldown(now) || (o.due(now) && o.Probe != "" && o.Probe != owner && o.Lease.After(now)) {
 			if scopes == nil {
 				scopes = ExhaustionScopes{}
 			}
@@ -560,6 +557,13 @@ func ClaimPoolProbe(home string, pool ExhaustionPool, name, attempt string, now 
 	records, err := readPool(home, pool)
 	if err != nil {
 		return false, false, err
+	}
+	// Even an explicit pin must not take a due lease while a matching
+	// runtime or window hold still prevents automatic probes.
+	for _, o := range records {
+		if o.inCooldown(now) && (ExhaustionScopes{o.Scope: true}).Blocks(pool, name) {
+			return false, false, nil
+		}
 	}
 	for id, o := range records {
 		if !o.due(now) || !(ExhaustionScopes{o.Scope: true}).Blocks(pool, name) {

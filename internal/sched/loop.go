@@ -2360,7 +2360,10 @@ func (r *Runner) launchCard(ctx context.Context, db *store.Store, card model.Car
 			}
 			reason.PinSelected = &pinned
 			var allowed bool
-			allowed, releaseRecheck, err = r.reservePoolRecheck(ctx, db, model.Attempt{ID: attemptID, Card: card.ID, Route: rt, RouteReason: reason})
+			// Dispatch may contain only speed metadata until the pin is persisted below.
+			allowed, releaseRecheck, err = r.reservePoolRecheck(ctx, db, model.Attempt{
+				ID: attemptID, Card: card.ID, Route: rt, RouteReason: model.RouteReason{PinSelected: &pinned},
+			})
 			if err != nil {
 				return "", err
 			}
